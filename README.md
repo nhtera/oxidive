@@ -49,6 +49,18 @@ After each task a card shows the result, how long it took, **Details** (every st
 - **Planner:** Gemini Live by default, or any OpenAI-compatible API (OpenAI, Anthropic, OpenRouter, Vercel AI Gateway, Ollama, LM Studio).
 - **Background:** acts through Accessibility so your pointer stays free.
 
+## How it compares
+
+| | Oxidive | ChatGPT Skydive | Claude computer use |
+|---|---|---|---|
+| Open source | Yes (Apache 2.0) | No | No |
+| Runs on | Your Mac, as a menu-bar app | ChatGPT desktop app | Claude apps and API |
+| Model | Gemini Live by default, or any OpenAI-compatible API, including local models | OpenAI's own | Claude |
+| Finds controls by | Accessibility names first, the screenshot second | The screen | The screen |
+| Works without taking your pointer | Yes (background mode) | No | No |
+| Undo, private mode, MCP server | Yes | No | No |
+| Cost | Your own API key (Gemini has a free tier) | ChatGPT plan | Claude plan or API |
+
 ## Privacy
 
 While a task runs, Oxidive sends screenshots (512 px wide) and the names of on-screen controls to the planner you chose (Gemini by default), and only then; the menu bar shows when the screen is being shared. Oxidive's own windows are never in those screenshots. Private mode limits what is sent to one app's windows. Recordings of each run stay on your Mac in `~/Library/Application Support/Oxidive/runs/`. Your API keys stay in the Keychain.
