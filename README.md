@@ -54,12 +54,11 @@ After each task a card shows the result, how long it took, **Details** (every st
 | | Oxidive | ChatGPT Skydive | Claude computer use |
 |---|---|---|---|
 | Open source | Yes (Apache 2.0) | No | No |
-| Runs on | Your Mac, as a menu-bar app | ChatGPT desktop app | Claude apps and API |
-| Model | Gemini Live by default, or any OpenAI-compatible API, including local models | OpenAI's own | Claude |
-| Finds controls by | Accessibility names first, the screenshot second | The screen | The screen |
-| Works without taking your pointer | Yes (background mode) | No | No |
-| Undo, private mode, MCP server | Yes | No | No |
+| Runs as | A menu-bar app on your Mac | Part of the ChatGPT desktop app | Part of Claude's apps and API |
+| Model | Gemini Live by default, or any OpenAI-compatible API, including local models | OpenAI's | Claude |
 | Cost | Your own API key (Gemini has a free tier) | ChatGPT plan | Claude plan or API |
+
+Oxidive's own extras: it finds buttons by their Accessibility names before looking at pixels, can work in the background without taking your pointer, and has Undo, private mode (one app shared) and an MCP server for other agents.
 
 ## Privacy
 
