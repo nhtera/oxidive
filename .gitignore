@@ -1,0 +1,6 @@
+/target
+/app/.build
+/dist
+*.jsonl
+.DS_Store
+/.venv

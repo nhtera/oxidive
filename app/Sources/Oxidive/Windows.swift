@@ -1,0 +1,60 @@
+import AppKit
+import SwiftUI
+
+/// A panel that can take typing without activating Oxidive, so the app
+/// being driven stays the active app.
+final class BarPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+}
+
+enum Windows {
+    /// Oxidive's windows are kept out of screen captures, so the model never
+    /// sees them. OXIDIVE_SHOW_WINDOWS=1 lets them be captured, for UI testing.
+    static let sharing: NSWindow.SharingType = ProcessInfo.processInfo.environment["OXIDIVE_SHOW_WINDOWS"] == "1" ? .readOnly : .none
+
+    static func commandBar<V: View>(_ view: V) -> BarPanel {
+        let p = BarPanel(contentRect: NSRect(x: 0, y: 0, width: 580, height: 160), styleMask: [.nonactivatingPanel, .borderless, .fullSizeContentView], backing: .buffered, defer: false)
+        p.isFloatingPanel = true
+        p.level = .floating
+        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        p.isOpaque = false
+        p.backgroundColor = .clear
+        p.hasShadow = false
+        p.isMovableByWindowBackground = true
+        p.hidesOnDeactivate = false
+        // Kept out of every frame sent to the model.
+        p.sharingType = sharing
+        let host = NSHostingController(rootView: AnyView(view))
+        host.sizingOptions = []
+        p.contentViewController = host
+        return p
+    }
+
+    static func overlay<V: View>(_ view: V) -> NSWindow {
+        let frame = NSScreen.main?.frame ?? .zero
+        let w = NSWindow(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        w.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.overlayWindow)))
+        w.ignoresMouseEvents = true
+        w.isOpaque = false
+        w.backgroundColor = .clear
+        w.hasShadow = false
+        w.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
+        w.sharingType = sharing
+        // Invisible to Accessibility, so it never answers a hit test meant
+        // for the app underneath.
+        w.setAccessibilityElement(false)
+        w.contentView = NSHostingView(rootView: view.frame(width: frame.width, height: frame.height).accessibilityHidden(true))
+        return w
+    }
+
+    static func settings<V: View>(_ view: V) -> NSWindow {
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 600), styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        w.title = "Oxidive Settings"
+        w.isReleasedWhenClosed = false
+        w.sharingType = sharing
+        w.contentView = NSHostingView(rootView: view)
+        w.center()
+        return w
+    }
+}

@@ -1,0 +1,20 @@
+# Changelog
+
+## 0.1.0 (beta), 2026-12-17
+
+First public build.
+
+- Command bar (Option+Space), push-to-talk (Right Option), menu-bar app.
+- Gemini Live planner with a session opened as soon as the bar opens; first action usually within a second. Spoken tasks stream straight to Gemini Live.
+- Controls found by their Accessibility names; local pointing model as an optional fallback.
+- Tools: click (double, right), drag, type, keys, scroll, set slider values, read on-screen text, open apps and addresses, draw (Guide mode), ask you.
+- Act, Guide and Dry run modes; Background mode that leaves your pointer free.
+- Instant commands without the planner, in English and Vietnamese.
+- Replay a recorded task without the model.
+- Undo for typing and switches; per-step flight recorder.
+- Spoken replies with a streamed Gemini voice or the Mac's voice.
+- Optional confirmations, private mode, excluded apps, action limit, stuck detection.
+- Other planners: any OpenAI-compatible API, including local models.
+- MCP server (`oxidive-core mcp`) for other agents.
+
+Known limits: complex editors (for example the Shortcuts editor) can take many steps or miss a step; Save dialogs sometimes need a second try; only the main display is used.

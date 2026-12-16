@@ -1,0 +1,84 @@
+import Foundation
+
+/// Settings, kept in UserDefaults (the key is in the Keychain instead).
+enum Prefs {
+    // Nothing is excluded until the user chooses (password fields are refused anyway).
+    static let defaultExcluded = ""
+
+    static func register() {
+        UserDefaults.standard.register(defaults: [
+            // No question for ordinary clicks; a short pause
+            // before send, delete, pay or allow, then go unless cancelled.
+            "strict": false,
+            // Bypass by default (the owner's choice): never ask; password
+            // fields are still never touched.
+            "holdCountdown": -1,
+            // No action limit: Stop, Esc twice or "stop" end a run.
+            "maxActions": 0,
+            "confirmAll": false,
+            "voice": true,
+            "speak": true,
+            "background": true,
+            "voiceLocal": false,
+            // live: said straight to Gemini Live (fastest); mac: the Mac's
+            // built-in recognizer; gemini: Gemini transcription; whisper:
+            // on-device Whisper (needs the helper).
+            "voiceEngine": "live",
+            "voiceLanguage": "vi-VN",
+            // mac: the Mac's built-in voice, offline; gemini: the planner's voice; off.
+            "replyVoice": "gemini",
+            "geminiVoice": "Aoede",
+            "sttCmd": "",
+            "appNotes": "",
+            "privateApp": "",
+            "pointerCmd": "",
+            "privacyAccepted": false,
+            "speed": "balanced",
+            "excludedApps": defaultExcluded,
+            "instructions": "",
+            "overlay": true,
+            "model": "gemini-3.8-live",
+        ])
+    }
+
+    static var strict: Bool { UserDefaults.standard.bool(forKey: "strict") }
+    static var pointerCmd: String { UserDefaults.standard.string(forKey: "pointerCmd") ?? "" }
+    static var speak: Bool { UserDefaults.standard.bool(forKey: "speak") }
+    static var background: Bool { UserDefaults.standard.bool(forKey: "background") }
+    /// Private mode: share only this app's windows; empty shares the screen.
+    static var privateApp: String { (UserDefaults.standard.string(forKey: "privateApp") ?? "").trimmingCharacters(in: .whitespaces) }
+    static var voiceEngine: String { UserDefaults.standard.string(forKey: "voiceEngine") ?? "mac" }
+    static var voiceLanguage: String { UserDefaults.standard.string(forKey: "voiceLanguage") ?? "vi-VN" }
+    static var replyVoice: String { UserDefaults.standard.string(forKey: "replyVoice") ?? "gemini" }
+    static var sttCmd: String { UserDefaults.standard.string(forKey: "sttCmd") ?? "" }
+    /// "App: note" lines, one per app, as a map for the core.
+    static var appNotes: [String: String] {
+        var out: [String: String] = [:]
+        for line in (UserDefaults.standard.string(forKey: "appNotes") ?? "").split(separator: "\n") {
+            guard let i = line.firstIndex(of: ":") else { continue }
+            let app = line[..<i].trimmingCharacters(in: .whitespaces)
+            let note = line[line.index(after: i)...].trimmingCharacters(in: .whitespaces)
+            if !app.isEmpty && !note.isEmpty { out[app] = [out[app], note].compactMap { $0 }.joined(separator: " ") }
+        }
+        return out
+    }
+    static var confirmAll: Bool { UserDefaults.standard.bool(forKey: "confirmAll") }
+    static var speed: String { UserDefaults.standard.string(forKey: "speed") ?? "balanced" }
+    static var overlay: Bool { UserDefaults.standard.bool(forKey: "overlay") }
+    static var model: String { UserDefaults.standard.string(forKey: "model") ?? "gemini-3.8-live" }
+    static var instructions: String { UserDefaults.standard.string(forKey: "instructions") ?? "" }
+    /// The last few tasks, newest first, for the menu bar's Recent list.
+    static var recent: [String] {
+        get { UserDefaults.standard.stringArray(forKey: "recent") ?? [] }
+        set { UserDefaults.standard.set(Array(newValue.prefix(8)), forKey: "recent") }
+    }
+
+    static func remember(_ task: String) {
+        recent = [task] + recent.filter { $0 != task }
+    }
+
+    static var excludedApps: [String] {
+        (UserDefaults.standard.string(forKey: "excludedApps") ?? "")
+            .split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    }
+}

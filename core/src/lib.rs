@@ -1,0 +1,20 @@
+//! Oxidive core: plans with Gemini Live, finds each target through
+//! Accessibility, checks it with a local safety gate, acts, and waits for the
+//! screen to settle. The app shell drives it over JSON lines (`serve`).
+pub mod decision;
+pub mod desktop;
+pub mod engine;
+pub mod fake;
+pub mod http_planner;
+pub mod instant;
+pub mod live;
+pub mod mcp;
+#[cfg(target_os = "macos")]
+pub mod macos;
+pub mod pointer;
+pub mod protocol;
+pub mod safety;
+pub mod settle;
+pub mod target;
+pub mod vision;
+pub mod voice;

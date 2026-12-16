@@ -1,0 +1,165 @@
+//! Local safety decisions. They cost no model call and the model cannot
+//! skip them: a hold is decided here from what the target really is.
+use crate::target::match_score;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Verdict {
+    /// Run at once.
+    Free,
+    /// Wait for the user's go. The text says what will happen.
+    Hold(String),
+    /// Do not do it. The text is for the model and the status line.
+    Refuse(String),
+}
+
+/// Labels that send, spend or destroy.
+pub fn risky(label: &str) -> bool {
+    // "allow" and its kin grant an app access (a privacy prompt): the user
+    // confirms once on Oxidive's card, then Oxidive presses it.
+    const WORDS: [&str; 22] = [
+        "send", "delete", "remove", "erase", "pay", "buy", "purchase", "order", "submit", "post", "publish", "install", "empty trash", "sign out",
+        "log out", "trash", "reset", "uninstall", "allow", "grant", "trust", "authorize",
+    ];
+    let words: Vec<String> = label.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_string).collect();
+    // Refusing access ("Don't Allow") is always safe.
+    if words.windows(2).any(|w| matches!(w[0].as_str(), "don" | "do" | "not") && w[1] == "allow") || words.windows(3).any(|w| w[0] == "don" && w[1] == "t" && w[2] == "allow") {
+        return false;
+    }
+    WORDS.iter().any(|w| {
+        let want: Vec<&str> = w.split(' ').collect();
+        words.windows(want.len()).any(|win| win.iter().zip(&want).all(|(a, b)| a == b))
+    })
+}
+
+/// Chords that destroy or quit without asking.
+pub fn risky_key(combo: &str) -> bool {
+    let parts: Vec<String> = combo.split('+').map(|p| p.trim().to_lowercase()).collect();
+    let cmd = parts.iter().any(|p| matches!(p.as_str(), "cmd" | "command" | "meta"));
+    let main = parts.last().map(String::as_str).unwrap_or("");
+    // Cmd+Delete deletes; Cmd+Q quits an app (and can close the user's other windows).
+    cmd && matches!(main, "delete" | "backspace" | "q")
+}
+
+/// A slider that only moves a playhead or scroll position changes nothing
+/// the user keeps; any other slider (volume, brightness, a setting) does.
+pub fn is_playhead(name: &str) -> bool {
+    let n = name.to_lowercase();
+    ["timeline", "playhead", "scrubber", "position", "progress", "seek", "elapsed", "current time"].iter().any(|w| n.contains(w))
+}
+
+#[cfg(test)]
+mod allow_tests {
+    #[test]
+    fn permission_buttons_are_held() {
+        assert!(super::risky("Allow"));
+        assert!(super::risky("Always Allow"));
+        assert!(!super::risky("Don’t Allow"));
+        assert!(!super::risky("Don't Allow"));
+        assert!(!super::risky("Allowance report"));
+    }
+}
+
+pub fn is_secure(role: &str) -> bool {
+    role == "AXSecureTextField"
+}
+
+pub fn is_excluded(app: &str, excluded: &[String]) -> bool {
+    let a = app.trim().to_lowercase();
+    !a.is_empty() && excluded.iter().any(|e| !e.trim().is_empty() && a == e.trim().to_lowercase())
+}
+
+/// (x, y, w, h) rectangles in screen points.
+pub fn inside(rects: &[[f64; 4]], x: f64, y: f64) -> bool {
+    rects.iter().any(|r| x >= r[0] && y >= r[1] && x <= r[0] + r[2] && y <= r[1] + r[3])
+}
+
+/// The verdict for a click whose target was found (`name`, `role`) or not
+/// (`verified` false).
+/// A control's name as shown on a caption or card: one line, 48 characters
+/// at most (a text area's "name" can be a whole article).
+pub fn short(name: &str) -> String {
+    let one = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one.chars().count() <= 48 { one } else { format!("{}…", one.chars().take(46).collect::<String>().trim_end()) }
+}
+
+pub fn click_verdict(label: &str, name: &str, role: &str, verified: bool, strict: bool) -> Verdict {
+    if is_secure(role) {
+        return Verdict::Refuse("that is a password field, which Oxidive never touches".into());
+    }
+    let shown = short(if name.is_empty() { label } else { name });
+    // A click on a slider jumps it to that point: it always changes a setting.
+    if role == "AXSlider" || role == "AXValueIndicator" {
+        return Verdict::Hold(format!("Change the “{shown}” slider"));
+    }
+    if risky(label) || risky(name) {
+        return Verdict::Hold(format!("Click “{shown}”"));
+    }
+    if !verified && strict {
+        return Verdict::Hold(format!("Click a spot that could not be checked, meant to be “{label}”"));
+    }
+    Verdict::Free
+}
+
+pub fn type_verdict(focused_role: &str, text: &str) -> Verdict {
+    if is_secure(focused_role) {
+        return Verdict::Refuse("the focused field is a password field, which Oxidive never types into".into());
+    }
+    if text.contains('\n') && text.trim_end().len() < text.len() {
+        // A trailing return in typed text may send a message.
+        return Verdict::Hold(format!("Type “{}” and press Return", text.trim_end()));
+    }
+    Verdict::Free
+}
+
+pub fn key_verdict(combo: &str) -> Verdict {
+    if risky_key(combo) { Verdict::Hold(format!("Press {combo}")) } else { Verdict::Free }
+}
+
+/// Labels the same target names, for counting repeated refusals.
+pub fn same_target(a: &str, b: &str) -> bool {
+    match_score(a, b) == 2
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn risky_labels_are_held_and_lookalikes_are_not() {
+        for l in ["Send", "Delete", "Pay now", "Buy", "Submit", "Empty Trash", "Post", "Delete Immediately…", "Install", "Move to Trash"] {
+            assert!(risky(l), "{l}");
+        }
+        for l in ["Sender", "Postpone", "Payment methods", "Settings", "Buyer protection", "Resend code?", "Appearance", ""] {
+            assert!(!risky(l), "{l}");
+        }
+    }
+
+    #[test]
+    fn click_verdicts_follow_the_tiers() {
+        assert_eq!(click_verdict("Appearance", "Appearance", "AXRow", true, true), Verdict::Free);
+        assert!(matches!(click_verdict("Key repeat rate", "Key repeat rate", "AXSlider", true, false), Verdict::Hold(t) if t.contains("slider")));
+        assert!(matches!(click_verdict("Send", "Send", "AXButton", true, true), Verdict::Hold(t) if t == "Click “Send”"));
+        // The real name decides even when the model's label looks harmless.
+        assert!(matches!(click_verdict("OK", "Delete Account", "AXButton", true, false), Verdict::Hold(_)));
+        assert!(matches!(click_verdict("Save", "", "", false, true), Verdict::Hold(_)));
+        assert_eq!(click_verdict("Save", "", "", false, false), Verdict::Free);
+        assert!(matches!(click_verdict("Password", "Password", "AXSecureTextField", true, false), Verdict::Refuse(_)));
+    }
+
+    #[test]
+    fn keys_typing_apps_and_own_windows() {
+        assert!(matches!(key_verdict("cmd+delete"), Verdict::Hold(_)));
+        assert!(matches!(key_verdict("cmd+backspace"), Verdict::Hold(_)));
+        assert_eq!(key_verdict("cmd+space"), Verdict::Free);
+        assert_eq!(key_verdict("delete"), Verdict::Free);
+        assert!(matches!(type_verdict("AXSecureTextField", "x"), Verdict::Refuse(_)));
+        assert!(matches!(type_verdict("AXTextArea", "hi mai\n"), Verdict::Hold(_)));
+        assert_eq!(type_verdict("AXTextField", "hello"), Verdict::Free);
+        let ex = vec!["1Password".to_string(), "Keychain Access".to_string()];
+        assert!(is_excluded("1password", &ex));
+        assert!(!is_excluded("Safari", &ex));
+        assert!(!is_excluded("", &ex));
+        assert!(inside(&[[10.0, 10.0, 100.0, 40.0]], 50.0, 30.0));
+        assert!(!inside(&[[10.0, 10.0, 100.0, 40.0]], 5.0, 30.0));
+    }
+}

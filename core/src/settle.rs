@@ -1,0 +1,97 @@
+//! Decide when the screen has answered an action and stopped changing.
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+
+use crate::desktop::Desktop;
+use crate::vision::{self, Diff, Frame};
+
+pub fn ms(d: Duration) -> f64 {
+    d.as_secs_f64() * 1e3
+}
+
+pub struct Settled {
+    /// From the action to the first changed frame.
+    pub reaction: Option<Duration>,
+    /// From the action to the moment we call the screen settled.
+    pub total: Duration,
+    /// Everything that differs between before and after.
+    pub diff: Diff,
+    pub after: Frame,
+}
+
+/// How to decide the screen has answered an action.
+#[derive(Clone, Copy, Debug)]
+pub struct Policy {
+    /// No change for this long means still.
+    pub quiet: Duration,
+    /// Give up after this long.
+    pub timeout: Duration,
+    /// With no change at all by this time, stop waiting: the action had no
+    /// visible effect.
+    pub react: Duration,
+    /// Changes wholly within this many pixels of the action point are
+    /// feedback (a pressed button, a focus ring), not the answer. 0 = off.
+    pub near: i32,
+    /// With only feedback seen, keep waiting this long for a real answer.
+    pub patience: Duration,
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
+            quiet: Duration::from_millis(120),
+            timeout: Duration::from_secs(4),
+            react: Duration::from_millis(1500),
+            near: 300,
+            patience: Duration::from_millis(1500),
+        }
+    }
+}
+
+/// Changes this small after the answer are noise.
+pub const NOISE_TILES: usize = 2;
+
+fn is_near(b: (usize, usize, usize, usize), at: (i32, i32), near: i32) -> bool {
+    let (x0, y0, x1, y1) = (b.0 as i32, b.1 as i32, (b.0 + b.2) as i32, (b.1 + b.3) as i32);
+    near > 0 && x0 >= at.0 - near && x1 <= at.0 + near && y0 >= at.1 - near && y1 <= at.1 + near
+}
+
+/// Wait for the screen to react to an action at pixel `at`, then to stop
+/// changing. `cancel` ends the wait early.
+pub fn wait_settled(d: &mut dyn Desktop, before: &Frame, t0: Instant, at: (i32, i32), p: Policy, cancel: &dyn Fn() -> bool) -> Result<Settled> {
+    let mut prev = d.grab()?;
+    let first = vision::tile_diff(before, &prev);
+    let mut reaction = first.bbox.map(|_| t0.elapsed());
+    let mut answered = first.bbox.is_some_and(|b| !is_near(b, at, p.near));
+    let mut last_change = Instant::now();
+    loop {
+        let cur = d.grab()?;
+        let step = vision::tile_diff(&prev, &cur);
+        if let Some(b) = step.bbox {
+            reaction.get_or_insert_with(|| t0.elapsed());
+            answered |= !is_near(b, at, p.near);
+            // Once the screen has answered, a change of a tile or two is a
+            // blinking caret, a spinner or the clock: it does not keep the
+            // screen "moving".
+            // Small flicker is noise once the screen has answered, or once
+            // patience ran out (a scroll bar fading, a caret, a hover glow
+            // near the pointer kept a no-op scroll waiting the full 4 s).
+            let noise_ok = answered || t0.elapsed() >= p.patience;
+            if !(noise_ok && step.changed_tiles <= NOISE_TILES) {
+                last_change = Instant::now();
+            }
+        }
+        prev = cur;
+        let still = last_change.elapsed() >= p.quiet;
+        // A playing video or an animation never goes quiet: once the screen
+        // has answered and patience is spent, take it as it is.
+        let settled = (still && (answered || (reaction.is_some() && t0.elapsed() >= p.patience))) || (answered && t0.elapsed() >= p.patience);
+        let silent = reaction.is_none() && t0.elapsed() >= p.react;
+        if settled || silent || t0.elapsed() >= p.timeout || cancel() {
+            let diff = vision::tile_diff(before, &prev);
+            return Ok(Settled { reaction, total: t0.elapsed(), diff, after: prev });
+        }
+        std::thread::sleep(Duration::from_millis(8));
+    }
+}

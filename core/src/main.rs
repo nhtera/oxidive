@@ -1,0 +1,476 @@
+//! `oxidive-core serve`: JSON lines on stdin and stdout, for the app shell.
+//! `oxidive-core run --task "..." [--mode dry_run|act|guide]`: one task from
+//! a terminal, printing events. `--fake` in either uses a pretend desktop and
+//! a local stand-in planner, so nothing on the Mac is touched.
+use std::io::{BufRead, Write};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use serde_json::json;
+
+use oxidive_core::desktop::Desktop;
+use oxidive_core::engine::{Control, Planner, run_task, run_undo};
+use oxidive_core::fake::FakeDesktop;
+use oxidive_core::live::{GOOGLE_WS, MockServer, Turn, calls, mock_server};
+use oxidive_core::protocol::{Command, Event, Mode, Outcome, Receipt, TaskConfig, UndoStep};
+use oxidive_core::settle::Policy;
+
+type Emit = Arc<dyn Fn(Event) + Send + Sync>;
+
+/// A canned task for the fake desktop: a verified click, a typed word, a
+/// risky click that is held, then done.
+fn fake_planner() -> Result<MockServer> {
+    let script = vec![
+        calls(&[("click", json!({"label": "Appearance", "x": 100, "y": 192})), ("type_text", json!({"text": "dark"}))]),
+        calls(&[("click", json!({"label": "Send", "x": 860, "y": 92}))]),
+        calls(&[("done", json!({"summary": "Finished the practice task on the pretend screen"}))]),
+    ];
+    mock_server(script, Duration::from_millis(600))
+}
+
+fn open_desktop(fake: bool) -> Result<Box<dyn Desktop>> {
+    if fake {
+        return Ok(Box::new(FakeDesktop::new()));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Ok(Box::new(oxidive_core::macos::MacDesktop::open()?))
+    }
+    #[cfg(not(target_os = "macos"))]
+    bail!("only macOS has a real desktop; pass --fake")
+}
+
+fn planner_for(cfg: &TaskConfig, fake: bool) -> Result<(Planner, Option<MockServer>)> {
+    // Instant commands never reach a planner, so they need no key.
+    if oxidive_core::instant::parse(&cfg.task).is_some() {
+        return Ok((Planner { url: String::new(), key: None }, None));
+    }
+    // For testing the whole app on the real desktop without a key.
+    if let Ok(labels) = std::env::var("OXIDIVE_STAND_IN") {
+        let m = stand_in(&labels)?;
+        return Ok((Planner { url: m.url.clone(), key: None }, Some(m)));
+    }
+    if fake {
+        let m = fake_planner()?;
+        return Ok((Planner { url: m.url.clone(), key: None }, Some(m)));
+    }
+    // Replay a recorded run: no model, no key.
+    if let Some(path) = cfg.planner_url.trim().strip_prefix("replay:") {
+        let log = std::fs::read_to_string(path).with_context(|| format!("reading {path}"))?;
+        let (_, turns) = oxidive_core::live::replay_script(&log)?;
+        let m = oxidive_core::live::mock_server(turns, std::time::Duration::from_millis(0))?;
+        return Ok((Planner { url: m.url.clone(), key: None }, Some(m)));
+    }
+    // Another provider: its own address, and a key unless it runs locally.
+    if !cfg.planner_url.trim().is_empty() {
+        let local = cfg.planner_url.contains("://localhost") || cfg.planner_url.contains("://127.0.0.1");
+        let key = cfg.key.clone().filter(|k| !k.is_empty()).or_else(|| std::env::var("OXIDIVE_PLANNER_KEY").ok());
+        if key.is_none() && !local {
+            bail!("no key for {}: add it in Oxidive settings", cfg.planner_url);
+        }
+        return Ok((Planner { url: cfg.planner_url.trim().to_string(), key }, None));
+    }
+    let key = cfg.key.clone().filter(|k| !k.is_empty()).or_else(|| std::env::var("GEMINI_API_KEY").ok()).context("no Gemini API key: add it in Oxidive settings")?;
+    let url = std::env::var("OXIDIVE_LIVE_URL").unwrap_or_else(|_| GOOGLE_WS.to_string());
+    Ok((Planner { url, key: Some(key) }, None))
+}
+
+fn runs_dir() -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+    PathBuf::from(home).join("Library/Application Support/Oxidive/runs")
+}
+
+/// Every event of a task goes to a JSON lines file, for the flight recorder.
+fn recorder(task: &str) -> Option<Arc<Mutex<std::fs::File>>> {
+    let dir = runs_dir();
+    std::fs::create_dir_all(&dir).ok()?;
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    let mut f = std::fs::File::create(dir.join(format!("{stamp}.jsonl"))).ok()?;
+    let _ = writeln!(f, "{}", json!({"ev": "task", "task": task, "at": stamp}));
+    Some(Arc::new(Mutex::new(f)))
+}
+
+fn status() -> Event {
+    #[cfg(target_os = "macos")]
+    {
+        Event::Status { accessibility: oxidive_core::macos::accessibility_trusted(), screen_recording: oxidive_core::macos::screen_recording_allowed() }
+    }
+    #[cfg(not(target_os = "macos"))]
+    Event::Status { accessibility: false, screen_recording: false }
+}
+
+fn serve(fake: bool) -> Result<()> {
+    let out = Arc::new(Mutex::new(std::io::stdout()));
+    let emit: Emit = {
+        let out = out.clone();
+        Arc::new(move |e: Event| {
+            if let (Ok(line), Ok(mut o)) = (serde_json::to_string(&e), out.lock()) {
+                let _ = writeln!(o, "{line}");
+                let _ = o.flush();
+            }
+        })
+    };
+    emit(Event::Ready { version: env!("CARGO_PKG_VERSION").into() });
+    let own_rects = Arc::new(Mutex::new(Vec::new()));
+    // The voice lane runs on its own thread and connection.
+    let (voice_tx, voice_rx) = std::sync::mpsc::channel::<oxidive_core::voice::VoiceMsg>();
+    {
+        let emit = emit.clone();
+        let url = std::env::var("OXIDIVE_LIVE_URL").unwrap_or_else(|_| GOOGLE_WS.to_string());
+        std::thread::spawn(move || oxidive_core::voice::run(&url, voice_rx, &*emit));
+    }
+    // The last run's undo plan, kept for an Undo from the receipt card.
+    let last_undo: Arc<Mutex<Vec<UndoStep>>> = Arc::new(Mutex::new(Vec::new()));
+    let mut current: Option<(Arc<Control>, std::thread::JoinHandle<()>)> = None;
+    // The running task was spoken: the talk key's audio goes to it.
+    let mut spoken_task = false;
+    for line in std::io::stdin().lock().lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let cmd: Command = match serde_json::from_str(&line) {
+            Ok(c) => c,
+            // Never echo the line: it may carry the key.
+            Err(e) => {
+                emit(Event::Error { text: format!("bad command: {}", e.to_string().split(" at line").next().unwrap_or("")) });
+                continue;
+            }
+        };
+        let running = current.as_ref().filter(|(_, h)| !h.is_finished()).map(|(c, _)| c.clone());
+        match cmd {
+            Command::Start(cfg) => {
+                if running.is_some() {
+                    emit(Event::Error { text: "a task is already running".into() });
+                    continue;
+                }
+                spoken_task = cfg.spoken;
+                if cfg.task.trim().is_empty() && !cfg.spoken {
+                    emit(Event::Error { text: "the task is empty".into() });
+                    continue;
+                }
+                let ctl = Arc::new(Control::new(own_rects.clone()));
+                let (c2, emit2, undo2) = (ctl.clone(), emit.clone(), last_undo.clone());
+                let handle = std::thread::spawn(move || {
+                    let rec = recorder(&cfg.task);
+                    let emit3 = emit2.clone();
+                    let log = move |e: Event| {
+                        if let Some(r) = &rec {
+                            if let (Ok(line), Ok(mut f)) = (serde_json::to_string(&e), r.lock()) {
+                                let _ = writeln!(f, "{line}");
+                            }
+                        }
+                        emit3(e);
+                    };
+                    let started = planner_for(&cfg, fake).and_then(|(p, m)| open_desktop(fake).map(|d| (p, m, d)));
+                    match started {
+                        Ok((planner, _mock, mut d)) => {
+                            let r = run_task(&cfg, &planner, d.as_mut(), &c2, Policy::default(), &log);
+                            if let Ok(mut u) = undo2.lock() {
+                                *u = r.undo;
+                            }
+                        }
+                        Err(e) => {
+                            log(Event::Error { text: format!("{e:#}") });
+                        }
+                    }
+                });
+                current = Some((ctl, handle));
+            }
+            Command::Stop => {
+                if let Some(c) = running {
+                    c.stop();
+                }
+            }
+            Command::Pause => {
+                if let Some(c) = running {
+                    c.pause();
+                }
+            }
+            Command::Resume => {
+                if let Some(c) = running {
+                    c.resume();
+                }
+            }
+            Command::Hold { go } => {
+                if let Some(c) = running {
+                    c.answer_hold(go);
+                }
+            }
+            Command::Say { text } => {
+                if let Some(c) = running {
+                    c.say(&text);
+                }
+            }
+            Command::OwnRects { rects } => {
+                if let Ok(mut r) = own_rects.lock() {
+                    *r = rects;
+                }
+            }
+            Command::Status => emit(status()),
+            Command::Prewarm(cfg) => {
+                if running.is_none() {
+                    std::thread::spawn(move || {
+                        // Only a real planner: a stand-in lives with its task.
+                        if let Ok((planner, None)) = planner_for(&cfg, fake) {
+                            oxidive_core::engine::prewarm(&planner, &cfg.model);
+                        }
+                    });
+                }
+            }
+            Command::VoiceStart { key, local, hint, language } => {
+                let key = key.filter(|k| !k.is_empty()).or_else(|| std::env::var("GEMINI_API_KEY").ok());
+                let _ = voice_tx.send(oxidive_core::voice::VoiceMsg::Start { key, local, hint, language });
+            }
+            Command::VoiceAudio { data } => match running.as_ref().filter(|_| spoken_task) {
+                Some(c) => c.push_audio(data),
+                None => {
+                    let _ = voice_tx.send(oxidive_core::voice::VoiceMsg::Audio(data));
+                }
+            },
+            Command::VoiceEnd => match running.as_ref().filter(|_| spoken_task) {
+                Some(c) => {
+                    c.end_audio();
+                    spoken_task = false;
+                }
+                None => {
+                    let _ = voice_tx.send(oxidive_core::voice::VoiceMsg::End);
+                }
+            },
+            Command::Undo => {
+                if running.is_some() {
+                    emit(Event::Error { text: "stop the running task before undoing".into() });
+                    continue;
+                }
+                let steps = last_undo.lock().map(|mut u| std::mem::take(&mut *u)).unwrap_or_default();
+                if steps.is_empty() {
+                    emit(Event::Error { text: "nothing to undo".into() });
+                    continue;
+                }
+                let emit2 = emit.clone();
+                let handle = std::thread::spawn(move || {
+                    let result = open_desktop(fake).and_then(|mut d| run_undo(&steps, d.as_mut(), &*emit2));
+                    let summary = result.unwrap_or_else(|e| format!("Undo failed: {e:#}"));
+                    emit2(Event::Done(Receipt {
+                        outcome: Outcome::Done, summary, looks: 0, actions: 0, secs: 0.0, think_ms: 0.0, find_ms: 0.0, settle_ms: 0.0,
+                        refused: 0, held: 0, unverified: 0, undo: vec![], undo_partial: false, reconnects: 0,
+                    }));
+                });
+                current = Some((Arc::new(Control::new(own_rects.clone())), handle));
+            }
+            Command::Quit => break,
+        }
+    }
+    if let Some((c, h)) = current {
+        c.stop();
+        let _ = h.join();
+    }
+    Ok(())
+}
+
+fn arg(args: &[String], key: &str) -> Option<String> {
+    args.iter().position(|a| a == key).and_then(|i| args.get(i + 1)).cloned()
+}
+
+/// A stand-in planner that clicks each named control in turn, one per look,
+/// aiming at the screen centre so the resolver has to find it by name.
+fn stand_in(labels: &str) -> Result<MockServer> {
+    let mut script: Vec<Turn> = labels.split(',').map(|l| calls(&[("click", json!({"label": l.trim(), "x": 500, "y": 500}))])).collect();
+    script.push(calls(&[("done", json!({"summary": "stand-in script finished"}))]));
+    mock_server(script, Duration::from_millis(300))
+}
+
+/// One task from a terminal. Live clicking needs `--mode act`.
+/// `--stand-in "A,B"` drives the real desktop with a scripted planner.
+fn run(args: &[String], fake: bool) -> Result<()> {
+    let task = arg(args, "--task").context("pass --task \"what to do\"")?;
+    let mode = arg(args, "--mode").unwrap_or_else(|| "dry_run".into());
+    let cfg: TaskConfig = serde_json::from_value(json!({
+        "task": task, "mode": mode,
+        "speed": arg(args, "--speed").unwrap_or_else(|| "balanced".into()),
+        "width": arg(args, "--width").and_then(|w| w.parse::<usize>().ok()).unwrap_or(512),
+        "frame_in_stream": arg(args, "--frame-in").as_deref() != Some("response"),
+        "max_actions": arg(args, "--max-actions").and_then(|w| w.parse::<usize>().ok()).unwrap_or(40),
+        "pointer_cmd": std::env::var("OXIDIVE_POINTER").unwrap_or_default(),
+        "background": args.iter().any(|a| a == "--background"),
+        "planner_url": arg(args, "--planner-url").unwrap_or_default(),
+        "private_app": arg(args, "--private-app").unwrap_or_default(),
+        "spoken": arg(args, "--audio").is_some(),
+        "verify_done": args.iter().any(|a| a == "--verify-done"),
+        "model": arg(args, "--model").unwrap_or_else(|| "gemini-3.8-live".into()),
+    }))?;
+    if cfg.mode == Mode::Act && !fake {
+        eprintln!("LIVE: this will click and type. Move the mouse to pause, Ctrl-C to stop.");
+    }
+    let (planner, _mock) = match arg(args, "--stand-in") {
+        Some(labels) => {
+            let m = stand_in(&labels)?;
+            (Planner { url: m.url.clone(), key: None }, Some(m))
+        }
+        None => planner_for(&cfg, fake)?,
+    };
+    let mut d = open_desktop(fake)?;
+    let yes_holds = args.iter().any(|a| a == "--yes-holds");
+    let ctl = Arc::new(Control::new(Arc::new(Mutex::new(Vec::new()))));
+    // --audio speech.raw (PCM16 mono 16 kHz): say the task to the planner in
+    // real time, as the talk key would, instead of typing it.
+    if let Some(path) = arg(args, "--audio") {
+        use base64::Engine as _;
+        let pcm = std::fs::read(&path)?;
+        let c = ctl.clone();
+        std::thread::spawn(move || {
+            for chunk in pcm.chunks(3200) {
+                c.push_audio(base64::engine::general_purpose::STANDARD.encode(chunk));
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            c.end_audio();
+            eprintln!("(talk key released)");
+        });
+    }
+    // --prewarm: open the planner session first, as the command bar does.
+    if args.iter().any(|a| a == "--prewarm") {
+        oxidive_core::engine::prewarm(&planner, &cfg.model);
+    }
+    // Terminal runs are recorded too, so they can be replayed.
+    let rec = if fake { None } else { recorder(&cfg.task) };
+    let receipt = run_task(&cfg, &planner, d.as_mut(), &ctl, Policy::default(), &|e| {
+        if let (Some(r), Ok(line)) = (&rec, serde_json::to_string(&e)) {
+            if let Ok(mut f) = r.lock() {
+                let _ = writeln!(f, "{line}");
+            }
+        }
+        // Nobody can press Resume in a terminal run: a pause ends it.
+        if let Event::State { state: oxidive_core::protocol::State::Paused, .. } = &e {
+            eprintln!("PAUSED (the pointer moved): stopping the terminal run.");
+            ctl.stop();
+        }
+        if let Event::Hold { text, .. } = &e {
+            // --yes-holds is for supervised test runs only.
+            let go = yes_holds;
+            eprintln!("HOLD: {text}. Answering {}.", if go { "go (--yes-holds)" } else { "no (terminal runs confirm only with --yes-holds)" });
+            ctl.answer_hold(go);
+        }
+        if let Ok(line) = serde_json::to_string(&e) {
+            println!("{line}");
+        }
+    });
+    eprintln!("\n{:?}: {} ({} looks, {} actions, {:.1} s)", receipt.outcome, receipt.summary, receipt.looks, receipt.actions, receipt.secs);
+    Ok(())
+}
+
+/// Transcribe a raw PCM16 mono 16 kHz file through the voice lane, as if the
+/// talk key were held for its length. For testing without a microphone.
+fn transcribe(args: &[String]) -> Result<()> {
+    use base64::Engine as _;
+    let path = arg(args, "--file").context("pass --file audio.raw (PCM16 mono 16 kHz)")?;
+    let pcm = std::fs::read(path)?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let url = std::env::var("OXIDIVE_LIVE_URL").unwrap_or_else(|_| GOOGLE_WS.to_string());
+    let done = Arc::new(Mutex::new(None::<String>));
+    let d2 = done.clone();
+    let t0 = std::time::Instant::now();
+    std::thread::spawn(move || {
+        oxidive_core::voice::run(&url, rx, &move |e| {
+            if let Event::Heard { text, done } = &e {
+                println!("{:>6.0} ms  {} {text}", t0.elapsed().as_secs_f64() * 1e3, if *done { "FINAL" } else { "     " });
+                if *done {
+                    *d2.lock().unwrap() = Some(text.clone());
+                }
+            }
+            if let Event::Error { text } = &e {
+                eprintln!("error: {text}");
+            }
+        })
+    });
+    tx.send(oxidive_core::voice::VoiceMsg::Start { key: std::env::var("GEMINI_API_KEY").ok(), local: std::env::var("OXIDIVE_STT").ok(), hint: std::env::var("OXIDIVE_STT_HINT").unwrap_or_default(), language: String::new() })?;
+    // 100 ms chunks in real time, as a microphone would deliver them.
+    for chunk in pcm.chunks(3200) {
+        tx.send(oxidive_core::voice::VoiceMsg::Audio(base64::engine::general_purpose::STANDARD.encode(chunk)))?;
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let released = std::time::Instant::now();
+    tx.send(oxidive_core::voice::VoiceMsg::End)?;
+    while done.lock().unwrap().is_none() && released.elapsed() < Duration::from_secs(120) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    eprintln!("final text {:.0} ms after the key came up", released.elapsed().as_secs_f64() * 1e3);
+    Ok(())
+}
+
+/// Ask the local pointing model where a target is in an image (for testing).
+fn point(args: &[String]) -> Result<()> {
+    let cmd = std::env::var("OXIDIVE_POINTER").context("set OXIDIVE_POINTER to the helper's command")?;
+    let image = arg(args, "--image").context("pass --image crop.png")?;
+    let target = arg(args, "--target").context("pass --target \"the Save button\"")?;
+    let t = std::time::Instant::now();
+    let mut p = oxidive_core::pointer::Pointer::start(&cmd)?;
+    eprintln!("helper ready in {:.1} s", t.elapsed().as_secs_f64());
+    for _ in 0..3 {
+        let t = std::time::Instant::now();
+        let (x, y) = p.point(&image, &target)?;
+        println!("{target}: ({x}, {y}) on the 0-1000 grid, {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
+    }
+    Ok(())
+}
+
+/// What is missing, and how to fix it, in plain words.
+fn doctor() -> Result<()> {
+    let ok = |b: bool| if b { "ok  " } else { "FIX " };
+    #[cfg(target_os = "macos")]
+    {
+        let ax = oxidive_core::macos::accessibility_trusted();
+        let sr = oxidive_core::macos::screen_recording_allowed();
+        println!("{} Accessibility permission{}", ok(ax), if ax { "" } else { ": System Settings > Privacy & Security > Accessibility" });
+        println!("{} Screen Recording permission{}", ok(sr), if sr { "" } else { ": System Settings > Privacy & Security > Screen & System Audio Recording" });
+    }
+    let key = std::env::var("GEMINI_API_KEY").ok().filter(|k| !k.is_empty());
+    println!("{} Gemini key in GEMINI_API_KEY{}", ok(key.is_some()), if key.is_some() { "" } else { " (the app keeps it in the Keychain instead)" });
+    if let Some(k) = key.as_deref() {
+        let url = std::env::var("OXIDIVE_LIVE_URL").unwrap_or_else(|_| GOOGLE_WS.to_string());
+        let t = std::time::Instant::now();
+        let planner = oxidive_core::live::Live::connect(&url, Some(k), &oxidive_core::live::setup_message("gemini-3.8-live", "ping", oxidive_core::engine::declarations(), None));
+        match planner {
+            Ok(l) => {
+                println!("ok   planner gemini-3.8-live answers ({:.0} ms)", t.elapsed().as_secs_f64() * 1e3);
+                l.close();
+            }
+            Err(e) => println!("FIX  planner: {e:#}"),
+        }
+        let t = std::time::Instant::now();
+        match oxidive_core::live::Live::connect(&url, Some(k), &oxidive_core::voice::setup(true)) {
+            Ok(l) => {
+                println!("ok   voice {} answers ({:.0} ms)", oxidive_core::voice::MODEL, t.elapsed().as_secs_f64() * 1e3);
+                l.close();
+            }
+            Err(e) => println!("FIX  voice: {e:#}"),
+        }
+    }
+    match std::env::var("OXIDIVE_POINTER").ok().filter(|c| !c.trim().is_empty()) {
+        Some(cmd) => match oxidive_core::pointer::Pointer::start(&cmd) {
+            Ok(_) => println!("ok   local pointing model starts"),
+            Err(e) => println!("FIX  local pointing model: {e:#}"),
+        },
+        None => println!("--   local pointing model not configured (optional; see docs/README.md)"),
+    }
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let fake = args.iter().any(|a| a == "--fake");
+    match args.first().map(String::as_str) {
+        None | Some("serve") => serve(fake),
+        Some("run") => run(&args, fake),
+        Some("transcribe") => transcribe(&args),
+        Some("point") => point(&args),
+        Some("doctor") => doctor(),
+        Some("mcp") => oxidive_core::mcp::serve(&|cfg| planner_for(cfg, fake).map(|(p, m)| {
+            // Keep a stand-in planner alive for the whole call.
+            std::mem::forget(m);
+            p
+        }), &|| open_desktop(fake)),
+        Some(other) => bail!("unknown command {other:?}; use serve or run"),
+    }
+}

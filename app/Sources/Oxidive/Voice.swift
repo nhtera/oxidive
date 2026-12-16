@@ -1,0 +1,120 @@
+import AVFoundation
+import AppKit
+
+/// Push-to-talk: while Right Option is held, the microphone is captured,
+/// converted to 16 kHz mono PCM16 and handed over in 100 ms chunks.
+final class Voice {
+    var onStart: (() -> Void)?
+    var onChunk: ((String) -> Void)?
+    var onEnd: (() -> Void)?
+    /// The microphone's own buffers, for the Mac's built-in recognizer.
+    var onBuffer: ((AVAudioPCMBuffer) -> Void)?
+    private let engine = AVAudioEngine()
+    /// Where the next 16 kHz sample falls in the next microphone buffer.
+    private var resamplePos = 0.0
+    private var pending = Data()
+    private var monitors: [Any] = []
+    private var down = false
+    private let target = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true)!
+
+    init() {
+        let handle: (NSEvent) -> Void = { [weak self] e in self?.flags(e) }
+        if let g = NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged, handler: handle) { monitors.append(g) }
+        if let l = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged, handler: { handle($0); return $0 }) { monitors.append(l) }
+    }
+
+    /// Right Option is key code 61; its own bit in the device-dependent flags.
+    private func flags(_ e: NSEvent) {
+        guard e.keyCode == 61, UserDefaults.standard.bool(forKey: "voice") else { return }
+        let isDown = e.modifierFlags.contains(.option)
+        if isDown && !down {
+            down = true
+            start()
+        } else if !isDown && down {
+            down = false
+            stop()
+        }
+    }
+
+    /// Hold and release the talk key from code (the Settings voice test).
+    func press() {
+        guard !down else { return }
+        down = true
+        start()
+    }
+
+    func release() {
+        guard down else { return }
+        down = false
+        stop()
+    }
+
+    private func start() {
+        AVCaptureDevice.requestAccess(for: .audio) { [weak self] ok in
+            DispatchQueue.main.async {
+                guard let self, ok, self.down else { return }
+                self.begin()
+            }
+        }
+    }
+
+    private func begin() {
+        let input = engine.inputNode
+        let format = input.outputFormat(forBus: 0)
+        resamplePos = 0
+        pending.removeAll()
+        input.removeTap(onBus: 0)
+        input.installTap(onBus: 0, bufferSize: 2048, format: format) { [weak self] buf, _ in
+            self?.onBuffer?(buf)
+            self?.convert(buf)
+        }
+        do {
+            try engine.start()
+            onStart?()
+        } catch {
+            input.removeTap(onBus: 0)
+        }
+    }
+
+    /// Resample the microphone's float audio to 16 kHz PCM16 by linear
+    /// interpolation. AVAudioConverter with a one-shot input block came out
+    /// near silent (peak 1% of full scale) on this path.
+    private func convert(_ buf: AVAudioPCMBuffer) {
+        guard let src = buf.floatChannelData?[0], buf.frameLength > 0 else { return }
+        let n = Int(buf.frameLength)
+        let step = buf.format.sampleRate / 16000
+        var samples: [Int16] = []
+        samples.reserveCapacity(Int(Double(n) / step) + 1)
+        var pos = resamplePos
+        while pos < Double(n - 1) {
+            let i = Int(pos)
+            let f = Float(pos - Double(i))
+            let v = src[i] * (1 - f) + src[i + 1] * f
+            samples.append(Int16(max(-1, min(1, v)) * 32767))
+            pos += step
+        }
+        resamplePos = pos - Double(n)
+        let bytes = samples.withUnsafeBufferPointer { Data(buffer: $0) }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.pending.append(bytes)
+            // 100 ms of 16 kHz PCM16 is 3200 bytes.
+            while self.pending.count >= 3200 {
+                let chunk = self.pending.prefix(3200)
+                self.pending.removeFirst(3200)
+                self.onChunk?(chunk.base64EncodedString())
+            }
+        }
+    }
+
+    private func stop() {
+        guard engine.isRunning else { return }
+        engine.inputNode.removeTap(onBus: 0)
+        engine.stop()
+        if !pending.isEmpty {
+            onChunk?(pending.base64EncodedString())
+            pending.removeAll()
+        }
+        onEnd?()
+    }
+}

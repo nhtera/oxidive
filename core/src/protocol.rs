@@ -1,0 +1,311 @@
+//! The JSON lines the app shell and the core exchange. Commands come in on
+//! stdin, events go out on stdout, one JSON object per line.
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    /// Do the task.
+    #[default]
+    Act,
+    /// Ring each control and wait for the user to do it.
+    Guide,
+    /// Plan the first look and click nothing.
+    DryRun,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Speed {
+    Fast,
+    #[default]
+    Balanced,
+    Deliberate,
+}
+
+impl Speed {
+    /// How long the ghost cursor gets to reach a target before the click.
+    pub fn glide_ms(self) -> u64 {
+        match self {
+            Speed::Fast => 0,
+            Speed::Balanced => 200,
+            Speed::Deliberate => 600,
+        }
+    }
+}
+
+fn yes() -> bool {
+    true
+}
+fn default_model() -> String {
+    "gemini-3.8-live".into()
+}
+fn default_width() -> usize {
+    // Measured on the M4 Pro: 512 wide sent as live video after the tool
+    // results is the fastest setting, and accuracy holds because clicks are
+    // resolved by name.
+    512
+}
+fn default_max_actions() -> usize {
+    40
+}
+
+#[derive(Clone, Deserialize)]
+pub struct TaskConfig {
+    pub task: String,
+    #[serde(default)]
+    pub mode: Mode,
+    #[serde(default)]
+    pub speed: Speed,
+    /// Hold every click that Accessibility could not confirm.
+    #[serde(default = "yes")]
+    pub strict: bool,
+    #[serde(default)]
+    pub excluded_apps: Vec<String>,
+    /// Standing instructions from settings.
+    #[serde(default)]
+    pub instructions: String,
+    #[serde(default = "default_model")]
+    pub model: String,
+    /// An OpenAI-compatible chat API to plan with instead of Gemini Live,
+    /// such as https://api.openai.com/v1, https://openrouter.ai/api/v1,
+    /// https://ai-gateway.vercel.sh/v1 or http://localhost:11434/v1 (Ollama).
+    /// Empty means Gemini Live.
+    #[serde(default)]
+    pub planner_url: String,
+    /// Width of the screenshots sent to the model.
+    #[serde(default = "default_width")]
+    pub width: usize,
+    #[serde(default = "default_max_actions")]
+    pub max_actions: usize,
+    /// Send the fresh screenshot as live video after the tool results,
+    /// instead of inside them (faster in measurements).
+    #[serde(default = "yes")]
+    pub frame_in_stream: bool,
+    /// Background: act through Accessibility so the pointer never moves and
+    /// the user can keep working; falls back to real input only when a
+    /// control offers no Accessibility action.
+    #[serde(default)]
+    pub background: bool,
+    /// Notes the planner follows in one app only, by app name. Sent only
+    /// while that app is in front.
+    #[serde(default)]
+    pub app_notes: std::collections::HashMap<String, String>,
+    /// Private mode: only this app's windows are sent (everything else is
+    /// painted over), only its controls are read, and nothing outside it is
+    /// clicked or opened. Empty shares the whole screen.
+    #[serde(default)]
+    pub private_app: String,
+    /// The task is spoken: its audio comes with `voice_audio` commands and
+    /// goes straight to the planner (Gemini Live), with no speech to text.
+    #[serde(default)]
+    pub spoken: bool,
+    /// Play the model's voice; the transcript is shown either way.
+    #[serde(default)]
+    pub speak: bool,
+    /// Command line of the local pointing helper (scripts/pointer.py), used
+    /// when Accessibility has no named control for a click. Empty turns it off.
+    #[serde(default)]
+    pub pointer_cmd: String,
+    /// Ask before every click, keystroke and typed text, not only risky ones.
+    #[serde(default)]
+    pub confirm_all: bool,
+    /// Check each "done" against the screen with Gemini Decision 2 before
+    /// trusting it (needs a Gemini key: `decision_key`, else `key`).
+    #[serde(default)]
+    pub verify_done: bool,
+    /// Never ask: confirmation holds go ahead at once (the user chose this
+    /// in Settings). Password fields are still never touched, and "needs
+    /// you" hand-overs still wait.
+    #[serde(default)]
+    pub bypass: bool,
+    #[serde(default)]
+    pub decision_key: Option<String>,
+    /// The Gemini API key. Comes over the pipe from the Keychain; never
+    /// printed, logged or echoed.
+    #[serde(default)]
+    pub key: Option<String>,
+}
+
+impl std::fmt::Debug for TaskConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TaskConfig")
+            .field("task", &self.task)
+            .field("mode", &self.mode)
+            .field("speed", &self.speed)
+            .field("strict", &self.strict)
+            .field("model", &self.model)
+            .field("key", &self.key.as_ref().map(|_| "<set>"))
+            .field("verify_done", &self.verify_done)
+            .finish()
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum Command {
+    Start(TaskConfig),
+    Stop,
+    Pause,
+    Resume,
+    /// The user's answer to a hold.
+    Hold { go: bool },
+    /// More words from the user during a run; they reach the model with the
+    /// next look.
+    Say { text: String },
+    /// Oxidive's own windows, (x, y, w, h) in top-left screen points. Clicks
+    /// there are refused.
+    OwnRects { rects: Vec<[f64; 4]> },
+    /// Report permissions.
+    Status,
+    /// The command bar opened: connect to the planner now, so the task that
+    /// follows starts without waiting for the connection.
+    Prewarm(TaskConfig),
+    /// Reverse what the last run changed, where it can be reversed.
+    Undo,
+    /// Push-to-talk: the talk key went down. `key` is the Gemini key.
+    VoiceStart {
+        #[serde(default)]
+        key: Option<String>,
+        /// The on-device speech-to-text helper's command; when set, audio
+        /// stays on the Mac.
+        #[serde(default)]
+        local: Option<String>,
+        /// On-device only: names likely to be spoken (apps, controls), so
+        /// Whisper spells them right, and the language code (vi, en).
+        #[serde(default)]
+        hint: String,
+        #[serde(default)]
+        language: String,
+    },
+    /// Base64 PCM16 mono 16 kHz audio while the talk key is held.
+    VoiceAudio { data: String },
+    /// The talk key came up.
+    VoiceEnd,
+    Quit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum State {
+    Idle,
+    Thinking,
+    Acting,
+    Settling,
+    Holding,
+    Paused,
+    Done,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    Done,
+    Stopped,
+    /// The run stopped because it needs the user (two refusals, a question).
+    NeedsYou,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Receipt {
+    pub outcome: Outcome,
+    pub summary: String,
+    pub looks: usize,
+    pub actions: usize,
+    pub secs: f64,
+    pub think_ms: f64,
+    pub find_ms: f64,
+    pub settle_ms: f64,
+    pub refused: usize,
+    pub held: usize,
+    pub unverified: usize,
+    /// How to reverse what this run changed, newest first; empty when there
+    /// is nothing to undo.
+    pub undo: Vec<UndoStep>,
+    /// True when the run did something Undo cannot reverse.
+    pub undo_partial: bool,
+    /// How many times the planner connection was renewed mid-task.
+    #[serde(default)]
+    pub reconnects: usize,
+}
+
+/// One step that reverses one change.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum UndoStep {
+    /// Undo typing in an app's window: its own Edit > Undo, in that window.
+    Keys {
+        app: String,
+        combo: String,
+        #[serde(default)]
+        window: String,
+    },
+    /// Click a switch or checkbox again, if it is still there under this name.
+    Toggle { app: String, name: String, x: f64, y: f64 },
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "ev", rename_all = "snake_case")]
+pub enum Event {
+    Ready { version: String },
+    Status { accessibility: bool, screen_recording: bool },
+    State { state: State, text: String, step: usize, elapsed_ms: u64 },
+    /// Where the ghost cursor goes and what the caption says. Points, top-left origin.
+    Aim { kind: String, caption: String, x: f64, y: f64, w: f64, h: f64 },
+    /// Ink on the overlay (Guide): a circle, arrow or highlight around a
+    /// control, with a short note. Points, top-left origin. `clear` wipes
+    /// earlier ink first.
+    Ink { shape: String, note: String, x: f64, y: f64, w: f64, h: f64, clear: bool },
+    /// An action waits for the user's go.
+    /// `kind` is "confirm" (Go or Cancel; "confirm_unchecked" when the
+    /// target could not be checked, which never auto-confirms) or "needs_you" (the user does
+    /// something only they can do, then Continue).
+    Hold { kind: String, text: String, x: f64, y: f64, w: f64, h: f64 },
+    /// What the model said, as text.
+    Said { text: String },
+    /// One action and its timings, for the flight recorder.
+    Step { entry: serde_json::Value },
+    Refused { text: String },
+    /// Screen frames are (or are no longer) being sent to the planner.
+    Sharing { on: bool },
+    Done(Receipt),
+    /// The model's spoken reply, base64 PCM16 mono 24 kHz, sent only when
+    /// spoken replies are on.
+    Speech { data: String },
+    /// Words heard on the voice lane; `done` marks the end of a turn.
+    Heard { text: String, done: bool },
+    Error { text: String },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commands_parse_with_defaults() {
+        let c: Command = serde_json::from_str(r#"{"cmd":"start","task":"Open Settings"}"#).unwrap();
+        let Command::Start(t) = c else { panic!() };
+        assert_eq!((t.mode, t.speed, t.strict, t.width, t.model.as_str()), (Mode::Act, Speed::Balanced, true, 512, "gemini-3.8-live"));
+        let c: Command = serde_json::from_str(r#"{"cmd":"start","task":"x","mode":"dry_run","speed":"fast","strict":false}"#).unwrap();
+        assert!(matches!(c, Command::Start(TaskConfig { mode: Mode::DryRun, speed: Speed::Fast, strict: false, .. })));
+        assert!(matches!(serde_json::from_str(r#"{"cmd":"hold","go":true}"#).unwrap(), Command::Hold { go: true }));
+        assert!(matches!(serde_json::from_str(r#"{"cmd":"own_rects","rects":[[1,2,3,4]]}"#).unwrap(), Command::OwnRects { .. }));
+    }
+
+    #[test]
+    fn the_key_never_shows_in_debug_output() {
+        let c: Command = serde_json::from_str(r#"{"cmd":"start","task":"x","key":"SECRET-123"}"#).unwrap();
+        assert!(!format!("{c:?}").contains("SECRET-123"));
+    }
+
+    #[test]
+    fn events_are_tagged_flat_objects() {
+        let e = serde_json::to_value(Event::State { state: State::Thinking, text: "Looking at the screen".into(), step: 0, elapsed_ms: 5 }).unwrap();
+        assert_eq!(e["ev"], "state");
+        assert_eq!(e["state"], "thinking");
+        let r = Receipt { outcome: Outcome::Done, summary: "ok".into(), looks: 1, actions: 2, secs: 1.0, think_ms: 0.0, find_ms: 0.0, settle_ms: 0.0, refused: 0, held: 0, unverified: 0, undo: vec![], undo_partial: false, reconnects: 0 };
+        let e = serde_json::to_value(Event::Done(r)).unwrap();
+        assert_eq!((e["ev"].as_str(), e["outcome"].as_str()), (Some("done"), Some("done")));
+    }
+}

@@ -1,0 +1,70 @@
+# Oxidive
+
+Tell your Mac what to do, by voice or by typing, and watch it happen.
+
+Oxidive is a macOS menu-bar app that operates your apps for you. It looks at the screen, finds buttons and fields by their real names through macOS Accessibility, clicks and types, and waits for each screen to settle before the next step. It plans with Gemini Live, so the first action usually starts within a second.
+
+> **Beta (0.1.0).** It works on everyday tasks and is still rough on complex ones. It acts on your real Mac: try it on things you can undo.
+
+## Install
+
+1. Download `Oxidive-0.1.0.zip` from [Releases](../../releases), unzip it and move **Oxidive.app** to **Applications**. The app is signed and notarized by Apple.
+2. Open Oxidive. Settings opens with a short **Get started** list:
+   - Allow **Accessibility** and **Screen Recording** when macOS asks (System Settings > Privacy & Security). Quit and reopen Oxidive if macOS asks you to.
+   - Get a free **Gemini API key** at [aistudio.google.com/apikey](https://aistudio.google.com/apikey), paste it under **Planner** and press **Save**. It is kept in your Keychain.
+3. Press **Option+Space** and type a task, or hold **Right Option** and say it.
+
+Requires macOS 14 or later on Apple silicon.
+
+## What you can ask
+
+- "Open Bluetooth settings, then Displays"
+- "Open Calculator and compute 1234 times 56"
+- "Open example.com and tell me the main heading"
+- "Create a folder named Trips on the Desktop, then save a TextEdit note in it"
+- "Mở Cài đặt hệ thống rồi vào mục Bluetooth" (Vietnamese works too)
+- "Where is Wi-Fi in System Settings? Show me" (Guide mode draws on the screen instead of clicking)
+
+Short commands such as "scroll down", "next tab", "zoom in", "open Safari" run instantly, without the planner.
+
+## How to use it
+
+| Do this | Keys |
+|---|---|
+| Open the command bar | Option+Space |
+| Say a task | Hold Right Option, speak, release |
+| Stop anything | Esc twice, the Stop button, or type "stop" |
+| Add to a running task | Type in the bar while it runs |
+| Repeat a past task without the model | Menu bar > Recent Tasks, hold Option |
+
+Modes in the bar: **Act** (does it), **Guide** (points and draws, you click), **Dry run** (plans without touching anything).
+
+After each task a card shows the result, how long it took, **Details** (every step with its timing) and **Undo** for typing and switches.
+
+## Settings worth knowing
+
+- **Speech to text:** straight to Gemini Live (fastest, the default), the Mac's built-in recognizer, Gemini transcription, or Whisper running on your Mac.
+- **Read replies aloud:** a Gemini voice (natural, streamed), the Mac's voice (offline), or off.
+- **Safety:** by default Oxidive does not ask before acting. Turn on confirmation before send, delete or pay (wait for you, or a 3 to 10 s countdown), strict mode, excluded apps, private mode (only one app is shared and touched) or an action limit if you want them.
+- **Planner:** Gemini Live by default, or any OpenAI-compatible API (OpenAI, Anthropic, OpenRouter, Vercel AI Gateway, Ollama, LM Studio).
+- **Background:** acts through Accessibility so your pointer stays free.
+
+## Privacy
+
+While a task runs, Oxidive sends screenshots (512 px wide) and the names of on-screen controls to the planner you chose (Gemini by default), and only then; the menu bar shows when the screen is being shared. Oxidive's own windows are never in those screenshots. Private mode limits what is sent to one app's windows. Recordings of each run stay on your Mac in `~/Library/Application Support/Oxidive/runs/`. Your API keys stay in the Keychain.
+
+Oxidive never types into password fields, and hands sign-ins and verification codes to you.
+
+## Build from source
+
+```
+git clone https://github.com/nhtera/oxidive && cd oxidive
+cargo test
+./scripts/bundle.sh          # dist/Oxidive.app (signs with your Developer ID if you have one)
+```
+
+Needs Rust and the Xcode command line tools. See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) for the architecture, test scripts, MCP server, local models and development switches.
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE).

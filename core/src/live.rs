@@ -1,0 +1,528 @@
+//! A Gemini Live session over its raw WebSocket protocol, and a local
+//! stand-in server that speaks enough of it to test the loop without Google.
+//!
+//! Reads poll with a short timeout so a stop from the user is noticed while
+//! the model is still thinking.
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, anyhow, bail};
+use base64::Engine as _;
+use serde_json::{Value, json};
+use tungstenite::stream::MaybeTlsStream;
+use tungstenite::{Message, WebSocket};
+
+pub const GOOGLE_WS: &str = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FnCall {
+    pub id: String,
+    pub name: String,
+    pub args: Value,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Event {
+    /// One or more actions, to run in order.
+    Calls(Vec<FnCall>),
+    /// What the model said aloud, as text.
+    Said(String),
+    /// The model's voice: base64 PCM16 mono at 24 kHz.
+    Audio(String),
+    /// What the user said, when the task is spoken straight to the planner.
+    Heard(String),
+    TurnComplete,
+    /// The server will close the connection soon.
+    GoAway,
+    Closed,
+    /// The caller asked to stop waiting.
+    Interrupted,
+}
+
+pub struct Live {
+    ws: WebSocket<MaybeTlsStream<TcpStream>>,
+    /// The latest token to resume this session on a new connection.
+    pub handle: Option<String>,
+}
+
+const POLL: Duration = Duration::from_millis(100);
+
+fn set_read_timeout(s: &MaybeTlsStream<TcpStream>, d: Duration) {
+    let _ = match s {
+        MaybeTlsStream::Plain(t) => t.set_read_timeout(Some(d)),
+        #[cfg(target_os = "macos")]
+        MaybeTlsStream::NativeTls(t) => t.get_ref().set_read_timeout(Some(d)),
+        _ => Ok(()),
+    };
+}
+
+/// The setup message: model, voice-only replies with a transcript, tools,
+/// resumable session, and a sliding context window for long tasks.
+pub fn setup_message(model: &str, system: &str, declarations: Value, resume: Option<&str>) -> Value {
+    let mut resumption = json!({});
+    if let Some(h) = resume {
+        resumption["handle"] = json!(h);
+    }
+    json!({"setup": {
+        "model": format!("models/{}", model.trim_start_matches("models/")),
+        "generationConfig": {"responseModalities": ["AUDIO"]},
+        "outputAudioTranscription": {},
+        "inputAudioTranscription": {},
+        "systemInstruction": {"parts": [{"text": system}]},
+        "tools": [{"functionDeclarations": declarations}],
+        "sessionResumption": resumption,
+        "contextWindowCompression": {"slidingWindow": {}},
+    }})
+}
+
+/// Turn one server message into events (a message can carry several).
+pub fn parse_server(v: &Value) -> Vec<Event> {
+    let mut out = Vec::new();
+    if let Some(calls) = v["toolCall"]["functionCalls"].as_array() {
+        let calls: Vec<FnCall> = calls
+            .iter()
+            .map(|c| FnCall {
+                id: c["id"].as_str().unwrap_or("").to_string(),
+                name: c["name"].as_str().unwrap_or("").to_string(),
+                args: c["args"].clone(),
+            })
+            .collect();
+        if !calls.is_empty() {
+            out.push(Event::Calls(calls));
+        }
+    }
+    let sc = &v["serverContent"];
+    if let Some(parts) = sc["modelTurn"]["parts"].as_array() {
+        for p in parts {
+            let d = &p["inlineData"];
+            if d["mimeType"].as_str().is_some_and(|m| m.starts_with("audio/pcm")) {
+                if let Some(data) = d["data"].as_str() {
+                    out.push(Event::Audio(data.to_string()));
+                }
+            }
+        }
+    }
+    if let Some(t) = sc["inputTranscription"]["text"].as_str() {
+        if !t.is_empty() {
+            out.push(Event::Heard(t.to_string()));
+        }
+    }
+    if let Some(t) = sc["outputTranscription"]["text"].as_str() {
+        if !t.is_empty() {
+            out.push(Event::Said(t.to_string()));
+        }
+    }
+    if sc["turnComplete"].as_bool() == Some(true) {
+        out.push(Event::TurnComplete);
+    }
+    if v.get("goAway").is_some() {
+        out.push(Event::GoAway);
+    }
+    out
+}
+
+/// A new resumption token, if this message carries one.
+pub fn parse_handle(v: &Value) -> Option<String> {
+    let u = &v["sessionResumptionUpdate"];
+    if u["resumable"].as_bool() == Some(false) {
+        return None;
+    }
+    u["newHandle"].as_str().filter(|h| !h.is_empty()).map(str::to_string)
+}
+
+fn is_timeout(e: &tungstenite::Error) -> bool {
+    matches!(e, tungstenite::Error::Io(io) if matches!(io.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut))
+}
+
+/// A planner conversation, whatever carries it: Gemini Live over a
+/// WebSocket, or any OpenAI-compatible chat API over HTTP.
+pub trait Session: Send {
+    fn send_frame(&mut self, jpeg: &[u8]) -> Result<()>;
+    fn send_text(&mut self, text: &str) -> Result<()>;
+    fn send_results(&mut self, results: &[(FnCall, Value)], jpeg: Option<&[u8]>) -> Result<()>;
+    /// The spoken task, streamed as it is said. Planners without audio
+    /// input cannot take a spoken task.
+    fn send_audio(&mut self, _data: &str) -> Result<()> {
+        anyhow::bail!("this planner cannot listen: pick Gemini Live, or speech to text")
+    }
+    fn end_audio(&mut self) -> Result<()> {
+        Ok(())
+    }
+    fn next_events(&mut self, limit: Duration, cancel: &dyn Fn() -> bool) -> Result<Vec<Event>>;
+    /// A token to resume the conversation on a new connection, if any.
+    fn handle(&self) -> Option<String>;
+    fn close(self: Box<Self>);
+}
+
+impl Session for Live {
+    fn send_frame(&mut self, jpeg: &[u8]) -> Result<()> {
+        Live::send_frame(self, jpeg)
+    }
+    fn send_text(&mut self, text: &str) -> Result<()> {
+        Live::send_text(self, text)
+    }
+    fn send_results(&mut self, results: &[(FnCall, Value)], jpeg: Option<&[u8]>) -> Result<()> {
+        Live::send_results(self, results, jpeg)
+    }
+    fn send_audio(&mut self, data: &str) -> Result<()> {
+        Live::send_audio(self, data)
+    }
+    fn end_audio(&mut self) -> Result<()> {
+        Live::end_audio(self)
+    }
+    fn next_events(&mut self, limit: Duration, cancel: &dyn Fn() -> bool) -> Result<Vec<Event>> {
+        Live::next_events(self, limit, cancel)
+    }
+    fn handle(&self) -> Option<String> {
+        self.handle.clone()
+    }
+    fn close(self: Box<Self>) {
+        Live::close(*self)
+    }
+}
+
+impl Live {
+    /// Connect and finish setup. `url` is `GOOGLE_WS` or a local `ws://` stand-in.
+    pub fn connect(url: &str, key: Option<&str>, setup: &Value) -> Result<Self> {
+        let full = match key {
+            Some(k) => format!("{url}?key={k}"),
+            None => url.to_string(),
+        };
+        // Never let the key reach an error message.
+        let hide = |e: String| match key {
+            Some(k) if !k.is_empty() => e.replace(k, "<key>"),
+            _ => e,
+        };
+        let (ws, _) = tungstenite::connect(&full).map_err(|e| anyhow!("connect to the planner: {}", hide(e.to_string())))?;
+        set_read_timeout(ws.get_ref(), POLL);
+        let mut live = Self { ws, handle: None };
+        live.send(setup)?;
+        let start = Instant::now();
+        loop {
+            if start.elapsed() > Duration::from_secs(20) {
+                bail!("the planner did not finish setup in 20 s");
+            }
+            let Some(v) = live.read_json()? else { continue };
+            if let Some(h) = parse_handle(&v) {
+                live.handle = Some(h);
+            }
+            if v.get("setupComplete").is_some() {
+                return Ok(live);
+            }
+            if let Some(e) = v.get("error") {
+                bail!("setup refused: {e}");
+            }
+            if v.get("__closed").is_some() {
+                let reason = v["reason"].as_str().unwrap_or("").trim().to_string();
+                bail!("closed during setup{}", if reason.is_empty() { String::new() } else { format!(": {reason}") });
+            }
+        }
+    }
+
+    /// Send any client message (the voice lane uses this).
+    pub fn send_raw(&mut self, v: &Value) -> Result<()> {
+        self.send(v)
+    }
+
+    /// The next server message, `None` when nothing arrived within the poll
+    /// interval; a closed connection comes back as `{"__closed": true}`.
+    pub fn read_raw(&mut self) -> Result<Option<Value>> {
+        self.read_json()
+    }
+
+    fn send(&mut self, v: &Value) -> Result<()> {
+        self.ws.send(Message::Text(v.to_string().into())).context("send to the planner")?;
+        Ok(())
+    }
+
+    /// `None` when nothing arrived within the poll interval. A closed
+    /// connection is reported as `{"__closed": true}`.
+    fn read_json(&mut self) -> Result<Option<Value>> {
+        let text = match self.ws.read() {
+            Ok(Message::Text(t)) => t.to_string(),
+            // Google sends its JSON in binary frames.
+            Ok(Message::Binary(b)) => String::from_utf8_lossy(&b).into_owned(),
+            Ok(Message::Close(frame)) => {
+                let reason = frame.map(|f| format!("{} {}", u16::from(f.code), f.reason)).unwrap_or_default();
+                return Ok(Some(json!({"__closed": true, "reason": reason})));
+            }
+            Ok(_) => return Ok(None),
+            Err(e) if is_timeout(&e) => return Ok(None),
+            Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => return Ok(Some(json!({"__closed": true}))),
+            Err(tungstenite::Error::Io(_)) => return Ok(Some(json!({"__closed": true}))),
+            Err(e) => return Err(anyhow!("read from the planner: {e}")),
+        };
+        Ok(Some(serde_json::from_str(&text).context("planner sent non-JSON")?))
+    }
+
+    /// Block until the model does something we act on, `cancel` returns
+    /// true, or `limit` passes (an error: the model went silent).
+    pub fn next_events(&mut self, limit: Duration, cancel: &dyn Fn() -> bool) -> Result<Vec<Event>> {
+        let start = Instant::now();
+        loop {
+            if cancel() {
+                return Ok(vec![Event::Interrupted]);
+            }
+            if start.elapsed() > limit {
+                bail!("the planner sent nothing for {} s", limit.as_secs());
+            }
+            let Some(v) = self.read_json()? else { continue };
+            if v.get("__closed").is_some() {
+                return Ok(vec![Event::Closed]);
+            }
+            if let Some(h) = parse_handle(&v) {
+                self.handle = Some(h);
+            }
+            let ev = parse_server(&v);
+            if !ev.is_empty() {
+                return Ok(ev);
+            }
+        }
+    }
+
+    pub fn send_frame(&mut self, jpeg: &[u8]) -> Result<()> {
+        let data = base64::engine::general_purpose::STANDARD.encode(jpeg);
+        self.send(&json!({"realtimeInput": {"video": {"data": data, "mimeType": "image/jpeg"}}}))
+    }
+
+    pub fn send_text(&mut self, text: &str) -> Result<()> {
+        self.send(&json!({"realtimeInput": {"text": text}}))
+    }
+
+    /// The user's voice, base64 PCM16 mono 16 kHz; `end` flushes it so the
+    /// model answers without waiting for more silence.
+    pub fn send_audio(&mut self, data: &str) -> Result<()> {
+        self.send(&json!({"realtimeInput": {"audio": {"data": data, "mimeType": "audio/pcm;rate=16000"}}}))
+    }
+
+    pub fn end_audio(&mut self) -> Result<()> {
+        self.send(&json!({"realtimeInput": {"audioStreamEnd": true}}))
+    }
+
+    /// Answer tool calls. With `jpeg`, the new screen rides inside the first
+    /// answer, where the model reads it together with the result.
+    pub fn send_results(&mut self, results: &[(FnCall, Value)], jpeg: Option<&[u8]>) -> Result<()> {
+        let mut rs: Vec<Value> = results.iter().map(|(c, r)| json!({"id": c.id, "name": c.name, "response": r})).collect();
+        if let (Some(j), Some(first)) = (jpeg, rs.first_mut()) {
+            let data = base64::engine::general_purpose::STANDARD.encode(j);
+            first["parts"] = json!([{"inlineData": {"mimeType": "image/jpeg", "data": data}}]);
+        }
+        self.send(&json!({"toolResponse": {"functionResponses": rs}}))
+    }
+
+    pub fn close(mut self) {
+        let _ = self.ws.close(None);
+    }
+}
+
+/// One model turn of the stand-in: the calls it makes, or `close` to drop
+/// the connection instead of answering (to test reconnecting).
+#[derive(Clone)]
+pub enum Turn {
+    Calls(Vec<(String, Value)>),
+    Close,
+}
+
+pub fn calls(list: &[(&str, Value)]) -> Turn {
+    Turn::Calls(list.iter().map(|(n, a)| (n.to_string(), a.clone())).collect())
+}
+
+/// Local stand-in for Gemini Live. After setup it answers each text or tool
+/// response with the next turn of `script`; once the script is used up it
+/// only ends turns. It accepts new connections, so a closed session can be
+/// resumed. Everything it receives is kept in `received`.
+pub struct MockServer {
+    pub url: String,
+    pub received: Arc<Mutex<Vec<Value>>>,
+}
+
+/// A recorded run as a planner script: the steps that worked, one per turn,
+/// then its done. Replaying it needs no model; each step still goes through
+/// name resolution, the safety gate and the settle wait.
+pub fn replay_script(jsonl: &str) -> Result<(String, Vec<Turn>)> {
+    let mut task = String::new();
+    let mut turns = Vec::new();
+    let mut summary = None;
+    let mut last_app = String::new();
+    for line in jsonl.lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        match v["ev"].as_str() {
+            Some("task") => task = v["task"].as_str().unwrap_or("").to_string(),
+            Some("step") => {
+                let e = &v["entry"];
+                let action = e["action"].as_str().unwrap_or("");
+                let ok = e["result"]["ok"].as_bool().unwrap_or(false) && e.get("refused").is_none();
+                match action {
+                    "done" => summary = e["args"]["summary"].as_str().map(str::to_string),
+                    "wait" | "ask_user" | "" => {}
+                    _ if ok => {
+                        // Bring the step's app forward first when it changes.
+                        let app = e["app"].as_str().unwrap_or("");
+                        if !app.is_empty() && app != last_app && action != "open_app" {
+                            turns.push(Turn::Calls(vec![("open_app".into(), serde_json::json!({"name": app}))]));
+                        }
+                        last_app = if action == "open_app" { e["args"]["name"].as_str().unwrap_or("").to_string() } else if app.is_empty() { last_app } else { app.to_string() };
+                        turns.push(Turn::Calls(vec![(action.to_string(), e["args"].clone())]));
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    if turns.is_empty() {
+        anyhow::bail!("that run has no steps to replay");
+    }
+    let summary = summary.unwrap_or_else(|| format!("Replayed: {task}"));
+    turns.push(Turn::Calls(vec![("done".into(), serde_json::json!({"summary": summary}))]));
+    Ok((task, turns))
+}
+
+pub fn mock_server(script: Vec<Turn>, think: Duration) -> Result<MockServer> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let rec = received.clone();
+    std::thread::spawn(move || {
+        let mut turn = 0;
+        let mut n = 0;
+        let mut conn = 0;
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { return };
+            let Ok(mut ws) = tungstenite::accept(stream) else { continue };
+            conn += 1;
+            while let Ok(msg) = ws.read() {
+                let Message::Text(t) = msg else { continue };
+                let Ok(v) = serde_json::from_str::<Value>(&t) else { continue };
+                if let Ok(mut r) = rec.lock() {
+                    r.push(v.clone());
+                }
+                if v.get("setup").is_some() {
+                    let _ = ws.send(Message::Binary(json!({"setupComplete": {}}).to_string().into_bytes().into()));
+                    let upd = json!({"sessionResumptionUpdate": {"newHandle": format!("handle-{conn}"), "resumable": true}});
+                    let _ = ws.send(Message::Text(upd.to_string().into()));
+                    continue;
+                }
+                let asks = v["realtimeInput"]["text"].is_string() || v.get("toolResponse").is_some();
+                if !asks {
+                    continue;
+                }
+                std::thread::sleep(think);
+                match script.get(turn).cloned() {
+                    None => {
+                        let _ = ws.send(Message::Text(json!({"serverContent": {"turnComplete": true}}).to_string().into()));
+                    }
+                    Some(Turn::Close) => {
+                        turn += 1;
+                        let _ = ws.close(None);
+                        let _ = ws.flush();
+                        break;
+                    }
+                    Some(Turn::Calls(list)) => {
+                        turn += 1;
+                        let calls: Vec<Value> = list
+                            .iter()
+                            .map(|(name, args)| {
+                                n += 1;
+                                json!({"id": format!("call-{n}"), "name": name, "args": args})
+                            })
+                            .collect();
+                        let _ = ws.send(Message::Binary(json!({"toolCall": {"functionCalls": calls}}).to_string().into_bytes().into()));
+                    }
+                }
+            }
+        }
+    });
+    Ok(MockServer { url: format!("ws://{addr}"), received })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replay_keeps_only_the_steps_that_worked() {
+        let log = r#"{"ev":"task","task":"Open Wi-Fi"}
+{"ev":"step","entry":{"action":"click","args":{"label":"Nope"},"refused":"x","result":{"ok":false}}}
+{"ev":"step","entry":{"action":"wait","args":{},"result":{"ok":true}}}
+{"ev":"step","entry":{"action":"click","app":"System Settings","args":{"label":"Wi-Fi","x":1,"y":2},"result":{"ok":true}}}
+{"ev":"step","entry":{"action":"done","args":{"summary":"Wi-Fi is open"},"result":{"ok":true}}}"#;
+        let (task, turns) = replay_script(log).unwrap();
+        assert_eq!(task, "Open Wi-Fi");
+        assert_eq!(turns.len(), 3);
+        assert!(matches!(&turns[0], Turn::Calls(c) if c[0].0 == "open_app" && c[0].1["name"] == "System Settings"));
+        assert!(matches!(&turns[1], Turn::Calls(c) if c[0].0 == "click" && c[0].1["label"] == "Wi-Fi"));
+        assert!(matches!(&turns[2], Turn::Calls(c) if c[0].0 == "done" && c[0].1["summary"] == "Wi-Fi is open"));
+        assert!(replay_script(r#"{"ev":"task","task":"x"}"#).is_err());
+    }
+
+    const NEVER: &dyn Fn() -> bool = &|| false;
+
+    #[test]
+    fn one_message_can_carry_calls_speech_and_turn_end() {
+        let v = json!({
+            "toolCall": {"functionCalls": [{"id": "a", "name": "click", "args": {"x": 1}}, {"id": "b", "name": "done", "args": {}}]},
+            "serverContent": {"outputTranscription": {"text": "ok"}, "turnComplete": true},
+        });
+        let ev = parse_server(&v);
+        assert_eq!(ev.len(), 3);
+        let Event::Calls(c) = &ev[0] else { panic!("calls first") };
+        assert_eq!((c.len(), c[0].name.as_str(), c[1].id.as_str()), (2, "click", "b"));
+        assert_eq!(ev[1], Event::Said("ok".into()));
+        assert_eq!(ev[2], Event::TurnComplete);
+    }
+
+    #[test]
+    fn audio_is_its_own_event() {
+        let v = json!({"serverContent": {"modelTurn": {"parts": [{"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": "AAAA"}}]}}});
+        assert_eq!(parse_server(&v), vec![Event::Audio("AAAA".into())]);
+        assert_eq!(parse_server(&json!({"goAway": {"timeLeft": "5s"}})), vec![Event::GoAway]);
+    }
+
+    #[test]
+    fn resumption_handles_are_read_only_when_resumable() {
+        assert_eq!(parse_handle(&json!({"sessionResumptionUpdate": {"newHandle": "h", "resumable": true}})), Some("h".into()));
+        assert_eq!(parse_handle(&json!({"sessionResumptionUpdate": {"newHandle": "h", "resumable": false}})), None);
+        assert_eq!(parse_handle(&json!({"other": 1})), None);
+    }
+
+    #[test]
+    fn setup_names_the_model_once_and_carries_the_handle() {
+        let a = setup_message("gemini-3.8-live", "s", json!([]), None);
+        let b = setup_message("models/gemini-3.8-live", "s", json!([]), None);
+        assert_eq!(a["setup"]["model"], "models/gemini-3.8-live");
+        assert_eq!(a, b);
+        assert!(a["setup"]["sessionResumption"].get("handle").is_none());
+        let r = setup_message("m", "s", json!([]), Some("tok"));
+        assert_eq!(r["setup"]["sessionResumption"]["handle"], "tok");
+    }
+
+    #[test]
+    fn a_session_against_the_stand_in_runs_its_script_then_ends() {
+        let script = vec![calls(&[("click", json!({"x": 5}))]), calls(&[("done", json!({}))])];
+        let m = mock_server(script, Duration::from_millis(1)).unwrap();
+        let mut live = Live::connect(&m.url, None, &setup_message("m", "s", json!([]), None)).unwrap();
+        live.send_frame(&[0xFF, 0xD8]).unwrap(); // a frame alone asks nothing
+        live.send_text("go").unwrap();
+        let ev = live.next_events(Duration::from_secs(5), NEVER).unwrap();
+        let Event::Calls(c) = &ev[0] else { panic!("expected calls, got {ev:?}") };
+        assert_eq!(c[0].args["x"], 5);
+        assert_eq!(live.handle.as_deref(), Some("handle-1"));
+        live.send_results(&[(c[0].clone(), json!({"ok": true}))], Some(&[1, 2, 3])).unwrap();
+        let ev = live.next_events(Duration::from_secs(5), NEVER).unwrap();
+        let Event::Calls(c) = &ev[0] else { panic!("expected done, got {ev:?}") };
+        assert_eq!(c[0].name, "done");
+        live.send_results(&[(c[0].clone(), json!({}))], None).unwrap();
+        assert_eq!(live.next_events(Duration::from_secs(5), NEVER).unwrap(), vec![Event::TurnComplete]);
+    }
+
+    #[test]
+    fn waiting_can_be_cancelled_and_a_dropped_connection_is_seen() {
+        let m = mock_server(vec![Turn::Close], Duration::from_millis(300)).unwrap();
+        let mut live = Live::connect(&m.url, None, &setup_message("m", "s", json!([]), None)).unwrap();
+        live.send_text("go").unwrap();
+        assert_eq!(live.next_events(Duration::from_secs(5), &|| true).unwrap(), vec![Event::Interrupted]);
+        assert_eq!(live.next_events(Duration::from_secs(5), NEVER).unwrap(), vec![Event::Closed]);
+    }
+}

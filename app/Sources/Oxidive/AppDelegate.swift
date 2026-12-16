@@ -1,0 +1,566 @@
+import AppKit
+import Speech
+import Carbon.HIToolbox
+import Combine
+import SwiftUI
+
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    let store = Store()
+    let core = Core()
+    private var statusItem: NSStatusItem!
+    private var sharedItem: NSMenuItem!
+    private var recentItem: NSMenuItem!
+    private var bar: BarPanel!
+    private var overlay: NSWindow!
+    private var settings: NSWindow?
+    private var recorderWindow: NSWindow?
+    private var hotKey: HotKey?
+    private var escape: DoubleEscape?
+    private let voice = Voice()
+    private let speaker = Speaker()
+    private let listener = MacListener()
+    private let macVoice = MacVoice()
+    private let geminiVoice = GeminiVoice()
+    /// True while the Settings voice test runs: the words are shown, not run.
+    private var voiceTesting = false
+    /// Loudest sample seen during the voice test (0...1), to tell a silent mic from a recognizer problem.
+    private var testPeak: Float = 0
+    /// The phase before the talk key went down, to return to.
+    private var phaseBeforeTalk: Store.Phase = .idle
+    private var subs = Set<AnyCancellable>()
+
+    func applicationDidFinishLaunching(_ note: Notification) {
+        Prefs.register()
+        if Prefs.voiceEngine == "mac" && UserDefaults.standard.bool(forKey: "voice") {
+            listener.warmUp(locale: Prefs.voiceLanguage)
+        }
+        // OXIDIVE_DOCK=1 shows a Dock icon, so testing tools that only see
+        // regular apps can reach Oxidive.
+        NSApp.setActivationPolicy(ProcessInfo.processInfo.environment["OXIDIVE_DOCK"] == "1" ? .regular : .accessory)
+        buildMenu()
+        bar = Windows.commandBar(CommandBarView(
+            store: store,
+            submit: { [weak self] in self?.submit($0) },
+            stop: { [weak self] in self?.stop() },
+            pauseOrResume: { [weak self] in self?.pauseOrResume() },
+            answer: { [weak self] in self?.answerHold($0) },
+            undo: { [weak self] in self?.undo() },
+            details: { [weak self] in self?.openRecorder() }
+        ))
+        overlay = Windows.overlay(OverlayView(store: store))
+        core.onEvent = { [weak self] e in
+            guard let self else { return }
+            if e["ev"] as? String == "speech", let d = e["data"] as? String {
+                if Prefs.replyVoice == "live" { self.speaker.play(base64: d) }
+                return
+            }
+            self.store.apply(e)
+            // The result and any question are read aloud: by a Gemini voice
+            // (natural) or the Mac's own voice (offline).
+            if Prefs.replyVoice == "mac" || Prefs.replyVoice == "gemini" {
+                let say: (String) -> Void = Prefs.replyVoice == "gemini" ? self.geminiVoice.say : self.macVoice.say
+                switch e["ev"] as? String {
+                case "done": say(e["summary"] as? String ?? "")
+                case "hold" where e["kind"] as? String == "needs_you": say(e["text"] as? String ?? "")
+                default: break
+                }
+            }
+        }
+        core.onExit = { [weak self] in
+            self?.store.apply(["ev": "error", "text": "The Oxidive core stopped. Restarting it."])
+            self?.core.start()
+        }
+        core.start()
+        core.send(["cmd": "status"])
+
+        hotKey = HotKey(id: 1, keyCode: UInt32(kVK_Space), modifiers: UInt32(optionKey)) { [weak self] in self?.toggleBar() }
+        escape = DoubleEscape { [weak self] in self?.stop() }
+        voice.onStart = { [weak self] in self?.talkStarted() }
+        voice.onChunk = { [weak self] data in
+            guard Prefs.voiceEngine != "mac" else { return }
+            self?.core.send(["cmd": "voice_audio", "data": data])
+        }
+        voice.onBuffer = { [weak self] buf in
+            if let ch = buf.floatChannelData {
+                var m: Float = 0
+                for i in 0..<Int(buf.frameLength) { m = max(m, abs(ch[0][i])) }
+                DispatchQueue.main.async { if let self, m > self.testPeak { self.testPeak = m } }
+            }
+            guard Prefs.voiceEngine == "mac" else { return }
+            self?.listener.append(buf)
+        }
+        voice.onEnd = { [weak self] in
+            guard let self else { return }
+            if Prefs.voiceEngine == "mac" {
+                self.listener.end { text in
+                    self.store.heard = text
+                    self.store.heardDone = true
+                }
+            } else {
+                self.core.send(["cmd": "voice_end"])
+            }
+        }
+        store.$heard.sink { [weak self] t in
+            guard let self, self.store.phase == .listening || !self.store.phase.working else { return }
+            if !t.isEmpty { self.store.draft = t }
+        }.store(in: &subs)
+        store.$heardDone.removeDuplicates().sink { [weak self] done in
+            guard let self, done else { return }
+            DispatchQueue.main.async { self.talkFinished() }
+        }.store(in: &subs)
+
+        store.$phase.removeDuplicates().sink { [weak self] p in self?.phaseChanged(p) }.store(in: &subs)
+        store.$hold.removeDuplicates().sink { [weak self] h in if h != nil { self?.bar.makeKeyAndOrderFront(nil) } }.store(in: &subs)
+        Publishers.Merge4(store.$phase.map { _ in () }, store.$hold.map { _ in () }, store.$receipt.map { _ in () }, store.$showReceipt.map { _ in () })
+            .receive(on: RunLoop.main)
+            .sink { [weak self] in DispatchQueue.main.async { self?.resizeBar() } }
+            .store(in: &subs)
+        store.$ink.sink { [weak self] ink in
+            guard let self, !ink.isEmpty, Prefs.overlay else { return }
+            self.overlay.orderFrontRegardless()
+        }.store(in: &subs)
+        store.$sharing.removeDuplicates().sink { [weak self] on in
+            guard let self else { return }
+            self.sharedItem.isHidden = !on
+            let app = Prefs.privateApp
+            self.sharedItem.title = app.isEmpty ? "Screen shared with the planner" : "Only \(app) shared with the planner"
+        }.store(in: &subs)
+        NotificationCenter.default.addObserver(forName: NSWindow.didMoveNotification, object: bar, queue: .main) { [weak self] _ in self?.sendOwnRects() }
+        NotificationCenter.default.addObserver(forName: NSWindow.didResizeNotification, object: bar, queue: .main) { [weak self] _ in self?.sendOwnRects() }
+
+        // First launch: show what is missing.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+            guard let self else { return }
+            let envKey = ProcessInfo.processInfo.environment["GEMINI_API_KEY"] != nil
+            let missing = !self.store.accessibility || !self.store.screenRecording || (Keychain.read() == nil && !self.core.fake && !envKey)
+            self.showBar(focus: !missing)
+            if missing { self.openSettings() }
+        }
+    }
+
+    func applicationWillTerminate(_ note: Notification) {
+        core.quit()
+    }
+
+    // MARK: menu bar
+
+    private func buildMenu() {
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        setIcon(.idle)
+        let menu = NSMenu()
+        let ask = NSMenuItem(title: "Ask Oxidive", action: #selector(menuAsk), keyEquivalent: " ")
+        ask.keyEquivalentModifierMask = [.option]
+        ask.target = self
+        menu.addItem(ask)
+        recentItem = NSMenuItem(title: "Recent Tasks", action: nil, keyEquivalent: "")
+        let recentMenu = NSMenu()
+        recentMenu.delegate = self
+        recentItem.submenu = recentMenu
+        menu.addItem(recentItem)
+        sharedItem = NSMenuItem(title: "Screen shared with the planner", action: nil, keyEquivalent: "")
+        sharedItem.isHidden = true
+        menu.addItem(sharedItem)
+        menu.addItem(.separator())
+        let s = NSMenuItem(title: "Settings…", action: #selector(menuSettings), keyEquivalent: ",")
+        s.target = self
+        menu.addItem(s)
+        let rec = NSMenuItem(title: "Flight Recorder", action: #selector(menuRecorder), keyEquivalent: "r")
+        rec.target = self
+        menu.addItem(rec)
+        let runs = NSMenuItem(title: "Open Runs Folder", action: #selector(menuRuns), keyEquivalent: "")
+        runs.target = self
+        menu.addItem(runs)
+        menu.addItem(.separator())
+        menu.addItem(NSMenuItem(title: "Quit Oxidive", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+        statusItem.menu = menu
+    }
+
+    private func setIcon(_ p: Store.Phase) {
+        let name: String
+        switch p {
+        case .holding: name = "hand.raised.fill"
+        case .paused: name = "pause.circle"
+        case .thinking, .acting, .settling: name = "cursorarrow.motionlines"
+        default: name = "cursorarrow.rays"
+        }
+        let img = NSImage(systemSymbolName: name, accessibilityDescription: "Oxidive, \(p.rawValue)")
+        img?.isTemplate = true
+        statusItem.button?.image = img
+    }
+
+    @objc private func menuAsk() { showBar(focus: true) }
+    @objc private func menuSettings() { openSettings() }
+
+    /// Rebuild the Recent Tasks list each time it opens.
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        guard menu == recentItem.submenu else { return }
+        menu.removeAllItems()
+        let recent = Prefs.recent
+        if recent.isEmpty {
+            menu.addItem(NSMenuItem(title: "No tasks yet", action: nil, keyEquivalent: ""))
+        }
+        let runs = AppDelegate.replayableRuns()
+        for t in recent {
+            let title = t.count > 70 ? String(t.prefix(70)) + "…" : t
+            let item = NSMenuItem(title: title, action: #selector(menuRecent(_:)), keyEquivalent: "")
+            item.representedObject = t
+            item.target = self
+            menu.addItem(item)
+            // Hold Option: repeat the recorded steps, no model, no key.
+            if let path = runs[t] {
+                let alt = NSMenuItem(title: "Replay without the model: " + title, action: #selector(menuReplay(_:)), keyEquivalent: "")
+                alt.representedObject = [t, path]
+                alt.target = self
+                alt.keyEquivalentModifierMask = .option
+                alt.isAlternate = true
+                menu.addItem(alt)
+            }
+        }
+        if !runs.isEmpty && !recent.isEmpty {
+            menu.addItem(.separator())
+            let hint = NSMenuItem(title: "Hold Option to replay a task without the model", action: nil, keyEquivalent: "")
+            hint.isEnabled = false
+            menu.addItem(hint)
+        }
+    }
+
+    /// Words the user is likely to say: the running apps and the names
+    /// Oxidive's tasks use most, so Whisper spells them right.
+    static func voiceHint() -> String {
+        let apps = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }.compactMap(\.localizedName)
+        let common = ["Oxidive", "System Settings", "Bluetooth", "Wi-Fi", "Displays", "Battery", "Finder", "Safari", "Chrome", "Dark Mode", "Notes", "Calendar"]
+        return (common + apps).reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }.prefix(40).joined(separator: ", ")
+    }
+
+    /// The newest finished run of each task, by task text.
+    static func replayableRuns() -> [String: String] {
+        let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Oxidive/runs")
+        let files = ((try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []).filter { $0.hasSuffix(".jsonl") }.sorted(by: >)
+        var out: [String: String] = [:]
+        for f in files.prefix(200) {
+            let path = dir.appendingPathComponent(f).path
+            guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { continue }
+            let lines = text.split(separator: "\n")
+            guard let first = lines.first, let head = try? JSONSerialization.jsonObject(with: Data(first.utf8)) as? [String: Any],
+                  let task = head["task"] as? String, out[task] == nil else { continue }
+            // Only runs that finished and did something.
+            if text.contains("\"outcome\":\"done\"") && text.contains("\"ev\":\"step\"") && text.contains("\"ok\":true") {
+                out[task] = path
+            }
+        }
+        return out
+    }
+
+    @objc private func menuReplay(_ sender: NSMenuItem) {
+        guard let v = sender.representedObject as? [String], v.count == 2, !store.phase.working else { return }
+        showBar(focus: false)
+        submit(v[0], replay: v[1])
+    }
+
+    @objc private func menuRecent(_ sender: NSMenuItem) {
+        guard let t = sender.representedObject as? String, !store.phase.working else { return }
+        showBar(focus: false)
+        submit(t)
+    }
+    @objc private func menuRecorder() { openRecorder() }
+    @objc private func menuRuns() {
+        let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Oxidive/runs")
+        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(url)
+    }
+
+    // MARK: command bar
+
+    private func placeBar() {
+        guard let screen = NSScreen.main else { return }
+        let size = barSize()
+        let x = screen.visibleFrame.midX - size.width / 2
+        bar.setFrame(NSRect(x: x, y: screen.visibleFrame.minY + 40, width: size.width, height: size.height), display: true)
+    }
+
+    private func barSize() -> NSSize {
+        let host = bar.contentViewController as? NSHostingController<AnyView>
+        let s = host?.sizeThatFits(in: NSSize(width: 580, height: 2000)) ?? .zero
+        return NSSize(width: max(s.width, 580), height: max(s.height, 60))
+    }
+
+    /// Grow or shrink the bar with its content (hold card, receipt), keeping
+    /// its bottom edge where it is.
+    private func resizeBar() {
+        guard bar.isVisible else { return }
+        let size = barSize()
+        let f = bar.frame
+        bar.setFrame(NSRect(x: f.midX - size.width / 2, y: f.minY, width: size.width, height: size.height), display: true)
+        sendOwnRects()
+    }
+
+    private func showBar(focus: Bool) {
+        if !bar.isVisible { placeBar() }
+        if focus && !store.phase.working { prewarm() }
+        if focus {
+            bar.makeKeyAndOrderFront(nil)
+        } else {
+            bar.orderFrontRegardless()
+        }
+        sendOwnRects()
+    }
+
+    /// Open the planner session while the user types or speaks, so the
+    /// task starts about a second sooner. Gemini Live only; nothing is sent
+    /// but the setup, and the session is dropped if unused for 30 s.
+    private func prewarm() {
+        let provider = Provider.current
+        guard provider.id == "gemini", UserDefaults.standard.bool(forKey: "privacyAccepted") else { return }
+        let env = ProcessInfo.processInfo.environment
+        guard let key = Keychain.read(provider.id) ?? env["GEMINI_API_KEY"] else { return }
+        core.send(["cmd": "prewarm", "task": "", "model": Provider.model, "planner_url": Provider.url, "key": key])
+    }
+
+    private func toggleBar() {
+        if bar.isVisible && bar.isKeyWindow && !store.phase.working {
+            bar.orderOut(nil)
+        } else {
+            showBar(focus: true)
+        }
+    }
+
+    /// Give keyboard focus back to the app being driven: the panel never
+    /// activated Oxidive, so dropping key status is enough.
+    private func releaseFocus() {
+        bar.orderOut(nil)
+        bar.orderFrontRegardless()
+    }
+
+    /// The bar's frame in top-left screen points, for the core to refuse.
+    private func sendOwnRects() {
+        guard let screen = NSScreen.screens.first else { return }
+        let f = bar.frame
+        let top = screen.frame.height - f.maxY
+        core.send(["cmd": "own_rects", "rects": bar.isVisible ? [[f.minX, top, f.width, f.height]] : []])
+    }
+
+    private func phaseChanged(_ p: Store.Phase) {
+        setIcon(p)
+        if p.working || !store.ink.isEmpty {
+            if Prefs.overlay { overlay.orderFrontRegardless() }
+        } else {
+            overlay.orderOut(nil)
+        }
+        // Drawings stay a while after the task so they can be followed.
+        if p == .done && !store.ink.isEmpty {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in
+                guard let self, !self.store.phase.working else { return }
+                self.store.ink = []
+                self.overlay.orderOut(nil)
+            }
+        }
+        if p == .done {
+            // The pill returns to idle; the receipt card stays until dismissed
+            // or the next task, so Undo stays reachable.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
+                guard let self, self.store.phase == .done else { return }
+                self.store.phase = .idle
+                self.store.status = "Ask Oxidive"
+            }
+        }
+        DispatchQueue.main.async { [weak self] in self?.sendOwnRects() }
+    }
+
+    // MARK: actions
+
+    /// `replay`: a recorded run to repeat step by step without the model.
+    /// `spoken`: the task is said, not typed; its audio streams to Gemini Live.
+    private func submit(_ text: String, replay: String? = nil, spoken: Bool = false) {
+        let word = text.lowercased()
+        if store.phase.working {
+            switch word {
+            case "stop", "cancel" where store.hold == nil: stop()
+            case "pause": core.send(["cmd": "pause"])
+            case "resume": core.send(["cmd": "resume"])
+            case "go": answerHold(true)
+            case "cancel": answerHold(false)
+            default: core.send(["cmd": "say", "text": text])
+            }
+            store.draft = ""
+            return
+        }
+        if !acceptPrivacyOnce() { return }
+        let provider = Provider.current
+        let key = Keychain.read(provider.id)
+        // Development runs may hand the core a key through the environment.
+        let env = ProcessInfo.processInfo.environment
+        let envKey = provider.id == "gemini" ? env["GEMINI_API_KEY"] : env["OXIDIVE_PLANNER_KEY"]
+        if replay == nil && key == nil && !provider.local && !core.fake && env["OXIDIVE_STAND_IN"] == nil && envKey == nil {
+            store.status = "Add your Gemini API key in Settings first"
+            openSettings()
+            return
+        }
+        store.draft = ""
+        if !spoken { Prefs.remember(text) }
+        store.beginTask(spoken ? "Listening…" : text)
+        var cmd: [String: Any] = [
+            "cmd": "start",
+            "task": text,
+            "mode": store.mode.rawValue,
+            "speed": Prefs.speed,
+            "strict": Prefs.strict,
+            "confirm_all": Prefs.confirmAll,
+            "pointer_cmd": Prefs.pointerCmd,
+            "private_app": Prefs.privateApp,
+            "speak": Prefs.replyVoice == "live",
+            "background": Prefs.background,
+            "app_notes": Prefs.appNotes,
+            "excluded_apps": Prefs.excludedApps,
+            "instructions": Prefs.instructions,
+            "model": Provider.model,
+            "planner_url": replay.map { "replay:" + $0 } ?? Provider.url,
+            "spoken": spoken,
+            // 0 means no limit; Stop, double Escape and "stop" still end a run.
+            "max_actions": { let m = UserDefaults.standard.object(forKey: "maxActions") as? Int ?? 0; return m == 0 ? 100_000 : m }(),
+            "verify_done": UserDefaults.standard.bool(forKey: "verifyDone"),
+            "bypass": UserDefaults.standard.integer(forKey: "holdCountdown") == -1,
+        ]
+        // The double-check runs on Gemini Decision 2 with the Gemini key,
+        // whichever provider plans.
+        if UserDefaults.standard.bool(forKey: "verifyDone"), let g = Keychain.read("gemini") ?? ProcessInfo.processInfo.environment["GEMINI_API_KEY"] {
+            cmd["decision_key"] = g
+        }
+        if let key { cmd["key"] = key }
+        core.send(cmd)
+        releaseFocus()
+    }
+
+    /// Before the first frame ever leaves the Mac, say what is sent and where.
+    private func acceptPrivacyOnce() -> Bool {
+        if UserDefaults.standard.bool(forKey: "privacyAccepted") { return true }
+        let a = NSAlert()
+        a.messageText = "Oxidive sends your screen to Google while a task runs"
+        a.informativeText = "During a task, pictures of your screen and the names of on-screen controls go to Gemini Live to plan each step, and only then. Oxidive's own windows and apps on your excluded list are left out. Recordings of each run stay on this Mac. The menu bar shows when the screen is being shared."
+        a.addButton(withTitle: "Continue")
+        a.addButton(withTitle: "Cancel")
+        NSApp.activate(ignoringOtherApps: true)
+        let ok = a.runModal() == .alertFirstButtonReturn
+        if ok { UserDefaults.standard.set(true, forKey: "privacyAccepted") }
+        return ok
+    }
+
+    // MARK: voice
+
+    private func talkStarted() {
+        store.heardDone = false
+        // Fastest: say the task straight to Gemini Live. The session, screen
+        // and controls are ready while you speak; no speech-to-text step.
+        if Prefs.voiceEngine == "live" && !store.phase.working && Provider.current.id == "gemini" {
+            submit("(spoken task)", spoken: true)
+            return
+        }
+        if Prefs.voiceEngine == "mac" {
+            listener.start(locale: Prefs.voiceLanguage) { [weak self] partial in self?.store.heard = partial }
+        }
+        var cmd: [String: Any] = ["cmd": "voice_start"]
+        if Prefs.voiceEngine == "mac" {
+            // The Mac recognizes the speech; the core is not involved.
+        } else if Prefs.voiceEngine == "whisper" && !Prefs.sttCmd.isEmpty {
+            // The voice stays on this Mac: no key goes with it.
+            cmd["local"] = Prefs.sttCmd
+            cmd["hint"] = AppDelegate.voiceHint()
+            cmd["language"] = String(Prefs.voiceLanguage.prefix(2))
+        } else if let key = Keychain.read() {
+            cmd["key"] = key
+        }
+        if Prefs.voiceEngine != "mac" { core.send(cmd) }
+        store.heardDone = false
+        if !store.phase.working {
+            phaseBeforeTalk = store.phase
+            store.draft = ""
+            store.phase = .listening
+            store.status = "Listening"
+        }
+        showBar(focus: false)
+    }
+
+    /// The talk key came up and the words are in: start a task, or add the
+    /// words to the running one.
+    /// Settings > Test voice: listen for 5 s with the chosen engine and show
+    /// what was heard, without starting a task.
+    private func testVoice() {
+        voiceTesting = true
+        testPeak = 0
+        store.voiceTest = "Listening for 5 s…"
+        voice.press()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+            self?.store.voiceTest = "Transcribing…"
+            self?.voice.release()
+        }
+    }
+
+    private func talkFinished() {
+        let text = store.heard.trimmingCharacters(in: .whitespacesAndNewlines)
+        store.heard = ""
+        if voiceTesting {
+            voiceTesting = false
+            let level = String(format: "mic peak %.2f", testPeak)
+            let auth = ["not asked", "denied", "restricted", "allowed"][min(3, SFSpeechRecognizer.authorizationStatus().rawValue)]
+            store.voiceTest = text.isEmpty ? "Nothing heard (\(level), speech recognition \(auth)\(listener.lastError.isEmpty ? "" : ", " + listener.lastError))" : "Heard: \(text) (\(level))"
+            store.draft = ""
+            if store.phase == .listening { store.phase = .idle; store.status = "Ask Oxidive" }
+            return
+        }
+        if store.phase == .listening {
+            store.phase = phaseBeforeTalk == .listening ? .idle : phaseBeforeTalk
+            store.status = "Ask Oxidive"
+        }
+        guard !text.isEmpty else { return }
+        submit(text)
+    }
+
+    private func stop() {
+        guard store.phase.working else { return }
+        core.send(["cmd": "stop"])
+        speaker.hush()
+        macVoice.hush()
+        geminiVoice.hush()
+        store.status = "Stopping"
+    }
+
+    private func pauseOrResume() {
+        core.send(["cmd": store.phase == .paused ? "resume" : "pause"])
+    }
+
+    private func answerHold(_ go: Bool) {
+        guard store.hold != nil else { return }
+        core.send(["cmd": "hold", "go": go])
+        store.hold = nil
+        releaseFocus()
+    }
+
+    private func undo() {
+        store.showReceipt = false
+        store.beginTask("Undo the last task")
+        store.status = "Undoing"
+        core.send(["cmd": "undo"])
+    }
+
+    private func openRecorder() {
+        if recorderWindow == nil {
+            let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 760, height: 420), styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+            w.title = "Oxidive Flight Recorder"
+            w.isReleasedWhenClosed = false
+            w.sharingType = Windows.sharing
+            w.contentView = NSHostingView(rootView: RecorderView(store: store))
+            w.center()
+            recorderWindow = w
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        recorderWindow?.makeKeyAndOrderFront(nil)
+    }
+
+    private func openSettings() {
+        if settings == nil {
+            settings = Windows.settings(SettingsView(store: store, recheck: { [weak self] in self?.core.send(["cmd": "status"]) }, testVoice: { [weak self] in self?.testVoice() }))
+        }
+        core.send(["cmd": "status"])
+        NSApp.activate(ignoringOtherApps: true)
+        settings?.makeKeyAndOrderFront(nil)
+    }
+}

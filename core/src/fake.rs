@@ -1,0 +1,203 @@
+//! A pretend Mac for tests and for driving the app shell offline: a small
+//! screen that changes when clicked, a fixed list of controls, and a record
+//! of everything done to it.
+use anyhow::Result;
+
+use crate::desktop::Desktop;
+use crate::target::Element;
+use crate::vision::Frame;
+
+pub struct FakeDesktop {
+    pub size: (usize, usize),
+    pub elements: Vec<Element>,
+    pub front: String,
+    pub focused_role: String,
+    pub clicks: Vec<(i32, i32)>,
+    /// Right clicks and double clicks: (x, y, right, count).
+    pub fancy_clicks: Vec<(i32, i32, bool, u32)>,
+    pub drags: Vec<((i32, i32), (i32, i32))>,
+    /// After this many typed strings, the front app becomes this one (it quit).
+    pub quit_after_types: Option<(usize, String)>,
+    pub quit: Vec<String>,
+    /// Actions change nothing on screen (to test the stuck detector).
+    pub static_screen: bool,
+    pub set_values: Vec<(i32, i32, f64)>,
+    pub typed: Vec<String>,
+    pub keys: Vec<String>,
+    pub scrolls: Vec<(i32, i32, i32)>,
+    /// Presses and inserts done through Accessibility (background mode).
+    pub ax_presses: Vec<(i32, i32)>,
+    pub ax_inserted: Vec<String>,
+    pub opened: Vec<String>,
+    /// After this many clicks, the pointer moves by itself (the user takes over).
+    pub user_moves_after: Option<usize>,
+    /// The user's own clicks, for Guide mode: each is (x, y) in points.
+    pub user_clicks: Vec<(i32, i32)>,
+    presses: u64,
+    version: u8,
+    cursor: Option<(i32, i32)>,
+}
+
+impl FakeDesktop {
+    /// A 1000x600 point screen (scale 1) with a few named controls.
+    pub fn new() -> Self {
+        let el = |role: &str, name: &str, x: f64, y: f64| Element { role: role.into(), name: name.into(), x, y, w: 120.0, h: 30.0, ..Default::default() };
+        Self {
+            size: (1000, 600),
+            elements: vec![
+                el("AXRow", "Appearance", 40.0, 100.0),
+                el("AXRow", "Wi-Fi", 40.0, 140.0),
+                el("AXButton", "Send", 800.0, 40.0),
+                el("AXTextField", "Search", 400.0, 40.0),
+                el("AXSecureTextField", "Password", 400.0, 300.0),
+            ],
+            front: "System Settings".into(),
+            focused_role: "AXTextField".into(),
+            clicks: Vec::new(),
+            fancy_clicks: Vec::new(),
+            drags: Vec::new(),
+            quit_after_types: None,
+            quit: Vec::new(),
+            static_screen: false,
+            set_values: Vec::new(),
+            typed: Vec::new(),
+            keys: Vec::new(),
+            scrolls: Vec::new(),
+            ax_presses: Vec::new(),
+            ax_inserted: Vec::new(),
+            opened: Vec::new(),
+            user_moves_after: None,
+            user_clicks: Vec::new(),
+            presses: 0,
+            version: 0,
+            cursor: None,
+        }
+    }
+
+    fn changed(&mut self) {
+        if self.static_screen {
+            return;
+        }
+        self.version = self.version.wrapping_add(1);
+    }
+}
+
+impl Default for FakeDesktop {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Desktop for FakeDesktop {
+    fn grab(&mut self) -> Result<Frame> {
+        let (w, h) = self.size;
+        Ok(Frame { w, h, data: vec![self.version; w * h * 4], bgra: false })
+    }
+    fn points(&self) -> (f64, f64) {
+        (self.size.0 as f64, self.size.1 as f64)
+    }
+    fn elements(&mut self) -> Vec<Element> {
+        self.elements.clone()
+    }
+    fn element_at(&mut self, x: f64, y: f64) -> Option<Element> {
+        self.elements.iter().find(|e| x >= e.x && y >= e.y && x <= e.x + e.w && y <= e.y + e.h).cloned()
+    }
+    fn focused(&mut self) -> Option<Element> {
+        let role = self.focused_role.clone();
+        self.elements.iter().find(|e| e.role == role).cloned()
+    }
+    fn front_app(&mut self) -> Option<String> {
+        Some(self.front.clone())
+    }
+    fn focused_value(&mut self) -> Option<String> {
+        Some(self.typed.concat())
+    }
+    fn click(&mut self, x: i32, y: i32) -> Result<()> {
+        self.clicks.push((x, y));
+        self.cursor = Some((x, y));
+        self.changed();
+        Ok(())
+    }
+    fn click_with(&mut self, x: i32, y: i32, right: bool, count: u32) -> Result<()> {
+        self.fancy_clicks.push((x, y, right, count));
+        self.cursor = Some((x, y));
+        self.changed();
+        Ok(())
+    }
+    fn drag(&mut self, from: (i32, i32), to: (i32, i32)) -> Result<()> {
+        self.drags.push((from, to));
+        self.cursor = Some(to);
+        self.changed();
+        Ok(())
+    }
+    fn set_value(&mut self, x: f64, y: f64, value: f64) -> Result<Option<f64>> {
+        self.set_values.push((x as i32, y as i32, value));
+        self.changed();
+        Ok(Some(value))
+    }
+    fn app_running(&mut self, app: &str) -> bool {
+        !self.quit.iter().any(|q| q == app)
+    }
+    fn type_text(&mut self, text: &str) -> Result<()> {
+        self.typed.push(text.into());
+        if let Some((n, app)) = self.quit_after_types.clone() {
+            if self.typed.len() == n {
+                self.quit.push(std::mem::replace(&mut self.front, app));
+            }
+        }
+        self.changed();
+        Ok(())
+    }
+    fn key(&mut self, combo: &str) -> Result<()> {
+        self.keys.push(combo.into());
+        self.changed();
+        Ok(())
+    }
+    fn app_windows(&mut self, app: &str) -> Vec<[f64; 4]> {
+        // The pretend app has one window over the left half of the screen.
+        if app.eq_ignore_ascii_case(&self.front) { vec![[0.0, 0.0, self.size.0 as f64 / 2.0, self.size.1 as f64]] } else { Vec::new() }
+    }
+    fn ax_press(&mut self, x: f64, y: f64) -> Result<bool> {
+        if self.element_at(x, y).is_none() {
+            return Ok(false);
+        }
+        self.ax_presses.push((x as i32, y as i32));
+        self.changed();
+        Ok(true)
+    }
+    fn ax_insert(&mut self, text: &str) -> Result<bool> {
+        self.ax_inserted.push(text.into());
+        self.changed();
+        Ok(true)
+    }
+    fn scroll(&mut self, x: i32, y: i32, dy: i32) -> Result<()> {
+        self.scrolls.push((x, y, dy));
+        self.changed();
+        Ok(())
+    }
+    fn open_app(&mut self, name: &str) -> Result<()> {
+        self.opened.push(name.into());
+        self.front = name.into();
+        self.changed();
+        Ok(())
+    }
+    fn open_url(&mut self, url: &str) -> Result<()> {
+        self.opened.push(url.into());
+        self.changed();
+        Ok(())
+    }
+    fn mouse_presses(&mut self) -> u64 {
+        // Each call performs the next pending user click.
+        if !self.user_clicks.is_empty() {
+            let p = self.user_clicks.remove(0);
+            self.cursor = Some(p);
+            self.presses += 1;
+            self.changed();
+        }
+        self.presses
+    }
+    fn cursor(&mut self) -> Option<(i32, i32)> {
+        let moved = self.user_moves_after.is_some_and(|n| self.clicks.len() >= n);
+        self.cursor.map(|(x, y)| if moved { (x + 50, y + 50) } else { (x, y) })
+    }
+}

@@ -1,0 +1,101 @@
+//! What the engine needs from the machine. `macos::MacDesktop` is the real
+//! one; `fake::FakeDesktop` lets the whole loop run in tests.
+use anyhow::Result;
+
+use crate::target::Element;
+use crate::vision::Frame;
+
+pub trait Desktop {
+    fn grab(&mut self) -> Result<Frame>;
+    /// Screen size in points, the unit clicks and Accessibility use.
+    fn points(&self) -> (f64, f64);
+    /// Named controls of the frontmost app, with their frames.
+    fn elements(&mut self) -> Vec<Element>;
+    fn element_at(&mut self, x: f64, y: f64) -> Option<Element>;
+    /// The full text shown by the element at a point (a result, a field's
+    /// content), never a password field's. None when there is none.
+    fn text_at(&mut self, x: f64, y: f64) -> Option<String> {
+        self.element_at(x, y).map(|e| e.name).filter(|t| !t.is_empty())
+    }
+    /// Named controls of the app that owns the point, which may not be the
+    /// frontmost app (a sheet, a panel, Spotlight still closing). Defaults to
+    /// the frontmost app.
+    fn elements_near(&mut self, _x: f64, _y: f64) -> Vec<Element> {
+        self.elements()
+    }
+    /// The element that has keyboard focus.
+    fn focused(&mut self) -> Option<Element>;
+    /// The text in the focused field (never a password field).
+    fn focused_value(&mut self) -> Option<String> {
+        None
+    }
+    /// Name of the frontmost app.
+    fn front_app(&mut self) -> Option<String>;
+    /// Click at screen points.
+    fn click(&mut self, x: i32, y: i32) -> Result<()>;
+    /// A right click, or a double (or triple) click.
+    fn click_with(&mut self, x: i32, y: i32, _right: bool, _count: u32) -> Result<()> {
+        self.click(x, y)
+    }
+    /// Press at `from`, move to `to` in steps, release.
+    fn drag(&mut self, _from: (i32, i32), to: (i32, i32)) -> Result<()> {
+        self.click(to.0, to.1)
+    }
+    fn type_text(&mut self, text: &str) -> Result<()>;
+    /// A key or chord such as `cmd+space`, `return`.
+    fn key(&mut self, combo: &str) -> Result<()>;
+    fn cursor(&mut self) -> Option<(i32, i32)>;
+    /// Scroll at a point by whole wheel steps; positive `dy` scrolls down.
+    fn scroll(&mut self, x: i32, y: i32, dy: i32) -> Result<()>;
+    /// Launch or bring forward an app by name.
+    fn open_app(&mut self, name: &str) -> Result<()>;
+    /// Open an http(s) address in the default browser.
+    fn open_url(&mut self, url: &str) -> Result<()>;
+    /// Background mode: act on the control at a point through Accessibility
+    /// (press it, or select its row) without moving the pointer. False when
+    /// the control offers no such action.
+    fn ax_press(&mut self, _x: f64, _y: f64) -> Result<bool> {
+        Ok(false)
+    }
+    /// Background mode: insert text at the focused field's caret through
+    /// Accessibility. False when the field does not take it.
+    fn ax_insert(&mut self, _text: &str) -> Result<bool> {
+        Ok(false)
+    }
+    /// Set a slider (a video timeline, a volume) to a value through
+    /// Accessibility. Returns the value it reads back, None if not possible.
+    fn set_value(&mut self, _x: f64, _y: f64, _value: f64) -> Result<Option<f64>> {
+        Ok(None)
+    }
+    /// Whether an app with this name is still running.
+    fn app_running(&mut self, _app: &str) -> bool {
+        true
+    }
+    /// Private mode: the frames (points) of one app's windows.
+    fn app_windows(&mut self, _app: &str) -> Vec<[f64; 4]> {
+        Vec::new()
+    }
+    /// Private mode: named controls of one app, whether or not it is in front.
+    fn app_elements(&mut self, _app: &str) -> Vec<Element> {
+        self.elements()
+    }
+    /// Title of the frontmost app's focused window.
+    fn window_title(&mut self) -> Option<String> {
+        None
+    }
+    /// Undo in a given app and window by the app's own Edit > Undo, so the
+    /// command reaches that window whatever has keyboard focus. Falls back
+    /// to Cmd+Z after bringing the app forward.
+    fn undo_in(&mut self, app: &str, _window: &str) -> Result<()> {
+        if !app.is_empty() && self.front_app().as_deref() != Some(app) {
+            self.open_app(app)?;
+            std::thread::sleep(std::time::Duration::from_millis(400));
+        }
+        self.key("cmd+z")
+    }
+    /// How many left mouse presses the system has seen; a rise means the
+    /// user clicked, however briefly.
+    fn mouse_presses(&mut self) -> u64 {
+        0
+    }
+}
