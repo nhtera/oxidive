@@ -4,6 +4,15 @@ Tell your Mac what to do, by voice or by typing, and watch it happen.
 
 Oxidive is a macOS menu-bar app that operates your apps for you. It looks at the screen, finds buttons and fields by their real names through macOS Accessibility, clicks and types, and waits for each screen to settle before the next step. It plans with Gemini Live, so the first action usually starts within a second.
 
+<p align="center">
+  <img src="docs/images/working.jpg" width="49%" alt="Oxidive working in Calculator: a thin outline on the equals button and a small caption, the status bar below">
+  <img src="docs/images/result-card.jpg" width="49%" alt="The result card after a task: the answer, looks, actions, time, Details and Undo">
+</p>
+<p align="center">
+  <img src="docs/images/guide-mode.jpg" width="49%" alt="Guide mode: Oxidive circles the 1 key and explains the next step, waiting for you to click">
+  <img src="docs/images/settings.png" width="49%" alt="Settings with the Get started list">
+</p>
+
 > **Beta (0.2.0).** It works on everyday tasks and is still rough on complex ones. It acts on your real Mac: try it on things you can undo.
 
 ## Install
