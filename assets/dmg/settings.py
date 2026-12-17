@@ -20,5 +20,15 @@ show_pathbar = False
 show_sidebar = False
 icon_size = 112
 text_size = 13
-icon_locations = {"Oxidive.app": (180, 232), "Applications": (480, 232)}
+icon_locations = {
+    "Oxidive.app": (180, 232),
+    "Applications": (480, 232),
+    # Out of sight even when Finder is set to show hidden files.
+    ".background.tiff": (900, 120),
+    ".VolumeIcon.icns": (900, 240),
+    ".DS_Store": (900, 360),
+    ".fseventsd": (1020, 120),
+    ".Trashes": (1020, 240),
+}
 hide_extensions = ["Oxidive.app"]
+hide = [".background.tiff", ".VolumeIcon.icns"]
