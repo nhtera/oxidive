@@ -17,6 +17,14 @@ final class Updater {
     /// True while a task runs: installing waits.
     var busy: () -> Bool = { false }
     private var timer: Timer?
+    /// No cache: an old answer about releases (or an old file) must never
+    /// hide a new version.
+    private let session: URLSession = {
+        let c = URLSessionConfiguration.ephemeral
+        c.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        c.urlCache = nil
+        return URLSession(configuration: c)
+    }()
     private var staged: URL?
 
     static var current: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0" }
@@ -29,9 +37,9 @@ final class Updater {
     /// Ask GitHub for the newest release (betas included).
     func check(manual: Bool = false) {
         guard let url = URL(string: "https://api.github.com/repos/\(Updater.repo)/releases?per_page=5") else { return }
-        var req = URLRequest(url: url, timeoutInterval: 20)
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 20)
         req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        URLSession.shared.dataTask(with: req) { [weak self] data, _, _ in
+        session.dataTask(with: req) { [weak self] data, _, _ in
             guard let self, let data,
                   let list = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]],
                   let rel = list.first(where: { ($0["draft"] as? Bool) != true }),
@@ -65,7 +73,7 @@ final class Updater {
         let group = DispatchGroup()
         var zipFile: URL?, expected: String?
         group.enter()
-        URLSession.shared.downloadTask(with: zip) { tmp, _, _ in
+        session.downloadTask(with: zip) { tmp, _, _ in
             if let tmp {
                 let to = dir.appendingPathComponent("Oxidive.zip")
                 try? FileManager.default.moveItem(at: tmp, to: to)
@@ -74,7 +82,7 @@ final class Updater {
             group.leave()
         }.resume()
         group.enter()
-        URLSession.shared.dataTask(with: sum) { data, _, _ in
+        session.dataTask(with: sum) { data, _, _ in
             expected = data.flatMap { String(data: $0, encoding: .utf8) }?.split(whereSeparator: { $0 == " " || $0 == "\n" }).first.map { String($0).lowercased() }
             group.leave()
         }.resume()

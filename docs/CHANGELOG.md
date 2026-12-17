@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.4 (beta), 2026-12-17
+
+- Updates are found right away: the update check no longer reuses a cached answer from GitHub, which could hide a new version until a later check.
+
 ## 0.3.3 (beta), 2026-12-17
 
 - A slimmer bar: about a quarter smaller, a round send button that lights up when there is text, a thin border and a soft shadow. The mode is one small button: click it or press Tab to switch between Act, Guide and Dry run; Guide and Dry run show their name in amber.
