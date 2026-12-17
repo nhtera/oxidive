@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.9.3, 2026-12-17
+
+- Cmd+V, Cmd+C, Cmd+X, Cmd+A and Cmd+Z work again in Oxidive's text fields (pasting an API key in Settings or in the setup window did nothing): a menu-bar app has no Edit menu of its own, so Oxidive now adds a hidden one.
+
 ## 0.9.2, 2026-12-17
 
 Stable again: every change since 0.5.0 (recipes, Vietnamese interface, new tools, injection guard, Homebrew, Claude Code and Codex planners) with the fixes below. Full regression: 32 of 33 tasks on the first pass (0.5.0: 21 of 30); the one miss was a test that checked too early.
