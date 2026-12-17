@@ -65,6 +65,10 @@ pub struct TaskConfig {
     /// Standing instructions from settings.
     #[serde(default)]
     pub instructions: String,
+    /// The user's language (BCP 47, e.g. vi-VN): answers, questions and
+    /// what Oxidive types for the user follow it.
+    #[serde(default)]
+    pub language: String,
     #[serde(default = "default_model")]
     pub model: String,
     /// An OpenAI-compatible chat API to plan with instead of Gemini Live,

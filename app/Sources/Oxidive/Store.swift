@@ -90,6 +90,8 @@ final class Store: ObservableObject {
     @Published var showReceipt = false
     /// The bar shrunk to a small pill in a corner while a task runs.
     @Published var compact = false
+    /// A short note over the idle bar (why voice did not start, what to do).
+    @Published var notice: String?
     /// Text selected in the front app when the bar opened, sent with the task.
     @Published var selection: String?
     @Published var selectionApp = ""

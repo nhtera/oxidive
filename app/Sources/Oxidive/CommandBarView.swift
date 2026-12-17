@@ -53,6 +53,18 @@ struct CommandBarView: View {
 
     private var full: some View {
         VStack(spacing: 8) {
+            if let note = store.notice, !store.phase.working {
+                HStack(spacing: 8) {
+                    Image(systemName: "info.circle.fill").foregroundStyle(Theme.amber)
+                    Text(note).font(.system(size: 12)).foregroundStyle(.white).lineLimit(3)
+                    Spacer(minLength: 0)
+                    Button { store.notice = nil } label: { Image(systemName: "xmark").font(.system(size: 9, weight: .bold)) }
+                        .buttonStyle(.plain).foregroundStyle(Theme.dim).accessibilityLabel("Dismiss note")
+                }
+                .padding(.horizontal, 14).padding(.vertical, 9)
+                .background(RoundedRectangle(cornerRadius: 14).fill(Theme.surface))
+                .overlay(RoundedRectangle(cornerRadius: 14).stroke(Theme.amber.opacity(0.35), lineWidth: 1))
+            }
             if let hold = store.hold {
                 HoldCard(text: hold, needsYou: store.holdKind == "needs_you", countdown: store.holdKind == "confirm" ? max(0, UserDefaults.standard.object(forKey: "holdCountdown") as? Int ?? -1) : 0, answer: answer)
             } else if let r = store.receipt, store.showReceipt, !store.phase.working {

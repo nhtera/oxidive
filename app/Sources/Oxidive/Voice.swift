@@ -9,6 +9,10 @@ final class Voice {
     var onEnd: (() -> Void)?
     /// The microphone's own buffers, for the Mac's built-in recognizer.
     var onBuffer: ((AVAudioPCMBuffer) -> Void)?
+    /// Why the microphone could not start, in words for the bar.
+    var onProblem: ((String) -> Void)?
+    /// The permission was just given: the next hold will listen.
+    var onAllowed: (() -> Void)?
     private let engine = AVAudioEngine()
     /// Where the next 16 kHz sample falls in the next microphone buffer.
     private var resamplePos = 0.0
@@ -50,17 +54,37 @@ final class Voice {
     }
 
     private func start() {
-        AVCaptureDevice.requestAccess(for: .audio) { [weak self] ok in
-            DispatchQueue.main.async {
-                guard let self, ok, self.down else { return }
-                self.begin()
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized:
+            begin()
+        case .notDetermined:
+            // macOS asks now; the key is usually let go to answer, so the
+            // next hold is the one that listens.
+            AVCaptureDevice.requestAccess(for: .audio) { [weak self] ok in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    if !ok { self.onProblem?(Voice.deniedText); return }
+                    if self.down { self.begin() } else { self.onAllowed?() }
+                }
             }
+        default:
+            onProblem?(Voice.deniedText)
         }
     }
 
+    static let deniedText = "Microphone access is off for Oxidive. Turn it on in System Settings > Privacy & Security > Microphone."
+
     private func begin() {
+        guard AVCaptureDevice.default(for: .audio) != nil else {
+            onProblem?("No microphone found. Connect one, or pick an input in System Settings > Sound.")
+            return
+        }
         let input = engine.inputNode
         let format = input.outputFormat(forBus: 0)
+        guard format.sampleRate > 0, format.channelCount > 0 else {
+            onProblem?("The microphone is not ready (no input format). Pick an input in System Settings > Sound.")
+            return
+        }
         resamplePos = 0
         pending.removeAll()
         input.removeTap(onBus: 0)
@@ -73,6 +97,7 @@ final class Voice {
             onStart?()
         } catch {
             input.removeTap(onBus: 0)
+            onProblem?("The microphone could not start: \(error.localizedDescription)")
         }
     }
 

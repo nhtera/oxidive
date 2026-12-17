@@ -221,6 +221,26 @@ fn builtin_app_notes(app: &str) -> Option<&'static str> {
     }
 }
 
+/// English name of a language code such as vi-VN; None for English or unset.
+fn language_name(code: &str) -> Option<&'static str> {
+    let c = code.split(['-', '_']).next().unwrap_or("").to_lowercase();
+    Some(match c.as_str() {
+        "vi" => "Vietnamese",
+        "ja" => "Japanese",
+        "ko" => "Korean",
+        "zh" => "Chinese",
+        "fr" => "French",
+        "de" => "German",
+        "es" => "Spanish",
+        "pt" => "Portuguese",
+        "it" => "Italian",
+        "th" => "Thai",
+        "id" => "Indonesian",
+        "ru" => "Russian",
+        _ => return None,
+    })
+}
+
 fn opening(cfg: &TaskConfig) -> String {
     let mut s = if cfg.spoken {
         "The user is saying the task out loud right now. Listen, then do it without asking them to repeat it.".to_string()
@@ -229,6 +249,15 @@ fn opening(cfg: &TaskConfig) -> String {
     };
     if !cfg.instructions.trim().is_empty() {
         s.push_str(&format!("\nStanding instructions from the user: {}", cfg.instructions.trim()));
+    }
+    if let Some(name) = language_name(&cfg.language) {
+        s.push_str(&format!(
+            "\nThe user's language is {name}. Write every answer, summary, question and spoken reply in {name}. \
+             Search in {name} too: the words you type into a search box and the query inside a search address \
+             (for example a Google search for weather in Hanoi in Vietnamese is google.com/search?q=thời+tiết+Hà+Nội+hôm+nay, not weather+Hanoi). \
+             Messages and notes you write for the user are in {name}, unless the task asks for another language \
+             or the field needs a fixed value (an address, a file name, a command)."
+        ));
     }
     if cfg.mode == Mode::DryRun {
         s.push_str("\nThis is a dry run: call, in one reply, every step you can already see is needed.");
@@ -1477,9 +1506,23 @@ The assistant reports: {summary}", self.cfg.task.trim());
         let mut renew = false;
         let mut reconnects = 0;
         let mut nudges = 0;
+        // A spoken task must have words in it: silence or noise once made
+        // the planner invent a task of its own.
+        let mut heard_words = !self.cfg.spoken;
         let ctl = self.ctl;
         loop {
             let events = live.next_events(Duration::from_secs(45), &|| ctl.stopped())?;
+            if !heard_words {
+                for ev in &events {
+                    if let live::Event::Heard(t) = ev {
+                        heard_words |= t.chars().any(char::is_alphanumeric);
+                    }
+                }
+                let answered = events.iter().any(|e| matches!(e, live::Event::Calls(_) | live::Event::TurnComplete));
+                if answered && !heard_words {
+                    return Ok((Outcome::NeedsYou, "I didn't hear a task. Hold Right Option, say what to do, then let go.".into()));
+                }
+            }
             let mut acted = false;
             for ev in events {
                 match ev {

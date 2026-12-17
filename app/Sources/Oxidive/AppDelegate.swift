@@ -86,6 +86,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         escape = DoubleEscape { [weak self] in self?.stop() }
         voice.onStart = { [weak self] in self?.talkStarted() }
+        voice.onProblem = { [weak self] text in self?.voiceProblem(text) }
+        voice.onAllowed = { [weak self] in
+            guard let self, !self.store.phase.working else { return }
+            self.notify("Microphone allowed. Hold Right Option again and speak.")
+            self.showBar(focus: false)
+        }
         voice.onChunk = { [weak self] data in
             guard Prefs.voiceEngine != "mac" else { return }
             self?.core.send(["cmd": "voice_audio", "data": data])
@@ -121,7 +127,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         store.$phase.removeDuplicates().sink { [weak self] p in self?.phaseChanged(p) }.store(in: &subs)
         store.$hold.removeDuplicates().sink { [weak self] h in if h != nil { self?.bar.makeKeyAndOrderFront(nil) } }.store(in: &subs)
-        Publishers.Merge4(store.$phase.map { _ in () }, store.$hold.map { _ in () }, store.$receipt.map { _ in () }, store.$showReceipt.map { _ in () })
+        Publishers.Merge4(store.$phase.map { _ in () }, store.$hold.map { _ in () }, store.$receipt.map { _ in () }, Publishers.Merge(store.$showReceipt.map { _ in () }, store.$notice.map { _ in () }))
             .receive(on: RunLoop.main)
             .sink { [weak self] in DispatchQueue.main.async { self?.resizeBar() } }
             .store(in: &subs)
@@ -503,11 +509,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let env = ProcessInfo.processInfo.environment
         let envKey = provider.id == "gemini" ? env["GEMINI_API_KEY"] : env["OXIDIVE_PLANNER_KEY"]
         if replay == nil && key == nil && !provider.local && !core.fake && env["OXIDIVE_STAND_IN"] == nil && envKey == nil {
-            store.status = "Add your Gemini API key in Settings first"
+            notify("Add your Gemini API key first (Set Up Oxidive, step 2).")
             openSettings()
             return
         }
         store.draft = ""
+        store.notice = nil
         if !spoken { Prefs.remember(text) }
         var text = text
         if replay == nil, let sel = store.selection {
@@ -529,6 +536,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             "app_notes": Prefs.appNotes,
             "excluded_apps": Prefs.excludedApps,
             "instructions": Prefs.instructions,
+            "language": Prefs.voiceLanguage,
             "model": Provider.model,
             "planner_url": replay.map { "replay:" + $0 } ?? Provider.url,
             "spoken": spoken,
@@ -568,11 +576,57 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: voice
 
+    /// A note over the bar for 10 s (or until the next task).
+    private func notify(_ text: String) {
+        store.notice = text
+        showBar(focus: false)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
+            if self?.store.notice == text { self?.store.notice = nil }
+        }
+    }
+
+    /// Say in the bar why voice did not start (it used to fail silently).
+    private func voiceProblem(_ text: String) {
+        if voiceTesting {
+            voiceTesting = false
+            store.voiceTest = text
+            return
+        }
+        guard !store.phase.working else { return }
+        if store.phase == .listening { store.phase = .idle }
+        notify(text)
+        if text.hasPrefix("Microphone access is off") {
+            NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")!)
+        }
+    }
+
     private func talkStarted() {
         store.heardDone = false
+        // Before the first spoken task: a key and the one-time privacy note.
+        // Asking in the middle of a held key lost the words, so ask now and
+        // listen on the next hold.
+        if !store.phase.working && !voiceTesting && Prefs.voiceEngine != "mac" {
+            let env = ProcessInfo.processInfo.environment
+            let hasKey = Keychain.read(Provider.current.id) != nil || env["GEMINI_API_KEY"] != nil || Provider.current.local
+            if !hasKey {
+                voice.release()
+                voiceProblem("Add your Gemini API key first (Set Up Oxidive, step 2), then hold Right Option and speak.")
+                openOnboarding()
+                return
+            }
+            if !UserDefaults.standard.bool(forKey: "privacyAccepted") {
+                voice.release()
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.acceptPrivacyOnce() else { return }
+                    self.notify("Ready. Hold Right Option and speak.")
+                    self.showBar(focus: false)
+                }
+                return
+            }
+        }
         // Fastest: say the task straight to Gemini Live. The session, screen
         // and controls are ready while you speak; no speech-to-text step.
-        if Prefs.voiceEngine == "live" && !store.phase.working && Provider.current.id == "gemini" {
+        if Prefs.voiceEngine == "live" && !store.phase.working && !voiceTesting && Provider.current.id == "gemini" {
             submit("(spoken task)", spoken: true)
             return
         }

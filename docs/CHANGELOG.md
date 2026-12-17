@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.5 (beta), 2026-12-17
+
+Your language everywhere:
+- Oxidive answers, asks and speaks in the language chosen in Settings > Voice (Vietnamese by default for vi-VN), and searches in it too: "Thời tiết Hà Nội" searches for "thời tiết Hà Nội hôm nay", not "weather Hanoi".
+
+Voice on a new Mac:
+- Says why voice did not start instead of staying silent: microphone access off (opens the right System Settings page), no microphone (Mac mini, Mac Studio), an input that will not start, or no API key yet (opens setup).
+- The first hold of Right Option no longer loses your words to a permission question or the one-time privacy note: Oxidive asks after you let go, then tells you to hold the key again.
+- A hold with no words in it (silence, background noise) ends with "I didn't hear a task" instead of letting the planner guess a task.
+- Settings > Test voice no longer starts a task with the Gemini Live engine.
+
 ## 0.3.4 (beta), 2026-12-17
 
 - Updates are found right away: the update check no longer reuses a cached answer from GitHub, which could hide a new version until a later check.
