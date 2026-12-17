@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.0 (beta), 2026-12-17
+
+- Hard tasks plan with a stronger model. Gemini Decision 2 judges each typed task (about 0.3 s); multi-step ones (several apps, dialogs, editors, searching) plan with Gemini 3.8 Flash, simple ones stay on Gemini Live. In our tests, tasks that Gemini Live got wrong (saving into a new folder, finding a moment in a video, building a Shortcut) came out right, at 2 to 4 times the time. Settings > Planner, on by default.
+- Cleaner Settings and code text.
+
 ## 0.1.0 (beta), 2026-12-17
 
 First public build.

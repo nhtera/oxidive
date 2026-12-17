@@ -42,6 +42,27 @@ fn open_desktop(fake: bool) -> Result<Box<dyn Desktop>> {
     bail!("only macOS has a real desktop; pass --fake")
 }
 
+const GEMINI_OPENAI: &str = "https://generativelanguage.googleapis.com/v1beta/openai";
+
+/// Hard tasks go to a stronger planner. Only for Gemini Live with a key,
+/// typed tasks, and never for instant commands or replays. Returns a note
+/// for the user when it switched.
+fn route(cfg: &mut TaskConfig) -> Option<String> {
+    if !cfg.route || cfg.spoken || !cfg.planner_url.trim().is_empty() || oxidive_core::instant::parse(&cfg.task).is_some() {
+        return None;
+    }
+    let key = cfg.key.clone().filter(|k| !k.is_empty()).or_else(|| std::env::var("GEMINI_API_KEY").ok())?;
+    let url = std::env::var("OXIDIVE_DECISION_URL").unwrap_or_else(|_| oxidive_core::decision::URL.to_string());
+    if !oxidive_core::decision::is_hard(&url, &key, &cfg.task).ok()? {
+        return None;
+    }
+    let model = Some(cfg.hard_model.trim().to_string()).filter(|m| !m.is_empty()).unwrap_or_else(|| "gemini-3.8-flash".into());
+    cfg.planner_url = GEMINI_OPENAI.into();
+    cfg.model = model.clone();
+    cfg.key = Some(key);
+    Some(format!("A multi-step task: planning with {model}"))
+}
+
 fn planner_for(cfg: &TaskConfig, fake: bool) -> Result<(Planner, Option<MockServer>)> {
     // Instant commands never reach a planner, so they need no key.
     if oxidive_core::instant::parse(&cfg.task).is_some() {
@@ -153,6 +174,7 @@ fn serve(fake: bool) -> Result<()> {
                 }
                 let ctl = Arc::new(Control::new(own_rects.clone()));
                 let (c2, emit2, undo2) = (ctl.clone(), emit.clone(), last_undo.clone());
+                let mut cfg = cfg;
                 let handle = std::thread::spawn(move || {
                     let rec = recorder(&cfg.task);
                     let emit3 = emit2.clone();
@@ -164,6 +186,9 @@ fn serve(fake: bool) -> Result<()> {
                         }
                         emit3(e);
                     };
+                    if let Some(note) = route(&mut cfg) {
+                        log(Event::State { state: oxidive_core::protocol::State::Thinking, text: note, step: 0, elapsed_ms: 0 });
+                    }
                     let started = planner_for(&cfg, fake).and_then(|(p, m)| open_desktop(fake).map(|d| (p, m, d)));
                     match started {
                         Ok((planner, _mock, mut d)) => {
@@ -299,10 +324,15 @@ fn run(args: &[String], fake: bool) -> Result<()> {
         "private_app": arg(args, "--private-app").unwrap_or_default(),
         "spoken": arg(args, "--audio").is_some(),
         "verify_done": args.iter().any(|a| a == "--verify-done"),
+        "route": args.iter().any(|a| a == "--route"),
         "model": arg(args, "--model").unwrap_or_else(|| "gemini-3.8-live".into()),
     }))?;
     if cfg.mode == Mode::Act && !fake {
         eprintln!("LIVE: this will click and type. Move the mouse to pause, Ctrl-C to stop.");
+    }
+    let mut cfg = cfg;
+    if let Some(note) = route(&mut cfg) {
+        eprintln!("ROUTE: {note}");
     }
     let (planner, _mock) = match arg(args, "--stand-in") {
         Some(labels) => {

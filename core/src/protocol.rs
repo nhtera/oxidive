@@ -119,6 +119,13 @@ pub struct TaskConfig {
     /// you" hand-overs still wait.
     #[serde(default)]
     pub bypass: bool,
+    /// Route hard tasks (judged by Gemini Decision 2) to a stronger planner
+    /// (`hard_model` through Gemini's OpenAI-compatible API); easy ones stay
+    /// on Gemini Live.
+    #[serde(default)]
+    pub route: bool,
+    #[serde(default)]
+    pub hard_model: String,
     #[serde(default)]
     pub decision_key: Option<String>,
     /// The Gemini API key. Comes over the pipe from the Keychain; never

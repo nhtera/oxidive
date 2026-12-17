@@ -21,6 +21,8 @@ struct SettingsView: View {
     @AppStorage("holdCountdown") private var holdCountdown = -1
     @AppStorage("verifyDone") private var verifyDone = false
     @AppStorage("maxActions") private var maxActions = 0
+    @AppStorage("routeHard") private var routeHard = true
+    @AppStorage("hardModel") private var hardModel = "gemini-3.8-flash"
     @AppStorage("pointerCmd") private var pointerCmd = ""
     @AppStorage("speed") private var speed = "balanced"
     @AppStorage("excludedApps") private var excluded = Prefs.defaultExcluded
@@ -57,6 +59,10 @@ struct SettingsView: View {
                 Button("Check again", action: recheck)
             }
             Section("Planner") {
+                Toggle("Plan multi-step tasks with a stronger model (Gemini Live stays for simple ones)", isOn: $routeHard)
+                if routeHard {
+                    TextField("Stronger model", text: $hardModel)
+                }
                 Picker("Provider", selection: $provider) {
                     ForEach(Provider.all) { Text($0.title).tag($0.id) }
                 }

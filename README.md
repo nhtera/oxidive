@@ -4,11 +4,11 @@ Tell your Mac what to do, by voice or by typing, and watch it happen.
 
 Oxidive is a macOS menu-bar app that operates your apps for you. It looks at the screen, finds buttons and fields by their real names through macOS Accessibility, clicks and types, and waits for each screen to settle before the next step. It plans with Gemini Live, so the first action usually starts within a second.
 
-> **Beta (0.1.0).** It works on everyday tasks and is still rough on complex ones. It acts on your real Mac: try it on things you can undo.
+> **Beta (0.2.0).** It works on everyday tasks and is still rough on complex ones. It acts on your real Mac: try it on things you can undo.
 
 ## Install
 
-1. Download `Oxidive-0.1.0.zip` from [Releases](../../releases), unzip it and move **Oxidive.app** to **Applications**. The app is signed and notarized by Apple.
+1. Download `Oxidive-0.2.0.zip` from [Releases](../../releases), unzip it and move **Oxidive.app** to **Applications**. The app is signed and notarized by Apple.
 2. Open Oxidive. Settings opens with a short **Get started** list:
    - Allow **Accessibility** and **Screen Recording** when macOS asks (System Settings > Privacy & Security). Quit and reopen Oxidive if macOS asks you to.
    - Get a free **Gemini API key** at [aistudio.google.com/apikey](https://aistudio.google.com/apikey), paste it under **Planner** and press **Save**. It is kept in your Keychain.
@@ -46,7 +46,7 @@ After each task a card shows the result, how long it took, **Details** (every st
 - **Speech to text:** straight to Gemini Live (fastest, the default), the Mac's built-in recognizer, Gemini transcription, or Whisper running on your Mac.
 - **Read replies aloud:** a Gemini voice (natural, streamed), the Mac's voice (offline), or off.
 - **Safety:** by default Oxidive does not ask before acting. Turn on confirmation before send, delete or pay (wait for you, or a 3 to 10 s countdown), strict mode, excluded apps, private mode (only one app is shared and touched) or an action limit if you want them.
-- **Planner:** Gemini Live by default, or any OpenAI-compatible API (OpenAI, Anthropic, OpenRouter, Vercel AI Gateway, Ollama, LM Studio).
+- **Planner:** Gemini Live by default, or any OpenAI-compatible API (OpenAI, Anthropic, OpenRouter, Vercel AI Gateway, Ollama, LM Studio). Multi-step tasks plan with a stronger model (Gemini 3.8 Flash): slower, but they come out right far more often; turn it off under Planner if you prefer speed.
 - **Background:** acts through Accessibility so your pointer stays free.
 
 ## How it compares

@@ -419,6 +419,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             "max_actions": { let m = UserDefaults.standard.object(forKey: "maxActions") as? Int ?? 0; return m == 0 ? 100_000 : m }(),
             "verify_done": UserDefaults.standard.bool(forKey: "verifyDone"),
             "bypass": UserDefaults.standard.integer(forKey: "holdCountdown") == -1,
+            // Multi-step tasks (judged by Gemini Decision 2) plan with a
+            // stronger Gemini model; simple ones stay on Gemini Live.
+            "route": Provider.current.id == "gemini" && UserDefaults.standard.bool(forKey: "routeHard"),
+            "hard_model": UserDefaults.standard.string(forKey: "hardModel") ?? "gemini-3.8-flash",
         ]
         // The double-check runs on Gemini Decision 2 with the Gemini key,
         // whichever provider plans.

@@ -15,6 +15,8 @@ enum Prefs {
             "holdCountdown": -1,
             // No action limit: Stop, Esc twice or "stop" end a run.
             "maxActions": 0,
+            "routeHard": true,
+            "hardModel": "gemini-3.8-flash",
             "confirmAll": false,
             "voice": true,
             "speak": true,
