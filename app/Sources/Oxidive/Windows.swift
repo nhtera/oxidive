@@ -8,6 +8,20 @@ final class BarPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 }
 
+/// The bar's buttons answer the first click, even while another app is
+/// active: the panel never activates Oxidive, so without this a click only
+/// focused the bar and the button did nothing.
+final class FirstClickHostingView: NSHostingView<AnyView> {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
+
+final class BarHostingController: NSHostingController<AnyView> {
+    override func loadView() {
+        view = FirstClickHostingView(rootView: rootView)
+    }
+}
+
 enum Windows {
     /// Oxidive's windows are kept out of screen captures, so the model never
     /// sees them. OXIDIVE_SHOW_WINDOWS=1 lets them be captured, for UI testing.
@@ -25,7 +39,7 @@ enum Windows {
         p.hidesOnDeactivate = false
         // Kept out of every frame sent to the model.
         p.sharingType = sharing
-        let host = NSHostingController(rootView: AnyView(view))
+        let host = BarHostingController(rootView: AnyView(view))
         host.sizingOptions = []
         p.contentViewController = host
         return p

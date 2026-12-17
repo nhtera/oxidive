@@ -24,6 +24,7 @@ struct SettingsView: View {
     @AppStorage("maxActions") private var maxActions = 0
     @AppStorage("routeHard") private var routeHard = true
     @AppStorage("autoUpdate") private var autoUpdate = true
+    @AppStorage("barShortcut") private var barShortcut = "both"
     @AppStorage("hardModel") private var hardModel = "gemini-3.8-flash"
     @AppStorage("pointerCmd") private var pointerCmd = ""
     @AppStorage("speed") private var speed = "balanced"
@@ -49,6 +50,15 @@ struct SettingsView: View {
                     }
                     step(3, "Press Option+Space and type a task, such as: open Bluetooth settings. Or hold Right Option and say it.", done: false)
                 }
+            }
+            Section("Shortcuts") {
+                Picker("Open the bar with", selection: $barShortcut) {
+                    Text("Option+Space or double-tap Option").tag("both")
+                    Text("Option+Space").tag("option_space")
+                    Text("Double-tap Left Option").tag("double_option")
+                }
+                Text("Hold Right Option to speak a task. Esc hides the bar; during a task the same shortcut shrinks it to a corner pill. Up and Down recall earlier tasks. Text you have selected goes with the task.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             Section("Updates") {
                 Toggle("Install new versions automatically (between tasks)", isOn: $autoUpdate)

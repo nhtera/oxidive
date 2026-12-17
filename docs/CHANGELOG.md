@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.3 (beta), 2026-12-17
+
+- A slimmer bar: about a quarter smaller, a round send button that lights up when there is text, a thin border and a soft shadow. The mode is one small button: click it or press Tab to switch between Act, Guide and Dry run; Guide and Dry run show their name in amber.
+- Double-tap Option opens the bar, as well as Option+Space (Settings > Shortcuts picks one or both). Esc hides it.
+- Text you have selected in the front app goes with the task, shown as a chip you can remove. Password fields are never read.
+- Up and Down recall earlier tasks.
+- During a task the bar can shrink to a small pill in the corner (its minimize button or the shortcut); a click or the shortcut brings it back, and it returns by itself when Oxidive needs you or the task ends.
+- The bar remembers where you dragged it.
+- The result card's actions (Copy, Details, Undo, Dismiss) are quiet icons with tooltips.
+- The bar's buttons answer the first click even while another app is active.
+
 ## 0.3.2 (beta), 2026-12-17
 
 - New logo: an O with a pointer breaking out of it, in the app's teal and amber.

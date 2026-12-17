@@ -18,6 +18,13 @@ final class Store: ObservableObject {
             case .dry_run: return "Dry run"
             }
         }
+        var icon: String {
+            switch self {
+            case .act: return "cursorarrow.click.2"
+            case .guide: return "hand.point.up.left"
+            case .dry_run: return "eye"
+            }
+        }
     }
 
     struct Aim: Equatable {
@@ -81,6 +88,13 @@ final class Store: ObservableObject {
     @Published var ink: [Ink] = []
     @Published var heardDone = false
     @Published var showReceipt = false
+    /// The bar shrunk to a small pill in a corner while a task runs.
+    @Published var compact = false
+    /// Text selected in the front app when the bar opened, sent with the task.
+    @Published var selection: String?
+    @Published var selectionApp = ""
+    /// Position while stepping through earlier tasks with the arrow keys.
+    var historyIndex = -1
 
     /// Apply one event line from the core.
     func apply(_ e: [String: Any]) {

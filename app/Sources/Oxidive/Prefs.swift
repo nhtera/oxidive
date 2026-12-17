@@ -18,6 +18,8 @@ enum Prefs {
             "routeHard": true,
             // Install new versions from GitHub Releases between tasks.
             "autoUpdate": true,
+            // How the bar opens: option_space, double_option or both.
+            "barShortcut": "both",
             "hardModel": "gemini-3.8-flash",
             "confirmAll": false,
             "voice": true,
@@ -46,6 +48,7 @@ enum Prefs {
     }
 
     static var strict: Bool { UserDefaults.standard.bool(forKey: "strict") }
+    static var barShortcut: String { UserDefaults.standard.string(forKey: "barShortcut") ?? "both" }
     static var pointerCmd: String { UserDefaults.standard.string(forKey: "pointerCmd") ?? "" }
     static var speak: Bool { UserDefaults.standard.bool(forKey: "speak") }
     static var background: Bool { UserDefaults.standard.bool(forKey: "background") }

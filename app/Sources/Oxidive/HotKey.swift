@@ -49,3 +49,44 @@ final class DoubleEscape {
         if let l = NSEvent.addLocalMonitorForEvents(matching: .keyDown, handler: { handle($0); return $0 }) { monitors.append(l) }
     }
 }
+
+/// Double-tap Left Option (press and release twice within 0.35 s, nothing
+/// else pressed in between), as in other Mac assistants. Right Option stays
+/// push-to-talk.
+final class DoubleOption {
+    private var lastUp = Date.distantPast
+    private var down = false
+    private var spoiled = false
+    private var lastEvent = -1.0
+    private var monitors: [Any] = []
+
+    init(action: @escaping () -> Void) {
+        let flags: (NSEvent) -> Void = { [weak self] e in
+            guard let self else { return }
+            // The global and local monitors can both see one event.
+            guard e.timestamp != self.lastEvent else { return }
+            self.lastEvent = e.timestamp
+            guard e.keyCode == UInt16(kVK_Option) else { self.lastUp = .distantPast; return }
+            let others = e.modifierFlags.intersection([.command, .control, .shift, .function])
+            if e.modifierFlags.contains(.option) {
+                self.down = true
+                self.spoiled = !others.isEmpty
+            } else if self.down {
+                self.down = false
+                let now = Date()
+                if !self.spoiled && now.timeIntervalSince(self.lastUp) < 0.35 {
+                    self.lastUp = .distantPast
+                    action()
+                } else {
+                    self.lastUp = self.spoiled ? .distantPast : now
+                }
+            }
+        }
+        // Any key in between (Option+letter for a character) cancels it.
+        let key: (NSEvent) -> Void = { [weak self] _ in self?.spoiled = true; self?.lastUp = .distantPast }
+        if let g = NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged, handler: flags) { monitors.append(g) }
+        if let l = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged, handler: { flags($0); return $0 }) { monitors.append(l) }
+        if let g = NSEvent.addGlobalMonitorForEvents(matching: .keyDown, handler: key) { monitors.append(g) }
+        if let l = NSEvent.addLocalMonitorForEvents(matching: .keyDown, handler: { key($0); return $0 }) { monitors.append(l) }
+    }
+}

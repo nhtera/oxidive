@@ -15,16 +15,16 @@ Oxidive is a macOS menu-bar app that operates your apps for you. It looks at the
   <img src="docs/images/settings.png" width="49%" alt="Settings with the Get started list">
 </p>
 
-> **Beta (0.3.2).** It works on everyday tasks and is still rough on complex ones. It acts on your real Mac: try it on things you can undo.
+> **Beta (0.3.3).** It works on everyday tasks and is still rough on complex ones. It acts on your real Mac: try it on things you can undo.
 
 ## Install
 
-1. Download `Oxidive-0.3.2.dmg` from [Releases](../../releases), open it and drag **Oxidive** to **Applications**. The app is signed and notarized by Apple, and updates itself from this page.
+1. Download `Oxidive-0.3.3.dmg` from [Releases](../../releases), open it and drag **Oxidive** to **Applications**. The app is signed and notarized by Apple, and updates itself from this page.
 2. Open Oxidive. A setup window walks you through it in about a minute:
    - Allow **Accessibility** and **Screen Recording** (and, for voice, Microphone and Speech). Each row turns green by itself; if Screen Recording needs it, press **Reopen Oxidive**.
    - Get a free **Gemini API key** at [aistudio.google.com/apikey](https://aistudio.google.com/apikey), paste it and press **Check and save**. Oxidive checks it with Google and keeps it in your Keychain.
    - Press **Run checks**, then **Try: open Calculator**.
-3. Press **Option+Space** and type a task, or hold **Right Option** and say it.
+3. Press **Option+Space** (or double-tap **Option**) and type a task, or hold **Right Option** and say it.
 
 Requires macOS 14 or later on Apple silicon.
 
@@ -43,7 +43,11 @@ Short commands such as "scroll down", "next tab", "zoom in", "open Safari" run i
 
 | Do this | Keys |
 |---|---|
-| Open the command bar | Option+Space |
+| Open or hide the command bar | Option+Space, or double-tap Option; Esc hides it |
+| Shrink a running task to a corner pill | Option+Space, or the bar's minimize button |
+| Switch mode (Act, Guide, Dry run) | Tab, or click the mode button |
+| Recall an earlier task | Up and Down in the bar |
+| Use text you selected | Select it in any app, then open the bar: it goes with the task |
 | Say a task | Hold Right Option, speak, release |
 | Stop anything | Esc twice, the Stop button, or type "stop" |
 | Add to a running task | Type in the bar while it runs |

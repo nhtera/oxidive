@@ -16,6 +16,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var recorderWindow: NSWindow?
     private var hotKey: HotKey?
     private var escape: DoubleEscape?
+    private var doubleOption: DoubleOption?
     private let voice = Voice()
     private let speaker = Speaker()
     private let listener = MacListener()
@@ -47,7 +48,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             pauseOrResume: { [weak self] in self?.pauseOrResume() },
             answer: { [weak self] in self?.answerHold($0) },
             undo: { [weak self] in self?.undo() },
-            details: { [weak self] in self?.openRecorder() }
+            details: { [weak self] in self?.openRecorder() },
+            hide: { [weak self] in self?.hideBar() },
+            setCompact: { [weak self] in self?.setCompact($0) }
         ))
         overlay = Windows.overlay(OverlayView(store: store))
         core.onEvent = { [weak self] e in
@@ -75,7 +78,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         core.start()
         core.send(["cmd": "status"])
 
-        hotKey = HotKey(id: 1, keyCode: UInt32(kVK_Space), modifiers: UInt32(optionKey)) { [weak self] in self?.toggleBar() }
+        hotKey = HotKey(id: 1, keyCode: UInt32(kVK_Space), modifiers: UInt32(optionKey)) { [weak self] in
+            if Prefs.barShortcut != "double_option" { self?.toggleBar() }
+        }
+        doubleOption = DoubleOption { [weak self] in
+            if Prefs.barShortcut != "option_space" { self?.toggleBar() }
+        }
         escape = DoubleEscape { [weak self] in self?.stop() }
         voice.onStart = { [weak self] in self?.talkStarted() }
         voice.onChunk = { [weak self] data in
@@ -127,7 +135,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let app = Prefs.privateApp
             self.sharedItem.title = app.isEmpty ? "Screen shared with the planner" : "Only \(app) shared with the planner"
         }.store(in: &subs)
-        NotificationCenter.default.addObserver(forName: NSWindow.didMoveNotification, object: bar, queue: .main) { [weak self] _ in self?.sendOwnRects() }
+        NotificationCenter.default.addObserver(forName: NSWindow.didMoveNotification, object: bar, queue: .main) { [weak self] _ in
+            guard let self else { return }
+            self.sendOwnRects()
+            // Remember where the full bar was dragged to (not the corner pill).
+            if !self.store.compact {
+                UserDefaults.standard.set(Double(self.bar.frame.midX), forKey: "barMidX")
+                UserDefaults.standard.set(Double(self.bar.frame.minY), forKey: "barMinY")
+            }
+        }
+        // A question always opens the whole bar; so does the end of a task.
+        store.$hold.removeDuplicates().sink { [weak self] h in if h != nil { self?.setCompact(false) } }.store(in: &subs)
         NotificationCenter.default.addObserver(forName: NSWindow.didResizeNotification, object: bar, queue: .main) { [weak self] _ in self?.sendOwnRects() }
 
         // Updates from GitHub Releases: installed between tasks.
@@ -291,30 +309,98 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: command bar
 
+    /// Where the bar goes: where it was last dragged to (its centre and
+    /// bottom edge), if that is still on a screen; else bottom centre.
     private func placeBar() {
-        guard let screen = NSScreen.main else { return }
         let size = barSize()
+        let d = UserDefaults.standard
+        if d.object(forKey: "barMidX") != nil {
+            let mid = d.double(forKey: "barMidX"), y = d.double(forKey: "barMinY")
+            let r = NSRect(x: mid - size.width / 2, y: y, width: size.width, height: size.height)
+            if NSScreen.screens.contains(where: { $0.visibleFrame.contains(NSPoint(x: mid, y: y + 20)) }) {
+                bar.setFrame(r, display: true)
+                return
+            }
+        }
+        guard let screen = NSScreen.main else { return }
         let x = screen.visibleFrame.midX - size.width / 2
         bar.setFrame(NSRect(x: x, y: screen.visibleFrame.minY + 40, width: size.width, height: size.height), display: true)
     }
 
     private func barSize() -> NSSize {
         let host = bar.contentViewController as? NSHostingController<AnyView>
-        let s = host?.sizeThatFits(in: NSSize(width: 580, height: 2000)) ?? .zero
-        return NSSize(width: max(s.width, 580), height: max(s.height, 60))
+        let s = host?.sizeThatFits(in: NSSize(width: 508, height: 2000)) ?? .zero
+        if store.compact && store.phase.working { return NSSize(width: s.width, height: max(s.height, 40)) }
+        return NSSize(width: max(s.width, 508), height: max(s.height, 50))
+    }
+
+    /// The small pill sits in the bottom-right corner of the bar's screen.
+    private func cornerFrame() -> NSRect {
+        let size = barSize()
+        let vf = (bar.screen ?? NSScreen.main)?.visibleFrame ?? .zero
+        return NSRect(x: vf.maxX - size.width - 16, y: vf.minY + 16, width: size.width, height: size.height)
     }
 
     /// Grow or shrink the bar with its content (hold card, receipt), keeping
     /// its bottom edge where it is.
     private func resizeBar() {
         guard bar.isVisible else { return }
-        let size = barSize()
-        let f = bar.frame
-        bar.setFrame(NSRect(x: f.midX - size.width / 2, y: f.minY, width: size.width, height: size.height), display: true)
+        if store.compact && store.phase.working && store.hold == nil {
+            bar.setFrame(cornerFrame(), display: true)
+        } else {
+            let size = barSize()
+            let f = bar.frame
+            bar.setFrame(NSRect(x: f.midX - size.width / 2, y: f.minY, width: size.width, height: size.height), display: true)
+        }
         sendOwnRects()
     }
 
+    /// The text selected in the front app (not Oxidive), through
+    /// Accessibility, to go with the next task. Password fields are skipped.
+    private func captureSelection() {
+        store.selection = nil
+        guard let front = NSWorkspace.shared.frontmostApplication, front.processIdentifier != getpid() else { return }
+        let app = AXUIElementCreateApplication(front.processIdentifier)
+        var focused: AnyObject?
+        guard AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &focused) == .success, let el = focused else { return }
+        let e = el as! AXUIElement
+        var sub: AnyObject?
+        AXUIElementCopyAttributeValue(e, kAXSubroleAttribute as CFString, &sub)
+        if (sub as? String) == (kAXSecureTextFieldSubrole as String) { return }
+        var sel: AnyObject?
+        guard AXUIElementCopyAttributeValue(e, kAXSelectedTextAttribute as CFString, &sel) == .success,
+              let text = (sel as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return }
+        store.selection = String(text.prefix(4000))
+        store.selectionApp = front.localizedName ?? "the front app"
+    }
+
+    /// Esc in the empty bar, or Option+Space: put it away.
+    private func hideBar() {
+        guard !store.phase.working else { return }
+        store.selection = nil
+        store.historyIndex = -1
+        store.showReceipt = false
+        bar.orderOut(nil)
+    }
+
+    /// Shrink the bar to the corner pill during a task, or bring it back.
+    private func setCompact(_ on: Bool) {
+        let on = on && store.phase.working
+        guard on != store.compact else { return }
+        store.compact = on
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            if on {
+                self.bar.setFrame(self.cornerFrame(), display: true)
+            } else {
+                self.placeBar()
+            }
+            self.sendOwnRects()
+        }
+    }
+
     private func showBar(focus: Bool) {
+        if focus && !store.phase.working { captureSelection() }
         if !bar.isVisible { placeBar() }
         if focus && !store.phase.working { prewarm() }
         if focus {
@@ -337,8 +423,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func toggleBar() {
-        if bar.isVisible && bar.isKeyWindow && !store.phase.working {
-            bar.orderOut(nil)
+        if store.phase.working && bar.isVisible {
+            setCompact(!store.compact)
+        } else if bar.isVisible && bar.isKeyWindow {
+            hideBar()
         } else {
             showBar(focus: true)
         }
@@ -373,6 +461,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.store.ink = []
                 self.overlay.orderOut(nil)
             }
+        }
+        if !p.working && store.compact {
+            store.compact = false
+            DispatchQueue.main.async { [weak self] in self?.placeBar() }
         }
         if p == .done {
             // The pill returns to idle; the receipt card stays until dismissed
@@ -417,6 +509,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         store.draft = ""
         if !spoken { Prefs.remember(text) }
+        var text = text
+        if replay == nil, let sel = store.selection {
+            text += "\n\nThe text selected in \(store.selectionApp) when I asked:\n\"\"\"\n\(sel)\n\"\"\""
+        }
+        store.selection = nil
         store.beginTask(spoken ? "Listening…" : text)
         var cmd: [String: Any] = [
             "cmd": "start",

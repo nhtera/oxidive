@@ -11,9 +11,47 @@ struct CommandBarView: View {
     var answer: (Bool) -> Void
     var undo: () -> Void = {}
     var details: () -> Void = {}
+    var hide: () -> Void = {}
+    var setCompact: (Bool) -> Void = { _ in }
     @FocusState private var focused: Bool
 
     var body: some View {
+        if store.compact && store.phase.working && store.hold == nil {
+            mini
+        } else {
+            full
+        }
+    }
+
+    /// The small pill: state, step and Stop. Click it to bring the bar back.
+    private var mini: some View {
+        HStack(spacing: 8) {
+            Button { setCompact(false) } label: {
+                HStack(spacing: 8) {
+                    Orb(phase: store.phase, ok: true).scaleEffect(0.75)
+                    Text(store.status).font(.system(size: 12, weight: .medium)).foregroundStyle(.white).lineLimit(1)
+                        .frame(maxWidth: 150, alignment: .leading)
+                    Text("\(store.step)").font(.system(size: 11).monospacedDigit()).foregroundStyle(Theme.dim)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Show the whole bar (Option+Space)")
+            .accessibilityLabel("Show the whole bar")
+            Button(action: stop) {
+                Image(systemName: "stop.fill").font(.system(size: 9)).padding(5).background(Circle().fill(Color.red.opacity(0.85)))
+            }
+            .buttonStyle(.plain).foregroundStyle(.white)
+            .accessibilityLabel("Stop")
+        }
+        .padding(.horizontal, 12).padding(.vertical, 8)
+        .background(Capsule().fill(Theme.surface))
+        .overlay(Capsule().stroke(Theme.color(store.phase).opacity(0.8), lineWidth: 1))
+        .padding(6)
+        .fixedSize()
+    }
+
+    private var full: some View {
         VStack(spacing: 8) {
             if let hold = store.hold {
                 HoldCard(text: hold, needsYou: store.holdKind == "needs_you", countdown: store.holdKind == "confirm" ? max(0, UserDefaults.standard.object(forKey: "holdCountdown") as? Int ?? -1) : 0, answer: answer)
@@ -22,67 +60,127 @@ struct CommandBarView: View {
             }
             pill
         }
-        .padding(10)
-        .frame(width: 560)
+        .padding(14)
+        .frame(width: 480)
         .onAppear { focused = true }
     }
 
+    private func cycleMode() {
+        let all = Store.Mode.allCases
+        store.mode = all[(all.firstIndex(of: store.mode)! + 1) % all.count]
+    }
+
+    private func recall(_ step: Int) {
+        let recent = Prefs.recent
+        guard !recent.isEmpty else { return }
+        let i = min(max(store.historyIndex + step, -1), recent.count - 1)
+        store.historyIndex = i
+        store.draft = i < 0 ? "" : recent[i]
+    }
+
     private func send() {
+        store.historyIndex = -1
         let t = store.draft.trimmingCharacters(in: .whitespacesAndNewlines)
         if !t.isEmpty { submit(t) }
     }
 
     private var pill: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 10) {
             Orb(phase: store.phase, ok: store.receipt.map { $0.outcome == "done" } ?? true)
+                .scaleEffect(0.8)
+                .help("Drag to move the bar")
             if store.phase.working {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(store.status).font(.system(size: 14, weight: .medium)).foregroundStyle(.white).lineLimit(1)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(store.status).font(.system(size: 13, weight: .medium)).foregroundStyle(.white).lineLimit(1)
                     // Words typed here reach the model with the next look;
                     // stop, pause, resume, go and cancel act at once.
                     TextField(store.task, text: $store.draft)
                         .textFieldStyle(.plain)
                         .font(.system(size: 11))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(.white.opacity(0.85))
                         .onSubmit(send)
                         .accessibilityLabel("Add to the task")
                 }
                 Spacer(minLength: 4)
-                Text("Step \(store.step) · \(String(format: "%.1f", Double(store.elapsedMs) / 1000)) s")
+                Text("\(store.step) · \(String(format: "%.1f", Double(store.elapsedMs) / 1000))s")
                     .font(.system(size: 11).monospacedDigit()).foregroundStyle(Theme.dim)
-                Button(action: pauseOrResume) {
-                    Image(systemName: store.phase == .paused ? "play.fill" : "pause.fill")
-                }
-                .buttonStyle(.plain).foregroundStyle(.white)
-                .accessibilityLabel(store.phase == .paused ? "Resume" : "Pause")
+                    .help("Step \(store.step)")
+                iconButton(store.phase == .paused ? "play.fill" : "pause.fill", label: store.phase == .paused ? "Resume" : "Pause", action: pauseOrResume)
+                iconButton("arrow.down.right.and.arrow.up.left", label: "Minimize", action: { setCompact(true) })
+                    .help("Shrink to a small pill in the corner")
                 Button(action: stop) {
-                    Image(systemName: "stop.fill").padding(6).background(Circle().fill(Color.red.opacity(0.85)))
+                    Image(systemName: "stop.fill").font(.system(size: 9)).foregroundStyle(.white)
+                        .frame(width: 22, height: 22).background(Circle().fill(Color.red.opacity(0.85)))
                 }
-                .buttonStyle(.plain).foregroundStyle(.white)
+                .buttonStyle(.plain)
                 .accessibilityLabel("Stop")
             } else {
-                TextField("Ask Oxidive, e.g. open Bluetooth settings", text: $store.draft)
+                if let sel = store.selection {
+                    // The selected text goes with the task; x drops it.
+                    HStack(spacing: 4) {
+                        Image(systemName: "text.quote").font(.system(size: 9))
+                        Text(sel.replacingOccurrences(of: "\n", with: " ")).lineLimit(1).truncationMode(.tail).frame(maxWidth: 120, alignment: .leading)
+                        Button { store.selection = nil } label: { Image(systemName: "xmark").font(.system(size: 8, weight: .bold)) }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Don't send the selected text")
+                    }
+                    .font(.system(size: 11)).foregroundStyle(Theme.teal)
+                    .padding(.horizontal, 7).padding(.vertical, 3)
+                    .background(Capsule().fill(Theme.teal.opacity(0.14)))
+                    .help("Selected in \(store.selectionApp): sent with your task")
+                }
+                TextField(store.selection != nil ? "What to do with it?" : store.mode == .act ? "Ask Oxidive…" : store.mode == .guide ? "Guide me: what should I do?" : "Dry run: plan without touching", text: $store.draft)
                     .textFieldStyle(.plain)
-                    .font(.system(size: 15))
+                    .font(.system(size: 14))
                     .foregroundStyle(.white)
                     .focused($focused)
                     .onSubmit(send)
-                Button(action: send) {
-                    Image(systemName: "arrow.up.circle.fill").font(.system(size: 20))
+                    .onExitCommand(perform: hide)
+                    // Up and Down step through earlier tasks, as in a terminal.
+                    .onKeyPress(.upArrow) { recall(1); return .handled }
+                    .onKeyPress(.downArrow) { recall(-1); return .handled }
+                    .onKeyPress(.tab) { cycleMode(); return .handled }
+                // One small mode button: click (or Tab) to change. Act is
+                // just an icon; Guide and Dry run show their name in amber.
+                Button(action: cycleMode) {
+                    HStack(spacing: 4) {
+                        Image(systemName: store.mode.icon).font(.system(size: 12))
+                        if store.mode != .act { Text(store.mode.title).font(.system(size: 11, weight: .medium)) }
+                    }
+                    .foregroundStyle(store.mode == .act ? Theme.dim : Theme.amber)
+                    .padding(.horizontal, store.mode == .act ? 0 : 8)
+                    .frame(minWidth: 24, minHeight: 24)
+                    .background(Capsule().fill(store.mode == .act ? Color.white.opacity(0.06) : Theme.amber.opacity(0.14)))
+                    .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
-                .foregroundStyle(store.draft.trimmingCharacters(in: .whitespaces).isEmpty ? Theme.dim : Theme.teal)
-                .accessibilityLabel("Start task")
-                Picker("", selection: $store.mode) {
-                    ForEach(Store.Mode.allCases) { Text($0.title).tag($0) }
+                .help("Mode: \(store.mode.title). Click or press Tab to change: Act does it, Guide shows you how, Dry run only plans.")
+                .accessibilityLabel("Mode \(store.mode.title)")
+                let empty = store.draft.trimmingCharacters(in: .whitespaces).isEmpty
+                Button(action: send) {
+                    Image(systemName: "arrow.up").font(.system(size: 11, weight: .bold))
+                        .foregroundStyle(empty ? Theme.dim : .black)
+                        .frame(width: 24, height: 24)
+                        .background(Circle().fill(empty ? Color.white.opacity(0.08) : Theme.teal))
                 }
-                .pickerStyle(.segmented).labelsHidden().frame(width: 190)
-                .accessibilityLabel("Mode")
+                .buttonStyle(.plain)
+                .disabled(empty)
+                .accessibilityLabel("Start task")
             }
         }
-        .padding(.horizontal, 16).padding(.vertical, 12)
+        .padding(.leading, 10).padding(.trailing, 8).padding(.vertical, 7)
         .background(Capsule().fill(Theme.surface))
-        .overlay(Capsule().stroke(Theme.color(store.phase).opacity(store.phase.working ? 0.8 : 0.2), lineWidth: 1))
+        .overlay(Capsule().stroke(store.phase.working ? Theme.color(store.phase).opacity(0.7) : Color.white.opacity(0.10), lineWidth: 1))
+        .shadow(color: .black.opacity(0.35), radius: 12, y: 4)
+    }
+
+    private func iconButton(_ name: String, label: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: name).font(.system(size: 11)).foregroundStyle(.white.opacity(0.8))
+                .frame(width: 22, height: 22).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
     }
 }
 
@@ -168,6 +266,7 @@ struct ReceiptCard: View {
     var body: some View {
         HStack(spacing: 12) {
             Image(systemName: receipt.outcome == "done" ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+                .font(.system(size: 16))
                 .foregroundStyle(receipt.outcome == "done" ? Theme.teal : Theme.amber)
             VStack(alignment: .leading, spacing: 2) {
                 Text(receipt.summary.isEmpty ? receipt.outcome.capitalized : receipt.summary)
@@ -175,23 +274,36 @@ struct ReceiptCard: View {
                 Text(caption).font(.system(size: 11)).foregroundStyle(Theme.dim)
             }
             Spacer()
-            if !receipt.summary.isEmpty {
-                Button {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(receipt.summary, forType: .string)
-                } label: { Image(systemName: "doc.on.doc") }
-                .buttonStyle(.plain).foregroundStyle(Theme.dim).help("Copy the answer").accessibilityLabel("Copy")
+            HStack(spacing: 2) {
+                if !receipt.summary.isEmpty {
+                    small("doc.on.doc", "Copy the answer") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(receipt.summary, forType: .string)
+                    }
+                    .accessibilityLabel("Copy")
+                }
+                if receipt.actions > 0 {
+                    small("list.bullet.rectangle", "Details: every step of this task", action: details).accessibilityLabel("Details")
+                }
+                if receipt.undoSteps > 0 {
+                    small("arrow.uturn.backward", receipt.undoPartial ? "Undo typing and switches" : "Undo this task", action: undo).accessibilityLabel("Undo")
+                }
+                small("xmark", "Dismiss", action: dismiss).accessibilityLabel("Dismiss")
             }
-            if receipt.actions > 0 {
-                Button("Details", action: details)
-            }
-            if receipt.undoSteps > 0 {
-                Button("Undo", action: undo).help(receipt.undoPartial ? "Reverses typing and switches only" : "Reverses this task's changes")
-            }
-            Button(action: dismiss) { Image(systemName: "xmark") }.buttonStyle(.plain).foregroundStyle(Theme.dim).accessibilityLabel("Dismiss")
         }
-        .padding(12)
-        .background(RoundedRectangle(cornerRadius: 14).fill(Theme.surface))
+        .padding(.horizontal, 14).padding(.vertical, 10)
+        .background(RoundedRectangle(cornerRadius: 16).fill(Theme.surface))
+        .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.white.opacity(0.08), lineWidth: 1))
+        .shadow(color: .black.opacity(0.3), radius: 10, y: 3)
+    }
+
+    private func small(_ icon: String, _ help: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon).font(.system(size: 12)).foregroundStyle(.white.opacity(0.7))
+                .frame(width: 26, height: 26).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(help)
     }
 
     private var caption: String {
