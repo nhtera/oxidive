@@ -9,10 +9,17 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+      # sherpa-rs (the on-device speech helper) copies its prebuilt dylibs into
+      # target/release/deps from its build script: the folder must exist, and
+      # two builds of it at once (cargo test builds the workspace twice) race.
+      - name: Build the speech helper
+        run: |
+          mkdir -p target/release/deps
+          cargo build --release -p oxidive-stt
       - name: Rust tests
-        run: cargo test --release
+        run: cargo test --release -p oxidive-core
       - name: Build the core
-        run: cargo build --release
+        run: cargo build --release -p oxidive-core
       - name: Build the app (Swift)
         run: cd app && swift build -c release
       - name: End-to-end run on the pretend screen
