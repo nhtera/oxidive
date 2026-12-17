@@ -214,10 +214,22 @@ fn needs_real_input(app: &str) -> bool {
 /// runs that went wrong.
 fn builtin_app_notes(app: &str) -> Option<&'static str> {
     match app {
-        "Shortcuts" => Some("Facts about the shortcut editor: the action library is on the right with its own search field; a single click only selects an action, a double-click (or a drag into the editor) adds it. A new action's parameters hold sample values (a sample URL): click the value, press cmd+a, type the new one, press return. The shortcut's name is the field named Shortcut Name (Editor) at the top; Oxidive presses return after you type it. Play runs the shortcut; its result opens in a separate window, readable with read_text."),
+        "Shortcuts" => Some("Facts about the shortcut editor: the action library is on the right with its own search field; a single click only selects an action, a double-click (or a drag into the editor) adds it. A new action's parameters hold sample values (a sample URL): click the value, press cmd+a, type the new one, press return, all four in one reply. Likewise search the library and add the action in one reply (click the search field, type the name, double-click the result). The shortcut's name is the field named Shortcut Name (Editor) at the top; Oxidive presses return after you type it. Play (cmd+r) runs the shortcut once; its result then shows inside the editor window, below the actions (a Show Result panel with the content), readable with read_text. Read it there; do not run it again. A permission prompt may appear first (allow access to a website)."),
         "iPhone Mirroring" => Some("This window mirrors the user's iPhone: its screen is a picture with no named controls, so click by aiming x, y at the icon or button you see (the label is just what you see). Home screen: cmd+1. App Switcher: cmd+2. Search on the iPhone (Spotlight): cmd+3, then type the app's name and press return; this is the surest way to open an app. Scroll by scroll with a label of what is under it. Type with type_text after tapping a field. If it asks to unlock the iPhone, call ask_user."),
         "QuickTime Player" => Some("Keep the video paused while looking for a moment; move through it with set_value on the timeline slider."),
         _ => None,
+    }
+}
+
+/// An action that runs something: Run or Play, or cmd+r.
+fn is_run(call: &FnCall) -> bool {
+    match call.name.as_str() {
+        "key" => call.args["combo"].as_str().is_some_and(|c| c.trim().eq_ignore_ascii_case("cmd+r")),
+        "click" => call.args["label"].as_str().is_some_and(|l| {
+            let l = l.trim().to_lowercase();
+            matches!(l.as_str(), "run" | "play" | "run shortcut" | "chạy")
+        }),
+        _ => false,
     }
 }
 
@@ -323,6 +335,10 @@ struct Run<'a> {
     /// the planner sees where it really was.
     reflex_box: Option<(f64, f64, f64, f64)>,
     repeats: u32,
+    /// The action count when something was last run (Run, Play, cmd+r),
+    /// and whether a second run was already questioned once.
+    ran_at: Option<usize>,
+    rerun_asked: bool,
     /// The screen after the last action and the one before, to tell
     /// whether the app's window changed.
     last_after: Option<crate::vision::Frame>,
@@ -587,7 +603,47 @@ impl Run<'_> {
     fn execute(&mut self, call: &FnCall, think_ms: f64) -> Result<Next> {
         let a = &call.args;
         let mut entry = json!({"action": call.name, "args": a, "think_ms": think_ms.round()});
+        // Running something twice repeats what it does (a shortcut that
+        // sends a message sends it again). A second run is questioned once:
+        // the first one's result is usually already on screen.
+        // Closing a window or quitting in another app (cmd+w, cmd+q) can
+        // throw away the user's own work: the planner once closed a browser
+        // tab that came forward mid-task. Go back with open_app instead.
+        if call.name == "key" && self.cfg.mode == Mode::Act {
+            let combo = a["combo"].as_str().unwrap_or("").trim().to_lowercase().replace(' ', "");
+            if matches!(combo.as_str(), "cmd+w" | "cmd+q" | "cmd+shift+w" | "cmd+option+w") {
+                let front = self.d.front_app().unwrap_or_default();
+                let work = self.work_app.clone().unwrap_or_default();
+                let named = !front.is_empty() && self.cfg.task.to_lowercase().contains(&front.to_lowercase());
+                if !front.is_empty() && !work.is_empty() && !front.eq_ignore_ascii_case(&work) && !named {
+                    let v = json!({"ok": false, "not_done": format!(
+                        "Not closed: {front} is not the app this task works in ({work}) and may hold the user's own work. \
+                         Bring {work} back with open_app instead.")});
+                    entry["result"] = v.clone();
+                    (self.emit)(Event::Step { entry });
+                    return Ok(Next::Failed(v));
+                }
+            }
+        }
+        let run = is_run(call);
+        if run && self.cfg.mode == Mode::Act {
+            if let (Some(at), false) = (self.ran_at, self.rerun_asked) {
+                self.rerun_asked = true;
+                let v = json!({"ok": false, "not_done": format!(
+                    "This would run it a second time: it already ran after action {at}, and its result is usually already on screen \
+                     (in Shortcuts, inside the editor below the actions). Read it with read_text first. \
+                     Only if it truly must run again, call this same action again.")});
+                entry["result"] = v.clone();
+                (self.emit)(Event::Step { entry });
+                return Ok(Next::Failed(v));
+            }
+        }
         let next = self.execute_inner(call, a, &mut entry)?;
+        if run && matches!(next, Next::Ok(_)) {
+            // Asked once per task: a run cut short by a permission prompt
+            // or a click that missed may truly need another one.
+            self.ran_at = Some(self.t.actions);
+        }
         if matches!(next, Next::Ok(_)) && self.cfg.mode == Mode::Act {
             // Clicks, keys and opening apps may bring another app forward on
             // purpose, and so may typing a line into Spotlight. An app in
@@ -1419,17 +1475,29 @@ The assistant reports: {summary}", self.cfg.task.trim());
     /// Send the user's voice to the planner as it is spoken, until the talk
     /// key comes up (30 s at most). The session, screen and controls are
     /// already there, so the model starts the moment the voice ends.
-    fn stream_spoken_task(&mut self, live: &mut Box<dyn Session>) -> Result<()> {
+    /// Returns whether the audio had a voice in it: at least 0.3 s of
+    /// 100 ms windows louder than quiet-room noise. Silence or a hum once
+    /// made the planner invent a task of its own.
+    fn stream_spoken_task(&mut self, live: &mut Box<dyn Session>) -> Result<bool> {
         self.state(State::Thinking, "Listening");
         let start = Instant::now();
         let mut sent = 0usize;
+        let mut loud_windows = 0usize;
         loop {
             if self.ctl.stopped() {
-                return Ok(());
+                return Ok(true);
             }
             let (chunks, done) = self.ctl.take_audio();
             for c in &chunks {
                 live.send_audio(c)?;
+                use base64::Engine as _;
+                let pcm = base64::engine::general_purpose::STANDARD.decode(c).unwrap_or_default();
+                for w in pcm.chunks(3200) {
+                    let peak = w.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]).unsigned_abs()).max().unwrap_or(0);
+                    if peak > 1500 {
+                        loud_windows += 1;
+                    }
+                }
             }
             // OXIDIVE_DUMP_AUDIO=file keeps what was sent, to check the microphone path.
             if let Ok(path) = std::env::var("OXIDIVE_DUMP_AUDIO") {
@@ -1446,7 +1514,7 @@ The assistant reports: {summary}", self.cfg.task.trim());
                 live.end_audio()?;
                 (self.emit)(Event::Step { entry: json!({"action": "listen", "args": {}, "result": {"ok": sent > 0, "audio_chunks": sent, "ms": ms(start.elapsed()).round()}}) });
                 self.state(State::Thinking, "Looking at the screen");
-                return Ok(());
+                return Ok(loud_windows >= 3);
             }
             std::thread::sleep(Duration::from_millis(15));
         }
@@ -1498,31 +1566,22 @@ The assistant reports: {summary}", self.cfg.task.trim());
             ctx["visible_controls"].as_str().unwrap_or(""),
             ctx["notes_for_this_app"].as_str().map(|n| format!("\nThe user's notes for this app: {n}")).unwrap_or_default()
         ))?;
-        if self.cfg.spoken {
-            self.stream_spoken_task(&mut live)?;
+        if self.cfg.spoken && !self.stream_spoken_task(&mut live)? {
+            let msg = if self.cfg.language.starts_with("vi") {
+                "Mình chưa nghe thấy yêu cầu. Giữ phím Option bên phải, nói việc cần làm rồi thả ra."
+            } else {
+                "I didn't hear a task. Hold Right Option, say what to do, then let go."
+            };
+            return Ok((Outcome::NeedsYou, msg.into()));
         }
         let mut waiting_since = Instant::now();
         let mut said = String::new();
         let mut renew = false;
         let mut reconnects = 0;
         let mut nudges = 0;
-        // A spoken task must have words in it: silence or noise once made
-        // the planner invent a task of its own.
-        let mut heard_words = !self.cfg.spoken;
         let ctl = self.ctl;
         loop {
             let events = live.next_events(Duration::from_secs(45), &|| ctl.stopped())?;
-            if !heard_words {
-                for ev in &events {
-                    if let live::Event::Heard(t) = ev {
-                        heard_words |= t.chars().any(char::is_alphanumeric);
-                    }
-                }
-                let answered = events.iter().any(|e| matches!(e, live::Event::Calls(_) | live::Event::TurnComplete));
-                if answered && !heard_words {
-                    return Ok((Outcome::NeedsYou, "I didn't hear a task. Hold Right Option, say what to do, then let go.".into()));
-                }
-            }
             let mut acted = false;
             for ev in events {
                 match ev {
@@ -1781,6 +1840,8 @@ pub fn run_task(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &
         last_sig: None,
         reflex_box: None,
         repeats: 0,
+        ran_at: None,
+        rerun_asked: false,
         last_after: None,
         prev_after: None,
         t: Totals::default(),

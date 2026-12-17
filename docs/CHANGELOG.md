@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.6 (beta), 2026-12-17
+
+- Choose the microphone: Settings > Voice > Microphone lists every input (system default unless you pick one). A chosen microphone that is unplugged falls back to the default, with a note.
+- Steadier audio on other Macs: a fresh audio setup for each hold of Right Option (switching to AirPods or a USB mic could crash the app), a chosen input that stopped right after starting now restarts, the reply voice recovers when headphones are plugged in or out, and a stuck "Listening" after an interrupted hold is gone.
+- "Nothing said" is decided from the sound level, so a spoken task is no longer dropped when its transcript arrives late; the message follows your language.
+- Never closes a window or quits (cmd+w, cmd+q) in an app other than the one the task works in, unless the task names it: a browser tab that came forward mid-task was once closed.
+- Shortcuts: the result is read where it appears, in the editor; running something a second time is questioned once per task (the Shortcuts demo ran its shortcut 3 times instead of 6).
+- Safer reading of the selected text in apps that report their focus oddly.
+
 ## 0.3.5 (beta), 2026-12-17
 
 Your language everywhere:

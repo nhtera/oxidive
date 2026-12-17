@@ -13,12 +13,18 @@ final class Voice {
     var onProblem: ((String) -> Void)?
     /// The permission was just given: the next hold will listen.
     var onAllowed: (() -> Void)?
-    private let engine = AVAudioEngine()
+    /// A new engine for each hold: one kept across a change of input device
+    /// (AirPods connecting, a USB mic) can hold a stale format, and a tap in
+    /// the wrong format raises and ends the app.
+    private var engine = AVAudioEngine()
     /// Where the next 16 kHz sample falls in the next microphone buffer.
     private var resamplePos = 0.0
     private var pending = Data()
     private var monitors: [Any] = []
     private var down = false
+    /// A hold whose audio started: its end must always be reported, or the
+    /// spoken task waits forever.
+    private var active = false
     private let target = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true)!
 
     init() {
@@ -75,12 +81,16 @@ final class Voice {
     static let deniedText = "Microphone access is off for Oxidive. Turn it on in System Settings > Privacy & Security > Microphone."
 
     private func begin() {
-        guard AVCaptureDevice.default(for: .audio) != nil else {
+        guard AVCaptureDevice.default(for: .audio) != nil || Microphones.chosenID() != nil else {
             onProblem?("No microphone found. Connect one, or pick an input in System Settings > Sound.")
             return
         }
+        engine = AVAudioEngine()
+        if !Microphones.apply(to: engine) {
+            onProblem?("The microphone chosen in Settings is not connected. Using the system default.")
+        }
         let input = engine.inputNode
-        let format = input.outputFormat(forBus: 0)
+        let format = input.inputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0 else {
             onProblem?("The microphone is not ready (no input format). Pick an input in System Settings > Sound.")
             return
@@ -94,11 +104,30 @@ final class Voice {
         }
         do {
             try engine.start()
+            active = true
             onStart?()
+            // A chosen input that is not the system default can stop the
+            // engine right after it starts (its graph is reconfigured): start
+            // it again once with the input's settled format.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in self?.restartIfStopped() }
         } catch {
             input.removeTap(onBus: 0)
             onProblem?("The microphone could not start: \(error.localizedDescription)")
         }
+    }
+
+    private func restartIfStopped() {
+        guard active, !engine.isRunning else { return }
+        let input = engine.inputNode
+        input.removeTap(onBus: 0)
+        let format = input.inputFormat(forBus: 0)
+        guard format.sampleRate > 0 else { return }
+        resamplePos = 0
+        input.installTap(onBus: 0, bufferSize: 2048, format: format) { [weak self] buf, _ in
+            self?.onBuffer?(buf)
+            self?.convert(buf)
+        }
+        try? engine.start()
     }
 
     /// Resample the microphone's float audio to 16 kHz PCM16 by linear
@@ -133,9 +162,10 @@ final class Voice {
     }
 
     private func stop() {
-        guard engine.isRunning else { return }
+        guard active else { return }
+        active = false
         engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
+        if engine.isRunning { engine.stop() }
         if !pending.isEmpty {
             onChunk?(pending.base64EncodedString())
             pending.removeAll()

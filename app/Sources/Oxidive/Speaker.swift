@@ -12,10 +12,11 @@ final class Speaker {
         if !started {
             engine.attach(player)
             engine.connect(player, to: engine.mainMixerNode, format: format)
-            guard (try? engine.start()) != nil else { return }
-            player.play()
             started = true
         }
+        // The engine stops when the output device changes (headphones in or
+        // out); playing on a stopped engine raises and ends the app.
+        guard ensureRunning() else { return }
         let n = bytes.count / 2
         guard let buf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(n)), let out = buf.floatChannelData?[0] else { return }
         buf.frameLength = AVAudioFrameCount(n)
@@ -30,6 +31,15 @@ final class Speaker {
     func hush() {
         guard started else { return }
         player.stop()
-        player.play()
+        if engine.isRunning { player.play() }
+    }
+
+    private func ensureRunning() -> Bool {
+        if !engine.isRunning {
+            engine.reset()
+            guard (try? engine.start()) != nil else { return false }
+        }
+        if !player.isPlaying { player.play() }
+        return true
     }
 }

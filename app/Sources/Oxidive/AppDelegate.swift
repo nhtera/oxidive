@@ -368,7 +368,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let front = NSWorkspace.shared.frontmostApplication, front.processIdentifier != getpid() else { return }
         let app = AXUIElementCreateApplication(front.processIdentifier)
         var focused: AnyObject?
-        guard AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &focused) == .success, let el = focused else { return }
+        guard AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &focused) == .success, let el = focused,
+              CFGetTypeID(el) == AXUIElementGetTypeID() else { return }
         let e = el as! AXUIElement
         var sub: AnyObject?
         AXUIElementCopyAttributeValue(e, kAXSubroleAttribute as CFString, &sub)

@@ -13,6 +13,8 @@ struct SettingsView: View {
     @AppStorage("background") private var background = true
     @AppStorage("voiceEngine") private var voiceEngine = "live"
     @AppStorage("voiceLanguage") private var voiceLanguage = "vi-VN"
+    @AppStorage("micUID") private var micUID = ""
+    @State private var mics = Microphones.all()
     @AppStorage("replyVoice") private var replyVoice = "gemini"
     @AppStorage("geminiVoice") private var geminiVoice = "Aoede"
     @AppStorage("sttCmd") private var sttCmd = ""
@@ -156,6 +158,14 @@ struct SettingsView: View {
                     Text("Gemini").tag("gemini")
                     Text("Whisper on this Mac").tag("whisper")
                 }
+                Picker("Microphone", selection: $micUID) {
+                    Text("System default").tag("")
+                    ForEach(mics) { Text($0.name).tag($0.uid) }
+                    if !micUID.isEmpty && !mics.contains(where: { $0.uid == micUID }) {
+                        Text("Chosen microphone (not connected)").tag(micUID)
+                    }
+                }
+                .onAppear { mics = Microphones.all() }
                 Picker("Language you speak", selection: $voiceLanguage) {
                     Text("Tiếng Việt").tag("vi-VN")
                     Text("English").tag("en-US")
