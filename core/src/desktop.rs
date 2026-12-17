@@ -82,6 +82,14 @@ pub trait Desktop {
     fn key_hold(&mut self, combo: &str, _ms: u64) -> Result<()> {
         self.key(combo)
     }
+    /// Press a key and leave it down, until `key_up` (a fast local loop that
+    /// must not wait for the key). The default taps it.
+    fn key_down(&mut self, key: &str) -> Result<()> {
+        self.key(key)
+    }
+    fn key_up(&mut self, _key: &str) -> Result<()> {
+        Ok(())
+    }
     /// A picture of one region (points), for a fast local loop. The default
     /// grabs the whole screen and crops it.
     fn grab_region(&mut self, x: f64, y: f64, w: f64, h: f64) -> Result<Frame> {
