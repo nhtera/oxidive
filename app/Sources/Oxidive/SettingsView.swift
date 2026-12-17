@@ -100,8 +100,7 @@ struct SettingsView: View {
                     Text(Provider.by(provider).local ? "Runs on this Mac: the screen never leaves it, but each step is slower." : "Each step is one request; Gemini Live is faster.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
-                TextField("Local pointing model command (optional)", text: $pointerCmd)
-                    .help("Used when Accessibility cannot name a control, e.g. /path/.venv/bin/python /path/scripts/pointer.py")
+                PointerSetupRow()
             }
             Section("Safety") {
                 Toggle("Strict mode: hold every click Accessibility cannot confirm", isOn: $strict)

@@ -10,6 +10,7 @@ APP="$ROOT/dist/Oxidive.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp assets/Oxidive.icns "$APP/Contents/Resources/Oxidive.icns"
+cp scripts/pointer.py scripts/install-pointer.sh "$APP/Contents/Resources/"
 cp app/.build/release/Oxidive "$APP/Contents/MacOS/Oxidive"
 cp target/release/oxidive-core "$APP/Contents/MacOS/oxidive-core"
 cat > "$APP/Contents/Info.plist" <<PLIST
@@ -23,8 +24,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleExecutable</key><string>Oxidive</string>
   <key>CFBundleIconFile</key><string>Oxidive</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>${OXIDIVE_VERSION:-0.3.1}</string>
-  <key>CFBundleVersion</key><string>${OXIDIVE_BUILD:-4}</string>
+  <key>CFBundleShortVersionString</key><string>${OXIDIVE_VERSION:-0.3.2}</string>
+  <key>CFBundleVersion</key><string>${OXIDIVE_BUILD:-5}</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.2 (beta), 2026-12-17
+
+- New logo: an O with a pointer breaking out of it, in the app's teal and amber.
+- Setup window redesigned: progress in the header (1 of 3), one card per step with a Done or Needed badge, an icon for each permission, a key field that shows when Google rejects a key, check results with their timings, and the shortcuts drawn as keys.
+- Local pointing model in one click: Settings > Planner > Download and turn on. Oxidive installs Python and MLX in its own folder, downloads the model (reusing one already on the Mac), checks that it starts and turns it on. It checks free disk space first; Remove takes it all away.
+
 ## 0.3.1 (beta), 2026-12-17
 
 - Setup window on first run (and from the menu: Set Up Oxidive…). It shows each permission with an Allow button and updates by itself as you switch them on, offers to reopen Oxidive when Screen Recording needs it, checks a pasted Gemini key with Google before saving it to the Keychain, runs a full check (permissions, key, a real round trip to the planner and the voice model), and lets you try a first task.

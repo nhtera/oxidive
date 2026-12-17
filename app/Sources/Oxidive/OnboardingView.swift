@@ -19,74 +19,111 @@ struct OnboardingView: View {
     @State private var key = ""
     @State private var keySaved = Keychain.read() != nil || ProcessInfo.processInfo.environment["GEMINI_API_KEY"] != nil
     @State private var keyNote = ""
+    @State private var keyBad = false
+    @State private var checkingKey = false
+    @State private var replacing = false
     @State private var checking = false
     @State private var checks: [(ok: Bool?, text: String)] = []
     private let tick = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Welcome to Oxidive").font(.title2.bold())
-                Text("Three short steps, about a minute. Everything updates as you go.").foregroundStyle(.secondary)
-            }
+    private var permsDone: Bool { ax && screen }
+    private var checksDone: Bool { !checks.isEmpty && checks.allSatisfy { $0.ok != false } }
+    private var doneCount: Int { [permsDone, keySaved, checksDone].filter { $0 }.count }
 
-            section(1, "Let Oxidive see and use the screen", done: ax && screen) {
-                row("Accessibility", detail: "to find buttons by name and click them", ok: ax) {
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            header
+            card(1, "Let Oxidive see and use the screen", "Turned on in System Settings, checked as you go.", state: permsDone ? .done : .needed) {
+                row("hand.point.up.left", "Accessibility", "Find buttons by name and click them", ok: ax) {
                     let o = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
                     if !AXIsProcessTrustedWithOptions(o) { open("Privacy_Accessibility") }
                 }
-                row("Screen Recording", detail: "to look at the screen", ok: screen) {
+                row("rectangle.dashed.badge.record", "Screen Recording", "Look at the screen", ok: screen) {
                     if !CGRequestScreenCaptureAccess() { open("Privacy_ScreenCapture") }
                 }
                 if !screen {
-                    HStack {
-                        Text("Already switched on? macOS applies it after a restart of the app.").font(.caption).foregroundStyle(.secondary)
+                    HStack(spacing: 6) {
+                        Image(systemName: "info.circle")
+                        Text("Switched it on already? macOS applies it after Oxidive reopens.")
+                        Spacer()
                         Button("Reopen Oxidive") { Self.relaunch() }.controlSize(.small)
                     }
+                    .font(.caption).foregroundStyle(.secondary)
                 }
-                row("Microphone and Speech (optional)", detail: "to give tasks by voice", ok: mic == .authorized && speech == .authorized) {
+                row("mic", "Microphone and Speech", "Optional, for giving tasks by voice", ok: mic == .authorized && speech == .authorized, optional: true) {
                     if mic == .denied || speech == .denied { open("Privacy_Microphone"); return }
                     AVCaptureDevice.requestAccess(for: .audio) { _ in }
                     SFSpeechRecognizer.requestAuthorization { _ in }
                 }
             }
-
-            section(2, "Add a Gemini API key (free)", done: keySaved) {
-                if keySaved {
-                    Label(keyNote.isEmpty ? "A key is saved in your Keychain." : keyNote, systemImage: "checkmark.seal").foregroundStyle(Theme.teal)
+            card(2, "Add a Gemini API key", "Free from Google AI Studio. Kept in your Keychain.", state: keySaved ? .done : .needed) {
+                if keySaved && !replacing {
+                    HStack {
+                        Image(systemName: "key.fill").foregroundStyle(Theme.teal)
+                        Text(keyNote.isEmpty ? "A key is saved." : keyNote).font(.callout)
+                        Spacer()
+                        Button("Replace") { replacing = true; keyNote = "" }.buttonStyle(.link).font(.callout).tint(Theme.teal)
+                    }
                 } else {
-                    HStack {
-                        SecureField("Paste the key", text: $key).textFieldStyle(.roundedBorder)
-                        Button("Check and save") { checkKey() }.disabled(key.trimmingCharacters(in: .whitespaces).isEmpty)
+                    HStack(spacing: 8) {
+                        SecureField("Paste your key", text: $key)
+                            .textFieldStyle(.plain)
+                            .padding(.horizontal, 10).frame(height: 30)
+                            .background(RoundedRectangle(cornerRadius: 7).fill(Color.white.opacity(0.06)))
+                            .overlay(RoundedRectangle(cornerRadius: 7).stroke(keyBad ? Theme.amber.opacity(0.8) : Color.white.opacity(0.12)))
+                            .onSubmit(checkKey)
+                        Button(checkingKey ? "Checking…" : "Check and save", action: checkKey)
+                            .buttonStyle(.borderedProminent).tint(Theme.teal)
+                            .disabled(key.trimmingCharacters(in: .whitespaces).isEmpty || checkingKey)
                     }
-                    HStack {
-                        Button("Get a key") { NSWorkspace.shared.open(URL(string: "https://aistudio.google.com/apikey")!) }.controlSize(.small)
-                        Text(keyNote.isEmpty ? "Opens Google AI Studio. Create a key, copy it, paste it here." : keyNote)
-                            .font(.caption).foregroundStyle(keyNote.isEmpty ? .secondary : Theme.amber)
+                    HStack(spacing: 4) {
+                        if keyNote.isEmpty {
+                            Text("No key yet?").foregroundStyle(.secondary)
+                            Button("Get one free at Google AI Studio ↗") { NSWorkspace.shared.open(URL(string: "https://aistudio.google.com/apikey")!) }.buttonStyle(.link)
+                        } else {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                            Text(keyNote)
+                        }
                     }
+                    .font(.caption).foregroundStyle(keyNote.isEmpty ? .secondary : Theme.amber)
                 }
             }
-
-            section(3, "Check everything and try a task", done: !checks.isEmpty && checks.allSatisfy { $0.ok != false }) {
-                HStack {
-                    Button(checking ? "Checking…" : "Run checks") { runChecks() }.disabled(checking)
-                    Button("Try: open Calculator") { tryTask("Open Calculator") }.disabled(!(ax && screen && keySaved))
+            card(3, "Check and try it", "A real round trip to the planner, then a first task.", state: checksDone ? .done : .todo) {
+                HStack(spacing: 8) {
+                    Button(action: runChecks) {
+                        HStack(spacing: 6) {
+                            if checking { ProgressView().controlSize(.small) }
+                            Text(checking ? "Checking…" : checks.isEmpty ? "Run checks" : "Run again")
+                        }
+                    }
+                    .disabled(checking)
+                    Button("Try: open Calculator") { tryTask("Open Calculator") }
+                        .buttonStyle(.borderedProminent).tint(Theme.teal)
+                        .disabled(!(permsDone && keySaved))
                 }
-                ForEach(Array(checks.enumerated()), id: \.offset) { _, c in
-                    Label(c.text, systemImage: c.ok == true ? "checkmark.circle.fill" : c.ok == false ? "xmark.circle" : "minus.circle")
-                        .foregroundStyle(c.ok == true ? Theme.teal : c.ok == false ? Theme.amber : .secondary)
-                        .font(.callout)
+                if !checks.isEmpty {
+                    VStack(spacing: 0) {
+                        ForEach(Array(checks.enumerated()), id: \.offset) { i, c in
+                            let (name, detail) = Self.split(c.text)
+                            HStack {
+                                Image(systemName: c.ok == true ? "checkmark.circle.fill" : c.ok == false ? "exclamationmark.circle.fill" : "minus.circle")
+                                    .foregroundStyle(c.ok == true ? Theme.teal : c.ok == false ? Theme.amber : .secondary)
+                                Text(name).foregroundStyle(c.ok == nil ? .secondary : .primary)
+                                Spacer()
+                                Text(detail).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                            }
+                            .font(.callout).padding(.vertical, 6).padding(.horizontal, 10)
+                            if i < checks.count - 1 { Divider().opacity(0.4) }
+                        }
+                    }
+                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.black.opacity(0.18)))
                 }
             }
-
-            HStack {
-                Text("Later: Option+Space opens the bar; hold Right Option to speak.").font(.caption).foregroundStyle(.secondary)
-                Spacer()
-                Button(ax && screen && keySaved ? "Done" : "Finish later") { finish() }.keyboardShortcut(.defaultAction)
-            }
+            footer
         }
         .padding(24)
-        .frame(width: 560)
+        .frame(width: 600)
+        .preferredColorScheme(.dark)
         .onReceive(tick) { _ in
             ax = AXIsProcessTrusted()
             screen = CGPreflightScreenCaptureAccess()
@@ -95,24 +132,102 @@ struct OnboardingView: View {
         }
     }
 
-    private func section<C: View>(_ n: Int, _ title: String, done: Bool, @ViewBuilder content: () -> C) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Label(title, systemImage: done ? "checkmark.circle.fill" : "\(n).circle")
-                .font(.headline).foregroundStyle(done ? Theme.teal : .primary)
-            VStack(alignment: .leading, spacing: 8, content: content).padding(.leading, 26)
+    private var header: some View {
+        HStack(spacing: 14) {
+            Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 52, height: 52)
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Welcome to Oxidive").font(.title2.weight(.semibold))
+                Text("Tell your Mac what to do, and watch it happen. Setup takes about a minute.")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+            Spacer()
+            VStack(alignment: .trailing, spacing: 5) {
+                Text("\(doneCount) of 3").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                HStack(spacing: 3) {
+                    ForEach(0..<3) { i in
+                        Capsule().fill(i < doneCount ? Theme.teal : Color.white.opacity(0.14)).frame(width: 16, height: 4)
+                    }
+                }
+            }
         }
+        .padding(.bottom, 4)
     }
 
-    private func row(_ name: String, detail: String, ok: Bool, allow: @escaping () -> Void) -> some View {
-        HStack {
-            Image(systemName: ok ? "checkmark.circle.fill" : "circle").foregroundStyle(ok ? Theme.teal : .secondary)
+    private var footer: some View {
+        HStack(spacing: 6) {
+            key("⌥"); key("Space"); Text("opens the bar").foregroundStyle(.secondary)
+            Text("·").foregroundStyle(.tertiary)
+            Text("hold").foregroundStyle(.secondary); key("Right ⌥"); Text("to speak").foregroundStyle(.secondary)
+            Spacer()
+            if permsDone && keySaved {
+                Button("Start using Oxidive", action: finish)
+                    .buttonStyle(.borderedProminent).tint(Theme.teal).keyboardShortcut(.defaultAction)
+            } else {
+                Button("Finish later", action: finish)
+            }
+        }
+        .font(.caption)
+        .padding(.top, 2)
+    }
+
+    private func key(_ k: String) -> some View {
+        Text(k).font(.caption.weight(.medium))
+            .padding(.horizontal, 5).padding(.vertical, 1)
+            .background(RoundedRectangle(cornerRadius: 4).fill(Color.white.opacity(0.10)))
+            .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color.white.opacity(0.15)))
+    }
+
+    private enum StepState { case done, needed, todo }
+
+    private func card<C: View>(_ n: Int, _ title: String, _ subtitle: String, state: StepState, @ViewBuilder content: () -> C) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .top, spacing: 10) {
+                ZStack {
+                    Circle().fill(state == .done ? Theme.teal : Color.white.opacity(0.10)).frame(width: 24, height: 24)
+                    if state == .done {
+                        Image(systemName: "checkmark").font(.caption.weight(.bold)).foregroundStyle(.black)
+                    } else {
+                        Text("\(n)").font(.caption.weight(.semibold))
+                    }
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title).font(.headline)
+                    Text(subtitle).font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Text(state == .done ? "Done" : state == .needed ? "Needed" : "To do")
+                    .font(.caption2.weight(.semibold))
+                    .padding(.horizontal, 7).padding(.vertical, 2)
+                    .foregroundStyle(state == .done ? Theme.teal : state == .needed ? Theme.amber : .secondary)
+                    .background(Capsule().fill((state == .done ? Theme.teal : state == .needed ? Theme.amber : .white).opacity(0.12)))
+            }
+            VStack(alignment: .leading, spacing: 10, content: content).padding(.leading, 34)
+        }
+        .padding(14)
+        .background(RoundedRectangle(cornerRadius: 12).fill(Color.white.opacity(0.045)))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(state == .done ? Theme.teal.opacity(0.35) : Color.white.opacity(0.08)))
+    }
+
+    private func row(_ icon: String, _ name: String, _ detail: String, ok: Bool, optional: Bool = false, allow: @escaping () -> Void) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: icon).frame(width: 20).foregroundStyle(.secondary)
             VStack(alignment: .leading, spacing: 1) {
-                Text(name)
+                Text(name).font(.callout)
                 Text(detail).font(.caption).foregroundStyle(.secondary)
             }
             Spacer()
-            if !ok { Button("Allow", action: allow) }
+            if ok {
+                Label("Allowed", systemImage: "checkmark.circle.fill").font(.caption).foregroundStyle(Theme.teal)
+            } else {
+                Button(optional ? "Allow (optional)" : "Allow", action: allow).controlSize(.small)
+            }
         }
+    }
+
+    /// "planner gemini-3.8-live answers (450 ms)" -> ("Planner gemini-3.8-live answers", "450 ms")
+    static func split(_ t: String) -> (String, String) {
+        guard t.hasSuffix(")"), let i = t.lastIndex(of: "(") else { return (t, "") }
+        return (String(t[..<i]).trimmingCharacters(in: .whitespaces), String(t[t.index(after: i)..<t.index(before: t.endIndex)]))
     }
 
     private func open(_ pane: String) {
@@ -122,15 +237,21 @@ struct OnboardingView: View {
     /// Ask Google whether the key works before keeping it.
     private func checkKey() {
         let k = key.trimmingCharacters(in: .whitespacesAndNewlines)
-        keyNote = "Checking…"
+        guard !k.isEmpty else { return }
+        keyNote = ""
+        keyBad = false
+        checkingKey = true
         var req = URLRequest(url: URL(string: "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1")!, timeoutInterval: 15)
         req.setValue(k, forHTTPHeaderField: "x-goog-api-key")
         URLSession.shared.dataTask(with: req) { _, resp, err in
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             DispatchQueue.main.async {
+                checkingKey = false
+                keyBad = code != 200
                 if code == 200 {
+                    replacing = false
                     keySaved = Keychain.save(k, account: "gemini")
-                    keyNote = keySaved ? "The key works and is saved in your Keychain." : "The key works, but the Keychain refused it."
+                    keyNote = keySaved ? "The key works. It is saved in your Keychain." : "The key works, but the Keychain refused it."
                     key = ""
                 } else if err != nil {
                     keyNote = "No connection to Google. Check the internet and try again."

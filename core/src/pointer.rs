@@ -17,9 +17,11 @@ impl Pointer {
     /// `cmd` is the helper's command line, such as
     /// `/path/.venv/bin/python /path/scripts/pointer.py`.
     pub fn start(cmd: &str) -> Result<Self> {
-        let mut parts = cmd.split_whitespace();
-        let exe = parts.next().context("empty pointer command")?;
-        let mut child = Command::new(exe).args(parts).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+        if cmd.trim().is_empty() {
+            bail!("empty pointer command");
+        }
+        // Through the shell, so quoted paths with spaces work.
+        let mut child = Command::new("/bin/sh").arg("-c").arg(format!("exec {cmd}")).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
         let stdin = child.stdin.take().context("no stdin")?;
         let mut stdout = BufReader::new(child.stdout.take().context("no stdout")?);
         let mut line = String::new();

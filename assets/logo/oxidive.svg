@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+<defs>
+<linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#23252B"/><stop offset="1" stop-color="#131417"/></linearGradient>
+<linearGradient id="edge" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity="0.10"/><stop offset="0.35" stop-color="#fff" stop-opacity="0"/></linearGradient>
+<filter id="sh" x="-20%" y="-20%" width="140%" height="140%"><feGaussianBlur in="SourceAlpha" stdDeviation="10"/><feOffset dy="8"/><feComponentTransfer><feFuncA type="linear" slope="0.45"/></feComponentTransfer><feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+</defs>
+<rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg)"/>
+<rect x="101" y="101" width="822" height="822" rx="184" fill="none" stroke="url(#edge)" stroke-width="2"/>
+<circle cx="492" cy="492" r="200" fill="none" stroke="#3DD6C6" stroke-width="96" stroke-linecap="round" stroke-dasharray="1040 217" transform="rotate(76 492 492)"/>
+<g transform="translate(622 622) rotate(-45) scale(0.66)" filter="url(#sh)">
+<path d="M0 0 L118 286 L0 228 L-118 286 Z" fill="#F2B14C" stroke="#F2B14C" stroke-width="34" stroke-linejoin="round"/>
+</g>
+
+</svg>
