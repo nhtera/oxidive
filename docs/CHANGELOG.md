@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.9.5, 2026-12-17
+
+- Talk over a running task: holding the talk key pauses the task's actions at once; when you let go, what you said reaches the planner with a fresh look and the actions it planned before your words are skipped. Say "Thôi, đổi ý, chỉ mở Bluetooth" in the middle of a long task and it switches without finishing the old plan first. Typed words mid-task skip the old plan the same way.
+- A task never works in Oxidive's own windows: with Settings in front, starting a task steps back to the app you were using.
+- Guide mode opens the app or page it needs by itself, then shows you the clicks.
+- The paused state reads "Paused" whether you paused it, held the talk key or took the mouse.
+
 ## 0.9.4, 2026-12-17
 
 - Stop always stops: a short phrase that means stop, typed or spoken while a task runs, in English or Vietnamese ("stop", "Stop.", "dừng lại", "thôi đi", "ngừng", "huỷ"), ends the task at once. Before, it went to the model as a new instruction.

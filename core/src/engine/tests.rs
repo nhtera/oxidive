@@ -635,3 +635,26 @@ fn a_screenshot_nobody_asked_for_is_not_saved() {
     assert!(!d.extra.iter().any(|e| e.starts_with("screenshot")), "{:?}", d.extra);
     assert!(got.iter().any(|v| v.to_string().contains("only when the user asks")));
 }
+
+#[test]
+fn words_said_mid_task_skip_the_rest_of_the_reply() {
+    let mut d = FakeDesktop::new();
+    let script = vec![
+        calls(&[
+            ("key", json!({"combo": "down"})),
+            ("key", json!({"combo": "left"})),
+            ("key", json!({"combo": "up"})),
+        ]),
+        calls(&[("done", json!({"summary": "ok"}))]),
+    ];
+    let said = std::sync::atomic::AtomicBool::new(false);
+    let (_, _, got) = run(script, Mode::Act, &mut d, |e, ctl| {
+        if matches!(e, Event::Step { .. }) && !said.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            ctl.say("use the right arrow instead");
+        }
+    });
+    assert_eq!(d.keys, vec!["down".to_string()], "only the action before the words ran");
+    let sent = got.iter().map(|v| v.to_string()).collect::<String>();
+    assert!(sent.contains("use the right arrow instead"), "the words went to the model");
+    assert!(sent.contains("the user spoke"), "and the skipped actions say why");
+}

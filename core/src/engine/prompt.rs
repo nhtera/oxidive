@@ -96,7 +96,8 @@ pub(super) fn base_declarations() -> Value {
 /// Processes that only show a dialog for another app (privacy prompts,
 /// alerts): closing them should hand the screen back to that app.
 pub(super) fn is_helper(app: &str) -> bool {
-    app.ends_with("ViewService") || matches!(app, "UserNotificationCenter" | "CoreServicesUIAgent" | "SecurityAgent" | "universalAccessAuthWarn" | "Shortcuts Events")
+    // Oxidive itself too: its Settings window is never where a task works.
+    app.ends_with("ViewService") || matches!(app, "UserNotificationCenter" | "CoreServicesUIAgent" | "SecurityAgent" | "universalAccessAuthWarn" | "Shortcuts Events" | "Oxidive")
 }
 
 /// Apps whose controls ignore Accessibility presses and typed values

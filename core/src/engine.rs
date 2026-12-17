@@ -81,6 +81,10 @@ impl Control {
             s.push(text.to_string());
         }
     }
+    /// The user said or typed something that is not handled yet.
+    fn has_said(&self) -> bool {
+        self.said.lock().map(|s| !s.is_empty()).unwrap_or(false)
+    }
     fn take_said(&self) -> Vec<String> {
         self.said.lock().map(|mut s| std::mem::take(&mut *s)).unwrap_or_default()
     }
@@ -243,7 +247,9 @@ impl Run<'_> {
 
     /// Wait while paused. False when the user stopped instead.
     fn wait_paused(&mut self) -> bool {
-        self.state(State::Paused, "Paused, you have the mouse");
+        // Paused by the app (Pause, or the talk key held to speak) or by the
+        // user taking the pointer.
+        self.state(State::Paused, "Paused");
         loop {
             if self.ctl.stopped() {
                 return false;
@@ -1155,8 +1161,10 @@ impl Run<'_> {
                 }
                 let caption = if app { format!("Open {v}") } else { format!("Open {v}") };
                 (self.emit)(Event::Aim { kind: "open".into(), caption: caption.clone(), x: -1.0, y: -1.0, w: 0.0, h: 0.0 });
-                if mode != Mode::Act {
-                    return Ok(Next::Ok(json!({"ok": true, "dry_run": mode == Mode::DryRun})));
+                // Guide opens the app or page itself (harmless, and the user
+                // needs it in front to follow along); only a dry run does not.
+                if mode == Mode::DryRun {
+                    return Ok(Next::Ok(json!({"ok": true, "dry_run": true})));
                 }
                 if !app && self.cfg.injection_guard && self.injected {
                     let host = v.split("://").nth(1).unwrap_or(&v).split('/').next().unwrap_or("").trim_start_matches("www.").to_lowercase();
@@ -1828,6 +1836,13 @@ The assistant reports: {summary}", self.cfg.task.trim());
                                 results.extend(calls[i..].iter().map(|c| (c.clone(), skipped("the user paused the run"))));
                                 break;
                             }
+                            // The user spoke (or typed) while this reply was being
+                            // planned or carried out: its remaining actions were
+                            // chosen without those words, so they do not run.
+                            if self.ctl.has_said() {
+                                results.extend(calls[i..].iter().map(|c| (c.clone(), skipped("the user spoke: these actions did not run; read user_adds and plan again"))));
+                                break;
+                            }
                             if self.t.actions >= self.cfg.max_actions {
                                 return Ok((Outcome::NeedsYou, format!("Stopped at the limit of {} actions", self.cfg.max_actions)));
                             }
@@ -1874,6 +1889,7 @@ The assistant reports: {summary}", self.cfg.task.trim());
                             }
                             if !more.is_empty() {
                                 first.1["user_adds"] = json!(more.join(" "));
+                                first.1["user_adds_note"] = json!("The user said this just now, while you were working. It comes before your earlier plan: follow it (a change of target, a correction, a new step) from the screen as it is now.");
                             }
                             if paused {
                                 first.1["note"] = json!("The user paused the run and may have changed the screen. Look again before acting.");

@@ -641,6 +641,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             text += "\n\nThe text selected in \(store.selectionApp) when I asked:\n\"\"\"\n\(sel)\n\"\"\""
         }
         store.selection = nil
+        // Settings or the setup window in front would be what the model
+        // sees and clicks: step back so the app the user was in is in front.
+        if NSApp.isActive, [settings, onboarding].contains(where: { $0?.isKeyWindow == true }) {
+            NSApp.deactivate()
+        }
         store.beginTask(spoken ? "Listening…" : text)
         var cmd: [String: Any] = [
             "cmd": "start",
@@ -724,8 +729,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    /// The talk key went down during a task: hold its actions until the
+    /// words are in, so nothing planned before them runs meanwhile.
+    private var pausedForTalk = false
+
     private func talkStarted() {
         store.heardDone = false
+        if store.phase.working && store.phase != .paused && !voiceTesting {
+            core.send(["cmd": "pause"])
+            pausedForTalk = true
+        }
         // Before the first spoken task: a key and the one-time privacy note.
         // Asking in the middle of a held key lost the words, so ask now and
         // listen on the next hold.
@@ -813,6 +826,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if store.phase == .listening {
             store.phase = phaseBeforeTalk == .listening ? .idle : phaseBeforeTalk
             store.status = "Ask Oxidive"
+        }
+        // The words go first, then the task resumes: its next look carries
+        // them, and the actions planned before them were skipped.
+        defer {
+            if pausedForTalk {
+                pausedForTalk = false
+                if store.phase.working { core.send(["cmd": "resume"]) }
+            }
         }
         guard !text.isEmpty else { return }
         submit(text)
