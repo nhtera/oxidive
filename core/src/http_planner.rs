@@ -274,8 +274,24 @@ mod tests {
             let last = *statuses.last().unwrap_or(&200);
             for code in statuses.into_iter().chain(std::iter::repeat(last).take(20)) {
                 let Ok((mut c, _)) = l.accept() else { return };
+                // Read the whole request before answering: closing with
+                // unread bytes makes the client see "connection reset".
+                let mut got: Vec<u8> = Vec::new();
                 let mut buf = [0u8; 65536];
-                let _ = c.read(&mut buf);
+                loop {
+                    let n = c.read(&mut buf).unwrap_or(0);
+                    got.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&got).to_lowercase();
+                    if let Some(end) = text.find("\r\n\r\n") {
+                        let len = text.lines().find_map(|l| l.strip_prefix("content-length:").and_then(|v| v.trim().parse::<usize>().ok())).unwrap_or(0);
+                        if got.len() >= end + 4 + len {
+                            break;
+                        }
+                    }
+                    if n == 0 {
+                        break;
+                    }
+                }
                 let body = if code == 200 { r#"{"choices":[{"message":{"content":"hi"}}]}"# } else { r#"{"error":{"message":"busy"}}"# };
                 let _ = write!(c, "HTTP/1.1 {code} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
             }
