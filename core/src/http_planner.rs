@@ -89,22 +89,51 @@ impl HttpSession {
         let key = self.key.clone();
         let (tx, rx) = channel();
         std::thread::spawn(move || {
-            let agent = ureq::Agent::new_with_defaults();
-            let mut req = agent.post(&url);
-            if let Some(k) = key.as_deref() {
-                req = req.header("authorization", &format!("Bearer {k}"));
-            }
-            let r = req
-                .send_json(&body)
-                .map_err(|e| anyhow!("planner request: {}", key.as_deref().map(|k| e.to_string().replace(k, "<key>")).unwrap_or_else(|| e.to_string())))
-                .and_then(|resp| resp.into_body().read_json::<Value>().map_err(|e| anyhow!("planner reply: {e}")));
-            let _ = tx.send(r);
+            let _ = tx.send(post_with_retries(&url, key.as_deref(), &body, &[1000, 2000]));
         });
         self.inflight = Some(rx);
     }
 }
 
 /// Events in one chat completion reply.
+/// POST a chat request, trying again after each delay in `waits` (ms) when
+/// the server is busy (429), failing (5xx) or unreachable. A refused key or
+/// a used-up quota gets a message that says so.
+pub fn post_with_retries(url: &str, key: Option<&str>, body: &Value, waits: &[u64]) -> Result<Value> {
+    let hide = |e: String| match key {
+        Some(k) if !k.is_empty() => e.replace(k, "<key>"),
+        _ => e,
+    };
+    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(90))).build().into();
+    let mut attempt = 0;
+    loop {
+        let mut req = agent.post(url);
+        if let Some(k) = key {
+            req = req.header("authorization", &format!("Bearer {k}"));
+        }
+        let err = match req.send_json(body) {
+            Ok(resp) => return resp.into_body().read_json::<Value>().map_err(|e| anyhow!("planner reply: {e}")),
+            Err(e) => e,
+        };
+        let status = match &err {
+            ureq::Error::StatusCode(c) => Some(*c),
+            _ => None,
+        };
+        let retry = matches!(status, Some(429) | Some(500..=504) | None);
+        if retry && attempt < waits.len() {
+            std::thread::sleep(Duration::from_millis(waits[attempt]));
+            attempt += 1;
+            continue;
+        }
+        bail!("{}", match status {
+            Some(401) | Some(403) => "The planner refused the API key (401/403). Check the key in Settings > Planner.".to_string(),
+            Some(429) => "The planner's rate limit or quota is used up (429), even after waiting. Try again in a minute, or check your plan's quota.".to_string(),
+            Some(c) if (500..=599).contains(&c) => format!("The planner's server failed ({c}) three times. Try again in a minute."),
+            _ => format!("planner request: {}", hide(err.to_string())),
+        });
+    }
+}
+
 pub fn parse_reply(v: &Value) -> (Vec<FnCall>, String) {
     let msg = &v["choices"][0]["message"];
     let calls = msg["tool_calls"]
@@ -226,5 +255,44 @@ mod tests {
         let v = json!({"choices": [{"message": {"content": "On it", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "click", "arguments": "{\"label\":\"Wi-Fi\",\"x\":10,\"y\":20}"}}]}}]});
         let (calls, said) = parse_reply(&v);
         assert_eq!((calls[0].name.as_str(), calls[0].args["label"].as_str(), said.as_str()), ("click", Some("Wi-Fi"), "On it"));
+    }
+
+    /// A server that answers with the given statuses in turn.
+    fn server(statuses: Vec<u16>) -> String {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for code in statuses {
+                let Ok((mut c, _)) = l.accept() else { return };
+                let mut buf = [0u8; 65536];
+                let _ = c.read(&mut buf);
+                let body = if code == 200 { r#"{"choices":[{"message":{"content":"hi"}}]}"# } else { r#"{"error":{"message":"busy"}}"# };
+                let _ = write!(c, "HTTP/1.1 {code} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        format!("http://{addr}/v1/chat/completions")
+    }
+
+    #[test]
+    fn busy_and_failing_servers_are_tried_again() {
+        let url = server(vec![429, 503, 200]);
+        let v = post_with_retries(&url, Some("k"), &json!({}), &[10, 10]).unwrap();
+        assert_eq!(v["choices"][0]["message"]["content"], "hi");
+    }
+
+    #[test]
+    fn a_refused_key_says_so_without_retrying_forever() {
+        let url = server(vec![401]);
+        let e = post_with_retries(&url, Some("secret-key"), &json!({}), &[10, 10]).unwrap_err().to_string();
+        assert!(e.contains("refused the API key"), "{e}");
+        assert!(!e.contains("secret-key"));
+    }
+
+    #[test]
+    fn a_quota_that_stays_used_up_says_so() {
+        let url = server(vec![429, 429, 429]);
+        let e = post_with_retries(&url, None, &json!({}), &[10, 10]).unwrap_err().to_string();
+        assert!(e.contains("quota"), "{e}");
     }
 }

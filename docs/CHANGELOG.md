@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.0 (beta), 2026-12-17
+
+Stability: when something goes wrong, Oxidive recovers or leaves a trace.
+- Logs in ~/Library/Logs/Oxidive (app.log, core.log; cut at 2 MB), and a backtrace in core-panic.log if the core ever panics.
+- Menu > Copy Diagnostics: the version, the Mac, permissions, microphones, settings (never the key), the logs and the latest crash report, on the clipboard and in diagnostics.txt, to send when something breaks.
+- The core is supervised: restarted after 1, 2 then 4 s if it stops, left stopped with a clear note after 3 stops in a minute, and restarted if it stops answering for 20 s.
+- Fixed two ways the app itself could end or stall when the core stopped: a write to the stopped core (SIGPIPE) and a reader spinning at full CPU.
+- Audio errors macOS raises (a microphone in an unexpected format, a device change mid-sentence) are caught and shown instead of ending the app; the microphone restarts after a device change.
+- Network: planner requests are tried again on 429, 5xx and network errors; a refused key or a used-up quota is said plainly instead of a raw error.
+
 ## 0.3.6 (beta), 2026-12-17
 
 - Choose the microphone: Settings > Voice > Microphone lists every input (system default unless you pick one). A chosen microphone that is unplugged falls back to the default, with a note.

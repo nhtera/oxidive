@@ -2,12 +2,21 @@ import Foundation
 
 /// The Rust core as a child process, spoken to in JSON lines. As a child of
 /// the app it shares the app's Screen Recording and Accessibility grants.
+///
+/// Supervised: if it exits it is started again after 1, 2 then 4 s; after
+/// 3 exits within 60 s it is left stopped and the app says so. A ping every
+/// 5 s catches a core that hangs: no answer for 20 s and it is restarted.
 final class Core {
     var onEvent: (([String: Any]) -> Void)?
-    var onExit: (() -> Void)?
+    /// The core stopped for good (it kept exiting); words for the bar.
+    var onGaveUp: ((String) -> Void)?
     private var process: Process?
     private var input: FileHandle?
     private var buffer = Data()
+    private var exits: [Date] = []
+    private var quitting = false
+    private var lastHeard = Date()
+    private var heartbeat: Timer?
     let fake: Bool
 
     init() {
@@ -23,46 +32,104 @@ final class Core {
         let p = Process()
         p.executableURL = executable
         p.arguments = ["serve"] + (fake ? ["--fake"] : [])
-        let inPipe = Pipe(), outPipe = Pipe()
+        let inPipe = Pipe(), outPipe = Pipe(), errPipe = Pipe()
         p.standardInput = inPipe
         p.standardOutput = outPipe
-        p.standardError = FileHandle.standardError
+        p.standardError = errPipe
         outPipe.fileHandleForReading.readabilityHandler = { [weak self] h in
             let chunk = h.availableData
+            // End of file: stop reading, or this handler spins on empty
+            // reads at full CPU.
+            if chunk.isEmpty { h.readabilityHandler = nil; return }
             DispatchQueue.main.async { self?.consume(chunk) }
         }
-        p.terminationHandler = { [weak self] _ in
-            DispatchQueue.main.async { self?.onExit?() }
+        errPipe.fileHandleForReading.readabilityHandler = { h in
+            let chunk = h.availableData
+            if chunk.isEmpty { h.readabilityHandler = nil; return }
+            Log.core(chunk)
+        }
+        p.terminationHandler = { [weak self] proc in
+            let status = proc.terminationStatus, reason = proc.terminationReason == .uncaughtSignal ? "signal" : "exit"
+            DispatchQueue.main.async { self?.exited("\(reason) \(status)") }
         }
         do {
             try p.run()
             process = p
             input = inPipe.fileHandleForWriting
+            lastHeard = Date()
+            Log.app("core started, pid \(p.processIdentifier)")
+            startHeartbeat()
         } catch {
+            Log.app("core could not start: \(error.localizedDescription)")
             onEvent?(["ev": "error", "text": "Could not start the Oxidive core: \(error.localizedDescription)"])
         }
     }
 
+    private func exited(_ how: String) {
+        process = nil
+        input = nil
+        heartbeat?.invalidate()
+        guard !quitting else { return }
+        Log.app("core stopped (\(how))")
+        let now = Date()
+        exits = exits.filter { now.timeIntervalSince($0) < 60 } + [now]
+        if exits.count > 3 {
+            Log.app("core stopped 3 times within a minute; not restarting")
+            onGaveUp?("The Oxidive core keeps stopping. Use Copy Diagnostics in the menu and send it to the developer, then quit and reopen Oxidive.")
+            return
+        }
+        let delay = [1.0, 2.0, 4.0][min(exits.count - 1, 2)]
+        onEvent?(["ev": "error", "text": "The Oxidive core stopped. Restarting it in \(Int(delay)) s."])
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, !self.quitting, self.process == nil else { return }
+            self.start()
+            self.send(["cmd": "status"])
+        }
+    }
+
+    private func startHeartbeat() {
+        heartbeat?.invalidate()
+        heartbeat = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
+            guard let self, let p = self.process else { return }
+            if Date().timeIntervalSince(self.lastHeard) > 20 {
+                Log.app("core did not answer for 20 s; restarting it")
+                p.terminate()
+                return
+            }
+            self.send(["cmd": "ping"])
+        }
+    }
+
     private func consume(_ chunk: Data) {
+        lastHeard = Date()
         buffer.append(chunk)
         while let nl = buffer.firstIndex(of: 0x0A) {
             let line = buffer[buffer.startIndex..<nl]
             buffer.removeSubrange(buffer.startIndex...nl)
             if let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any] {
+                if obj["ev"] as? String == "pong" { continue }
+                if obj["ev"] as? String == "error", let t = obj["text"] as? String { Log.app("core error: \(t)") }
                 onEvent?(obj)
             }
         }
     }
 
     /// Send one command. The `start` command carries the key over this pipe
-    /// only; it is never logged.
+    /// only; it is never logged. A write to a core that just died fails
+    /// quietly (SIGPIPE is ignored at launch) and the supervisor restarts it.
     func send(_ cmd: [String: Any]) {
         guard let input, var data = try? JSONSerialization.data(withJSONObject: cmd) else { return }
         data.append(0x0A)
-        try? input.write(contentsOf: data)
+        do {
+            try input.write(contentsOf: data)
+        } catch {
+            Log.app("write to core failed: \(error.localizedDescription)")
+        }
     }
 
     func quit() {
+        quitting = true
+        heartbeat?.invalidate()
         send(["cmd": "quit"])
         process?.terminate()
     }

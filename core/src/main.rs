@@ -235,6 +235,7 @@ fn serve(fake: bool) -> Result<()> {
                 }
             }
             Command::Status => emit(status()),
+            Command::Ping => emit(Event::Pong),
             Command::Prewarm(cfg) => {
                 if running.is_none() {
                     std::thread::spawn(move || {
@@ -525,7 +526,31 @@ fn reflex(args: &[String], fake: bool) -> Result<()> {
     Ok(())
 }
 
+/// A panic prints where it happened and the call stack to stderr (the app
+/// keeps it in ~/Library/Logs/Oxidive/core.log) and to core-panic.log, so a
+/// crash on another Mac leaves a trace.
+fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let bt = std::backtrace::Backtrace::force_capture();
+        let thread = std::thread::current().name().unwrap_or("unnamed").to_string();
+        let text = format!(
+            "PANIC in oxidive-core {} on thread {thread}: {info}\n{bt}\n",
+            env!("CARGO_PKG_VERSION")
+        );
+        eprintln!("{text}");
+        if let Some(home) = std::env::var_os("HOME") {
+            let dir = std::path::Path::new(&home).join("Library/Logs/Oxidive");
+            let _ = std::fs::create_dir_all(&dir);
+            use std::io::Write as _;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("core-panic.log")) {
+                let _ = writeln!(f, "{} {text}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0));
+            }
+        }
+    }));
+}
+
 fn main() -> Result<()> {
+    install_panic_hook();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let fake = args.iter().any(|a| a == "--fake");
     match args.first().map(String::as_str) {
@@ -534,6 +559,8 @@ fn main() -> Result<()> {
         Some("transcribe") => transcribe(&args),
         Some("point") => point(&args),
         Some("doctor") => doctor(),
+        // Checks the panic hook: oxidive-core panic-test
+        Some("panic-test") => panic!("panic-test asked for a panic"),
         Some("reflex") => reflex(&args, fake),
         Some("mcp") => oxidive_core::mcp::serve(&|cfg| planner_for(cfg, fake).map(|(p, m)| {
             // Keep a stand-in planner alive for the whole call.

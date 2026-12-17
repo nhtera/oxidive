@@ -203,6 +203,8 @@ pub enum Command {
     /// The talk key came up.
     VoiceEnd,
     Quit,
+    /// The app's heartbeat; answered with a pong.
+    Ping,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -269,6 +271,7 @@ pub enum UndoStep {
 #[serde(tag = "ev", rename_all = "snake_case")]
 pub enum Event {
     Ready { version: String },
+    Pong,
     Status { accessibility: bool, screen_recording: bool },
     State { state: State, text: String, step: usize, elapsed_ms: u64 },
     /// Where the ghost cursor goes and what the caption says. Points, top-left origin.

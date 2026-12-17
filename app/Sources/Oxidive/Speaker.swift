@@ -1,4 +1,5 @@
 import AVFoundation
+import OxidiveObjC
 
 /// Plays the planner's spoken replies (PCM16 mono at 24 kHz) as they arrive.
 final class Speaker {
@@ -16,7 +17,12 @@ final class Speaker {
         }
         // The engine stops when the output device changes (headphones in or
         // out); playing on a stopped engine raises and ends the app.
-        guard ensureRunning() else { return }
+        var ok = false
+        if let failure = OXTry({ ok = self.ensureRunning() }) {
+            Log.app("audio exception in reply voice: \(failure)")
+            return
+        }
+        guard ok else { return }
         let n = bytes.count / 2
         guard let buf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(n)), let out = buf.floatChannelData?[0] else { return }
         buf.frameLength = AVAudioFrameCount(n)
@@ -24,14 +30,18 @@ final class Speaker {
             let src = raw.bindMemory(to: Int16.self)
             for i in 0..<n { out[i] = Float(Int16(littleEndian: src[i])) / 32768 }
         }
-        player.scheduleBuffer(buf, completionHandler: nil)
+        if let failure = OXTry({ self.player.scheduleBuffer(buf, completionHandler: nil) }) {
+            Log.app("audio exception scheduling the reply voice: \(failure)")
+        }
     }
 
     /// Stop talking at once (on Stop).
     func hush() {
         guard started else { return }
-        player.stop()
-        if engine.isRunning { player.play() }
+        _ = OXTry {
+            self.player.stop()
+            if self.engine.isRunning { self.player.play() }
+        }
     }
 
     private func ensureRunning() -> Bool {

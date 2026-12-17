@@ -184,7 +184,36 @@ impl Session for Live {
 
 impl Live {
     /// Connect and finish setup. `url` is `GOOGLE_WS` or a local `ws://` stand-in.
+    /// Connect, trying again after 1 s and 2 s when the network or the
+    /// server fails; a refused key or a used-up quota is said plainly.
     pub fn connect(url: &str, key: Option<&str>, setup: &Value) -> Result<Self> {
+        let mut last = None;
+        for (i, wait) in [0u64, 1000, 2000].iter().enumerate() {
+            if i > 0 {
+                std::thread::sleep(Duration::from_millis(*wait));
+            }
+            match Self::connect_once(url, key, setup) {
+                Ok(l) => return Ok(l),
+                Err(e) => {
+                    let t = e.to_string();
+                    if t.contains("401") || t.contains("403") {
+                        bail!("The planner refused the API key (401/403). Check the key in Settings > Planner.");
+                    }
+                    if t.to_lowercase().contains("api key") {
+                        bail!("The planner refused the API key. Check the key in Settings > Planner.");
+                    }
+                    last = Some(e);
+                }
+            }
+        }
+        let e = last.unwrap();
+        if e.to_string().contains("429") {
+            bail!("The planner's rate limit or quota is used up (429). Try again in a minute, or check your plan's quota.");
+        }
+        Err(e)
+    }
+
+    fn connect_once(url: &str, key: Option<&str>, setup: &Value) -> Result<Self> {
         let full = match key {
             Some(k) => format!("{url}?key={k}"),
             None => url.to_string(),

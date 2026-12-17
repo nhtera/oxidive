@@ -71,9 +71,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
             }
         }
-        core.onExit = { [weak self] in
-            self?.store.apply(["ev": "error", "text": "The Oxidive core stopped. Restarting it."])
-            self?.core.start()
+        core.onGaveUp = { [weak self] text in
+            self?.store.phase = .idle
+            self?.notify(text, sticky: true)
         }
         core.start()
         core.send(["cmd": "status"])
@@ -208,6 +208,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updateItem = NSMenuItem(title: "Check for Updates…", action: #selector(menuUpdate), keyEquivalent: "")
         updateItem.target = self
         menu.addItem(updateItem)
+        let diag = NSMenuItem(title: "Copy Diagnostics", action: #selector(menuDiagnostics), keyEquivalent: "")
+        diag.target = self
+        menu.addItem(diag)
         let runs = NSMenuItem(title: "Open Runs Folder", action: #selector(menuRuns), keyEquivalent: "")
         runs.target = self
         menu.addItem(runs)
@@ -578,9 +581,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: voice
 
     /// A note over the bar for 10 s (or until the next task).
-    private func notify(_ text: String) {
+    private func notify(_ text: String, sticky: Bool = false) {
         store.notice = text
         showBar(focus: false)
+        guard !sticky else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
             if self?.store.notice == text { self?.store.notice = nil }
         }
@@ -588,6 +592,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// Say in the bar why voice did not start (it used to fail silently).
     private func voiceProblem(_ text: String) {
+        Log.app("voice: \(text)")
         if voiceTesting {
             voiceTesting = false
             store.voiceTest = text
@@ -750,6 +755,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         onboarding?.makeKeyAndOrderFront(nil)
     }
     @objc private func menuSetup() { openOnboarding() }
+
+    /// Everything needed to understand a problem on another Mac, on the
+    /// clipboard and in a file: versions, the Mac, permissions, devices,
+    /// settings (no keys), the logs and the latest crash report.
+    @objc private func menuDiagnostics() {
+        let text = Diagnostics.report()
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        let file = Log.dir.appendingPathComponent("diagnostics.txt")
+        try? text.write(to: file, atomically: true, encoding: .utf8)
+        notify("Diagnostics copied (\(text.count / 1000) KB) and saved to ~/Library/Logs/Oxidive/diagnostics.txt. Paste them to the developer.")
+        NSWorkspace.shared.activateFileViewerSelecting([file])
+    }
 
     private func openSettings() {
         if settings == nil {

@@ -15,11 +15,11 @@ Oxidive is a macOS menu-bar app that operates your apps for you. It looks at the
   <img src="docs/images/settings.png" width="49%" alt="Settings with the Get started list">
 </p>
 
-> **Beta (0.3.6).** It works on everyday tasks and is still rough on complex ones. It acts on your real Mac: try it on things you can undo.
+> **Beta (0.4.0).** It works on everyday tasks and is still rough on complex ones. It acts on your real Mac: try it on things you can undo.
 
 ## Install
 
-1. Download `Oxidive-0.3.6.dmg` from [Releases](../../releases), open it and drag **Oxidive** to **Applications**. The app is signed and notarized by Apple, and updates itself from this page.
+1. Download `Oxidive-0.4.0.dmg` from [Releases](../../releases), open it and drag **Oxidive** to **Applications**. The app is signed and notarized by Apple, and updates itself from this page.
 2. Open Oxidive. A setup window walks you through it in about a minute:
    - Allow **Accessibility** and **Screen Recording** (and, for voice, Microphone and Speech). Each row turns green by itself; if Screen Recording needs it, press **Reopen Oxidive**.
    - Get a free **Gemini API key** at [aistudio.google.com/apikey](https://aistudio.google.com/apikey), paste it and press **Check and save**. Oxidive checks it with Google and keeps it in your Keychain.

@@ -1,5 +1,6 @@
 import AVFoundation
 import AppKit
+import OxidiveObjC
 
 /// Push-to-talk: while Right Option is held, the microphone is captured,
 /// converted to 16 kHz mono PCM16 and handed over in 100 ms chunks.
@@ -25,6 +26,7 @@ final class Voice {
     /// A hold whose audio started: its end must always be reported, or the
     /// spoken task waits forever.
     private var active = false
+    private var configObserver: NSObjectProtocol?
     private let target = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true)!
 
     init() {
@@ -85,7 +87,14 @@ final class Voice {
             onProblem?("No microphone found. Connect one, or pick an input in System Settings > Sound.")
             return
         }
+        if let o = configObserver { NotificationCenter.default.removeObserver(o) }
         engine = AVAudioEngine()
+        // A device change mid-hold (AirPods connecting) stops the engine:
+        // start it again with the new format.
+        configObserver = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
+            Log.app("audio configuration changed while listening")
+            self?.restartIfStopped()
+        }
         if !Microphones.apply(to: engine) {
             onProblem?("The microphone chosen in Settings is not connected. Using the system default.")
         }
@@ -97,14 +106,28 @@ final class Voice {
         }
         resamplePos = 0
         pending.removeAll()
-        input.removeTap(onBus: 0)
-        input.installTap(onBus: 0, bufferSize: 2048, format: format) { [weak self] buf, _ in
-            self?.onBuffer?(buf)
-            self?.convert(buf)
+        // installTap and start raise Objective-C exceptions on a format or
+        // device mismatch; caught here, they become a message, not a crash.
+        var started = false
+        var startError: Error?
+        let failure = OXTry {
+            input.removeTap(onBus: 0)
+            input.installTap(onBus: 0, bufferSize: 2048, format: format) { [weak self] buf, _ in
+                self?.onBuffer?(buf)
+                self?.convert(buf)
+            }
+            do { try self.engine.start(); started = true } catch { startError = error }
+        }
+        if let failure {
+            Log.app("audio exception at start: \(failure)")
+            onProblem?("The microphone could not start (\(failure)). Try another input in Settings > Voice.")
+            return
         }
         do {
-            try engine.start()
+            if let startError { throw startError }
+            guard started else { return }
             active = true
+            Log.app("microphone started: \(format.sampleRate) Hz, \(format.channelCount) ch")
             onStart?()
             // A chosen input that is not the system default can stop the
             // engine right after it starts (its graph is reconfigured): start
@@ -119,15 +142,19 @@ final class Voice {
     private func restartIfStopped() {
         guard active, !engine.isRunning else { return }
         let input = engine.inputNode
-        input.removeTap(onBus: 0)
         let format = input.inputFormat(forBus: 0)
         guard format.sampleRate > 0 else { return }
         resamplePos = 0
-        input.installTap(onBus: 0, bufferSize: 2048, format: format) { [weak self] buf, _ in
-            self?.onBuffer?(buf)
-            self?.convert(buf)
+        if let failure = OXTry({
+            input.removeTap(onBus: 0)
+            input.installTap(onBus: 0, bufferSize: 2048, format: format) { [weak self] buf, _ in
+                self?.onBuffer?(buf)
+                self?.convert(buf)
+            }
+            try? self.engine.start()
+        }) {
+            Log.app("audio exception at restart: \(failure)")
         }
-        try? engine.start()
     }
 
     /// Resample the microphone's float audio to 16 kHz PCM16 by linear
@@ -164,8 +191,10 @@ final class Voice {
     private func stop() {
         guard active else { return }
         active = false
-        engine.inputNode.removeTap(onBus: 0)
-        if engine.isRunning { engine.stop() }
+        _ = OXTry {
+            self.engine.inputNode.removeTap(onBus: 0)
+            if self.engine.isRunning { self.engine.stop() }
+        }
         if !pending.isEmpty {
             onChunk?(pending.base64EncodedString())
             pending.removeAll()
