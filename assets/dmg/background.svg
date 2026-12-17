@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="660" height="420" viewBox="0 0 660 420">
+<defs>
+<linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#25272D"/><stop offset="1" stop-color="#141518"/></linearGradient>
+<radialGradient id="glow" cx="0.5" cy="0.55" r="0.55"><stop offset="0" stop-color="#3DD6C6" stop-opacity="0.10"/><stop offset="1" stop-color="#3DD6C6" stop-opacity="0"/></radialGradient>
+<marker id="head" viewBox="0 0 10 10" refX="6" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0 L10 5 L0 10 Z" fill="#3DD6C6"/></marker>
+</defs>
+<rect width="660" height="420" fill="url(#bg)"/>
+<rect width="660" height="420" fill="url(#glow)"/>
+<text x="330" y="62" text-anchor="middle" font-family="-apple-system, SF Pro Display, Helvetica Neue, Arial" font-size="22" font-weight="600" fill="#FFFFFF">Drag Oxidive to Applications</text>
+<text x="330" y="88" text-anchor="middle" font-family="-apple-system, SF Pro Text, Helvetica Neue, Arial" font-size="13" fill="#9A9DA6">Then open it from Applications. A short setup takes about a minute.</text>
+<path d="M262 222 C 300 188, 360 188, 398 222" fill="none" stroke="#3DD6C6" stroke-width="3.5" stroke-linecap="round" stroke-dasharray="2 10" marker-end="url(#head)"/>
+<rect x="120" y="293" width="120" height="24" rx="12" fill="#FFFFFF" fill-opacity="0.88"/>
+<rect x="420" y="293" width="120" height="24" rx="12" fill="#FFFFFF" fill-opacity="0.88"/>
+<text x="330" y="376" text-anchor="middle" font-family="-apple-system, SF Pro Text, Helvetica Neue, Arial" font-size="11" fill="#6B6E77">Updates install themselves from github.com/nhtera/oxidive</text>
+</svg>
