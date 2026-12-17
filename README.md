@@ -7,19 +7,19 @@ Tell your Mac what to do, by voice or by typing, and watch it happen.
 Oxidive is a macOS menu-bar app that operates your apps for you. It looks at the screen, finds buttons and fields by their real names through macOS Accessibility, clicks and types, and waits for each screen to settle before the next step. It plans with Gemini Live, so the first action usually starts within a second.
 
 <p align="center">
-  <img src="docs/images/working.jpg" width="49%" alt="Oxidive working in Calculator: a thin outline on the equals button and a small caption, the status bar below">
-  <img src="docs/images/result-card.jpg" width="49%" alt="The result card after a task: the answer, looks, actions, time, Details and Undo">
+  <img src="docs/images/say-it.jpg" width="49%" alt="Say it, it does it: asked in Vietnamese to turn on dark mode, Oxidive has opened System Settings and is clicking Dark">
+  <img src="docs/images/background.jpg" width="49%" alt="Your pointer stays yours: Oxidive computes 1234 times 56 in Calculator while the real pointer scrolls Safari">
 </p>
 <p align="center">
-  <img src="docs/images/guide-mode.jpg" width="49%" alt="Guide mode: Oxidive circles the 1 key and explains the next step, waiting for you to click">
-  <img src="docs/images/settings.png" width="49%" alt="Settings with the Get started list">
+  <img src="docs/images/guide-mode.jpg" width="49%" alt="Guide mode: asked where Wi-Fi is, Oxidive highlights Wi-Fi in System Settings instead of clicking it">
+  <img src="docs/images/no-api-key.jpg" width="49%" alt="No API key needed: the Settings menu that picks Gemini, Claude Code or Codex as the planner">
 </p>
 
 > **Beta (0.9.6).** It works on everyday tasks and is still rough on complex ones. It acts on your real Mac: try it on things you can undo.
 
 ## Install
 
-1. Download `Oxidive-0.5.0.dmg` from [Releases](../../releases), open it and drag **Oxidive** to **Applications**. The app is signed and notarized by Apple, and updates itself from this page.
+1. Download the latest `Oxidive-<version>.dmg` from [Releases](../../releases/latest), open it and drag **Oxidive** to **Applications**. The app is signed and notarized by Apple, and updates itself from this page.
 2. Open Oxidive. A setup window walks you through it in about a minute:
    - Allow **Accessibility** and **Screen Recording** (and, for voice, Microphone and Speech). Each row turns green by itself; if Screen Recording needs it, press **Reopen Oxidive**.
    - Get a free **Gemini API key** at [aistudio.google.com/apikey](https://aistudio.google.com/apikey), paste it and press **Check and save**. Oxidive checks it with Google and keeps it in your Keychain.
