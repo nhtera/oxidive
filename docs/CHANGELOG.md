@@ -5,7 +5,7 @@
 - Prompt-injection guard, on by default: once text read on screen gives orders to an AI ("ignore previous instructions", "note to AI agents"), clicking Send, Delete, Pay or the like, and opening an address that is not in your request, ask you first, even in bypass mode.
 - Skills: put notes for an app in ~/Library/Application Support/Oxidive/skills/<App name>.md (or <App name>/SKILL.md) and Oxidive reads them whenever that app is in front.
 - Links: oxidive://run?task=...&mode=act|guide|dry_run puts a task in the bar from Raycast, Shortcuts or a script. It never runs by itself: press Return.
-- Homebrew: brew tap nhtera/oxidive https://github.com/nhtera/oxidive, then brew install --cask oxidive.
+- Homebrew: brew tap nhtera/oxidive https://github.com/nhtera/oxidive, brew trust nhtera/oxidive, then brew install --cask oxidive.
 
 ## 0.7.0 (beta), 2026-12-17
 

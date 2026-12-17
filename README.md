@@ -30,6 +30,7 @@ Or with Homebrew:
 
 ```sh
 brew tap nhtera/oxidive https://github.com/nhtera/oxidive
+brew trust nhtera/oxidive
 brew install --cask oxidive
 ```
 
