@@ -33,53 +33,53 @@ struct OnboardingView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             header
-            card(1, "Let Oxidive see and use the screen", "Turned on in System Settings, checked as you go.", state: permsDone ? .done : .needed) {
-                row("hand.point.up.left", "Accessibility", "Find buttons by name and click them", ok: ax) {
+            card(1, L("Let Oxidive see and use the screen"), L("Turned on in System Settings, checked as you go."), state: permsDone ? .done : .needed) {
+                row("hand.point.up.left", L("Accessibility"), L("Find buttons by name and click them"), ok: ax) {
                     let o = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
                     if !AXIsProcessTrustedWithOptions(o) { open("Privacy_Accessibility") }
                 }
-                row("rectangle.dashed.badge.record", "Screen Recording", "Look at the screen", ok: screen) {
+                row("rectangle.dashed.badge.record", L("Screen Recording"), L("Look at the screen"), ok: screen) {
                     if !CGRequestScreenCaptureAccess() { open("Privacy_ScreenCapture") }
                 }
                 if !screen {
                     HStack(spacing: 6) {
                         Image(systemName: "info.circle")
-                        Text("Switched it on already? macOS applies it after Oxidive reopens.")
+                        Text(L("Switched it on already? macOS applies it after Oxidive reopens."))
                         Spacer()
-                        Button("Reopen Oxidive") { Self.relaunch() }.controlSize(.small)
+                        Button(L("Reopen Oxidive")) { Self.relaunch() }.controlSize(.small)
                     }
                     .font(.caption).foregroundStyle(.secondary)
                 }
-                row("mic", "Microphone and Speech", "Optional, for giving tasks by voice", ok: mic == .authorized && speech == .authorized, optional: true) {
+                row("mic", L("Microphone and Speech"), L("Optional, for giving tasks by voice"), ok: mic == .authorized && speech == .authorized, optional: true) {
                     if mic == .denied || speech == .denied { open("Privacy_Microphone"); return }
                     AVCaptureDevice.requestAccess(for: .audio) { _ in }
                     SFSpeechRecognizer.requestAuthorization { _ in }
                 }
             }
-            card(2, "Add a Gemini API key", "Free from Google AI Studio. Kept in your Keychain.", state: keySaved ? .done : .needed) {
+            card(2, L("Add a Gemini API key"), L("Free from Google AI Studio. Kept in your Keychain."), state: keySaved ? .done : .needed) {
                 if keySaved && !replacing {
                     HStack {
                         Image(systemName: "key.fill").foregroundStyle(Theme.teal)
-                        Text(keyNote.isEmpty ? "A key is saved." : keyNote).font(.callout)
+                        Text(keyNote.isEmpty ? L("A key is saved.") : keyNote).font(.callout)
                         Spacer()
-                        Button("Replace") { replacing = true; keyNote = "" }.buttonStyle(.link).font(.callout).tint(Theme.teal)
+                        Button(L("Replace")) { replacing = true; keyNote = "" }.buttonStyle(.link).font(.callout).tint(Theme.teal)
                     }
                 } else {
                     HStack(spacing: 8) {
-                        SecureField("Paste your key", text: $key)
+                        SecureField(L("Paste your key"), text: $key)
                             .textFieldStyle(.plain)
                             .padding(.horizontal, 10).frame(height: 30)
                             .background(RoundedRectangle(cornerRadius: 7).fill(Color.white.opacity(0.06)))
                             .overlay(RoundedRectangle(cornerRadius: 7).stroke(keyBad ? Theme.amber.opacity(0.8) : Color.white.opacity(0.12)))
                             .onSubmit(checkKey)
-                        Button(checkingKey ? "Checking…" : "Check and save", action: checkKey)
+                        Button(checkingKey ? L("Checking…") : L("Check and save"), action: checkKey)
                             .buttonStyle(.borderedProminent).tint(Theme.teal)
                             .disabled(key.trimmingCharacters(in: .whitespaces).isEmpty || checkingKey)
                     }
                     HStack(spacing: 4) {
                         if keyNote.isEmpty {
-                            Text("No key yet?").foregroundStyle(.secondary)
-                            Button("Get one free at Google AI Studio ↗") { NSWorkspace.shared.open(URL(string: "https://aistudio.google.com/apikey")!) }.buttonStyle(.link)
+                            Text(L("No key yet?")).foregroundStyle(.secondary)
+                            Button(L("Get one free at Google AI Studio ↗")) { NSWorkspace.shared.open(URL(string: "https://aistudio.google.com/apikey")!) }.buttonStyle(.link)
                         } else {
                             Image(systemName: "exclamationmark.triangle.fill")
                             Text(keyNote)
@@ -88,16 +88,16 @@ struct OnboardingView: View {
                     .font(.caption).foregroundStyle(keyNote.isEmpty ? .secondary : Theme.amber)
                 }
             }
-            card(3, "Check and try it", "A real round trip to the planner, then a first task.", state: checksDone ? .done : .todo) {
+            card(3, L("Check and try it"), L("A real round trip to the planner, then a first task."), state: checksDone ? .done : .todo) {
                 HStack(spacing: 8) {
                     Button(action: runChecks) {
                         HStack(spacing: 6) {
                             if checking { ProgressView().controlSize(.small) }
-                            Text(checking ? "Checking…" : checks.isEmpty ? "Run checks" : "Run again")
+                            Text(checking ? L("Checking…") : checks.isEmpty ? L("Run checks") : L("Run again"))
                         }
                     }
                     .disabled(checking)
-                    Button("Try: open Calculator") { tryTask("Open Calculator") }
+                    Button(L("Try: open Calculator")) { tryTask("Open Calculator") }
                         .buttonStyle(.borderedProminent).tint(Theme.teal)
                         .disabled(!(permsDone && keySaved))
                 }
@@ -136,8 +136,8 @@ struct OnboardingView: View {
         HStack(spacing: 14) {
             Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 52, height: 52)
             VStack(alignment: .leading, spacing: 3) {
-                Text("Welcome to Oxidive").font(.title2.weight(.semibold))
-                Text("Tell your Mac what to do, and watch it happen. Setup takes about a minute.")
+                Text(L("Welcome to Oxidive")).font(.title2.weight(.semibold))
+                Text(L("Tell your Mac what to do, and watch it happen. Setup takes about a minute."))
                     .font(.callout).foregroundStyle(.secondary)
             }
             Spacer()
@@ -155,15 +155,15 @@ struct OnboardingView: View {
 
     private var footer: some View {
         HStack(spacing: 6) {
-            key("⌥"); key("Space"); Text("opens the bar").foregroundStyle(.secondary)
+            key("⌥"); key("Space"); Text(L("opens the bar")).foregroundStyle(.secondary)
             Text("·").foregroundStyle(.tertiary)
-            Text("hold").foregroundStyle(.secondary); key("Right ⌥"); Text("to speak").foregroundStyle(.secondary)
+            Text(L("hold")).foregroundStyle(.secondary); key("Right ⌥"); Text(L("to speak")).foregroundStyle(.secondary)
             Spacer()
             if permsDone && keySaved {
-                Button("Start using Oxidive", action: finish)
+                Button(L("Start using Oxidive"), action: finish)
                     .buttonStyle(.borderedProminent).tint(Theme.teal).keyboardShortcut(.defaultAction)
             } else {
-                Button("Finish later", action: finish)
+                Button(L("Finish later"), action: finish)
             }
         }
         .font(.caption)
@@ -195,7 +195,7 @@ struct OnboardingView: View {
                     Text(subtitle).font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
-                Text(state == .done ? "Done" : state == .needed ? "Needed" : "To do")
+                Text(state == .done ? L("Done") : state == .needed ? L("Needed") : L("To do"))
                     .font(.caption2.weight(.semibold))
                     .padding(.horizontal, 7).padding(.vertical, 2)
                     .foregroundStyle(state == .done ? Theme.teal : state == .needed ? Theme.amber : .secondary)
@@ -217,9 +217,9 @@ struct OnboardingView: View {
             }
             Spacer()
             if ok {
-                Label("Allowed", systemImage: "checkmark.circle.fill").font(.caption).foregroundStyle(Theme.teal)
+                Label(L("Allowed"), systemImage: "checkmark.circle.fill").font(.caption).foregroundStyle(Theme.teal)
             } else {
-                Button(optional ? "Allow (optional)" : "Allow", action: allow).controlSize(.small)
+                Button(optional ? L("Allow (optional)") : L("Allow"), action: allow).controlSize(.small)
             }
         }
     }
@@ -251,7 +251,7 @@ struct OnboardingView: View {
                 if code == 200 {
                     replacing = false
                     keySaved = Keychain.save(k, account: "gemini")
-                    keyNote = keySaved ? "The key works. It is saved in your Keychain." : "The key works, but the Keychain refused it."
+                    keyNote = keySaved ? L("The key works. It is saved in your Keychain.") : "The key works, but the Keychain refused it."
                     key = ""
                 } else if err != nil {
                     keyNote = "No connection to Google. Check the internet and try again."
@@ -287,7 +287,7 @@ struct OnboardingView: View {
                 body = body.prefix(1).uppercased() + body.dropFirst()
                 body = body.replacingOccurrences(of: " (optional; see docs/DEVELOPMENT.md)", with: " (optional)")
                 if l.contains("GEMINI_API_KEY") {
-                    return l.hasPrefix("ok") ? (true, "Gemini key") : (false, "No Gemini key yet: add one in step 2")
+                    return l.hasPrefix("ok") ? (true, "Gemini key") : (false, L("No Gemini key yet: add one in step 2"))
                 }
                 if l.hasPrefix("ok") { return (true, body) }
                 if l.hasPrefix("--") { return (nil, body) }

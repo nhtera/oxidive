@@ -215,6 +215,74 @@ impl Desktop for MacDesktop {
         r
     }
 
+    fn clipboard(&mut self) -> Option<String> {
+        let out = std::process::Command::new("pbpaste").output().ok()?;
+        Some(String::from_utf8_lossy(&out.stdout).to_string())
+    }
+
+    fn set_clipboard(&mut self, text: &str) -> Result<()> {
+        use std::io::Write as _;
+        let mut c = std::process::Command::new("pbcopy").stdin(std::process::Stdio::piped()).spawn()?;
+        c.stdin.as_mut().context("pbcopy")?.write_all(text.as_bytes())?;
+        c.wait()?;
+        Ok(())
+    }
+
+    fn save_screenshot(&mut self, what: &str, to: &str) -> Result<String> {
+        let mut args: Vec<String> = vec!["-x".into()];
+        if what == "window" {
+            let app = self.front_app().unwrap_or_default();
+            if let Some(r) = self.app_windows(&app).first() {
+                args.push("-R".into());
+                args.push(format!("{},{},{},{}", r[0].round(), r[1].round(), r[2].round(), r[3].round()));
+            }
+        }
+        let place = if to == "clipboard" {
+            args.push("-c".into());
+            "the clipboard".to_string()
+        } else {
+            let home = std::env::var("HOME").unwrap_or_default();
+            let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            let path = format!("{home}/Desktop/Oxidive screenshot {stamp}.png");
+            args.push(path.clone());
+            path
+        };
+        let ok = std::process::Command::new("screencapture").args(&args).status()?.success();
+        if !ok {
+            bail!("the screenshot could not be taken");
+        }
+        Ok(place)
+    }
+
+    fn place_window(&mut self, app: &str, place: &str) -> Result<String> {
+        let (w, h) = self.points();
+        // The menu bar takes the top 25 points.
+        let (top, hh) = (25.0, h - 25.0);
+        let frame = match place {
+            "left" => Some((0.0, top, w / 2.0, hh)),
+            "right" => Some((w / 2.0, top, w / 2.0, hh)),
+            "full" => Some((0.0, top, w, hh)),
+            "center" => Some((w * 0.15, top + hh * 0.1, w * 0.7, hh * 0.8)),
+            _ => None,
+        };
+        let app = app.replace('"', "");
+        let mut script = format!("tell application \"{app}\" to activate\n");
+        if let Some((x, y, fw, fh)) = frame {
+            script.push_str(&format!(
+                "tell application \"System Events\" to tell process \"{app}\"\nset position of window 1 to {{{}, {}}}\nset size of window 1 to {{{}, {}}}\nend tell",
+                x.round(), y.round(), fw.round(), fh.round()
+            ));
+        }
+        let out = std::process::Command::new("osascript").arg("-e").arg(&script).output()?;
+        if !out.status.success() {
+            bail!("could not place {app}'s window: {}", String::from_utf8_lossy(&out.stderr).trim());
+        }
+        Ok(match frame {
+            Some((x, y, fw, fh)) => format!("{place}: {x:.0},{y:.0} {fw:.0}x{fh:.0}"),
+            None => "in front".into(),
+        })
+    }
+
     fn hover(&mut self, x: i32, y: i32) -> Result<()> {
         self.move_to(x, y)
     }

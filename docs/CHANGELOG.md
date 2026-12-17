@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.7.0 (beta), 2026-12-17
+
+- Vietnamese interface: Settings > Interface language (System, English, Tiếng Việt) covers the setup window, the bar, the menus, Settings and the notes.
+- New tools for the planner: type into a field by its name in one step (forms take half the steps); read or write the clipboard (never while an excluded app is in front); save a screenshot of the screen or the front window to the Desktop or the clipboard; put an app's window in front, on the left or right half, full or centered; wait until a control or a text appears (a download, a page, a result), up to two minutes.
+
 ## 0.6.0 (beta), 2026-12-17
 
 - Recipes: after a task goes well, the bookmark on its result card saves it under a name. Typing that name (or picking it in Menu > Recipes) repeats the steps without the model, finding every control again by name; if the screen is different, Gemini Live takes over from there. Rename or delete recipes in Finder (Menu > Recipes). Measured: a 4-page System Settings tour went from 12.5 s to 6.0 s; the Shortcuts demo rebuilt its shortcut in 25 s instead of 232 s.

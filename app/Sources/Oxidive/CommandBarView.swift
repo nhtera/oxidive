@@ -37,13 +37,13 @@ struct CommandBarView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help("Show the whole bar (Option+Space)")
-            .accessibilityLabel("Show the whole bar")
+            .help(L("Show the whole bar (Option+Space)"))
+            .accessibilityLabel(L("Show the whole bar"))
             Button(action: stop) {
                 Image(systemName: "stop.fill").font(.system(size: 9)).padding(5).background(Circle().fill(Color.red.opacity(0.85)))
             }
             .buttonStyle(.plain).foregroundStyle(.white)
-            .accessibilityLabel("Stop")
+            .accessibilityLabel(L("Stop"))
         }
         .padding(.horizontal, 12).padding(.vertical, 8)
         .background(Capsule().fill(Theme.surface))
@@ -60,7 +60,7 @@ struct CommandBarView: View {
                     Text(note).font(.system(size: 12)).foregroundStyle(.white).lineLimit(3)
                     Spacer(minLength: 0)
                     Button { store.notice = nil } label: { Image(systemName: "xmark").font(.system(size: 9, weight: .bold)) }
-                        .buttonStyle(.plain).foregroundStyle(Theme.dim).accessibilityLabel("Dismiss note")
+                        .buttonStyle(.plain).foregroundStyle(Theme.dim).accessibilityLabel(L("Dismiss note"))
                 }
                 .padding(.horizontal, 14).padding(.vertical, 9)
                 .background(RoundedRectangle(cornerRadius: 14).fill(Theme.surface))
@@ -101,7 +101,7 @@ struct CommandBarView: View {
         HStack(spacing: 10) {
             Orb(phase: store.phase, ok: store.receipt.map { $0.outcome == "done" } ?? true)
                 .scaleEffect(0.8)
-                .help("Drag to move the bar")
+                .help(L("Drag to move the bar"))
             if store.phase.working {
                 VStack(alignment: .leading, spacing: 1) {
                     Text(store.status).font(.system(size: 13, weight: .medium)).foregroundStyle(.white).lineLimit(1)
@@ -112,7 +112,7 @@ struct CommandBarView: View {
                         .font(.system(size: 11))
                         .foregroundStyle(.white.opacity(0.85))
                         .onSubmit(send)
-                        .accessibilityLabel("Add to the task")
+                        .accessibilityLabel(L("Add to the task"))
                 }
                 Spacer(minLength: 4)
                 Text("\(store.step) · \(String(format: "%.1f", Double(store.elapsedMs) / 1000))s")
@@ -120,13 +120,13 @@ struct CommandBarView: View {
                     .help("Step \(store.step)")
                 iconButton(store.phase == .paused ? "play.fill" : "pause.fill", label: store.phase == .paused ? "Resume" : "Pause", action: pauseOrResume)
                 iconButton("arrow.down.right.and.arrow.up.left", label: "Minimize", action: { setCompact(true) })
-                    .help("Shrink to a small pill in the corner")
+                    .help(L("Shrink to a small pill in the corner"))
                 Button(action: stop) {
                     Image(systemName: "stop.fill").font(.system(size: 9)).foregroundStyle(.white)
                         .frame(width: 22, height: 22).background(Circle().fill(Color.red.opacity(0.85)))
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Stop")
+                .accessibilityLabel(L("Stop"))
             } else {
                 if let sel = store.selection {
                     // The selected text goes with the task; x drops it.
@@ -135,14 +135,14 @@ struct CommandBarView: View {
                         Text(sel.replacingOccurrences(of: "\n", with: " ")).lineLimit(1).truncationMode(.tail).frame(maxWidth: 120, alignment: .leading)
                         Button { store.selection = nil } label: { Image(systemName: "xmark").font(.system(size: 8, weight: .bold)) }
                             .buttonStyle(.plain)
-                            .accessibilityLabel("Don't send the selected text")
+                            .accessibilityLabel(L("Don't send the selected text"))
                     }
                     .font(.system(size: 11)).foregroundStyle(Theme.teal)
                     .padding(.horizontal, 7).padding(.vertical, 3)
                     .background(Capsule().fill(Theme.teal.opacity(0.14)))
                     .help("Selected in \(store.selectionApp): sent with your task")
                 }
-                TextField(store.selection != nil ? "What to do with it?" : store.mode == .act ? "Ask Oxidive…" : store.mode == .guide ? "Guide me: what should I do?" : "Dry run: plan without touching", text: $store.draft)
+                TextField(store.selection != nil ? L("What to do with it?") : store.mode == .act ? L("Ask Oxidive…") : store.mode == .guide ? L("Guide me: what should I do?") : L("Dry run: plan without touching"), text: $store.draft)
                     .textFieldStyle(.plain)
                     .font(.system(size: 14))
                     .foregroundStyle(.white)
@@ -178,7 +178,7 @@ struct CommandBarView: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(empty)
-                .accessibilityLabel("Start task")
+                .accessibilityLabel(L("Start task"))
             }
         }
         .padding(.leading, 10).padding(.trailing, 8).padding(.vertical, 7)
@@ -294,18 +294,18 @@ struct ReceiptCard: View {
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(receipt.summary, forType: .string)
                     }
-                    .accessibilityLabel("Copy")
+                    .accessibilityLabel(L("Copy"))
                 }
                 if receipt.actions > 0 {
-                    small("list.bullet.rectangle", "Details: every step of this task", action: details).accessibilityLabel("Details")
+                    small("list.bullet.rectangle", "Details: every step of this task", action: details).accessibilityLabel(L("Details"))
                 }
                 if receipt.actions > 0 && receipt.outcome == "done" {
-                    small("bookmark", "Save as a recipe: next time, typing its name repeats these steps without the model", action: saveRecipe).accessibilityLabel("Save as recipe")
+                    small("bookmark", "Save as a recipe: next time, typing its name repeats these steps without the model", action: saveRecipe).accessibilityLabel(L("Save as recipe"))
                 }
                 if receipt.undoSteps > 0 {
-                    small("arrow.uturn.backward", receipt.undoPartial ? "Undo typing and switches" : "Undo this task", action: undo).accessibilityLabel("Undo")
+                    small("arrow.uturn.backward", receipt.undoPartial ? "Undo typing and switches" : "Undo this task", action: undo).accessibilityLabel(L("Undo"))
                 }
-                small("xmark", "Dismiss", action: dismiss).accessibilityLabel("Dismiss")
+                small("xmark", "Dismiss", action: dismiss).accessibilityLabel(L("Dismiss"))
             }
         }
         .padding(.horizontal, 14).padding(.vertical, 10)

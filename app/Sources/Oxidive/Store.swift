@@ -13,9 +13,9 @@ final class Store: ObservableObject {
         var id: String { rawValue }
         var title: String {
             switch self {
-            case .act: return "Act"
-            case .guide: return "Guide"
-            case .dry_run: return "Dry run"
+            case .act: return L("Act")
+            case .guide: return L("Guide")
+            case .dry_run: return L("Dry run")
             }
         }
         var icon: String {

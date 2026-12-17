@@ -91,7 +91,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         voice.onProblem = { [weak self] text in self?.voiceProblem(text) }
         voice.onAllowed = { [weak self] in
             guard let self, !self.store.phase.working else { return }
-            self.notify("Microphone allowed. Hold Right Option again and speak.")
+            self.notify(L("Microphone allowed. Hold Right Option again and speak."))
             self.showBar(focus: false)
         }
         voice.onChunk = { [weak self] data in
@@ -185,44 +185,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         setIcon(.idle)
         let menu = NSMenu()
-        let ask = NSMenuItem(title: "Ask Oxidive", action: #selector(menuAsk), keyEquivalent: " ")
+        let ask = NSMenuItem(title: L("Ask Oxidive"), action: #selector(menuAsk), keyEquivalent: " ")
         ask.keyEquivalentModifierMask = [.option]
         ask.target = self
         menu.addItem(ask)
-        recentItem = NSMenuItem(title: "Recent Tasks", action: nil, keyEquivalent: "")
+        recentItem = NSMenuItem(title: L("Recent Tasks"), action: nil, keyEquivalent: "")
         let recentMenu = NSMenu()
         recentMenu.delegate = self
         recentItem.submenu = recentMenu
         menu.addItem(recentItem)
-        sharedItem = NSMenuItem(title: "Screen shared with the planner", action: nil, keyEquivalent: "")
+        sharedItem = NSMenuItem(title: L("Screen shared with the planner"), action: nil, keyEquivalent: "")
         sharedItem.isHidden = true
         menu.addItem(sharedItem)
         menu.addItem(.separator())
-        let s = NSMenuItem(title: "Settings…", action: #selector(menuSettings), keyEquivalent: ",")
+        let s = NSMenuItem(title: L("Settings…"), action: #selector(menuSettings), keyEquivalent: ",")
         s.target = self
         menu.addItem(s)
-        let rec = NSMenuItem(title: "Flight Recorder", action: #selector(menuRecorder), keyEquivalent: "r")
+        let rec = NSMenuItem(title: L("Flight Recorder"), action: #selector(menuRecorder), keyEquivalent: "r")
         rec.target = self
         menu.addItem(rec)
-        let setup = NSMenuItem(title: "Set Up Oxidive…", action: #selector(menuSetup), keyEquivalent: "")
+        let setup = NSMenuItem(title: L("Set Up Oxidive…"), action: #selector(menuSetup), keyEquivalent: "")
         setup.target = self
         menu.addItem(setup)
-        updateItem = NSMenuItem(title: "Check for Updates…", action: #selector(menuUpdate), keyEquivalent: "")
+        updateItem = NSMenuItem(title: L("Check for Updates…"), action: #selector(menuUpdate), keyEquivalent: "")
         updateItem.target = self
         menu.addItem(updateItem)
-        recipesItem = NSMenuItem(title: "Recipes", action: nil, keyEquivalent: "")
+        recipesItem = NSMenuItem(title: L("Recipes"), action: nil, keyEquivalent: "")
         let recipesMenu = NSMenu()
         recipesMenu.delegate = self
         recipesItem.submenu = recipesMenu
         menu.addItem(recipesItem)
-        let diag = NSMenuItem(title: "Copy Diagnostics", action: #selector(menuDiagnostics), keyEquivalent: "")
+        let diag = NSMenuItem(title: L("Copy Diagnostics"), action: #selector(menuDiagnostics), keyEquivalent: "")
         diag.target = self
         menu.addItem(diag)
-        let runs = NSMenuItem(title: "Open Runs Folder", action: #selector(menuRuns), keyEquivalent: "")
+        let runs = NSMenuItem(title: L("Open Runs Folder"), action: #selector(menuRuns), keyEquivalent: "")
         runs.target = self
         menu.addItem(runs)
         menu.addItem(.separator())
-        menu.addItem(NSMenuItem(title: "Quit Oxidive", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+        menu.addItem(NSMenuItem(title: L("Quit Oxidive"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         statusItem.menu = menu
     }
 
@@ -251,7 +251,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.removeAllItems()
             let all = Recipes.all()
             if all.isEmpty {
-                let none = NSMenuItem(title: "No recipes yet: save one from a task's result card", action: nil, keyEquivalent: "")
+                let none = NSMenuItem(title: L("No recipes yet: save one from a task's result card"), action: nil, keyEquivalent: "")
                 none.isEnabled = false
                 menu.addItem(none)
             }
@@ -262,7 +262,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 menu.addItem(item)
             }
             menu.addItem(.separator())
-            let open = NSMenuItem(title: "Rename or Delete in Finder…", action: #selector(menuRecipesFolder), keyEquivalent: "")
+            let open = NSMenuItem(title: L("Rename or Delete in Finder…"), action: #selector(menuRecipesFolder), keyEquivalent: "")
             open.target = self
             menu.addItem(open)
             return
@@ -271,7 +271,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.removeAllItems()
         let recent = Prefs.recent
         if recent.isEmpty {
-            menu.addItem(NSMenuItem(title: "No tasks yet", action: nil, keyEquivalent: ""))
+            menu.addItem(NSMenuItem(title: L("No tasks yet"), action: nil, keyEquivalent: ""))
         }
         let runs = AppDelegate.replayableRuns()
         for t in recent {
@@ -282,7 +282,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(item)
             // Hold Option: repeat the recorded steps, no model, no key.
             if let path = runs[t] {
-                let alt = NSMenuItem(title: "Replay without the model: " + title, action: #selector(menuReplay(_:)), keyEquivalent: "")
+                let alt = NSMenuItem(title: L("Replay without the model: ") + title, action: #selector(menuReplay(_:)), keyEquivalent: "")
                 alt.representedObject = [t, path]
                 alt.target = self
                 alt.keyEquivalentModifierMask = .option
@@ -292,7 +292,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         if !runs.isEmpty && !recent.isEmpty {
             menu.addItem(.separator())
-            let hint = NSMenuItem(title: "Hold Option to replay a task without the model", action: nil, keyEquivalent: "")
+            let hint = NSMenuItem(title: L("Hold Option to replay a task without the model"), action: nil, keyEquivalent: "")
             hint.isEnabled = false
             menu.addItem(hint)
         }
@@ -534,7 +534,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func saveRecipe() {
         let task = store.task
         guard let run = AppDelegate.replayableRuns()[task] else {
-            notify("This run cannot be saved as a recipe.")
+            notify(L("This run cannot be saved as a recipe."))
             return
         }
         let a = NSAlert()
@@ -571,7 +571,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let env = ProcessInfo.processInfo.environment
         let envKey = provider.id == "gemini" ? env["GEMINI_API_KEY"] : env["OXIDIVE_PLANNER_KEY"]
         if replay == nil && key == nil && !provider.local && !core.fake && env["OXIDIVE_STAND_IN"] == nil && envKey == nil {
-            notify("Add your Gemini API key first (Set Up Oxidive, step 2).")
+            notify(L("Add your Gemini API key first (Set Up Oxidive, step 2)."))
             openSettings()
             return
         }
@@ -685,7 +685,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 voice.release()
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.acceptPrivacyOnce() else { return }
-                    self.notify("Ready. Hold Right Option and speak.")
+                    self.notify(L("Ready. Hold Right Option and speak."))
                     self.showBar(focus: false)
                 }
                 return

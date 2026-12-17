@@ -64,7 +64,7 @@ enum Windows {
 
     static func settings<V: View>(_ view: V) -> NSWindow {
         let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 600), styleMask: [.titled, .closable], backing: .buffered, defer: false)
-        w.title = "Oxidive Settings"
+        w.title = L("Oxidive Settings")
         w.isReleasedWhenClosed = false
         w.sharingType = sharing
         w.contentView = NSHostingView(rootView: view)
@@ -74,7 +74,7 @@ enum Windows {
 
     static func onboarding<V: View>(_ view: V) -> NSWindow {
         let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 560, height: 560), styleMask: [.titled, .closable], backing: .buffered, defer: false)
-        w.title = "Set up Oxidive"
+        w.title = L("Set up Oxidive")
         w.isReleasedWhenClosed = false
         w.sharingType = sharing
         let host = NSHostingController(rootView: view)

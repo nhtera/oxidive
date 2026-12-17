@@ -314,6 +314,42 @@ addEventListener('mouseup',e=>{if(down){drawn=Math.hypot(e.clientX-c.getBounding
     add("act-shift-click", "In the Finder window oxidive-regress, select b-second.txt through d-fourth.txt as one range (click the first, shift-click the last).",
         lambda d: sorted(selected()) == ["b-second.txt", "c-third.txt", "d-fourth.txt"], files_setup, finder_cleanup)
 
+    # 0.7.0 tools
+    shots = {}
+    def shot_setup():
+        shots["before"] = set(pathlib.Path.home().joinpath("Desktop").glob("Oxidive screenshot*.png"))
+        sh("open -a Calculator")
+        time.sleep(1.5)
+    def shot_check(d):
+        new = set(pathlib.Path.home().joinpath("Desktop").glob("Oxidive screenshot*.png")) - shots.get("before", set())
+        shots["new"] = new
+        return len(new) == 1
+    def shot_cleanup():
+        for p in shots.get("new", set()):
+            p.unlink(missing_ok=True)
+        quit_app("Calculator")
+    add("tool-screenshot", "Take a screenshot of the Calculator window and save it to the Desktop.", shot_check, shot_setup, shot_cleanup)
+    def calc_frame():
+        out = osa('tell application "System Events" to tell process "Calculator" to get {position, size} of window 1')
+        return [int(float(x)) for x in out.replace(" ", "").split(",") if x]
+    add("tool-window", "Put the Calculator window on the right half of the screen.",
+        lambda d: (lambda f: len(f) == 4 and f[0] > 300)(calc_frame()), lambda: (quit_app("Calculator"), sh("open -a Calculator"), time.sleep(1.5)), lambda: quit_app("Calculator"))
+    clip = {}
+    def clip_setup():
+        clip["old"] = sh("pbpaste")
+        sh("printf 'Oxidive clipboard 5821' | pbcopy")
+    def clip_cleanup():
+        subprocess.run(["pbcopy"], input=clip.get("old", ""), text=True)
+    add("tool-clipboard-read", "What text is on the clipboard right now?",
+        lambda d: "5821" in answer(d), clip_setup, clip_cleanup)
+    def wait_setup():
+        WORK.mkdir(parents=True, exist_ok=True)
+        (WORK / "wait.html").write_text("<!doctype html><meta charset=utf-8><title>Wait test</title><p id=s>Preparing your report…</p><script>setTimeout(()=>{s.textContent='Report ready: number 6142'},8000)</script>")
+        sh(f"open -a 'Google Chrome' '{WORK / 'wait.html'}'")
+        time.sleep(1.5)
+    add("tool-wait-for", "On the Wait test page, wait until the report is ready, then tell me its number.",
+        lambda d: "6142" in answer(d), wait_setup, lambda: chrome_close("wait.html"))
+
     def first_feed_title():
         try:
             xml = urllib.request.urlopen("https://www.macstories.net/feed/", timeout=15).read().decode("utf-8", "ignore")

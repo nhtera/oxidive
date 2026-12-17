@@ -473,6 +473,20 @@ impl Run<'_> {
     }
 
     fn execute(&mut self, call: &FnCall, think_ms: f64) -> Result<Next> {
+        // type_text with a label: click that field first, then type. One
+        // call instead of two for every field of a form.
+        if call.name == "type_text" && a_label(&call.args).is_some() {
+            let click = FnCall { id: call.id.clone(), name: "click".into(), args: json!({"label": call.args["label"], "x": call.args["x"], "y": call.args["y"]}) };
+            match self.execute(&click, think_ms)? {
+                Next::Ok(_) => {}
+                other => return Ok(other),
+            }
+            let mut rest = call.args.clone();
+            if let Some(o) = rest.as_object_mut() {
+                o.remove("label");
+            }
+            return self.execute(&FnCall { id: call.id.clone(), name: call.name.clone(), args: rest }, 0.0);
+        }
         let a = &call.args;
         let mut entry = json!({"action": call.name, "args": a, "think_ms": think_ms.round()});
         // Running something twice repeats what it does (a shortcut that
@@ -1113,6 +1127,65 @@ impl Run<'_> {
                     }
                 }
             }
+            "wait" if a_label(a).is_some() || a["text"].as_str().is_some_and(|t| !t.is_empty()) => {
+                // Wait until a control or a text appears (a download done, a
+                // page loaded), up to `seconds` (default 30, at most 120).
+                if mode == Mode::DryRun {
+                    return Ok(Next::Ok(json!({"ok": true, "dry_run": true})));
+                }
+                let want = a_label(a).or(a["text"].as_str()).unwrap_or("").to_string();
+                let limit = Duration::from_secs(a["seconds"].as_u64().unwrap_or(30).clamp(1, 120));
+                self.state(State::Settling, format!("Waiting for {}", safety::short(&want)));
+                let t = Instant::now();
+                while t.elapsed() < limit {
+                    if self.ctl.stopped() {
+                        return Ok(Next::End(Outcome::Stopped, "Stopped".into()));
+                    }
+                    let els = self.d.elements();
+                    if els.iter().any(|e| match_score(&want, &e.name) > 0 || e.value.contains(&want)) {
+                        self.cached = els;
+                        return Ok(Next::Ok(json!({"ok": true, "appeared": want, "after_seconds": round1(t.elapsed().as_secs_f64())})));
+                    }
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+                Ok(Next::Ok(json!({"ok": false, "appeared": false, "note": format!("{want:?} did not appear in {} s", limit.as_secs())})))
+            }
+            "clipboard" => {
+                let write = a["text"].as_str();
+                if let Some(t) = write {
+                    if mode != Mode::Act {
+                        return Ok(Next::Ok(json!({"ok": true, "dry_run": true})));
+                    }
+                    self.d.set_clipboard(t)?;
+                    return Ok(Next::Ok(json!({"ok": true, "copied_characters": t.chars().count()})));
+                }
+                // Reading is refused while an excluded app is in front: its
+                // contents may be what the user wanted kept away.
+                let front = self.d.front_app().unwrap_or_default();
+                if self.cfg.excluded_apps.iter().any(|x| front.eq_ignore_ascii_case(x)) {
+                    return Ok(Next::Failed(json!({"ok": false, "error": format!("not read: {front} is on the user's excluded list")})));
+                }
+                let text = self.d.clipboard().unwrap_or_default();
+                Ok(Next::Ok(json!({"ok": true, "text": text.chars().take(4000).collect::<String>()})))
+            }
+            "screenshot" => {
+                if mode != Mode::Act {
+                    return Ok(Next::Ok(json!({"ok": true, "dry_run": true})));
+                }
+                let target = a["what"].as_str().unwrap_or("screen");
+                let to = a["to"].as_str().unwrap_or("desktop");
+                let path = self.d.save_screenshot(target, to)?;
+                Ok(Next::Ok(json!({"ok": true, "saved": path})))
+            }
+            "window" => {
+                if mode != Mode::Act {
+                    return Ok(Next::Ok(json!({"ok": true, "dry_run": true})));
+                }
+                let app = a["app"].as_str().unwrap_or("").to_string();
+                let place = a["place"].as_str().unwrap_or("front").to_string();
+                let r = self.d.place_window(&app, &place)?;
+                Ok(Next::Ok(json!({"ok": true, "window": r})))
+            }
             "wait" => {
                 if mode == Mode::DryRun {
                     return Ok(Next::Ok(json!({"ok": true, "dry_run": true})));
@@ -1708,6 +1781,10 @@ pub fn run_undo(steps: &[UndoStep], d: &mut dyn Desktop, emit: &dyn Fn(Event)) -
 
 /// Run one task and report it. Emits `Sharing`, `State`, `Aim`, `Hold`,
 /// `Step`, `Refused`, `Said` along the way and `Done` at the end.
+fn a_label(a: &Value) -> Option<&str> {
+    a["label"].as_str().filter(|l| !l.trim().is_empty())
+}
+
 /// Where the stronger planner lives (Gemini's OpenAI-compatible API).
 pub const ESCALATE_URL: &str = "https://generativelanguage.googleapis.com/v1beta/openai";
 

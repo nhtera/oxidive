@@ -563,3 +563,38 @@ fn only_a_run_that_went_nowhere_is_handed_over() {
     assert!(!went_nowhere(&Outcome::NeedsYou, "Which account should I use?"));
     assert!(!went_nowhere(&Outcome::Done, "Done"));
 }
+
+#[test]
+fn type_into_a_named_field_clipboard_screenshot_and_window() {
+    let mut d = FakeDesktop::new();
+    let script = vec![
+        calls(&[
+            ("type_text", json!({"text": "Ada", "label": "Appearance", "x": 40, "y": 190})),
+            ("clipboard", json!({"text": "hello"})),
+            ("clipboard", json!({})),
+            ("screenshot", json!({"what": "window", "to": "desktop"})),
+            ("window", json!({"app": "Safari", "place": "left"})),
+        ]),
+        calls(&[("done", json!({"summary": "ok"}))]),
+        calls(&[("done", json!({"summary": "ok"}))]),
+    ];
+    let (r, _, got) = run(script, Mode::Act, &mut d, nothing);
+    assert_eq!(r.outcome, Outcome::Done);
+    assert!(!d.clicks.is_empty() || !d.ax_presses.is_empty(), "the named field was clicked first");
+    assert_eq!(d.typed, vec!["Ada".to_string()]);
+    assert!(d.extra.iter().any(|e| e == "copy hello"), "{:?}", d.extra);
+    assert!(got.iter().any(|v| v.to_string().contains("\"text\":\"hello\"")), "the clipboard was read back");
+    assert!(d.extra.iter().any(|e| e == "screenshot window to desktop"));
+    assert!(d.extra.iter().any(|e| e == "window Safari left"));
+}
+
+#[test]
+fn wait_for_a_control_returns_when_it_is_there() {
+    let mut d = FakeDesktop::new();
+    let script = vec![
+        calls(&[("wait", json!({"label": "Appearance", "seconds": 3}))]),
+        calls(&[("done", json!({"summary": "ok"}))]),
+    ];
+    let (_, _, got) = run(script, Mode::Act, &mut d, nothing);
+    assert!(got.iter().any(|v| v.to_string().contains("\"appeared\":\"Appearance\"")), "{got:?}");
+}

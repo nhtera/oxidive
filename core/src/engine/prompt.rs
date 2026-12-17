@@ -73,7 +73,10 @@ pub(super) fn base_declarations() -> Value {
           json!({"label": s, "x": i, "y": i, "value": {"type": "NUMBER"}}), &["label", "x", "y", "value"]),
         f("read_text", "Read the exact text of a control or result on screen (a result window, a title, a number, a message) instead of reading it off the screenshot. label names it; x, y aim at it.",
           json!({"label": s, "x": i, "y": i}), &["label", "x", "y"]),
-        f("type_text", "Type text into the focused field. Set replace to true only to clear a one-line field first (the name in a Save dialog, a search box, a rename); it is ignored in documents and other multi-line text, where text is added at the cursor.", json!({"text": s, "replace": {"type": "BOOLEAN"}}), &["text"]),
+        f("type_text", "Type text into the focused field, or give label (with x, y) to click that field first and type into it in one step: fill a form field by field this way. Set replace to true only to clear a one-line field first (the name in a Save dialog, a search box, a rename); it is ignored in documents and other multi-line text, where text is added at the cursor.", json!({"text": s, "label": s, "x": i, "y": i, "replace": {"type": "BOOLEAN"}}), &["text"]),
+        f("clipboard", "Read the clipboard (no text), or put text on it (text). Paste it with cmd+v. Use it to move text between apps.", json!({"text": s}), &[]),
+        f("screenshot", "Save a screenshot when the user asks for one: what is screen or window (the front window); to is desktop (a PNG file) or clipboard.", json!({"what": {"type": "STRING", "enum": ["screen", "window"]}, "to": {"type": "STRING", "enum": ["desktop", "clipboard"]}}), &[]),
+        f("window", "Bring an app's front window forward and place it: front, left half, right half, full screen area, or center. For 'put Safari on the left and Notes on the right' call it twice.", json!({"app": s, "place": {"type": "STRING", "enum": ["front", "left", "right", "full", "center"]}}), &["app", "place"]),
         f("key", "Press a key or chord, such as return, escape, cmd+space, cmd+w.", json!({"combo": s}), &["combo"]),
         f("scroll", "Scroll a list or page to reveal more. label is the name of any visible control inside the list or page to scroll (this decides where to scroll); x, y are a rough point. amount is in wheel steps; positive scrolls down, negative up. direction horizontal scrolls sideways (positive right, negative left), for wide tables and timelines.", json!({"label": s, "x": i, "y": i, "amount": i, "direction": {"type": "STRING", "enum": ["vertical", "horizontal"]}}), &["label", "amount"]),
         f("open_app", "Launch an app by its name, or bring it to the front if it is already open. Faster and surer than Spotlight.", json!({"name": s}), &["name"]),
@@ -81,7 +84,7 @@ pub(super) fn base_declarations() -> Value {
         f("draw", "Draw on the screen to show the user something, without acting: circle, arrow (pointing at it) or highlight the control named label, with a short note. Use it in Guide mode and whenever the user asks where something is. clear removes earlier drawings first.",
           json!({"shape": {"type": "STRING", "enum": ["circle", "arrow", "highlight"]}, "label": s, "x": i, "y": i, "note": s, "clear": {"type": "BOOLEAN"}}), &["shape", "label"]),
         f("ask_user", "Hand over to the user for something only they can do, such as signing in, entering a code, or answering a question or choice. The run waits until they press Continue; any words they typed come back as user_says.", json!({"question": s}), &["question"]),
-        f("wait", "Wait for the screen to change.", json!({"why": s}), &[]),
+        f("wait", "Wait for the screen to change. Give label (a control's name) or text to wait until it appears instead, up to seconds (default 30, at most 120): a download finishing, a page loading, a result showing.", json!({"why": s, "label": s, "text": s, "seconds": i}), &[]),
         f("done", "The request is complete, or cannot be completed.", json!({"summary": s}), &["summary"]),
     ])
 }

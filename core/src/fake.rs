@@ -133,6 +133,21 @@ impl Desktop for FakeDesktop {
         self.changed();
         Ok(())
     }
+    fn clipboard(&mut self) -> Option<String> {
+        Some(self.extra.iter().rev().find_map(|e| e.strip_prefix("copy ").map(str::to_string)).unwrap_or_default())
+    }
+    fn set_clipboard(&mut self, text: &str) -> Result<()> {
+        self.extra.push(format!("copy {text}"));
+        Ok(())
+    }
+    fn save_screenshot(&mut self, what: &str, to: &str) -> Result<String> {
+        self.extra.push(format!("screenshot {what} to {to}"));
+        Ok(format!("{to} (pretend)"))
+    }
+    fn place_window(&mut self, app: &str, place: &str) -> Result<String> {
+        self.extra.push(format!("window {app} {place}"));
+        Ok(place.into())
+    }
     fn hover(&mut self, x: i32, y: i32) -> Result<()> {
         self.extra.push(format!("hover {x},{y}"));
         self.cursor = Some((x, y));

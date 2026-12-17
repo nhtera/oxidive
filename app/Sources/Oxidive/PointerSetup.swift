@@ -74,18 +74,18 @@ struct PointerSetupRow: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Local pointing model")
-                    Text("Finds controls that have no name (games, canvases, unlabeled icons). Runs on this Mac. About 1.7 GB of disk.")
+                    Text(L("Local pointing model"))
+                    Text(L("Finds controls that have no name (games, canvases, unlabeled icons). Runs on this Mac. About 1.7 GB of disk."))
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
                 if installer.running {
                     ProgressView().controlSize(.small)
                 } else if pointerCmd.isEmpty {
-                    Button("Download and turn on", action: installer.install)
+                    Button(L("Download and turn on"), action: installer.install)
                 } else {
-                    Label("On", systemImage: "checkmark.circle.fill").foregroundStyle(Theme.teal)
-                    Button("Remove", action: installer.remove)
+                    Label(L("On"), systemImage: "checkmark.circle.fill").foregroundStyle(Theme.teal)
+                    Button(L("Remove"), action: installer.remove)
                 }
             }
             if installer.running || !installer.step.isEmpty {

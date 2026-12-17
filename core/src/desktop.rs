@@ -43,6 +43,22 @@ pub trait Desktop {
         let _ = mods;
         self.click_with(x, y, button == "right", count)
     }
+    fn clipboard(&mut self) -> Option<String> {
+        None
+    }
+    fn set_clipboard(&mut self, _text: &str) -> Result<()> {
+        Ok(())
+    }
+    /// Save a screenshot of the screen, the front window or (what "clipboard"
+    /// via `to`) to the Desktop or the clipboard; returns where it went.
+    fn save_screenshot(&mut self, _what: &str, _to: &str) -> Result<String> {
+        Ok("nowhere (no screen)".into())
+    }
+    /// Bring an app's front window forward and place it: front, left,
+    /// right, full or center. Returns its new frame.
+    fn place_window(&mut self, _app: &str, _place: &str) -> Result<String> {
+        Ok(String::new())
+    }
     /// Move the pointer over a point without clicking (menus that open on hover, tooltips).
     fn hover(&mut self, _x: i32, _y: i32) -> Result<()> {
         Ok(())
