@@ -24,10 +24,14 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleExecutable</key><string>Oxidive</string>
   <key>CFBundleIconFile</key><string>Oxidive</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>${OXIDIVE_VERSION:-0.7.0}</string>
-  <key>CFBundleVersion</key><string>${OXIDIVE_BUILD:-13}</string>
+  <key>CFBundleShortVersionString</key><string>${OXIDIVE_VERSION:-0.8.0}</string>
+  <key>CFBundleVersion</key><string>${OXIDIVE_BUILD:-14}</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>LSUIElement</key><true/>
+  <key>CFBundleURLTypes</key><array><dict>
+    <key>CFBundleURLName</key><string>dev.nhtera.oxidive</string>
+    <key>CFBundleURLSchemes</key><array><string>oxidive</string></array>
+  </dict></array>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSSpeechRecognitionUsageDescription</key><string>Oxidive turns what you say while holding the talk key into a task.</string>
   <key>NSMicrophoneUsageDescription</key><string>Oxidive listens only while you hold the talk key, to turn your words into a task.</string>

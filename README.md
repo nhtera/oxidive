@@ -15,7 +15,7 @@ Oxidive is a macOS menu-bar app that operates your apps for you. It looks at the
   <img src="docs/images/settings.png" width="49%" alt="Settings with the Get started list">
 </p>
 
-> **Beta (0.7.0).** It works on everyday tasks and is still rough on complex ones. It acts on your real Mac: try it on things you can undo.
+> **Beta (0.8.0).** It works on everyday tasks and is still rough on complex ones. It acts on your real Mac: try it on things you can undo.
 
 ## Install
 
@@ -25,6 +25,13 @@ Oxidive is a macOS menu-bar app that operates your apps for you. It looks at the
    - Get a free **Gemini API key** at [aistudio.google.com/apikey](https://aistudio.google.com/apikey), paste it and press **Check and save**. Oxidive checks it with Google and keeps it in your Keychain.
    - Press **Run checks**, then **Try: open Calculator**.
 3. Press **Option+Space** (or double-tap **Option**) and type a task, or hold **Right Option** and say it.
+
+Or with Homebrew:
+
+```sh
+brew tap nhtera/oxidive https://github.com/nhtera/oxidive
+brew install --cask oxidive
+```
 
 Requires macOS 14 or later on Apple silicon.
 

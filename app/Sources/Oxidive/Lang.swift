@@ -179,6 +179,7 @@ enum Lang {
         "Minimize": "Thu nhỏ",
         "Continue": "Tiếp tục",
         "Cancel": "Huỷ",
+        "A link put this task in the bar. Press Return to run it.": "Một đường link đã đưa yêu cầu này vào thanh lệnh. Bấm Return để chạy.",
         "A key is saved.": "Đã lưu key.",
         "The key works. It is saved in your Keychain.": "Key dùng được. Đã lưu trong Keychain.",
         "Set up Oxidive": "Cài đặt Oxidive",

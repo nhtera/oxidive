@@ -175,6 +175,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    /// oxidive://run?task=…&mode=act|guide|dry_run puts the task in the bar
+    /// for the user to start with Return: a link on a web page must never
+    /// run a task on its own.
+    func application(_ application: NSApplication, open urls: [URL]) {
+        guard let url = urls.first, url.scheme == "oxidive",
+              let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems,
+              let task = items.first(where: { $0.name == "task" })?.value, !task.isEmpty else { return }
+        Log.app("opened by link: oxidive://\(url.host ?? "")")
+        if let m = items.first(where: { $0.name == "mode" })?.value, let mode = Store.Mode(rawValue: m) {
+            store.mode = mode
+        }
+        store.draft = task
+        showBar(focus: true)
+        notify(L("A link put this task in the bar. Press Return to run it."))
+    }
+
     func applicationWillTerminate(_ note: Notification) {
         core.quit()
     }

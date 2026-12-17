@@ -384,9 +384,10 @@ fn run(args: &[String], fake: bool) -> Result<()> {
             eprintln!("PAUSED (the pointer moved): stopping the terminal run.");
             ctl.stop();
         }
-        if let Event::Hold { text, .. } = &e {
-            // --yes-holds is for supervised test runs only.
-            let go = yes_holds;
+        if let Event::Hold { text, kind, .. } = &e {
+            // --yes-holds is for supervised test runs only. It never approves
+            // what text on screen asked for (an injection hold).
+            let go = yes_holds && kind != "injection";
             eprintln!("HOLD: {text}. Answering {}.", if go { "go (--yes-holds)" } else { "no (terminal runs confirm only with --yes-holds)" });
             ctl.answer_hold(go);
         }

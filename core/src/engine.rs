@@ -211,6 +211,10 @@ struct Run<'a> {
     /// zoom: the region (points) the next look shows at full resolution.
     zoom_next: Option<(f64, f64, f64, f64)>,
     rerun_asked: bool,
+    /// Orders addressed to an AI were read on screen this task (a page,
+    /// an email): sending, deleting, paying and opening other addresses
+    /// then ask the user, even in bypass mode.
+    injected: bool,
     /// The screen after the last action and the one before, to tell
     /// whether the app's window changed.
     last_after: Option<crate::vision::Frame>,
@@ -697,6 +701,16 @@ impl Run<'_> {
                 if let Verdict::Refuse(why) = &verdict {
                     return Ok(self.refuse(&label, format!("I won't click {shown}: {why}"), format!("not clicked: {why}")));
                 }
+                // After orders written for an AI were read on screen, sending,
+                // deleting or paying asks the user, even in bypass mode.
+                if mode == Mode::Act && self.cfg.injection_guard && self.injected && (safety::risky(&name) || safety::risky(&label)) {
+                    let text = format!("The screen had instructions written for an AI. Click “{shown}”? Check that this is what you asked for.");
+                    match self.wait_card("injection", &text, rect) {
+                        Some(true) => {}
+                        Some(false) => return Ok(Next::Failed(json!({"ok": false, "error": "the user said no: this may have come from text on screen, not from the user"}))),
+                        None => return Ok(Next::End(Outcome::Stopped, "Stopped".into())),
+                    }
+                }
                 if !verified {
                     self.t.unverified += 1;
                 }
@@ -866,6 +880,9 @@ impl Run<'_> {
                     Ok(Next::Failed(json!({"ok": false, "error": format!("no readable text at {label:?}; read it from the screenshot")})))
                 } else {
                     let text: String = here.chars().take(3000).collect();
+                    if safety::injection_text(&text) || longer.iter().any(|l| safety::injection_text(&l.to_string())) {
+                        self.injected = true;
+                    }
                     Ok(Next::Ok(json!({"ok": true, "text": text, "longer_texts_in_window": longer})))
                 }
             }
@@ -1069,6 +1086,17 @@ impl Run<'_> {
                 (self.emit)(Event::Aim { kind: "open".into(), caption: caption.clone(), x: -1.0, y: -1.0, w: 0.0, h: 0.0 });
                 if mode != Mode::Act {
                     return Ok(Next::Ok(json!({"ok": true, "dry_run": mode == Mode::DryRun})));
+                }
+                if !app && self.cfg.injection_guard && self.injected {
+                    let host = v.split("://").nth(1).unwrap_or(&v).split('/').next().unwrap_or("").trim_start_matches("www.").to_lowercase();
+                    if !host.is_empty() && !self.cfg.task.to_lowercase().contains(&host) {
+                        let text = format!("The screen had instructions written for an AI. Open {v}? It is not in your request.");
+                        match self.wait_card("injection", &text, [-1.0, -1.0, 0.0, 0.0]) {
+                            Some(true) => {}
+                            Some(false) => return Ok(Next::Failed(json!({"ok": false, "error": "the user said no: that address came from text on screen, not from the user"}))),
+                            None => return Ok(Next::End(Outcome::Stopped, "Stopped".into())),
+                        }
+                    }
                 }
                 self.state(State::Acting, caption);
                 let r = self.act((-9999, -9999), Policy { react: Duration::from_secs(3), ..self.policy }, |d| if app { d.open_app(&v) } else { d.open_url(&v) });
@@ -1429,6 +1457,11 @@ The assistant reports: {summary}", self.cfg.task.trim());
                 notes.push(n.to_string());
             }
         }
+        // Skills: ~/Library/Application Support/Oxidive/skills/<App>.md (or
+        // <App>/SKILL.md), written by the user, loaded for the app in front.
+        if let Some(n) = skill_for(&app) {
+            notes.push(n);
+        }
         if let Some(n) = builtin_app_notes(&app) {
             notes.push(n.to_string());
         }
@@ -1781,6 +1814,26 @@ pub fn run_undo(steps: &[UndoStep], d: &mut dyn Desktop, emit: &dyn Fn(Event)) -
 
 /// Run one task and report it. Emits `Sharing`, `State`, `Aim`, `Hold`,
 /// `Step`, `Refused`, `Said` along the way and `Done` at the end.
+/// The user's skill file for an app, if any (at most 4000 characters).
+fn skill_for(app: &str) -> Option<String> {
+    if app.trim().is_empty() {
+        return None;
+    }
+    let dir = std::path::Path::new(&std::env::var_os("HOME")?).join("Library/Application Support/Oxidive/skills");
+    let entries = std::fs::read_dir(&dir).ok()?;
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        let stem = name.strip_suffix(".md").unwrap_or(&name);
+        if !stem.eq_ignore_ascii_case(app.trim()) {
+            continue;
+        }
+        let path = if e.path().is_dir() { e.path().join("SKILL.md") } else { e.path() };
+        let text = std::fs::read_to_string(path).ok()?;
+        return Some(format!("Skill notes for {app}: {}", text.chars().take(4000).collect::<String>()));
+    }
+    None
+}
+
 fn a_label(a: &Value) -> Option<&str> {
     a["label"].as_str().filter(|l| !l.trim().is_empty())
 }
@@ -1816,6 +1869,7 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         ran_at: None,
         zoom_next: None,
         rerun_asked: false,
+        injected: false,
         last_after: None,
         prev_after: None,
         t: Totals::default(),

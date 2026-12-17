@@ -147,6 +147,10 @@ pub struct TaskConfig {
     /// does not expect hands the task to Gemini Live from there.
     #[serde(default)]
     pub recipe_fallback: bool,
+    /// After orders addressed to an AI are read on screen, sending, deleting,
+    /// paying and opening addresses not in the request ask the user first.
+    #[serde(default = "yes")]
+    pub injection_guard: bool,
     #[serde(default)]
     pub decision_key: Option<String>,
     /// The Gemini API key. Comes over the pipe from the Keychain; never
