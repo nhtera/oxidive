@@ -18,6 +18,7 @@ enum Prefs {
             "routeHard": true,
             // Install new versions from GitHub Releases between tasks.
             "autoUpdate": true,
+            "updateChannel": "stable",
             // How the bar opens: option_space, double_option or both.
             "barShortcut": "both",
             "hardModel": "gemini-3.8-flash",

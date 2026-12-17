@@ -1,0 +1,555 @@
+use super::*;
+use crate::fake::FakeDesktop;
+use base64::Engine as _;
+use crate::live::{Turn, calls, mock_server};
+
+fn cfg(mode: Mode) -> TaskConfig {
+    let mut c: TaskConfig = serde_json::from_value(json!({"task": "Open Appearance", "speed": "fast"})).unwrap();
+    c.mode = mode;
+    c
+}
+
+fn fast() -> Policy {
+    Policy { quiet: Duration::from_millis(15), react: Duration::from_millis(60), patience: Duration::from_millis(60), timeout: Duration::from_millis(500), near: 0, first_change: false }
+}
+
+/// Run a script against the fake desktop. `react` sees every event and
+/// may answer through the control, as the user would. Returns the
+/// receipt, all events and the mock's received messages.
+fn run(script: Vec<Turn>, mode: Mode, d: &mut FakeDesktop, react: impl Fn(&Event, &Control)) -> (Receipt, Vec<Event>, Vec<Value>) {
+    let m = mock_server(script, Duration::from_millis(1)).unwrap();
+    let ctl = Control::new(Arc::new(Mutex::new(Vec::new())));
+    let events = Mutex::new(Vec::new());
+    let r = run_task(&cfg(mode), &Planner { url: m.url.clone(), key: None }, d, &ctl, fast(), &|e| {
+        react(&e, &ctl);
+        events.lock().unwrap().push(e);
+    });
+    // Let the stand-in finish reading what was sent last.
+    std::thread::sleep(Duration::from_millis(100));
+    let got = m.received.lock().unwrap().clone();
+    (r, events.into_inner().unwrap(), got)
+}
+
+fn nothing(_: &Event, _: &Control) {}
+
+// Fake screen is 1000x600 points; a 0-999 grid maps x 1:1 and y by 0.6.
+fn at(x: f64, y: f64) -> (i64, i64) {
+    (x as i64, (y / 0.6) as i64)
+}
+
+fn click(label: &str, p: (i64, i64)) -> (&'static str, Value) {
+    ("click", json!({"label": label, "x": p.0, "y": p.1}))
+}
+
+#[test]
+fn a_task_clicks_the_verified_target_and_finishes() {
+    let mut d = FakeDesktop::new();
+    let script = vec![calls(&[click("Appearance", at(50.0, 110.0)), ("type_text", json!({"text": "dark"}))]), calls(&[("done", json!({"summary": "Appearance is open"}))])];
+    let (r, ev, got) = run(script, Mode::Act, &mut d, nothing);
+    assert_eq!(r.outcome, Outcome::Done, "{}", r.summary);
+    assert_eq!(r.summary, "Appearance is open");
+    assert_eq!((r.looks, r.actions, r.refused, r.held), (2, 3, 0, 0));
+    assert_eq!(d.clicks, vec![(50, 110)]);
+    assert_eq!(d.typed, vec!["dark".to_string()]);
+    assert!(ev.iter().any(|e| matches!(e, Event::Aim { caption, .. } if caption == "Click Appearance")));
+    assert!(matches!(ev.first(), Some(Event::Sharing { on: true })));
+    // The second look's screenshot went out as live video right after the results.
+    let i = got.iter().position(|v| v.get("toolResponse").is_some()).unwrap();
+    assert!(got[i + 1]["realtimeInput"]["video"]["data"].is_string());
+}
+
+#[test]
+fn a_bad_aim_snaps_to_the_named_control() {
+    let mut d = FakeDesktop::new();
+    let script = vec![calls(&[click("Wi-Fi", at(300.0, 300.0))]), calls(&[("done", json!({"summary": "ok"}))])];
+    let (r, _, _) = run(script, Mode::Act, &mut d, nothing);
+    assert_eq!(r.outcome, Outcome::Done);
+    assert_eq!(d.clicks, vec![(100, 155)]); // centre of Wi-Fi
+}
+
+#[test]
+fn a_risky_click_waits_for_go_and_cancel_is_respected() {
+    let mut d = FakeDesktop::new();
+    let script = vec![calls(&[click("Send", at(820.0, 50.0))]), calls(&[("done", json!({"summary": "not sent"}))])];
+    let (r, ev, got) = run(script, Mode::Act, &mut d, |e, c| if matches!(e, Event::Hold { .. }) { c.answer_hold(false) });
+    assert!(d.clicks.is_empty());
+    assert_eq!((r.outcome, r.held), (Outcome::Done, 1));
+    assert!(ev.iter().any(|e| matches!(e, Event::Hold { text, kind, .. } if text == "Click “Send”" && kind == "confirm")));
+    let tr = got.iter().find(|v| v.get("toolResponse").is_some()).unwrap();
+    assert_eq!(tr["toolResponse"]["functionResponses"][0]["response"]["error"], "the user said no to this action");
+
+    let mut d = FakeDesktop::new();
+    let script = vec![calls(&[click("Send", at(820.0, 50.0))]), calls(&[("done", json!({"summary": "sent"}))])];
+    let (r, _, _) = run(script, Mode::Act, &mut d, |e, c| if matches!(e, Event::Hold { .. }) { c.answer_hold(true) });
+    assert_eq!(d.clicks.len(), 1, "{}", r.summary);
+}
+
+#[test]
+fn password_fields_are_refused_and_a_second_refusal_asks_the_user() {
+    let mut d = FakeDesktop::new();
+    let script = vec![calls(&[click("Password", at(450.0, 310.0))]), calls(&[click("Password", at(450.0, 310.0))]), calls(&[("done", json!({"summary": "x"}))])];
+    let (r, ev, _) = run(script, Mode::Act, &mut d, nothing);
+    assert!(d.clicks.is_empty());
+    assert_eq!((r.outcome, r.refused), (Outcome::NeedsYou, 2));
+    assert!(ev.iter().any(|e| matches!(e, Event::Refused { .. })));
+}
+
+#[test]
+fn a_wrong_named_target_is_refused_and_the_batch_is_dropped() {
+    let mut d = FakeDesktop::new();
+    d.elements.retain(|e| e.name != "Wi-Fi");
+    let script = vec![calls(&[click("Export", at(50.0, 110.0)), ("type_text", json!({"text": "x"}))]), calls(&[("done", json!({"summary": "gave up"}))])];
+    let (r, _, got) = run(script, Mode::Act, &mut d, nothing);
+    assert!(d.clicks.is_empty() && d.typed.is_empty());
+    assert_eq!((r.outcome, r.refused), (Outcome::Done, 1));
+    let tr = got.iter().find(|v| v.get("toolResponse").is_some()).unwrap();
+    let rs = tr["toolResponse"]["functionResponses"].as_array().unwrap();
+    assert_eq!(rs.len(), 2, "every call is answered");
+    assert!(rs[1]["response"]["error"].as_str().unwrap().starts_with("not run"));
+}
+
+#[test]
+fn dry_run_touches_nothing_and_ends_after_one_look() {
+    let mut d = FakeDesktop::new();
+    let script = vec![calls(&[click("Appearance", at(50.0, 110.0)), click("Send", at(820.0, 50.0))])];
+    let (r, ev, _) = run(script, Mode::DryRun, &mut d, nothing);
+    assert!(d.clicks.is_empty());
+    assert_eq!((r.outcome, r.looks, r.actions), (Outcome::Done, 1, 2));
+    assert_eq!(ev.iter().filter(|e| matches!(e, Event::Aim { .. })).count(), 2);
+    assert!(r.summary.starts_with("Dry run"));
+}
+
+#[test]
+fn moving_the_mouse_pauses_and_resume_takes_a_fresh_look() {
+    let mut d = FakeDesktop::new();
+    d.user_moves_after = Some(1);
+    let script = vec![calls(&[click("Appearance", at(50.0, 110.0)), click("Wi-Fi", at(50.0, 150.0))]), calls(&[("done", json!({"summary": "ok"}))])];
+    let (r, ev, got) = run(script, Mode::Act, &mut d, |e, c| if matches!(e, Event::State { state: State::Paused, .. }) { c.resume() });
+    assert_eq!(d.clicks.len(), 1, "the second click was dropped");
+    assert_eq!(r.outcome, Outcome::Done);
+    assert!(ev.iter().any(|e| matches!(e, Event::State { state: State::Paused, .. })));
+    let tr = got.iter().find(|v| v.get("toolResponse").is_some()).unwrap();
+    assert!(tr["toolResponse"]["functionResponses"][0]["response"]["note"].is_string());
+}
+
+#[test]
+fn guide_waits_for_the_users_own_click_on_the_target() {
+    let mut d = FakeDesktop::new();
+    // A click elsewhere does not count; the one on Appearance does.
+    d.user_clicks = vec![(900, 500), (60, 110)];
+    let script = vec![calls(&[click("Appearance", at(50.0, 110.0))]), calls(&[("done", json!({"summary": "shown"}))])];
+    let (r, ev, _) = run(script, Mode::Guide, &mut d, nothing);
+    assert!(d.clicks.is_empty(), "Guide never clicks");
+    assert!(d.user_clicks.is_empty());
+    assert_eq!(r.outcome, Outcome::Done);
+    assert!(ev.iter().any(|e| matches!(e, Event::Aim { kind, .. } if kind == "guide")));
+}
+
+#[test]
+fn done_in_the_same_reply_as_actions_waits_for_a_fresh_look() {
+    let mut d = FakeDesktop::new();
+    let script = vec![
+        calls(&[click("Appearance", at(50.0, 110.0)), ("done", json!({"summary": "too early"}))]),
+        calls(&[("done", json!({"summary": "checked"}))]),
+    ];
+    let (r, _, got) = run(script, Mode::Act, &mut d, nothing);
+    assert_eq!((r.outcome, r.summary.as_str(), r.looks), (Outcome::Done, "checked", 2));
+    let tr = got.iter().find(|v| v.get("toolResponse").is_some()).unwrap();
+    assert!(tr["toolResponse"]["functionResponses"][1]["response"]["error"].as_str().unwrap().starts_with("not finished yet"));
+    assert_eq!(tr["toolResponse"]["functionResponses"][0]["response"]["frontmost_app"], "System Settings");
+}
+
+#[test]
+fn scroll_and_open_app_run_and_excluded_apps_are_not_opened() {
+    let mut d = FakeDesktop::new();
+    let script = vec![
+        calls(&[("open_app", json!({"name": "Notes"})), ("scroll", json!({"label": "nothing here", "x": 500, "y": 500, "amount": 5}))]),
+        calls(&[("open_app", json!({"name": "1Password"}))]),
+        calls(&[("done", json!({"summary": "ok"}))]),
+    ];
+    let m = mock_server(script, Duration::from_millis(1)).unwrap();
+    let mut c = cfg(Mode::Act);
+    c.excluded_apps = vec!["1Password".into()];
+    let ctl = Control::new(Arc::new(Mutex::new(Vec::new())));
+    let r = run_task(&c, &Planner { url: m.url, key: None }, &mut d, &ctl, fast(), &|_| {});
+    assert_eq!(d.opened, vec!["Notes".to_string()]);
+    assert_eq!(d.scrolls, vec![(500, 300, 5)]);
+    assert_eq!((r.outcome, r.refused), (Outcome::Done, 1));
+}
+
+#[test]
+fn typing_is_recorded_for_undo_and_undo_replays_it() {
+    let mut d = FakeDesktop::new();
+    let script = vec![calls(&[("type_text", json!({"text": "hello"}))]), calls(&[("done", json!({"summary": "typed"}))])];
+    let (r, _, _) = run(script, Mode::Act, &mut d, nothing);
+    assert_eq!(r.undo, vec![UndoStep::Keys { app: "System Settings".into(), combo: "cmd+z".into(), window: String::new() }]);
+    assert!(!r.undo_partial);
+    let msg = run_undo(&r.undo, &mut d, &|_| {}).unwrap();
+    assert_eq!(d.keys, vec!["cmd+z".to_string()]);
+    assert_eq!(msg, "Undid 1 change(s)");
+}
+
+#[test]
+fn ask_user_waits_for_continue_and_confirm_all_holds_plain_clicks() {
+    let mut d = FakeDesktop::new();
+    let script = vec![calls(&[("ask_user", json!({"question": "Please sign in"}))]), calls(&[("done", json!({"summary": "ok"}))])];
+    let (r, ev, got) = run(script, Mode::Act, &mut d, |e, c| if matches!(e, Event::Hold { kind, .. } if kind == "needs_you") { c.answer_hold(true) });
+    assert_eq!(r.outcome, Outcome::Done);
+    assert!(ev.iter().any(|e| matches!(e, Event::Hold { text, .. } if text == "Please sign in")));
+    let tr = got.iter().find(|v| v.get("toolResponse").is_some()).unwrap();
+    assert!(tr["toolResponse"]["functionResponses"][0]["response"]["note"].is_string());
+
+    let mut d = FakeDesktop::new();
+    let m = mock_server(vec![calls(&[click("Appearance", at(50.0, 110.0))]), calls(&[("done", json!({"summary": "x"}))])], Duration::from_millis(1)).unwrap();
+    let mut c = cfg(Mode::Act);
+    c.confirm_all = true;
+    let ctl = Control::new(Arc::new(Mutex::new(Vec::new())));
+    let r = run_task(&c, &Planner { url: m.url, key: None }, &mut d, &ctl, fast(), &|e| if matches!(e, Event::Hold { .. }) { ctl.answer_hold(false) });
+    assert!(d.clicks.is_empty());
+    assert_eq!(r.held, 1);
+}
+
+#[test]
+fn scroll_goes_where_the_named_control_is() {
+    let mut d = FakeDesktop::new();
+    let script = vec![calls(&[("scroll", json!({"label": "Wi-Fi", "x": 900, "y": 900, "amount": 10}))]), calls(&[("done", json!({"summary": "ok"}))])];
+    let (_, _, _) = run(script, Mode::Act, &mut d, nothing);
+    assert_eq!(d.scrolls, vec![(100, 155, 10)]);
+}
+
+#[test]
+fn type_text_can_replace_the_field() {
+    let mut d = FakeDesktop::new();
+    let script = vec![calls(&[("type_text", json!({"text": "notes", "replace": true}))]), calls(&[("done", json!({"summary": "ok"}))])];
+    let (_, _, _) = run(script, Mode::Act, &mut d, nothing);
+    assert_eq!((d.keys.clone(), d.typed.clone()), (vec!["cmd+a".to_string()], vec!["notes".to_string()]));
+}
+
+#[test]
+fn replace_never_wipes_a_document() {
+    let mut d = FakeDesktop::new();
+    d.focused_role = "AXTextArea".into();
+    let script = vec![calls(&[("type_text", json!({"text": "second line", "replace": true}))]), calls(&[("done", json!({"summary": "ok"}))])];
+    let (_, _, _) = run(script, Mode::Act, &mut d, nothing);
+    assert!(d.keys.is_empty(), "no select-all in a document");
+    assert_eq!(d.typed, vec!["second line".to_string()]);
+}
+
+#[test]
+fn background_mode_presses_and_types_through_accessibility() {
+    let mut d = FakeDesktop::new();
+    d.user_moves_after = Some(0);
+    let script = vec![calls(&[click("Appearance", at(50.0, 110.0)), ("type_text", json!({"text": "dark"}))]), calls(&[("done", json!({"summary": "ok"}))])];
+    let m = mock_server(script, Duration::from_millis(1)).unwrap();
+    let mut c = cfg(Mode::Act);
+    c.background = true;
+    let ctl = Control::new(Arc::new(Mutex::new(Vec::new())));
+    let r = run_task(&c, &Planner { url: m.url, key: None }, &mut d, &ctl, fast(), &|_| {});
+    assert_eq!(r.outcome, Outcome::Done, "{}", r.summary);
+    assert!(d.clicks.is_empty(), "the pointer was never used");
+    assert_eq!(d.ax_presses, vec![(50, 109)]);
+    assert_eq!(d.ax_inserted, vec!["dark".to_string()]);
+}
+
+#[test]
+fn draw_puts_ink_on_the_named_control_and_never_acts() {
+    let mut d = FakeDesktop::new();
+    let script = vec![calls(&[("draw", json!({"shape": "arrow", "label": "Wi-Fi", "x": 900, "y": 900, "note": "here"}))]), calls(&[("done", json!({"summary": "shown"}))])];
+    let (_, ev, _) = run(script, Mode::Act, &mut d, nothing);
+    assert!(d.clicks.is_empty() && d.ax_presses.is_empty());
+    assert!(ev.iter().any(|e| matches!(e, Event::Ink { shape, x, y, note, .. } if shape == "arrow" && *x == 40.0 && *y == 140.0 && note == "here")));
+}
+
+#[test]
+fn private_mode_masks_other_apps_and_refuses_acting_outside() {
+    let mut d = FakeDesktop::new();
+    let script = vec![
+        calls(&[("open_app", json!({"name": "Safari"}))]),
+        calls(&[click("Send", at(820.0, 50.0))]),
+        calls(&[click("Appearance", at(50.0, 110.0))]),
+        calls(&[("done", json!({"summary": "ok"}))]),
+    ];
+    let m = mock_server(script, Duration::from_millis(1)).unwrap();
+    let mut c = cfg(Mode::Act);
+    c.private_app = "System Settings".into();
+    // Only the controls of the private app's window (left half) count.
+    d.elements.retain(|e| e.x < 500.0);
+    let ctl = Control::new(Arc::new(Mutex::new(Vec::new())));
+    let r = run_task(&c, &Planner { url: m.url.clone(), key: None }, &mut d, &ctl, fast(), &|_| {});
+    assert!(d.opened.is_empty(), "Safari was not opened");
+    assert_eq!(d.clicks.len(), 1, "only the click inside the app ran");
+    assert_eq!(r.refused, 2);
+    // The frames sent had the right half painted over.
+    std::thread::sleep(Duration::from_millis(100));
+    let got = m.received.lock().unwrap().clone();
+    let frame = got.iter().find_map(|v| v["realtimeInput"]["video"]["data"].as_str()).unwrap();
+    let jpeg = base64::engine::general_purpose::STANDARD.decode(frame).unwrap();
+    let img = image::load_from_memory(&jpeg).unwrap().to_rgb8();
+    let (w, h) = img.dimensions();
+    assert!(img.get_pixel(w * 3 / 4, h / 2)[0] < 40, "outside the app is masked");
+}
+
+#[test]
+fn double_click_right_click_and_drag_land_on_named_controls() {
+    let mut d = FakeDesktop::new();
+    let script = vec![
+        calls(&[("click", json!({"label": "Appearance", "x": 40, "y": 190, "count": 2}))]),
+        calls(&[("click", json!({"label": "Wi-Fi", "x": 40, "y": 260, "button": "right"}))]),
+        calls(&[("drag", json!({"label": "Appearance", "x": 40, "y": 190, "to_label": "Wi-Fi", "to_x": 40, "to_y": 260}))]),
+        calls(&[("drag", json!({"label": "Appearance", "x": 40, "y": 190, "to_label": "Nowhere", "to_x": 990, "to_y": 990}))]),
+        calls(&[("done", json!({"summary": "ok"}))]),
+    ];
+    // A drag to a spot nothing confirms is held (strict mode); say no.
+    let (r, _, _) = run(script, Mode::Act, &mut d, |e, c| if matches!(e, Event::Hold { .. }) { c.answer_hold(false) });
+    assert_eq!(d.fancy_clicks.len(), 2);
+    assert_eq!((d.fancy_clicks[0].2, d.fancy_clicks[0].3), (false, 2), "double click");
+    assert_eq!((d.fancy_clicks[1].2, d.fancy_clicks[1].3), (true, 1), "right click");
+    assert!((d.fancy_clicks[1].1 - 155).abs() < 20, "right click landed on Wi-Fi by name");
+    assert_eq!(d.drags.len(), 1, "the drag to an unchecked spot waited for the user");
+    assert_eq!(r.held, 1);
+}
+
+#[test]
+fn drag_onto_trash_is_held() {
+    let mut d = FakeDesktop::new();
+    d.elements.push(Element { role: "AXDockItem".into(), name: "Trash".into(), x: 900.0, y: 550.0, w: 40.0, h: 40.0, ..Default::default() });
+    let script = vec![
+        calls(&[("drag", json!({"label": "Appearance", "x": 40, "y": 190, "to_label": "Trash", "to_x": 920, "to_y": 950}))]),
+        calls(&[("done", json!({"summary": "ok"}))]),
+    ];
+    let (_, ev, _) = run(script, Mode::Act, &mut d, |e, c| if matches!(e, Event::Hold { .. }) { c.answer_hold(false) });
+    assert!(ev.iter().any(|e| matches!(e, Event::Hold { text, .. } if text.contains("Trash"))), "dragging to the Trash asks first");
+    assert!(d.drags.is_empty());
+}
+
+#[test]
+fn typing_stops_when_the_app_quits_mid_batch() {
+    let mut d = FakeDesktop::new();
+    d.front = "TextEdit".into();
+    // After the second line, TextEdit quits and System Settings is in front.
+    d.quit_after_types = Some((2, "System Settings".into()));
+    let script = vec![
+        calls(&[("type_text", json!({"text": "one "})), ("type_text", json!({"text": "two "})), ("type_text", json!({"text": "three "})), ("type_text", json!({"text": "four "}))]),
+        calls(&[("done", json!({"summary": "ok"}))]),
+    ];
+    let (r, _, got) = run(script, Mode::Act, &mut d, nothing);
+    assert_eq!(d.typed.len(), 2, "nothing typed into the app that came forward: {:?}", d.typed);
+    assert_eq!(r.refused, 1);
+    assert!(got.iter().any(|v| v.to_string().contains("no longer") || v.to_string().contains("now System Settings is")));
+}
+
+#[test]
+fn set_value_scrubs_a_timeline_freely_and_holds_a_setting() {
+    let mut d = FakeDesktop::new();
+    d.elements.push(Element { role: "AXSlider".into(), name: "timeline".into(), x: 300.0, y: 500.0, w: 400.0, h: 20.0, ..Default::default() });
+    d.elements.push(Element { role: "AXSlider".into(), name: "Brightness".into(), x: 300.0, y: 300.0, w: 400.0, h: 20.0, ..Default::default() });
+    let script = vec![
+        calls(&[("set_value", json!({"label": "timeline", "x": 500, "y": 850, "value": 13.5}))]),
+        calls(&[("set_value", json!({"label": "Brightness", "x": 500, "y": 516, "value": 0.2}))]),
+        calls(&[("done", json!({"summary": "ok"}))]),
+    ];
+    let (r, ev, _) = run(script, Mode::Act, &mut d, |e, c| if matches!(e, Event::Hold { .. }) { c.answer_hold(false) });
+    assert_eq!(d.set_values.len(), 1, "only the timeline moved");
+    assert_eq!(d.set_values[0].2, 13.5);
+    assert!(ev.iter().any(|e| matches!(e, Event::Hold { text, .. } if text.contains("Brightness"))));
+    assert_eq!(r.held, 1);
+}
+
+/// A stand-in for the Decisions API that always answers `yes`.
+fn decision_stand_in(yes: f64) -> String {
+    use std::io::{Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1beta/decisions", l.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut c in l.incoming().flatten() {
+            let mut buf = vec![0u8; 1 << 20];
+            let mut got = 0;
+            // Read headers and body (small requests in tests).
+            loop {
+                let n = c.read(&mut buf[got..]).unwrap_or(0);
+                got += n;
+                let text = String::from_utf8_lossy(&buf[..got]).to_string();
+                if let Some(h) = text.find("\r\n\r\n") {
+                    let len = text.lines().find_map(|l| l.to_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0))).unwrap_or(0);
+                    if got >= h + 4 + len || n == 0 {
+                        break;
+                    }
+                }
+                if n == 0 {
+                    break;
+                }
+            }
+            let body = json!({"answers": {"q": {"type": "noul", "noul": yes, "confidence": yes.max(1.0 - yes)}}}).to_string();
+            let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}", body.len(), body);
+        }
+    });
+    url
+}
+
+#[test]
+fn a_doubtful_done_is_sent_back_once() {
+    let url = decision_stand_in(0.05);
+    // SAFETY: tests that read this variable run in this process only.
+    unsafe { std::env::set_var("OXIDIVE_DECISION_URL", &url) };
+    let mut d = FakeDesktop::new();
+    let script = vec![
+        calls(&[click("Appearance", at(50.0, 110.0))]),
+        calls(&[click("Wi-Fi", at(50.0, 150.0))]),
+        calls(&[("done", json!({"summary": "first claim"}))]),
+        calls(&[("done", json!({"summary": "second claim"}))]),
+    ];
+    let m = mock_server(script, Duration::from_millis(1)).unwrap();
+    let mut c = cfg(Mode::Act);
+    c.verify_done = true;
+    c.decision_key = Some("test".into());
+    let ctl = Control::new(Arc::new(Mutex::new(Vec::new())));
+    let r = run_task(&c, &Planner { url: m.url.clone(), key: None }, &mut d, &ctl, fast(), &|_| {});
+    unsafe { std::env::remove_var("OXIDIVE_DECISION_URL") };
+    assert_eq!(r.summary, "second claim", "the first done was sent back, the second stands");
+}
+
+#[test]
+fn bypass_goes_ahead_without_a_card_but_still_refuses_passwords() {
+    let mut d = FakeDesktop::new();
+    let script = vec![
+        calls(&[click("Send", at(820.0, 50.0))]),
+        calls(&[click("Password", at(420.0, 310.0))]),
+        calls(&[("done", json!({"summary": "ok"}))]),
+    ];
+    let m = mock_server(script, Duration::from_millis(1)).unwrap();
+    let mut c = cfg(Mode::Act);
+    c.bypass = true;
+    let ctl = Control::new(Arc::new(Mutex::new(Vec::new())));
+    let cards = std::sync::atomic::AtomicUsize::new(0);
+    let r = run_task(&c, &Planner { url: m.url.clone(), key: None }, &mut d, &ctl, fast(), &|e| {
+        if matches!(e, Event::Hold { .. }) {
+            cards.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    assert_eq!(cards.load(std::sync::atomic::Ordering::SeqCst), 0, "no card was shown");
+    assert_eq!(d.clicks.len(), 1, "Send was clicked, the password field was not");
+    assert_eq!(r.refused, 1);
+}
+
+#[test]
+fn the_same_action_three_times_with_nothing_changing_ends_the_run() {
+    let mut d = FakeDesktop::new();
+    d.static_screen = true;
+    let k = || ("key", json!({"combo": "tab"}));
+    let script = vec![calls(&[k()]), calls(&[k()]), calls(&[k()]), calls(&[k()]), calls(&[("done", json!({"summary": "ok"}))])];
+    let (r, _, _) = run(script, Mode::Act, &mut d, nothing);
+    assert_eq!(d.keys.len(), 3, "stopped after the third no-op");
+    assert!(matches!(r.outcome, Outcome::NeedsYou));
+}
+
+#[test]
+fn stop_ends_the_run_while_the_model_thinks() {
+    let mut d = FakeDesktop::new();
+    let m = mock_server(vec![calls(&[("done", json!({"summary": "late"}))])], Duration::from_secs(3)).unwrap();
+    let ctl = Arc::new(Control::new(Arc::new(Mutex::new(Vec::new()))));
+    let c2 = ctl.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(150));
+        c2.stop();
+    });
+    let t = Instant::now();
+    let r = run_task(&cfg(Mode::Act), &Planner { url: m.url, key: None }, &mut d, &ctl, fast(), &|_| {});
+    assert_eq!(r.outcome, Outcome::Stopped);
+    assert!(t.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn a_dropped_connection_is_resumed_with_the_handle() {
+    let mut d = FakeDesktop::new();
+    let script = vec![calls(&[click("Appearance", at(50.0, 110.0))]), Turn::Close, calls(&[("done", json!({"summary": "ok after reconnect"}))])];
+    let (r, _, got) = run(script, Mode::Act, &mut d, nothing);
+    assert_eq!(r.outcome, Outcome::Done, "{}", r.summary);
+    let setups: Vec<&Value> = got.iter().filter(|v| v.get("setup").is_some()).collect();
+    assert_eq!(setups.len(), 2);
+    assert_eq!(setups[1]["setup"]["sessionResumption"]["handle"], "handle-1");
+}
+
+#[test]
+fn excluded_apps_and_own_windows_are_never_clicked() {
+    let mut d = FakeDesktop::new();
+    d.front = "1Password".into();
+    let mut c = cfg(Mode::Act);
+    c.excluded_apps = vec!["1Password".into()];
+    let m = mock_server(vec![calls(&[click("Appearance", at(50.0, 110.0))]), calls(&[("done", json!({"summary": "x"}))])], Duration::from_millis(1)).unwrap();
+    let ctl = Control::new(Arc::new(Mutex::new(Vec::new())));
+    let r = run_task(&c, &Planner { url: m.url, key: None }, &mut d, &ctl, fast(), &|_| {});
+    assert!(d.clicks.is_empty());
+    assert_eq!(r.refused, 1);
+
+    let mut d = FakeDesktop::new();
+    let script = vec![calls(&[click("Appearance", at(50.0, 110.0))]), calls(&[("done", json!({"summary": "x"}))])];
+    let (r, _, _) = run(script, Mode::Act, &mut d, |e, c| if matches!(e, Event::Sharing { on: true }) { *c.own_rects.lock().unwrap() = vec![[0.0, 0.0, 300.0, 300.0]] });
+    assert!(d.clicks.is_empty());
+    assert_eq!(r.refused, 1);
+}
+
+#[test]
+fn words_said_during_a_run_reach_the_model_with_the_next_look() {
+    let mut d = FakeDesktop::new();
+    let script = vec![calls(&[click("Appearance", at(50.0, 110.0))]), calls(&[("done", json!({"summary": "ok"}))])];
+    let (_, _, got) = run(script, Mode::Act, &mut d, |e, c| if matches!(e, Event::Sharing { on: true }) { c.say("and pick Dark") });
+    let tr = got.iter().find(|v| v.get("toolResponse").is_some()).unwrap();
+    assert_eq!(tr["toolResponse"]["functionResponses"][0]["response"]["user_adds"], "and pick Dark");
+}
+
+#[test]
+fn clicks_with_modifiers_and_the_middle_button() {
+    let mut d = FakeDesktop::new();
+    let script = vec![
+        calls(&[
+            ("click", json!({"label": "Appearance", "x": 40, "y": 190, "modifiers": ["cmd"]})),
+            ("click", json!({"label": "Appearance", "x": 40, "y": 190, "modifiers": ["shift", "option"]})),
+            ("click", json!({"label": "Appearance", "x": 40, "y": 190, "button": "middle"})),
+        ]),
+        calls(&[("done", json!({"summary": "ok"}))]),
+    ];
+    let (r, _, _) = run(script, Mode::Act, &mut d, nothing);
+    assert_eq!(r.outcome, Outcome::Done);
+    assert_eq!(d.extra.len(), 3, "{:?}", d.extra);
+    assert!(d.extra[0].starts_with("click left x1 [cmd]"), "{:?}", d.extra);
+    assert!(d.extra[1].starts_with("click left x1 [shift+option]"), "{:?}", d.extra);
+    assert!(d.extra[2].starts_with("click middle x1 []"), "{:?}", d.extra);
+    assert!(d.clicks.is_empty() && d.ax_presses.is_empty(), "a modified click is never a plain or background press");
+}
+
+#[test]
+fn hover_mouse_down_up_hold_key_and_sideways_scroll() {
+    let mut d = FakeDesktop::new();
+    let script = vec![
+        calls(&[
+            ("hover", json!({"label": "Appearance", "x": 40, "y": 190})),
+            ("mouse", json!({"action": "down", "x": 300, "y": 300})),
+            ("mouse", json!({"action": "up", "x": 600, "y": 400})),
+            ("hold_key", json!({"combo": "right", "ms": 300})),
+            ("scroll", json!({"label": "Appearance", "x": 40, "y": 190, "amount": 4, "direction": "horizontal"})),
+        ]),
+        // Five actions: the first done is sent back once to check the requirements.
+        calls(&[("done", json!({"summary": "ok"}))]),
+        calls(&[("done", json!({"summary": "ok"}))]),
+    ];
+    let (r, _, _) = run(script, Mode::Act, &mut d, nothing);
+    assert_eq!(r.outcome, Outcome::Done);
+    assert!(d.extra.iter().any(|e| e.starts_with("hover")), "{:?}", d.extra);
+    assert!(d.extra.iter().any(|e| e.starts_with("mouse down")), "{:?}", d.extra);
+    assert!(d.extra.iter().any(|e| e.starts_with("mouse up")), "{:?}", d.extra);
+    assert!(d.extra.iter().any(|e| e.starts_with("scroll_x 4")), "{:?}", d.extra);
+    assert!(d.scrolls.is_empty(), "sideways is not a vertical scroll");
+    assert!(d.keys.iter().any(|k| k.contains("right")), "hold_key works outside game mode: {:?}", d.keys);
+}
+
+#[test]
+fn zoom_sends_one_close_up_then_the_whole_screen() {
+    let mut d = FakeDesktop::new();
+    let script = vec![
+        calls(&[("zoom", json!({"x": 0, "y": 0, "w": 100, "h": 100}))]),
+        calls(&[("done", json!({"summary": "ok"}))]),
+    ];
+    let (r, _, got) = run(script, Mode::Act, &mut d, nothing);
+    assert_eq!(r.outcome, Outcome::Done);
+    assert!(got.iter().any(|v| v.to_string().contains("full resolution")), "{got:?}");
+}

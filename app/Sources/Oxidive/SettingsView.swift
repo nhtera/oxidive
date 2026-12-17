@@ -26,6 +26,7 @@ struct SettingsView: View {
     @AppStorage("maxActions") private var maxActions = 0
     @AppStorage("routeHard") private var routeHard = true
     @AppStorage("autoUpdate") private var autoUpdate = true
+    @AppStorage("updateChannel") private var updateChannel = "stable"
     @AppStorage("barShortcut") private var barShortcut = "both"
     @AppStorage("hardModel") private var hardModel = "gemini-3.8-flash"
     @AppStorage("pointerCmd") private var pointerCmd = ""
@@ -64,6 +65,10 @@ struct SettingsView: View {
             }
             Section("Updates") {
                 Toggle("Install new versions automatically (between tasks)", isOn: $autoUpdate)
+                Picker("Channel", selection: $updateChannel) {
+                    Text("Stable").tag("stable")
+                    Text("Beta (earlier, less tested)").tag("beta")
+                }
                 Text("Oxidive \(Updater.current). New versions come from github.com/\(Updater.repo) and are checked to be signed by the same developer and notarized before they are installed.")
                     .font(.caption).foregroundStyle(.secondary)
             }

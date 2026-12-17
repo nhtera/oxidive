@@ -1,0 +1,58 @@
+//! Lists of on-screen control names given to the planner.
+
+/// Named controls of the frontmost app that are on screen, for the model to
+/// pick from by name. Capped so a busy app does not flood the context.
+pub(super) fn visible_names(all: &[crate::target::Element], screen: (f64, f64), n: usize) -> String {
+    let mut names: Vec<String> = Vec::new();
+    for e in all {
+        let (cx, cy) = e.center();
+        let on = cx >= 0.0 && cy >= 0.0 && cx <= screen.0 && cy <= screen.1 && e.w >= 4.0 && e.h >= 4.0;
+        let name = e.name.trim();
+        if on && !name.is_empty() && name.len() <= 40 && !names.iter().any(|x| x == name || x.starts_with(&format!("{name} ="))) {
+            let v = e.value.trim();
+            names.push(if v.is_empty() || v.len() > 30 { name.to_string() } else { format!("{name} = {v}") });
+        }
+        if names.len() >= n {
+            break;
+        }
+    }
+    names.join(" | ")
+}
+
+/// The names of the controls closest to a point, nearest first, without repeats.
+pub(super) fn nearby_names(all: &[crate::target::Element], aim: (f64, f64), n: usize) -> String {
+    let mut v: Vec<&crate::target::Element> = all.iter().filter(|e| !e.name.trim().is_empty()).collect();
+    let d = |e: &crate::target::Element| {
+        let (cx, cy) = e.center();
+        (cx - aim.0).powi(2) + (cy - aim.1).powi(2)
+    };
+    v.sort_by(|a, b| d(a).total_cmp(&d(b)));
+    let mut names: Vec<String> = Vec::new();
+    for e in v {
+        let name = e.name.trim().to_string();
+        if !names.contains(&name) {
+            names.push(name);
+        }
+        if names.len() >= n {
+            break;
+        }
+    }
+    if names.is_empty() { "none found".into() } else { names.join(", ") }
+}
+
+/// Whether clicking this control may change something Undo cannot reach.
+/// Labels, rows, tabs, links and menu titles only navigate; buttons and menu
+/// commands may act, except the few that only move around or close.
+pub(super) fn changes_something(role: &str, name: &str) -> bool {
+    const NAV: [&str; 9] = ["back", "forward", "done", "ok", "cancel", "close", "search", "show all", "new"];
+    match role {
+        "AXStaticText" | "AXRow" | "AXCell" | "AXMenuBarItem" | "AXLink" | "AXTab" | "AXOutlineRow" | "AXImage" | "AXGroup" => false,
+        "AXButton" | "AXMenuItem" | "AXMenuButton" | "AXPopUpButton" => !NAV.contains(&name.trim().to_lowercase().as_str()),
+        _ => true,
+    }
+}
+
+pub(super) fn round1(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
+}
+

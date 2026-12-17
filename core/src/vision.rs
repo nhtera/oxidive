@@ -192,7 +192,16 @@ pub fn mask_outside(f: &mut Frame, keep: &[(usize, usize, usize, usize)]) {
 
 /// Crop (x, y, w, h), shrink to at most `max_w` wide, encode as JPEG.
 pub fn encode_jpeg(f: &Frame, crop: Option<(usize, usize, usize, usize)>, max_w: usize, quality: u8) -> Result<Vec<u8>> {
-    let (x0, y0, cw, ch) = crop.unwrap_or((0, 0, f.w, f.h));
+    // A crop is kept inside the frame: one reaching past its edge (a zoom
+    // near the bottom right) once panicked here.
+    let (x0, y0, cw, ch) = match crop {
+        Some((x, y, w, h)) => {
+            let x = x.min(f.w.saturating_sub(1));
+            let y = y.min(f.h.saturating_sub(1));
+            (x, y, w.min(f.w - x).max(1), h.min(f.h - y).max(1))
+        }
+        None => (0, 0, f.w, f.h),
+    };
     let mut rgba = Vec::with_capacity(cw * ch * 4);
     for y in y0..y0 + ch {
         let row = &f.data[(y * f.w + x0) * 4..(y * f.w + x0 + cw) * 4];
@@ -305,5 +314,17 @@ mod mask_tests {
         let d = tile_diff_masked(&a, &b, Some(&ambient));
         assert_eq!(d.changed_tiles, 1);
         assert_eq!(d.bbox, Some((192, 64, 64, 64)));
+    }
+}
+
+#[cfg(test)]
+mod crop_tests {
+    use super::*;
+
+    #[test]
+    fn a_crop_past_the_edge_is_kept_inside_the_frame() {
+        let f = Frame { w: 100, h: 80, data: vec![0; 100 * 80 * 4], bgra: true };
+        assert!(encode_jpeg(&f, Some((90, 70, 50, 50)), 1600, 80).is_ok());
+        assert!(encode_jpeg(&f, Some((500, 500, 10, 10)), 1600, 80).is_ok());
     }
 }

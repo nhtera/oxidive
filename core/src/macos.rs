@@ -181,6 +181,65 @@ impl Desktop for MacDesktop {
         Ok(())
     }
 
+    fn click_full(&mut self, x: i32, y: i32, button: &str, count: u32, mods: &[String]) -> Result<()> {
+        self.move_to(x, y)?;
+        let keys: Vec<Key> = mods
+            .iter()
+            .filter_map(|m| match m.trim().to_lowercase().as_str() {
+                "cmd" | "command" | "meta" => Some(Key::Meta),
+                "shift" => Some(Key::Shift),
+                "option" | "alt" | "opt" => Some(Key::Alt),
+                "ctrl" | "control" => Some(Key::Control),
+                _ => None,
+            })
+            .collect();
+        for k in &keys {
+            self.enigo.key(*k, Direction::Press).map_err(|e| anyhow!("{e}"))?;
+        }
+        let b = match button {
+            "right" => Button::Right,
+            "middle" => Button::Middle,
+            _ => Button::Left,
+        };
+        let mut r = Ok(());
+        for _ in 0..count.max(1) {
+            if let Err(e) = self.enigo.button(b, Direction::Click) {
+                r = Err(anyhow!("{e}"));
+                break;
+            }
+        }
+        // Always let go of the modifiers, even after a failed click.
+        for k in keys.iter().rev() {
+            let _ = self.enigo.key(*k, Direction::Release);
+        }
+        r
+    }
+
+    fn hover(&mut self, x: i32, y: i32) -> Result<()> {
+        self.move_to(x, y)
+    }
+
+    fn scroll_x(&mut self, x: i32, y: i32, dx: i32) -> Result<()> {
+        self.move_to(x, y)?;
+        self.enigo.scroll(dx, Axis::Horizontal).map_err(|e| anyhow!("{e}"))
+    }
+
+    fn mouse_button(&mut self, x: i32, y: i32, down: bool) -> Result<()> {
+        if down {
+            self.move_to(x, y)?;
+            self.enigo.button(Button::Left, Direction::Press).map_err(|e| anyhow!("{e}"))
+        } else {
+            // Move while pressed in steps, so apps see a drag, then release.
+            if let Some((cx, cy)) = self.cursor() {
+                for i in 1..=10 {
+                    let _ = self.enigo.move_mouse(cx + (x - cx) * i / 10, cy + (y - cy) * i / 10, Coordinate::Abs);
+                    std::thread::sleep(std::time::Duration::from_millis(16));
+                }
+            }
+            self.enigo.button(Button::Left, Direction::Release).map_err(|e| anyhow!("{e}"))
+        }
+    }
+
     fn drag(&mut self, from: (i32, i32), to: (i32, i32)) -> Result<()> {
         self.move_to(from.0, from.1)?;
         self.enigo.button(Button::Left, Direction::Press).map_err(|e| anyhow!("{e}"))?;

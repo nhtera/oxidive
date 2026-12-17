@@ -1,0 +1,26 @@
+name: CI
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust tests
+        run: cargo test --release
+      - name: Build the core
+        run: cargo build --release
+      - name: Build the app (Swift)
+        run: cd app && swift build -c release
+      - name: End-to-end run on the pretend screen
+        run: |
+          out=$(./target/release/oxidive-core run --fake --task "Open Calculator and compute 2 plus 2" --mode act 2>&1)
+          echo "$out" | tail -3
+          echo "$out" | grep -q '"outcome":"done"'
+      - name: Panic hook leaves a trace
+        run: |
+          HOME="$RUNNER_TEMP" ./target/release/oxidive-core panic-test || true
+          grep -q "PANIC in oxidive-core" "$RUNNER_TEMP/Library/Logs/Oxidive/core-panic.log"

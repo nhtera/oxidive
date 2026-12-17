@@ -37,6 +37,24 @@ pub trait Desktop {
     fn click_with(&mut self, x: i32, y: i32, _right: bool, _count: u32) -> Result<()> {
         self.click(x, y)
     }
+    /// A click with any button (left, right, middle), a count and held
+    /// modifier keys (cmd, shift, option, ctrl).
+    fn click_full(&mut self, x: i32, y: i32, button: &str, count: u32, mods: &[String]) -> Result<()> {
+        let _ = mods;
+        self.click_with(x, y, button == "right", count)
+    }
+    /// Move the pointer over a point without clicking (menus that open on hover, tooltips).
+    fn hover(&mut self, _x: i32, _y: i32) -> Result<()> {
+        Ok(())
+    }
+    /// Scroll sideways by whole wheel steps; positive `dx` scrolls right.
+    fn scroll_x(&mut self, _x: i32, _y: i32, _dx: i32) -> Result<()> {
+        Ok(())
+    }
+    /// Press (down) or release (up) the left button at a point, for a free-form drag or drawing.
+    fn mouse_button(&mut self, x: i32, y: i32, down: bool) -> Result<()> {
+        if down { Ok(()) } else { self.click(x, y) }
+    }
     /// Press at `from`, move to `to` in steps, release.
     fn drag(&mut self, _from: (i32, i32), to: (i32, i32)) -> Result<()> {
         self.click(to.0, to.1)

@@ -27,6 +27,8 @@ final class Updater {
     }()
     private var staged: URL?
 
+    static var beta: Bool { UserDefaults.standard.string(forKey: "updateChannel") == "beta" }
+
     static var current: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0" }
 
     func start() {
@@ -36,13 +38,15 @@ final class Updater {
 
     /// Ask GitHub for the newest release (betas included).
     func check(manual: Bool = false) {
-        guard let url = URL(string: "https://api.github.com/repos/\(Updater.repo)/releases?per_page=5") else { return }
+        guard let url = URL(string: "https://api.github.com/repos/\(Updater.repo)/releases?per_page=20") else { return }
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 20)
         req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         session.dataTask(with: req) { [weak self] data, _, _ in
             guard let self, let data,
                   let list = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]],
-                  let rel = list.first(where: { ($0["draft"] as? Bool) != true }),
+                  // Stable takes full releases only; Beta also takes the
+                  // pre-releases.
+                  let rel = list.first(where: { ($0["draft"] as? Bool) != true && (Updater.beta || ($0["prerelease"] as? Bool) != true) }),
                   let tag = rel["tag_name"] as? String else { return }
             let version = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
             guard Updater.newer(version, than: Updater.current) else {

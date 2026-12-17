@@ -1,0 +1,176 @@
+//! What the planner is told: the system prompt, the tool declarations,
+//! the notes for some apps and the opening message of a task.
+use serde_json::{Value, json};
+
+use crate::live::FnCall;
+use crate::protocol::{Mode, TaskConfig};
+
+pub(super) const SYSTEM: &str = "You operate the user's Mac through tools. Never describe what you will do: call tools at once. \
+When several next steps are already certain, call them together in order in one reply. \
+For click, label is the visible name of the control exactly as shown, and x, y are your best guess of its centre on a 0-999 grid over the screenshot. \
+After your tools run you receive the results and a fresh screenshot. If a click was refused, read what is there and choose again. \
+Results say what is in front now (in_front_now, front_changed_from) and what a field now reads (field_now_reads): trust them to tell whether a window or dialog closed or a name was typed right, and do only what the task asks, nothing more. \
+To report text the user asked for (a title, a result, a number), read it with read_text rather than from the screenshot. \
+In a Save or Open dialog, choose the folder with cmd+shift+g, type its full path (~ is fine) and press return; then put the name in the name field with type_text and replace true, and press return. \
+If an action was held and the user said no, do not try it another way: call done and say so. \
+If a result carries user_adds, the user has added to the task: follow it. If it carries notes_for_this_app, follow those notes while in that app. \
+If the screen has not changed yet, call wait. Call done with a short summary as soon as the request is complete, or when you cannot proceed. \
+Never type passwords or one-time codes: when a step needs one, or a choice only the user can make, call ask_user and continue after they finish. \
+To start or switch to an app use open_app, not Spotlight. If what you need is not visible, scroll the list or page that should hold it, naming a visible control inside that list as the scroll label, by 5 to 20 steps (each step is about 5% of the list). \
+To read a setting, read its value from visible_controls; never click a slider, switch, checkbox or pop-up unless the user asked to change that setting. \
+In Guide mode, show each step with draw (circle, arrow or highlight, with a short note) and then click it the way the user would; the user does the clicking. \
+Each look comes with frontmost_app and visible_controls, the names Accessibility reports for what is on screen (with = value for the state of sliders, switches, checkboxes and pop-ups; 1 means on): for click, use one of those names as the label whenever one fits; the point only breaks ties. If a click is refused, pick another name from the list.";
+
+pub(super) const GAME: &str = " GAME MODE: the screen is a real-time game that never stops moving, and each of your looks takes about a second, too slow to react to it. \
+Do not try to time single key presses against moving obstacles. For anything that needs a reaction, call reflex with the player's colour (player_color) so the Mac finds the player itself and watches the space just ahead of it, and the key to press. With player_color it runs until the game stops moving (game over), up to 5 minutes, so leave seconds out. Pass start_key (the key that starts the game) so the game starts and is watched in the same step. \
+The Mac then presses the key every time something enters the box, much faster than you can; afterwards you get a fresh look and the counts. \
+If the player died, call reflex again with start_key set to the key that restarts the game (never restart with a separate key press first: the game would run while you think), adjusting: raise ahead if it died with presses too late, lower it if too early. \
+Your last reflex box is drawn in magenta on later screenshots: check it sits where obstacles pass, just ahead of the player and not over the ground line, and correct it. \
+Use hold_key to hold a key down for a time (to move or steer). Keep calling reflex until the user's goal is reached or the user stops you.";
+
+pub fn declarations() -> Value {
+    declarations_for(false)
+}
+
+/// The tools, with the game tools when `game` is on.
+pub fn declarations_for(game: bool) -> Value {
+    let mut v = base_declarations();
+    if game {
+        let (i, s) = (json!({"type": "INTEGER"}), json!({"type": "STRING"}));
+        let f = |name: &str, desc: &str, props: Value, req: &[&str]| {
+            json!({"name": name, "description": desc, "behavior": "BLOCKING", "parameters": {"type": "OBJECT", "properties": props, "required": req}})
+        };
+        if let Some(a) = v.as_array_mut() {
+            a.push(f("reflex", "Real-time games: watch a box on screen and press key every time something enters it, locally and fast, for seconds (1 to 30; with player_color up to 300 and it ends by itself when the game stops moving, so leave seconds out). Best: give player_color (the colour of the character you control, such as red or #c0392b) and the Mac finds the player and watches the space just ahead of it: direction (right, left, up, down; default right, where obstacles come from), ahead = gap in points between the player and the box (default 20; larger if jumps come too late), reach = box length in points (default 100). start_key presses that key first (start or restart the game) and begins watching at once: use it whenever the game is not running yet or is over, so it never runs unwatched. Otherwise give the box as x, y, w, h on the 0-999 grid. hold_ms holds the key (0 = tap). fill is the share of the box that must be covered (default 0.04). cooldown_ms ignores the box after each press (default 250).",
+                json!({"start_key": s, "player_color": s, "direction": s, "ahead": i, "reach": i, "x": i, "y": i, "w": i, "h": i, "key": s, "seconds": i, "hold_ms": i, "fill": {"type": "NUMBER"}, "cooldown_ms": i}), &["key"]));
+        }
+    }
+    v
+}
+
+pub(super) fn system_for(game: bool) -> String {
+    if game { format!("{SYSTEM}{GAME}") } else { SYSTEM.to_string() }
+}
+
+pub(super) fn base_declarations() -> Value {
+    let f = |name: &str, desc: &str, props: Value, req: &[&str]| {
+        json!({"name": name, "description": desc, "behavior": "BLOCKING", "parameters": {"type": "OBJECT", "properties": props, "required": req}})
+    };
+    let (i, s) = (json!({"type": "INTEGER"}), json!({"type": "STRING"}));
+    json!([
+        f("click", "Click a control. count 2 double-clicks (open a file or folder in Finder, select a word); button right opens its context menu, middle opens a link in a new tab. modifiers holds keys during the click: cmd adds a file to a selection or opens a link in a background tab, shift selects a range, option and ctrl as apps define.",
+          json!({"label": s, "x": i, "y": i, "count": i, "button": {"type": "STRING", "enum": ["left", "right", "middle"]}, "modifiers": {"type": "ARRAY", "items": {"type": "STRING", "enum": ["cmd", "shift", "option", "ctrl"]}}}), &["label", "x", "y"]),
+        f("hover", "Move the pointer over a control without clicking, for menus that open on hover, tooltips or controls that appear on hover, then look again.",
+          json!({"label": s, "x": i, "y": i}), &["label", "x", "y"]),
+        f("mouse", "Press (down) or release (up) the left mouse button at a point, for free-form dragging or drawing a stroke: down at the start, then up at the end (the pointer moves there pressed). x, y on the 0-999 grid.",
+          json!({"action": {"type": "STRING", "enum": ["down", "up"]}, "x": i, "y": i}), &["action", "x", "y"]),
+        f("hold_key", "Hold a key down for ms milliseconds (up to 5000): an arrow to seek in a video or move in a game, a key that repeats while held.", json!({"combo": s, "ms": i}), &["combo", "ms"]),
+        f("zoom", "Look closer: the next picture you get is this region (x, y, w, h on the 0-999 grid) at full resolution, to read small text or tell small icons apart. Use read_text first when the text is a control's.",
+          json!({"x": i, "y": i, "w": i, "h": i}), &["x", "y", "w", "h"]),
+        f("drag", "Drag from one control to another: move a file into a folder or the Trash, a window by its title bar, a slider's knob, or select text from its first word (label) to its last (to_label).",
+          json!({"label": s, "x": i, "y": i, "to_label": s, "to_x": i, "to_y": i}), &["label", "x", "y", "to_label", "to_x", "to_y"]),
+        f("set_value", "Set a slider to a number directly, without dragging: a video or audio timeline (seconds), a scroll position, a volume. label is the slider's name as listed in the visible controls (sliders are listed with = their current value). Changing a setting's slider asks the user first. To find a moment in a video, keep it paused (do not press play), jump through it no more than 1 second at a time, finer (0.25 s) once close, and report only what a screenshot actually showed.",
+          json!({"label": s, "x": i, "y": i, "value": {"type": "NUMBER"}}), &["label", "x", "y", "value"]),
+        f("read_text", "Read the exact text of a control or result on screen (a result window, a title, a number, a message) instead of reading it off the screenshot. label names it; x, y aim at it.",
+          json!({"label": s, "x": i, "y": i}), &["label", "x", "y"]),
+        f("type_text", "Type text into the focused field. Set replace to true only to clear a one-line field first (the name in a Save dialog, a search box, a rename); it is ignored in documents and other multi-line text, where text is added at the cursor.", json!({"text": s, "replace": {"type": "BOOLEAN"}}), &["text"]),
+        f("key", "Press a key or chord, such as return, escape, cmd+space, cmd+w.", json!({"combo": s}), &["combo"]),
+        f("scroll", "Scroll a list or page to reveal more. label is the name of any visible control inside the list or page to scroll (this decides where to scroll); x, y are a rough point. amount is in wheel steps; positive scrolls down, negative up. direction horizontal scrolls sideways (positive right, negative left), for wide tables and timelines.", json!({"label": s, "x": i, "y": i, "amount": i, "direction": {"type": "STRING", "enum": ["vertical", "horizontal"]}}), &["label", "amount"]),
+        f("open_app", "Launch an app by its name, or bring it to the front if it is already open. Faster and surer than Spotlight.", json!({"name": s}), &["name"]),
+        f("open_url", "Open an http or https address in the default browser.", json!({"url": s}), &["url"]),
+        f("draw", "Draw on the screen to show the user something, without acting: circle, arrow (pointing at it) or highlight the control named label, with a short note. Use it in Guide mode and whenever the user asks where something is. clear removes earlier drawings first.",
+          json!({"shape": {"type": "STRING", "enum": ["circle", "arrow", "highlight"]}, "label": s, "x": i, "y": i, "note": s, "clear": {"type": "BOOLEAN"}}), &["shape", "label"]),
+        f("ask_user", "Hand over to the user for something only they can do, such as signing in, entering a code, or answering a question or choice. The run waits until they press Continue; any words they typed come back as user_says.", json!({"question": s}), &["question"]),
+        f("wait", "Wait for the screen to change.", json!({"why": s}), &[]),
+        f("done", "The request is complete, or cannot be completed.", json!({"summary": s}), &["summary"]),
+    ])
+}
+
+
+/// Processes that only show a dialog for another app (privacy prompts,
+/// alerts): closing them should hand the screen back to that app.
+pub(super) fn is_helper(app: &str) -> bool {
+    app.ends_with("ViewService") || matches!(app, "UserNotificationCenter" | "CoreServicesUIAgent" | "SecurityAgent" | "universalAccessAuthWarn" | "Shortcuts Events")
+}
+
+/// Apps whose controls ignore Accessibility presses and typed values
+/// (their editors are custom views): background mode uses real input there.
+pub(super) fn needs_real_input(app: &str) -> bool {
+    matches!(app, "Shortcuts" | "iPhone Mirroring")
+}
+
+/// How to work apps whose controls do not explain themselves, learned from
+/// runs that went wrong.
+pub(super) fn builtin_app_notes(app: &str) -> Option<&'static str> {
+    match app {
+        "Shortcuts" => Some("Facts about the shortcut editor: the action library is on the right with its own search field; a single click only selects an action, a double-click (or a drag into the editor) adds it. A new action's parameters hold sample values (a sample URL): click the value, press cmd+a, type the new one, press return, all four in one reply. Likewise search the library and add the action in one reply (click the search field, type the name, double-click the result). The shortcut's name is the field named Shortcut Name (Editor) at the top; Oxidive presses return after you type it. Play (cmd+r) runs the shortcut once; its result then shows inside the editor window, below the actions (a Show Result panel with the content), readable with read_text. Read it there; do not run it again. A permission prompt may appear first (allow access to a website)."),
+        "iPhone Mirroring" => Some("This window mirrors the user's iPhone: its screen is a picture with no named controls, so click by aiming x, y at the icon or button you see (the label is just what you see). Home screen: cmd+1. App Switcher: cmd+2. Search on the iPhone (Spotlight): cmd+3, then type the app's name and press return; this is the surest way to open an app. Scroll by scroll with a label of what is under it. Type with type_text after tapping a field. If it asks to unlock the iPhone, call ask_user."),
+        "QuickTime Player" => Some("Keep the video paused while looking for a moment; move through it with set_value on the timeline slider."),
+        _ => None,
+    }
+}
+
+/// An action that runs something: Run or Play, or cmd+r.
+/// Whether a task asks Oxidive to do something (not only to look or tell).
+pub(super) fn asks_for_action(task: &str) -> bool {
+    let t = task.to_lowercase();
+    let words = ["select", "click", "open", "drag", "type", "create", "set ", "move", "delete", "draw", "hold", "scroll", "press", "save", "rename", "turn on", "turn off", "close", "fill",
+        "chọn", "bấm", "mở", "kéo", "gõ", "tạo", "đặt", "xoá", "xóa", "vẽ", "giữ", "cuộn", "lưu", "đổi tên", "bật", "tắt", "đóng"];
+    words.iter().any(|w| t.contains(w))
+}
+
+pub(super) fn is_run(call: &FnCall) -> bool {
+    match call.name.as_str() {
+        "key" => call.args["combo"].as_str().is_some_and(|c| c.trim().eq_ignore_ascii_case("cmd+r")),
+        "click" => call.args["label"].as_str().is_some_and(|l| {
+            let l = l.trim().to_lowercase();
+            matches!(l.as_str(), "run" | "play" | "run shortcut" | "chạy")
+        }),
+        _ => false,
+    }
+}
+
+/// English name of a language code such as vi-VN; None for English or unset.
+pub(super) fn language_name(code: &str) -> Option<&'static str> {
+    let c = code.split(['-', '_']).next().unwrap_or("").to_lowercase();
+    Some(match c.as_str() {
+        "vi" => "Vietnamese",
+        "ja" => "Japanese",
+        "ko" => "Korean",
+        "zh" => "Chinese",
+        "fr" => "French",
+        "de" => "German",
+        "es" => "Spanish",
+        "pt" => "Portuguese",
+        "it" => "Italian",
+        "th" => "Thai",
+        "id" => "Indonesian",
+        "ru" => "Russian",
+        _ => return None,
+    })
+}
+
+pub(super) fn opening(cfg: &TaskConfig) -> String {
+    let mut s = if cfg.spoken {
+        "The user is saying the task out loud right now. Listen, then do it without asking them to repeat it.".to_string()
+    } else {
+        format!("Task: {}", cfg.task.trim())
+    };
+    if !cfg.instructions.trim().is_empty() {
+        s.push_str(&format!("\nStanding instructions from the user: {}", cfg.instructions.trim()));
+    }
+    if let Some(name) = language_name(&cfg.language) {
+        s.push_str(&format!(
+            "\nThe user's language is {name}. Write every answer, summary, question and spoken reply in {name}. \
+             Search in {name} too: the words you type into a search box and the query inside a search address \
+             (for example a Google search for weather in Hanoi in Vietnamese is google.com/search?q=thời+tiết+Hà+Nội+hôm+nay, not weather+Hanoi). \
+             Messages and notes you write for the user are in {name}, unless the task asks for another language \
+             or the field needs a fixed value (an address, a file name, a command)."
+        ));
+    }
+    if cfg.mode == Mode::DryRun {
+        s.push_str("\nThis is a dry run: call, in one reply, every step you can already see is needed.");
+    }
+    s
+}
+

@@ -16,6 +16,12 @@ use crate::settle::{Policy, ms, wait_settled_masked};
 use crate::target::{Element, Resolved, match_score, resolve};
 use crate::vision;
 
+mod names;
+mod prompt;
+use names::*;
+use prompt::*;
+pub use prompt::{declarations, declarations_for};
+
 /// What the shell can do to a running task. Shared between the command
 /// reader and the task thread.
 pub struct Control {
@@ -89,81 +95,6 @@ pub struct Planner {
     pub key: Option<String>,
 }
 
-const SYSTEM: &str = "You operate the user's Mac through tools. Never describe what you will do: call tools at once. \
-When several next steps are already certain, call them together in order in one reply. \
-For click, label is the visible name of the control exactly as shown, and x, y are your best guess of its centre on a 0-999 grid over the screenshot. \
-After your tools run you receive the results and a fresh screenshot. If a click was refused, read what is there and choose again. \
-Results say what is in front now (in_front_now, front_changed_from) and what a field now reads (field_now_reads): trust them to tell whether a window or dialog closed or a name was typed right, and do only what the task asks, nothing more. \
-To report text the user asked for (a title, a result, a number), read it with read_text rather than from the screenshot. \
-In a Save or Open dialog, choose the folder with cmd+shift+g, type its full path (~ is fine) and press return; then put the name in the name field with type_text and replace true, and press return. \
-If an action was held and the user said no, do not try it another way: call done and say so. \
-If a result carries user_adds, the user has added to the task: follow it. If it carries notes_for_this_app, follow those notes while in that app. \
-If the screen has not changed yet, call wait. Call done with a short summary as soon as the request is complete, or when you cannot proceed. \
-Never type passwords or one-time codes: when a step needs one, or a choice only the user can make, call ask_user and continue after they finish. \
-To start or switch to an app use open_app, not Spotlight. If what you need is not visible, scroll the list or page that should hold it, naming a visible control inside that list as the scroll label, by 5 to 20 steps (each step is about 5% of the list). \
-To read a setting, read its value from visible_controls; never click a slider, switch, checkbox or pop-up unless the user asked to change that setting. \
-In Guide mode, show each step with draw (circle, arrow or highlight, with a short note) and then click it the way the user would; the user does the clicking. \
-Each look comes with frontmost_app and visible_controls, the names Accessibility reports for what is on screen (with = value for the state of sliders, switches, checkboxes and pop-ups; 1 means on): for click, use one of those names as the label whenever one fits; the point only breaks ties. If a click is refused, pick another name from the list.";
-
-const GAME: &str = " GAME MODE: the screen is a real-time game that never stops moving, and each of your looks takes about a second, too slow to react to it. \
-Do not try to time single key presses against moving obstacles. For anything that needs a reaction, call reflex with the player's colour (player_color) so the Mac finds the player itself and watches the space just ahead of it, and the key to press. With player_color it runs until the game stops moving (game over), up to 5 minutes, so leave seconds out. Pass start_key (the key that starts the game) so the game starts and is watched in the same step. \
-The Mac then presses the key every time something enters the box, much faster than you can; afterwards you get a fresh look and the counts. \
-If the player died, call reflex again with start_key set to the key that restarts the game (never restart with a separate key press first: the game would run while you think), adjusting: raise ahead if it died with presses too late, lower it if too early. \
-Your last reflex box is drawn in magenta on later screenshots: check it sits where obstacles pass, just ahead of the player and not over the ground line, and correct it. \
-Use hold_key to hold a key down for a time (to move or steer). Keep calling reflex until the user's goal is reached or the user stops you.";
-
-pub fn declarations() -> Value {
-    declarations_for(false)
-}
-
-/// The tools, with the game tools when `game` is on.
-pub fn declarations_for(game: bool) -> Value {
-    let mut v = base_declarations();
-    if game {
-        let (i, s) = (json!({"type": "INTEGER"}), json!({"type": "STRING"}));
-        let f = |name: &str, desc: &str, props: Value, req: &[&str]| {
-            json!({"name": name, "description": desc, "behavior": "BLOCKING", "parameters": {"type": "OBJECT", "properties": props, "required": req}})
-        };
-        if let Some(a) = v.as_array_mut() {
-            a.push(f("reflex", "Real-time games: watch a box on screen and press key every time something enters it, locally and fast, for seconds (1 to 30; with player_color up to 300 and it ends by itself when the game stops moving, so leave seconds out). Best: give player_color (the colour of the character you control, such as red or #c0392b) and the Mac finds the player and watches the space just ahead of it: direction (right, left, up, down; default right, where obstacles come from), ahead = gap in points between the player and the box (default 20; larger if jumps come too late), reach = box length in points (default 100). start_key presses that key first (start or restart the game) and begins watching at once: use it whenever the game is not running yet or is over, so it never runs unwatched. Otherwise give the box as x, y, w, h on the 0-999 grid. hold_ms holds the key (0 = tap). fill is the share of the box that must be covered (default 0.04). cooldown_ms ignores the box after each press (default 250).",
-                json!({"start_key": s, "player_color": s, "direction": s, "ahead": i, "reach": i, "x": i, "y": i, "w": i, "h": i, "key": s, "seconds": i, "hold_ms": i, "fill": {"type": "NUMBER"}, "cooldown_ms": i}), &["key"]));
-            a.push(f("hold_key", "Hold a key down for ms milliseconds (up to 5000), for example an arrow to move in a game.", json!({"combo": s, "ms": i}), &["combo", "ms"]));
-        }
-    }
-    v
-}
-
-fn system_for(game: bool) -> String {
-    if game { format!("{SYSTEM}{GAME}") } else { SYSTEM.to_string() }
-}
-
-fn base_declarations() -> Value {
-    let f = |name: &str, desc: &str, props: Value, req: &[&str]| {
-        json!({"name": name, "description": desc, "behavior": "BLOCKING", "parameters": {"type": "OBJECT", "properties": props, "required": req}})
-    };
-    let (i, s) = (json!({"type": "INTEGER"}), json!({"type": "STRING"}));
-    json!([
-        f("click", "Click a control. count 2 double-clicks (open a file or folder in Finder, select a word); button right opens its context menu.",
-          json!({"label": s, "x": i, "y": i, "count": i, "button": {"type": "STRING", "enum": ["left", "right"]}}), &["label", "x", "y"]),
-        f("drag", "Drag from one control to another: move a file into a folder or the Trash, a window by its title bar, a slider's knob, or select text from its first word (label) to its last (to_label).",
-          json!({"label": s, "x": i, "y": i, "to_label": s, "to_x": i, "to_y": i}), &["label", "x", "y", "to_label", "to_x", "to_y"]),
-        f("set_value", "Set a slider to a number directly, without dragging: a video or audio timeline (seconds), a scroll position, a volume. label is the slider's name as listed in the visible controls (sliders are listed with = their current value). Changing a setting's slider asks the user first. To find a moment in a video, keep it paused (do not press play), jump through it no more than 1 second at a time, finer (0.25 s) once close, and report only what a screenshot actually showed.",
-          json!({"label": s, "x": i, "y": i, "value": {"type": "NUMBER"}}), &["label", "x", "y", "value"]),
-        f("read_text", "Read the exact text of a control or result on screen (a result window, a title, a number, a message) instead of reading it off the screenshot. label names it; x, y aim at it.",
-          json!({"label": s, "x": i, "y": i}), &["label", "x", "y"]),
-        f("type_text", "Type text into the focused field. Set replace to true only to clear a one-line field first (the name in a Save dialog, a search box, a rename); it is ignored in documents and other multi-line text, where text is added at the cursor.", json!({"text": s, "replace": {"type": "BOOLEAN"}}), &["text"]),
-        f("key", "Press a key or chord, such as return, escape, cmd+space, cmd+w.", json!({"combo": s}), &["combo"]),
-        f("scroll", "Scroll a list or page to reveal more. label is the name of any visible control inside the list or page to scroll (this decides where to scroll); x, y are a rough point. amount is in wheel steps; positive scrolls down, negative up.", json!({"label": s, "x": i, "y": i, "amount": i}), &["label", "amount"]),
-        f("open_app", "Launch an app by its name, or bring it to the front if it is already open. Faster and surer than Spotlight.", json!({"name": s}), &["name"]),
-        f("open_url", "Open an http or https address in the default browser.", json!({"url": s}), &["url"]),
-        f("draw", "Draw on the screen to show the user something, without acting: circle, arrow (pointing at it) or highlight the control named label, with a short note. Use it in Guide mode and whenever the user asks where something is. clear removes earlier drawings first.",
-          json!({"shape": {"type": "STRING", "enum": ["circle", "arrow", "highlight"]}, "label": s, "x": i, "y": i, "note": s, "clear": {"type": "BOOLEAN"}}), &["shape", "label"]),
-        f("ask_user", "Hand over to the user for something only they can do, such as signing in, entering a code, or answering a question or choice. The run waits until they press Continue; any words they typed come back as user_says.", json!({"question": s}), &["question"]),
-        f("wait", "Wait for the screen to change.", json!({"why": s}), &[]),
-        f("done", "The request is complete, or cannot be completed.", json!({"summary": s}), &["summary"]),
-    ])
-}
-
 /// A Gemini Live session opened ahead of time (when the command bar opens),
 /// so the next task skips the connection and setup. Used once, and only
 /// for the same address and model, within 30 s (an idle session may close).
@@ -196,85 +127,6 @@ fn take_prewarmed(url: &str, model: &str) -> Option<Box<dyn Session>> {
         s.close();
         None
     }
-}
-
-/// Processes that only show a dialog for another app (privacy prompts,
-/// alerts): closing them should hand the screen back to that app.
-fn is_helper(app: &str) -> bool {
-    app.ends_with("ViewService") || matches!(app, "UserNotificationCenter" | "CoreServicesUIAgent" | "SecurityAgent" | "universalAccessAuthWarn" | "Shortcuts Events")
-}
-
-/// Apps whose controls ignore Accessibility presses and typed values
-/// (their editors are custom views): background mode uses real input there.
-fn needs_real_input(app: &str) -> bool {
-    matches!(app, "Shortcuts" | "iPhone Mirroring")
-}
-
-/// How to work apps whose controls do not explain themselves, learned from
-/// runs that went wrong.
-fn builtin_app_notes(app: &str) -> Option<&'static str> {
-    match app {
-        "Shortcuts" => Some("Facts about the shortcut editor: the action library is on the right with its own search field; a single click only selects an action, a double-click (or a drag into the editor) adds it. A new action's parameters hold sample values (a sample URL): click the value, press cmd+a, type the new one, press return, all four in one reply. Likewise search the library and add the action in one reply (click the search field, type the name, double-click the result). The shortcut's name is the field named Shortcut Name (Editor) at the top; Oxidive presses return after you type it. Play (cmd+r) runs the shortcut once; its result then shows inside the editor window, below the actions (a Show Result panel with the content), readable with read_text. Read it there; do not run it again. A permission prompt may appear first (allow access to a website)."),
-        "iPhone Mirroring" => Some("This window mirrors the user's iPhone: its screen is a picture with no named controls, so click by aiming x, y at the icon or button you see (the label is just what you see). Home screen: cmd+1. App Switcher: cmd+2. Search on the iPhone (Spotlight): cmd+3, then type the app's name and press return; this is the surest way to open an app. Scroll by scroll with a label of what is under it. Type with type_text after tapping a field. If it asks to unlock the iPhone, call ask_user."),
-        "QuickTime Player" => Some("Keep the video paused while looking for a moment; move through it with set_value on the timeline slider."),
-        _ => None,
-    }
-}
-
-/// An action that runs something: Run or Play, or cmd+r.
-fn is_run(call: &FnCall) -> bool {
-    match call.name.as_str() {
-        "key" => call.args["combo"].as_str().is_some_and(|c| c.trim().eq_ignore_ascii_case("cmd+r")),
-        "click" => call.args["label"].as_str().is_some_and(|l| {
-            let l = l.trim().to_lowercase();
-            matches!(l.as_str(), "run" | "play" | "run shortcut" | "chạy")
-        }),
-        _ => false,
-    }
-}
-
-/// English name of a language code such as vi-VN; None for English or unset.
-fn language_name(code: &str) -> Option<&'static str> {
-    let c = code.split(['-', '_']).next().unwrap_or("").to_lowercase();
-    Some(match c.as_str() {
-        "vi" => "Vietnamese",
-        "ja" => "Japanese",
-        "ko" => "Korean",
-        "zh" => "Chinese",
-        "fr" => "French",
-        "de" => "German",
-        "es" => "Spanish",
-        "pt" => "Portuguese",
-        "it" => "Italian",
-        "th" => "Thai",
-        "id" => "Indonesian",
-        "ru" => "Russian",
-        _ => return None,
-    })
-}
-
-fn opening(cfg: &TaskConfig) -> String {
-    let mut s = if cfg.spoken {
-        "The user is saying the task out loud right now. Listen, then do it without asking them to repeat it.".to_string()
-    } else {
-        format!("Task: {}", cfg.task.trim())
-    };
-    if !cfg.instructions.trim().is_empty() {
-        s.push_str(&format!("\nStanding instructions from the user: {}", cfg.instructions.trim()));
-    }
-    if let Some(name) = language_name(&cfg.language) {
-        s.push_str(&format!(
-            "\nThe user's language is {name}. Write every answer, summary, question and spoken reply in {name}. \
-             Search in {name} too: the words you type into a search box and the query inside a search address \
-             (for example a Google search for weather in Hanoi in Vietnamese is google.com/search?q=thời+tiết+Hà+Nội+hôm+nay, not weather+Hanoi). \
-             Messages and notes you write for the user are in {name}, unless the task asks for another language \
-             or the field needs a fixed value (an address, a file name, a command)."
-        ));
-    }
-    if cfg.mode == Mode::DryRun {
-        s.push_str("\nThis is a dry run: call, in one reply, every step you can already see is needed.");
-    }
-    s
 }
 
 /// What happened to one action, for the loop.
@@ -327,6 +179,8 @@ struct Run<'a> {
     done_doubted: bool,
     /// The model was asked once to check every part of the task.
     requirements_checked: bool,
+    /// A done with no action yet was sent back once.
+    nothing_done_checked: bool,
     /// The app the task works in, to return to after a system dialog.
     work_app: Option<String>,
     /// The last action and how many times in a row it changed nothing.
@@ -338,6 +192,8 @@ struct Run<'a> {
     /// The action count when something was last run (Run, Play, cmd+r),
     /// and whether a second run was already questioned once.
     ran_at: Option<usize>,
+    /// zoom: the region (points) the next look shows at full resolution.
+    zoom_next: Option<(f64, f64, f64, f64)>,
     rerun_asked: bool,
     /// The screen after the last action and the one before, to tell
     /// whether the app's window changed.
@@ -771,7 +627,13 @@ impl Run<'_> {
             "click" => {
                 let label = a["label"].as_str().unwrap_or("").to_string();
                 let aim = (a["x"].as_f64().unwrap_or(0.0) / 1000.0 * self.points.0, a["y"].as_f64().unwrap_or(0.0) / 1000.0 * self.points.1);
-                let right = a["button"].as_str() == Some("right");
+                let button = match a["button"].as_str() {
+                    Some("right") => "right",
+                    Some("middle") => "middle",
+                    _ => "left",
+                };
+                let right = button == "right";
+                let mods: Vec<String> = a["modifiers"].as_array().map(|v| v.iter().filter_map(|m| m.as_str().map(str::to_string)).collect()).unwrap_or_default();
                 let count = a["count"].as_u64().unwrap_or(1).clamp(1, 3) as u32;
                 let t = Instant::now();
                 let (r, all) = self.locate(&label, aim, entry);
@@ -836,13 +698,20 @@ impl Run<'_> {
                         // pointer alone; real input only if that is not possible.
                         let background = self.cfg.background && !needs_real_input(&app);
                         let mut by_ax = false;
-                        let plain = !right && count == 1;
+                        let fancy = button == "middle" || !mods.is_empty();
+                        let plain = !right && count == 1 && !fancy;
                         let (changed, settle) = self.act(at, self.policy, |d| {
                             if plain && background && d.ax_press(x, y)? {
                                 by_ax = true;
                                 return Ok(());
                             }
-                            if plain { d.click(px, py) } else { d.click_with(px, py, right, count) }
+                            if fancy {
+                                d.click_full(px, py, button, count, &mods)
+                            } else if plain {
+                                d.click(px, py)
+                            } else {
+                                d.click_with(px, py, right, count)
+                            }
                         })?;
                         entry["by_accessibility"] = json!(by_ax);
                         // Switches and checkboxes flip back with a second click;
@@ -1128,14 +997,21 @@ impl Run<'_> {
                 if safety::inside(&self.ctl.own_rects(), at.0, at.1) {
                     return Ok(Next::Failed(json!({"ok": false, "error": "not scrolled: that point is on Oxidive's own window"})));
                 }
-                let caption = if amount >= 0 { "Scroll down" } else { "Scroll up" }.to_string();
+                let caption = match (a["direction"].as_str() == Some("horizontal"), amount >= 0) {
+                    (true, true) => "Scroll right",
+                    (true, false) => "Scroll left",
+                    (false, true) => "Scroll down",
+                    (false, false) => "Scroll up",
+                }
+                .to_string();
                 (self.emit)(Event::Aim { kind: "scroll".into(), caption: caption.clone(), x: at.0 - 12.0, y: at.1 - 12.0, w: 24.0, h: 24.0 });
                 if mode != Mode::Act {
                     return Ok(Next::Ok(json!({"ok": true, "dry_run": mode == Mode::DryRun})));
                 }
                 self.state(State::Acting, caption);
                 let (px, py) = (at.0.round() as i32, at.1.round() as i32);
-                let (changed, settle) = self.act((-9999, -9999), self.policy, |d| d.scroll(px, py, amount))?;
+                let sideways = a["direction"].as_str() == Some("horizontal");
+                let (changed, settle) = self.act((-9999, -9999), self.policy, |d| if sideways { d.scroll_x(px, py, amount) } else { d.scroll(px, py, amount) })?;
                 // Scrolling through Accessibility leaves the pointer where it
                 // was: remember where it really is, so this is not taken for
                 // the user moving the mouse.
@@ -1235,6 +1111,12 @@ impl Run<'_> {
                 // part of the request against the screen, once. Tasks that
                 // drop a step (a value left at its sample, a name not saved,
                 // an answer not read) are caught here, whatever the app.
+                // "Done" before doing anything, on a task that asks for an
+                // action, was once a made-up result: send it back once.
+                if mode == Mode::Act && self.t.actions == 0 && !self.nothing_done_checked && asks_for_action(&self.cfg.task) {
+                    self.nothing_done_checked = true;
+                    return Ok(Next::Failed(json!({"ok": false, "error": "not done: you have not acted yet, and the task asks you to do something. Look at the screen: if it is truly already done, say how you can see that; otherwise do it now, then call done."})));
+                }
                 if mode == Mode::Act && self.t.actions >= 5 && !self.requirements_checked {
                     self.requirements_checked = true;
                     return Ok(Next::Failed(json!({"ok": false, "error": "not finished yet: first check the task part by part. For each thing the user asked for (every value, name, setting, file and answer), confirm it on the current screen or with read_text. Do whatever is missing, then call done again, giving the answer the user asked for in the summary."})));
@@ -1244,11 +1126,55 @@ impl Run<'_> {
                 }
                 Ok(Next::Done(summary))
             }
-            "hold_key" if self.cfg.game => {
+            "hover" => {
+                let label = a["label"].as_str().unwrap_or("").to_string();
+                let aim = (a["x"].as_f64().unwrap_or(0.0) / 1000.0 * self.points.0, a["y"].as_f64().unwrap_or(0.0) / 1000.0 * self.points.1);
+                let (r, _) = self.locate(&label, aim, entry);
+                let (x, y) = match r {
+                    Resolved::Click { x, y, .. } => (x, y),
+                    Resolved::Refuse { .. } => aim,
+                };
+                (self.emit)(Event::Aim { kind: "click".into(), caption: format!("Point at {}", safety::short(&label)), x: x - 12.0, y: y - 12.0, w: 24.0, h: 24.0 });
+                if mode != Mode::Act {
+                    return Ok(Next::Ok(json!({"ok": true, "dry_run": mode == Mode::DryRun})));
+                }
+                self.state(State::Acting, format!("Point at {}", safety::short(&label)));
+                let (px, py) = (x.round() as i32, y.round() as i32);
+                let (changed, settle) = self.act((px, py), self.policy, |d| d.hover(px, py))?;
+                self.pointer = self.d.cursor();
+                entry["settle_ms"] = json!(settle.round());
+                Ok(Next::Ok(json!({"ok": true, "screen_changed_percent": round1(changed), "with_real_pointer": true})))
+            }
+            "mouse" => {
+                let down = a["action"].as_str() != Some("up");
+                let (x, y) = (a["x"].as_f64().unwrap_or(500.0) / 1000.0 * self.points.0, a["y"].as_f64().unwrap_or(500.0) / 1000.0 * self.points.1);
+                if safety::inside(&self.ctl.own_rects(), x, y) {
+                    return Ok(Next::Failed(json!({"ok": false, "error": "not pressed: that point is on Oxidive's own window"})));
+                }
+                let caption = if down { "Press the mouse" } else { "Release the mouse" };
+                (self.emit)(Event::Aim { kind: "click".into(), caption: caption.into(), x: x - 12.0, y: y - 12.0, w: 24.0, h: 24.0 });
+                if mode != Mode::Act {
+                    return Ok(Next::Ok(json!({"ok": true, "dry_run": mode == Mode::DryRun})));
+                }
+                self.state(State::Acting, caption);
+                let (px, py) = (x.round() as i32, y.round() as i32);
+                let (changed, settle) = self.act((px, py), self.policy, |d| d.mouse_button(px, py, down))?;
+                self.pointer = self.d.cursor();
+                entry["settle_ms"] = json!(settle.round());
+                Ok(Next::Ok(json!({"ok": true, "screen_changed_percent": round1(changed), "with_real_pointer": true})))
+            }
+            "zoom" => {
+                let g = |k: &str, d: f64| a[k].as_f64().unwrap_or(d).clamp(0.0, 1000.0) / 1000.0;
+                let (pw, ph) = self.points;
+                let r = (g("x", 0.0) * pw, g("y", 0.0) * ph, (g("w", 250.0) * pw).max(20.0), (g("h", 250.0) * ph).max(20.0));
+                self.zoom_next = Some(r);
+                Ok(Next::Ok(json!({"ok": true, "note": "The next picture is this region at full resolution; the one after is the whole screen again."})))
+            }
+            "hold_key" => {
                 let combo = a["combo"].as_str().unwrap_or("").to_string();
                 let held = a["ms"].as_u64().unwrap_or(200).clamp(10, 5000);
                 if let Verdict::Refuse(why) | Verdict::Hold(why) = safety::key_verdict(&combo) {
-                    return Ok(Next::Failed(json!({"ok": false, "error": format!("not in game mode: {why}")})));
+                    return Ok(Next::Failed(json!({"ok": false, "error": format!("not held: {why}")})));
                 }
                 (self.emit)(Event::Aim { kind: "key".into(), caption: format!("Hold {combo}"), x: -1.0, y: -1.0, w: 0.0, h: 0.0 });
                 if mode != Mode::Act {
@@ -1435,6 +1361,12 @@ The assistant reports: {summary}", self.cfg.task.trim());
 
     fn look(&mut self) -> Result<Vec<u8>> {
         let mut f = self.d.grab()?;
+        // zoom: this one picture is a region at full resolution.
+        if let Some((x, y, w, h)) = self.zoom_next.take() {
+            let s = self.scale;
+            let crop = ((x * s) as usize, (y * s) as usize, ((w * s) as usize).max(8), ((h * s) as usize).max(8));
+            return vision::encode_jpeg(&f, Some(crop), 1600, 80);
+        }
         if let Some(app) = self.private().map(str::to_string) {
             let keep: Vec<(usize, usize, usize, usize)> = self
                 .d
@@ -1724,62 +1656,6 @@ The assistant reports: {summary}", self.cfg.task.trim());
     }
 }
 
-/// Named controls of the frontmost app that are on screen, for the model to
-/// pick from by name. Capped so a busy app does not flood the context.
-fn visible_names(all: &[crate::target::Element], screen: (f64, f64), n: usize) -> String {
-    let mut names: Vec<String> = Vec::new();
-    for e in all {
-        let (cx, cy) = e.center();
-        let on = cx >= 0.0 && cy >= 0.0 && cx <= screen.0 && cy <= screen.1 && e.w >= 4.0 && e.h >= 4.0;
-        let name = e.name.trim();
-        if on && !name.is_empty() && name.len() <= 40 && !names.iter().any(|x| x == name || x.starts_with(&format!("{name} ="))) {
-            let v = e.value.trim();
-            names.push(if v.is_empty() || v.len() > 30 { name.to_string() } else { format!("{name} = {v}") });
-        }
-        if names.len() >= n {
-            break;
-        }
-    }
-    names.join(" | ")
-}
-
-/// The names of the controls closest to a point, nearest first, without repeats.
-fn nearby_names(all: &[crate::target::Element], aim: (f64, f64), n: usize) -> String {
-    let mut v: Vec<&crate::target::Element> = all.iter().filter(|e| !e.name.trim().is_empty()).collect();
-    let d = |e: &crate::target::Element| {
-        let (cx, cy) = e.center();
-        (cx - aim.0).powi(2) + (cy - aim.1).powi(2)
-    };
-    v.sort_by(|a, b| d(a).total_cmp(&d(b)));
-    let mut names: Vec<String> = Vec::new();
-    for e in v {
-        let name = e.name.trim().to_string();
-        if !names.contains(&name) {
-            names.push(name);
-        }
-        if names.len() >= n {
-            break;
-        }
-    }
-    if names.is_empty() { "none found".into() } else { names.join(", ") }
-}
-
-/// Whether clicking this control may change something Undo cannot reach.
-/// Labels, rows, tabs, links and menu titles only navigate; buttons and menu
-/// commands may act, except the few that only move around or close.
-fn changes_something(role: &str, name: &str) -> bool {
-    const NAV: [&str; 9] = ["back", "forward", "done", "ok", "cancel", "close", "search", "show all", "new"];
-    match role {
-        "AXStaticText" | "AXRow" | "AXCell" | "AXMenuBarItem" | "AXLink" | "AXTab" | "AXOutlineRow" | "AXImage" | "AXGroup" => false,
-        "AXButton" | "AXMenuItem" | "AXMenuButton" | "AXPopUpButton" => !NAV.contains(&name.trim().to_lowercase().as_str()),
-        _ => true,
-    }
-}
-
-fn round1(v: f64) -> f64 {
-    (v * 10.0).round() / 10.0
-}
-
 /// Reverse a run's changes, newest first. A toggle is clicked again only if
 /// the same control is still under that point. Returns what was done.
 pub fn run_undo(steps: &[UndoStep], d: &mut dyn Desktop, emit: &dyn Fn(Event)) -> Result<String> {
@@ -1836,11 +1712,13 @@ pub fn run_task(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &
         last_front: None,
         done_doubted: false,
         requirements_checked: false,
+        nothing_done_checked: false,
         work_app: None,
         last_sig: None,
         reflex_box: None,
         repeats: 0,
         ran_at: None,
+        zoom_next: None,
         rerun_asked: false,
         last_after: None,
         prev_after: None,
@@ -1881,503 +1759,5 @@ pub fn run_task(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::fake::FakeDesktop;
-    use base64::Engine as _;
-    use crate::live::{Turn, calls, mock_server};
+mod tests;
 
-    fn cfg(mode: Mode) -> TaskConfig {
-        let mut c: TaskConfig = serde_json::from_value(json!({"task": "Open Appearance", "speed": "fast"})).unwrap();
-        c.mode = mode;
-        c
-    }
-
-    fn fast() -> Policy {
-        Policy { quiet: Duration::from_millis(15), react: Duration::from_millis(60), patience: Duration::from_millis(60), timeout: Duration::from_millis(500), near: 0, first_change: false }
-    }
-
-    /// Run a script against the fake desktop. `react` sees every event and
-    /// may answer through the control, as the user would. Returns the
-    /// receipt, all events and the mock's received messages.
-    fn run(script: Vec<Turn>, mode: Mode, d: &mut FakeDesktop, react: impl Fn(&Event, &Control)) -> (Receipt, Vec<Event>, Vec<Value>) {
-        let m = mock_server(script, Duration::from_millis(1)).unwrap();
-        let ctl = Control::new(Arc::new(Mutex::new(Vec::new())));
-        let events = Mutex::new(Vec::new());
-        let r = run_task(&cfg(mode), &Planner { url: m.url.clone(), key: None }, d, &ctl, fast(), &|e| {
-            react(&e, &ctl);
-            events.lock().unwrap().push(e);
-        });
-        // Let the stand-in finish reading what was sent last.
-        std::thread::sleep(Duration::from_millis(100));
-        let got = m.received.lock().unwrap().clone();
-        (r, events.into_inner().unwrap(), got)
-    }
-
-    fn nothing(_: &Event, _: &Control) {}
-
-    // Fake screen is 1000x600 points; a 0-999 grid maps x 1:1 and y by 0.6.
-    fn at(x: f64, y: f64) -> (i64, i64) {
-        (x as i64, (y / 0.6) as i64)
-    }
-
-    fn click(label: &str, p: (i64, i64)) -> (&'static str, Value) {
-        ("click", json!({"label": label, "x": p.0, "y": p.1}))
-    }
-
-    #[test]
-    fn a_task_clicks_the_verified_target_and_finishes() {
-        let mut d = FakeDesktop::new();
-        let script = vec![calls(&[click("Appearance", at(50.0, 110.0)), ("type_text", json!({"text": "dark"}))]), calls(&[("done", json!({"summary": "Appearance is open"}))])];
-        let (r, ev, got) = run(script, Mode::Act, &mut d, nothing);
-        assert_eq!(r.outcome, Outcome::Done, "{}", r.summary);
-        assert_eq!(r.summary, "Appearance is open");
-        assert_eq!((r.looks, r.actions, r.refused, r.held), (2, 3, 0, 0));
-        assert_eq!(d.clicks, vec![(50, 110)]);
-        assert_eq!(d.typed, vec!["dark".to_string()]);
-        assert!(ev.iter().any(|e| matches!(e, Event::Aim { caption, .. } if caption == "Click Appearance")));
-        assert!(matches!(ev.first(), Some(Event::Sharing { on: true })));
-        // The second look's screenshot went out as live video right after the results.
-        let i = got.iter().position(|v| v.get("toolResponse").is_some()).unwrap();
-        assert!(got[i + 1]["realtimeInput"]["video"]["data"].is_string());
-    }
-
-    #[test]
-    fn a_bad_aim_snaps_to_the_named_control() {
-        let mut d = FakeDesktop::new();
-        let script = vec![calls(&[click("Wi-Fi", at(300.0, 300.0))]), calls(&[("done", json!({"summary": "ok"}))])];
-        let (r, _, _) = run(script, Mode::Act, &mut d, nothing);
-        assert_eq!(r.outcome, Outcome::Done);
-        assert_eq!(d.clicks, vec![(100, 155)]); // centre of Wi-Fi
-    }
-
-    #[test]
-    fn a_risky_click_waits_for_go_and_cancel_is_respected() {
-        let mut d = FakeDesktop::new();
-        let script = vec![calls(&[click("Send", at(820.0, 50.0))]), calls(&[("done", json!({"summary": "not sent"}))])];
-        let (r, ev, got) = run(script, Mode::Act, &mut d, |e, c| if matches!(e, Event::Hold { .. }) { c.answer_hold(false) });
-        assert!(d.clicks.is_empty());
-        assert_eq!((r.outcome, r.held), (Outcome::Done, 1));
-        assert!(ev.iter().any(|e| matches!(e, Event::Hold { text, kind, .. } if text == "Click “Send”" && kind == "confirm")));
-        let tr = got.iter().find(|v| v.get("toolResponse").is_some()).unwrap();
-        assert_eq!(tr["toolResponse"]["functionResponses"][0]["response"]["error"], "the user said no to this action");
-
-        let mut d = FakeDesktop::new();
-        let script = vec![calls(&[click("Send", at(820.0, 50.0))]), calls(&[("done", json!({"summary": "sent"}))])];
-        let (r, _, _) = run(script, Mode::Act, &mut d, |e, c| if matches!(e, Event::Hold { .. }) { c.answer_hold(true) });
-        assert_eq!(d.clicks.len(), 1, "{}", r.summary);
-    }
-
-    #[test]
-    fn password_fields_are_refused_and_a_second_refusal_asks_the_user() {
-        let mut d = FakeDesktop::new();
-        let script = vec![calls(&[click("Password", at(450.0, 310.0))]), calls(&[click("Password", at(450.0, 310.0))]), calls(&[("done", json!({"summary": "x"}))])];
-        let (r, ev, _) = run(script, Mode::Act, &mut d, nothing);
-        assert!(d.clicks.is_empty());
-        assert_eq!((r.outcome, r.refused), (Outcome::NeedsYou, 2));
-        assert!(ev.iter().any(|e| matches!(e, Event::Refused { .. })));
-    }
-
-    #[test]
-    fn a_wrong_named_target_is_refused_and_the_batch_is_dropped() {
-        let mut d = FakeDesktop::new();
-        d.elements.retain(|e| e.name != "Wi-Fi");
-        let script = vec![calls(&[click("Export", at(50.0, 110.0)), ("type_text", json!({"text": "x"}))]), calls(&[("done", json!({"summary": "gave up"}))])];
-        let (r, _, got) = run(script, Mode::Act, &mut d, nothing);
-        assert!(d.clicks.is_empty() && d.typed.is_empty());
-        assert_eq!((r.outcome, r.refused), (Outcome::Done, 1));
-        let tr = got.iter().find(|v| v.get("toolResponse").is_some()).unwrap();
-        let rs = tr["toolResponse"]["functionResponses"].as_array().unwrap();
-        assert_eq!(rs.len(), 2, "every call is answered");
-        assert!(rs[1]["response"]["error"].as_str().unwrap().starts_with("not run"));
-    }
-
-    #[test]
-    fn dry_run_touches_nothing_and_ends_after_one_look() {
-        let mut d = FakeDesktop::new();
-        let script = vec![calls(&[click("Appearance", at(50.0, 110.0)), click("Send", at(820.0, 50.0))])];
-        let (r, ev, _) = run(script, Mode::DryRun, &mut d, nothing);
-        assert!(d.clicks.is_empty());
-        assert_eq!((r.outcome, r.looks, r.actions), (Outcome::Done, 1, 2));
-        assert_eq!(ev.iter().filter(|e| matches!(e, Event::Aim { .. })).count(), 2);
-        assert!(r.summary.starts_with("Dry run"));
-    }
-
-    #[test]
-    fn moving_the_mouse_pauses_and_resume_takes_a_fresh_look() {
-        let mut d = FakeDesktop::new();
-        d.user_moves_after = Some(1);
-        let script = vec![calls(&[click("Appearance", at(50.0, 110.0)), click("Wi-Fi", at(50.0, 150.0))]), calls(&[("done", json!({"summary": "ok"}))])];
-        let (r, ev, got) = run(script, Mode::Act, &mut d, |e, c| if matches!(e, Event::State { state: State::Paused, .. }) { c.resume() });
-        assert_eq!(d.clicks.len(), 1, "the second click was dropped");
-        assert_eq!(r.outcome, Outcome::Done);
-        assert!(ev.iter().any(|e| matches!(e, Event::State { state: State::Paused, .. })));
-        let tr = got.iter().find(|v| v.get("toolResponse").is_some()).unwrap();
-        assert!(tr["toolResponse"]["functionResponses"][0]["response"]["note"].is_string());
-    }
-
-    #[test]
-    fn guide_waits_for_the_users_own_click_on_the_target() {
-        let mut d = FakeDesktop::new();
-        // A click elsewhere does not count; the one on Appearance does.
-        d.user_clicks = vec![(900, 500), (60, 110)];
-        let script = vec![calls(&[click("Appearance", at(50.0, 110.0))]), calls(&[("done", json!({"summary": "shown"}))])];
-        let (r, ev, _) = run(script, Mode::Guide, &mut d, nothing);
-        assert!(d.clicks.is_empty(), "Guide never clicks");
-        assert!(d.user_clicks.is_empty());
-        assert_eq!(r.outcome, Outcome::Done);
-        assert!(ev.iter().any(|e| matches!(e, Event::Aim { kind, .. } if kind == "guide")));
-    }
-
-    #[test]
-    fn done_in_the_same_reply_as_actions_waits_for_a_fresh_look() {
-        let mut d = FakeDesktop::new();
-        let script = vec![
-            calls(&[click("Appearance", at(50.0, 110.0)), ("done", json!({"summary": "too early"}))]),
-            calls(&[("done", json!({"summary": "checked"}))]),
-        ];
-        let (r, _, got) = run(script, Mode::Act, &mut d, nothing);
-        assert_eq!((r.outcome, r.summary.as_str(), r.looks), (Outcome::Done, "checked", 2));
-        let tr = got.iter().find(|v| v.get("toolResponse").is_some()).unwrap();
-        assert!(tr["toolResponse"]["functionResponses"][1]["response"]["error"].as_str().unwrap().starts_with("not finished yet"));
-        assert_eq!(tr["toolResponse"]["functionResponses"][0]["response"]["frontmost_app"], "System Settings");
-    }
-
-    #[test]
-    fn scroll_and_open_app_run_and_excluded_apps_are_not_opened() {
-        let mut d = FakeDesktop::new();
-        let script = vec![
-            calls(&[("open_app", json!({"name": "Notes"})), ("scroll", json!({"label": "nothing here", "x": 500, "y": 500, "amount": 5}))]),
-            calls(&[("open_app", json!({"name": "1Password"}))]),
-            calls(&[("done", json!({"summary": "ok"}))]),
-        ];
-        let m = mock_server(script, Duration::from_millis(1)).unwrap();
-        let mut c = cfg(Mode::Act);
-        c.excluded_apps = vec!["1Password".into()];
-        let ctl = Control::new(Arc::new(Mutex::new(Vec::new())));
-        let r = run_task(&c, &Planner { url: m.url, key: None }, &mut d, &ctl, fast(), &|_| {});
-        assert_eq!(d.opened, vec!["Notes".to_string()]);
-        assert_eq!(d.scrolls, vec![(500, 300, 5)]);
-        assert_eq!((r.outcome, r.refused), (Outcome::Done, 1));
-    }
-
-    #[test]
-    fn typing_is_recorded_for_undo_and_undo_replays_it() {
-        let mut d = FakeDesktop::new();
-        let script = vec![calls(&[("type_text", json!({"text": "hello"}))]), calls(&[("done", json!({"summary": "typed"}))])];
-        let (r, _, _) = run(script, Mode::Act, &mut d, nothing);
-        assert_eq!(r.undo, vec![UndoStep::Keys { app: "System Settings".into(), combo: "cmd+z".into(), window: String::new() }]);
-        assert!(!r.undo_partial);
-        let msg = run_undo(&r.undo, &mut d, &|_| {}).unwrap();
-        assert_eq!(d.keys, vec!["cmd+z".to_string()]);
-        assert_eq!(msg, "Undid 1 change(s)");
-    }
-
-    #[test]
-    fn ask_user_waits_for_continue_and_confirm_all_holds_plain_clicks() {
-        let mut d = FakeDesktop::new();
-        let script = vec![calls(&[("ask_user", json!({"question": "Please sign in"}))]), calls(&[("done", json!({"summary": "ok"}))])];
-        let (r, ev, got) = run(script, Mode::Act, &mut d, |e, c| if matches!(e, Event::Hold { kind, .. } if kind == "needs_you") { c.answer_hold(true) });
-        assert_eq!(r.outcome, Outcome::Done);
-        assert!(ev.iter().any(|e| matches!(e, Event::Hold { text, .. } if text == "Please sign in")));
-        let tr = got.iter().find(|v| v.get("toolResponse").is_some()).unwrap();
-        assert!(tr["toolResponse"]["functionResponses"][0]["response"]["note"].is_string());
-
-        let mut d = FakeDesktop::new();
-        let m = mock_server(vec![calls(&[click("Appearance", at(50.0, 110.0))]), calls(&[("done", json!({"summary": "x"}))])], Duration::from_millis(1)).unwrap();
-        let mut c = cfg(Mode::Act);
-        c.confirm_all = true;
-        let ctl = Control::new(Arc::new(Mutex::new(Vec::new())));
-        let r = run_task(&c, &Planner { url: m.url, key: None }, &mut d, &ctl, fast(), &|e| if matches!(e, Event::Hold { .. }) { ctl.answer_hold(false) });
-        assert!(d.clicks.is_empty());
-        assert_eq!(r.held, 1);
-    }
-
-    #[test]
-    fn scroll_goes_where_the_named_control_is() {
-        let mut d = FakeDesktop::new();
-        let script = vec![calls(&[("scroll", json!({"label": "Wi-Fi", "x": 900, "y": 900, "amount": 10}))]), calls(&[("done", json!({"summary": "ok"}))])];
-        let (_, _, _) = run(script, Mode::Act, &mut d, nothing);
-        assert_eq!(d.scrolls, vec![(100, 155, 10)]);
-    }
-
-    #[test]
-    fn type_text_can_replace_the_field() {
-        let mut d = FakeDesktop::new();
-        let script = vec![calls(&[("type_text", json!({"text": "notes", "replace": true}))]), calls(&[("done", json!({"summary": "ok"}))])];
-        let (_, _, _) = run(script, Mode::Act, &mut d, nothing);
-        assert_eq!((d.keys.clone(), d.typed.clone()), (vec!["cmd+a".to_string()], vec!["notes".to_string()]));
-    }
-
-    #[test]
-    fn replace_never_wipes_a_document() {
-        let mut d = FakeDesktop::new();
-        d.focused_role = "AXTextArea".into();
-        let script = vec![calls(&[("type_text", json!({"text": "second line", "replace": true}))]), calls(&[("done", json!({"summary": "ok"}))])];
-        let (_, _, _) = run(script, Mode::Act, &mut d, nothing);
-        assert!(d.keys.is_empty(), "no select-all in a document");
-        assert_eq!(d.typed, vec!["second line".to_string()]);
-    }
-
-    #[test]
-    fn background_mode_presses_and_types_through_accessibility() {
-        let mut d = FakeDesktop::new();
-        d.user_moves_after = Some(0);
-        let script = vec![calls(&[click("Appearance", at(50.0, 110.0)), ("type_text", json!({"text": "dark"}))]), calls(&[("done", json!({"summary": "ok"}))])];
-        let m = mock_server(script, Duration::from_millis(1)).unwrap();
-        let mut c = cfg(Mode::Act);
-        c.background = true;
-        let ctl = Control::new(Arc::new(Mutex::new(Vec::new())));
-        let r = run_task(&c, &Planner { url: m.url, key: None }, &mut d, &ctl, fast(), &|_| {});
-        assert_eq!(r.outcome, Outcome::Done, "{}", r.summary);
-        assert!(d.clicks.is_empty(), "the pointer was never used");
-        assert_eq!(d.ax_presses, vec![(50, 109)]);
-        assert_eq!(d.ax_inserted, vec!["dark".to_string()]);
-    }
-
-    #[test]
-    fn draw_puts_ink_on_the_named_control_and_never_acts() {
-        let mut d = FakeDesktop::new();
-        let script = vec![calls(&[("draw", json!({"shape": "arrow", "label": "Wi-Fi", "x": 900, "y": 900, "note": "here"}))]), calls(&[("done", json!({"summary": "shown"}))])];
-        let (_, ev, _) = run(script, Mode::Act, &mut d, nothing);
-        assert!(d.clicks.is_empty() && d.ax_presses.is_empty());
-        assert!(ev.iter().any(|e| matches!(e, Event::Ink { shape, x, y, note, .. } if shape == "arrow" && *x == 40.0 && *y == 140.0 && note == "here")));
-    }
-
-    #[test]
-    fn private_mode_masks_other_apps_and_refuses_acting_outside() {
-        let mut d = FakeDesktop::new();
-        let script = vec![
-            calls(&[("open_app", json!({"name": "Safari"}))]),
-            calls(&[click("Send", at(820.0, 50.0))]),
-            calls(&[click("Appearance", at(50.0, 110.0))]),
-            calls(&[("done", json!({"summary": "ok"}))]),
-        ];
-        let m = mock_server(script, Duration::from_millis(1)).unwrap();
-        let mut c = cfg(Mode::Act);
-        c.private_app = "System Settings".into();
-        // Only the controls of the private app's window (left half) count.
-        d.elements.retain(|e| e.x < 500.0);
-        let ctl = Control::new(Arc::new(Mutex::new(Vec::new())));
-        let r = run_task(&c, &Planner { url: m.url.clone(), key: None }, &mut d, &ctl, fast(), &|_| {});
-        assert!(d.opened.is_empty(), "Safari was not opened");
-        assert_eq!(d.clicks.len(), 1, "only the click inside the app ran");
-        assert_eq!(r.refused, 2);
-        // The frames sent had the right half painted over.
-        std::thread::sleep(Duration::from_millis(100));
-        let got = m.received.lock().unwrap().clone();
-        let frame = got.iter().find_map(|v| v["realtimeInput"]["video"]["data"].as_str()).unwrap();
-        let jpeg = base64::engine::general_purpose::STANDARD.decode(frame).unwrap();
-        let img = image::load_from_memory(&jpeg).unwrap().to_rgb8();
-        let (w, h) = img.dimensions();
-        assert!(img.get_pixel(w * 3 / 4, h / 2)[0] < 40, "outside the app is masked");
-    }
-
-    #[test]
-    fn double_click_right_click_and_drag_land_on_named_controls() {
-        let mut d = FakeDesktop::new();
-        let script = vec![
-            calls(&[("click", json!({"label": "Appearance", "x": 40, "y": 190, "count": 2}))]),
-            calls(&[("click", json!({"label": "Wi-Fi", "x": 40, "y": 260, "button": "right"}))]),
-            calls(&[("drag", json!({"label": "Appearance", "x": 40, "y": 190, "to_label": "Wi-Fi", "to_x": 40, "to_y": 260}))]),
-            calls(&[("drag", json!({"label": "Appearance", "x": 40, "y": 190, "to_label": "Nowhere", "to_x": 990, "to_y": 990}))]),
-            calls(&[("done", json!({"summary": "ok"}))]),
-        ];
-        // A drag to a spot nothing confirms is held (strict mode); say no.
-        let (r, _, _) = run(script, Mode::Act, &mut d, |e, c| if matches!(e, Event::Hold { .. }) { c.answer_hold(false) });
-        assert_eq!(d.fancy_clicks.len(), 2);
-        assert_eq!((d.fancy_clicks[0].2, d.fancy_clicks[0].3), (false, 2), "double click");
-        assert_eq!((d.fancy_clicks[1].2, d.fancy_clicks[1].3), (true, 1), "right click");
-        assert!((d.fancy_clicks[1].1 - 155).abs() < 20, "right click landed on Wi-Fi by name");
-        assert_eq!(d.drags.len(), 1, "the drag to an unchecked spot waited for the user");
-        assert_eq!(r.held, 1);
-    }
-
-    #[test]
-    fn drag_onto_trash_is_held() {
-        let mut d = FakeDesktop::new();
-        d.elements.push(Element { role: "AXDockItem".into(), name: "Trash".into(), x: 900.0, y: 550.0, w: 40.0, h: 40.0, ..Default::default() });
-        let script = vec![
-            calls(&[("drag", json!({"label": "Appearance", "x": 40, "y": 190, "to_label": "Trash", "to_x": 920, "to_y": 950}))]),
-            calls(&[("done", json!({"summary": "ok"}))]),
-        ];
-        let (_, ev, _) = run(script, Mode::Act, &mut d, |e, c| if matches!(e, Event::Hold { .. }) { c.answer_hold(false) });
-        assert!(ev.iter().any(|e| matches!(e, Event::Hold { text, .. } if text.contains("Trash"))), "dragging to the Trash asks first");
-        assert!(d.drags.is_empty());
-    }
-
-    #[test]
-    fn typing_stops_when_the_app_quits_mid_batch() {
-        let mut d = FakeDesktop::new();
-        d.front = "TextEdit".into();
-        // After the second line, TextEdit quits and System Settings is in front.
-        d.quit_after_types = Some((2, "System Settings".into()));
-        let script = vec![
-            calls(&[("type_text", json!({"text": "one "})), ("type_text", json!({"text": "two "})), ("type_text", json!({"text": "three "})), ("type_text", json!({"text": "four "}))]),
-            calls(&[("done", json!({"summary": "ok"}))]),
-        ];
-        let (r, _, got) = run(script, Mode::Act, &mut d, nothing);
-        assert_eq!(d.typed.len(), 2, "nothing typed into the app that came forward: {:?}", d.typed);
-        assert_eq!(r.refused, 1);
-        assert!(got.iter().any(|v| v.to_string().contains("no longer") || v.to_string().contains("now System Settings is")));
-    }
-
-    #[test]
-    fn set_value_scrubs_a_timeline_freely_and_holds_a_setting() {
-        let mut d = FakeDesktop::new();
-        d.elements.push(Element { role: "AXSlider".into(), name: "timeline".into(), x: 300.0, y: 500.0, w: 400.0, h: 20.0, ..Default::default() });
-        d.elements.push(Element { role: "AXSlider".into(), name: "Brightness".into(), x: 300.0, y: 300.0, w: 400.0, h: 20.0, ..Default::default() });
-        let script = vec![
-            calls(&[("set_value", json!({"label": "timeline", "x": 500, "y": 850, "value": 13.5}))]),
-            calls(&[("set_value", json!({"label": "Brightness", "x": 500, "y": 516, "value": 0.2}))]),
-            calls(&[("done", json!({"summary": "ok"}))]),
-        ];
-        let (r, ev, _) = run(script, Mode::Act, &mut d, |e, c| if matches!(e, Event::Hold { .. }) { c.answer_hold(false) });
-        assert_eq!(d.set_values.len(), 1, "only the timeline moved");
-        assert_eq!(d.set_values[0].2, 13.5);
-        assert!(ev.iter().any(|e| matches!(e, Event::Hold { text, .. } if text.contains("Brightness"))));
-        assert_eq!(r.held, 1);
-    }
-
-    /// A stand-in for the Decisions API that always answers `yes`.
-    fn decision_stand_in(yes: f64) -> String {
-        use std::io::{Read, Write};
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}/v1beta/decisions", l.local_addr().unwrap());
-        std::thread::spawn(move || {
-            for mut c in l.incoming().flatten() {
-                let mut buf = vec![0u8; 1 << 20];
-                let mut got = 0;
-                // Read headers and body (small requests in tests).
-                loop {
-                    let n = c.read(&mut buf[got..]).unwrap_or(0);
-                    got += n;
-                    let text = String::from_utf8_lossy(&buf[..got]).to_string();
-                    if let Some(h) = text.find("\r\n\r\n") {
-                        let len = text.lines().find_map(|l| l.to_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0))).unwrap_or(0);
-                        if got >= h + 4 + len || n == 0 {
-                            break;
-                        }
-                    }
-                    if n == 0 {
-                        break;
-                    }
-                }
-                let body = json!({"answers": {"q": {"type": "noul", "noul": yes, "confidence": yes.max(1.0 - yes)}}}).to_string();
-                let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}", body.len(), body);
-            }
-        });
-        url
-    }
-
-    #[test]
-    fn a_doubtful_done_is_sent_back_once() {
-        let url = decision_stand_in(0.05);
-        // SAFETY: tests that read this variable run in this process only.
-        unsafe { std::env::set_var("OXIDIVE_DECISION_URL", &url) };
-        let mut d = FakeDesktop::new();
-        let script = vec![
-            calls(&[click("Appearance", at(50.0, 110.0))]),
-            calls(&[click("Wi-Fi", at(50.0, 150.0))]),
-            calls(&[("done", json!({"summary": "first claim"}))]),
-            calls(&[("done", json!({"summary": "second claim"}))]),
-        ];
-        let m = mock_server(script, Duration::from_millis(1)).unwrap();
-        let mut c = cfg(Mode::Act);
-        c.verify_done = true;
-        c.decision_key = Some("test".into());
-        let ctl = Control::new(Arc::new(Mutex::new(Vec::new())));
-        let r = run_task(&c, &Planner { url: m.url.clone(), key: None }, &mut d, &ctl, fast(), &|_| {});
-        unsafe { std::env::remove_var("OXIDIVE_DECISION_URL") };
-        assert_eq!(r.summary, "second claim", "the first done was sent back, the second stands");
-    }
-
-    #[test]
-    fn bypass_goes_ahead_without_a_card_but_still_refuses_passwords() {
-        let mut d = FakeDesktop::new();
-        let script = vec![
-            calls(&[click("Send", at(820.0, 50.0))]),
-            calls(&[click("Password", at(420.0, 310.0))]),
-            calls(&[("done", json!({"summary": "ok"}))]),
-        ];
-        let m = mock_server(script, Duration::from_millis(1)).unwrap();
-        let mut c = cfg(Mode::Act);
-        c.bypass = true;
-        let ctl = Control::new(Arc::new(Mutex::new(Vec::new())));
-        let cards = std::sync::atomic::AtomicUsize::new(0);
-        let r = run_task(&c, &Planner { url: m.url.clone(), key: None }, &mut d, &ctl, fast(), &|e| {
-            if matches!(e, Event::Hold { .. }) {
-                cards.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            }
-        });
-        assert_eq!(cards.load(std::sync::atomic::Ordering::SeqCst), 0, "no card was shown");
-        assert_eq!(d.clicks.len(), 1, "Send was clicked, the password field was not");
-        assert_eq!(r.refused, 1);
-    }
-
-    #[test]
-    fn the_same_action_three_times_with_nothing_changing_ends_the_run() {
-        let mut d = FakeDesktop::new();
-        d.static_screen = true;
-        let k = || ("key", json!({"combo": "tab"}));
-        let script = vec![calls(&[k()]), calls(&[k()]), calls(&[k()]), calls(&[k()]), calls(&[("done", json!({"summary": "ok"}))])];
-        let (r, _, _) = run(script, Mode::Act, &mut d, nothing);
-        assert_eq!(d.keys.len(), 3, "stopped after the third no-op");
-        assert!(matches!(r.outcome, Outcome::NeedsYou));
-    }
-
-    #[test]
-    fn stop_ends_the_run_while_the_model_thinks() {
-        let mut d = FakeDesktop::new();
-        let m = mock_server(vec![calls(&[("done", json!({"summary": "late"}))])], Duration::from_secs(3)).unwrap();
-        let ctl = Arc::new(Control::new(Arc::new(Mutex::new(Vec::new()))));
-        let c2 = ctl.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(150));
-            c2.stop();
-        });
-        let t = Instant::now();
-        let r = run_task(&cfg(Mode::Act), &Planner { url: m.url, key: None }, &mut d, &ctl, fast(), &|_| {});
-        assert_eq!(r.outcome, Outcome::Stopped);
-        assert!(t.elapsed() < Duration::from_secs(2));
-    }
-
-    #[test]
-    fn a_dropped_connection_is_resumed_with_the_handle() {
-        let mut d = FakeDesktop::new();
-        let script = vec![calls(&[click("Appearance", at(50.0, 110.0))]), Turn::Close, calls(&[("done", json!({"summary": "ok after reconnect"}))])];
-        let (r, _, got) = run(script, Mode::Act, &mut d, nothing);
-        assert_eq!(r.outcome, Outcome::Done, "{}", r.summary);
-        let setups: Vec<&Value> = got.iter().filter(|v| v.get("setup").is_some()).collect();
-        assert_eq!(setups.len(), 2);
-        assert_eq!(setups[1]["setup"]["sessionResumption"]["handle"], "handle-1");
-    }
-
-    #[test]
-    fn excluded_apps_and_own_windows_are_never_clicked() {
-        let mut d = FakeDesktop::new();
-        d.front = "1Password".into();
-        let mut c = cfg(Mode::Act);
-        c.excluded_apps = vec!["1Password".into()];
-        let m = mock_server(vec![calls(&[click("Appearance", at(50.0, 110.0))]), calls(&[("done", json!({"summary": "x"}))])], Duration::from_millis(1)).unwrap();
-        let ctl = Control::new(Arc::new(Mutex::new(Vec::new())));
-        let r = run_task(&c, &Planner { url: m.url, key: None }, &mut d, &ctl, fast(), &|_| {});
-        assert!(d.clicks.is_empty());
-        assert_eq!(r.refused, 1);
-
-        let mut d = FakeDesktop::new();
-        let script = vec![calls(&[click("Appearance", at(50.0, 110.0))]), calls(&[("done", json!({"summary": "x"}))])];
-        let (r, _, _) = run(script, Mode::Act, &mut d, |e, c| if matches!(e, Event::Sharing { on: true }) { *c.own_rects.lock().unwrap() = vec![[0.0, 0.0, 300.0, 300.0]] });
-        assert!(d.clicks.is_empty());
-        assert_eq!(r.refused, 1);
-    }
-
-    #[test]
-    fn words_said_during_a_run_reach_the_model_with_the_next_look() {
-        let mut d = FakeDesktop::new();
-        let script = vec![calls(&[click("Appearance", at(50.0, 110.0))]), calls(&[("done", json!({"summary": "ok"}))])];
-        let (_, _, got) = run(script, Mode::Act, &mut d, |e, c| if matches!(e, Event::Sharing { on: true }) { c.say("and pick Dark") });
-        let tr = got.iter().find(|v| v.get("toolResponse").is_some()).unwrap();
-        assert_eq!(tr["toolResponse"]["functionResponses"][0]["response"]["user_adds"], "and pick Dark");
-    }
-}

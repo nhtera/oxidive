@@ -15,6 +15,8 @@ pub struct FakeDesktop {
     pub clicks: Vec<(i32, i32)>,
     /// Right clicks and double clicks: (x, y, right, count).
     pub fancy_clicks: Vec<(i32, i32, bool, u32)>,
+    /// click_full, hover, scroll_x and mouse_button, as text, in order.
+    pub extra: Vec<String>,
     pub drags: Vec<((i32, i32), (i32, i32))>,
     /// After this many typed strings, the front app becomes this one (it quit).
     pub quit_after_types: Option<(usize, String)>,
@@ -55,6 +57,7 @@ impl FakeDesktop {
             focused_role: "AXTextField".into(),
             clicks: Vec::new(),
             fancy_clicks: Vec::new(),
+            extra: Vec::new(),
             drags: Vec::new(),
             quit_after_types: None,
             quit: Vec::new(),
@@ -120,6 +123,29 @@ impl Desktop for FakeDesktop {
     }
     fn click_with(&mut self, x: i32, y: i32, right: bool, count: u32) -> Result<()> {
         self.fancy_clicks.push((x, y, right, count));
+        self.cursor = Some((x, y));
+        self.changed();
+        Ok(())
+    }
+    fn click_full(&mut self, x: i32, y: i32, button: &str, count: u32, mods: &[String]) -> Result<()> {
+        self.extra.push(format!("click {button} x{count} [{}] at {x},{y}", mods.join("+")));
+        self.cursor = Some((x, y));
+        self.changed();
+        Ok(())
+    }
+    fn hover(&mut self, x: i32, y: i32) -> Result<()> {
+        self.extra.push(format!("hover {x},{y}"));
+        self.cursor = Some((x, y));
+        self.changed();
+        Ok(())
+    }
+    fn scroll_x(&mut self, x: i32, y: i32, dx: i32) -> Result<()> {
+        self.extra.push(format!("scroll_x {dx} at {x},{y}"));
+        self.changed();
+        Ok(())
+    }
+    fn mouse_button(&mut self, x: i32, y: i32, down: bool) -> Result<()> {
+        self.extra.push(format!("mouse {} at {x},{y}", if down { "down" } else { "up" }));
         self.cursor = Some((x, y));
         self.changed();
         Ok(())

@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.5.0, 2026-12-17
+
+The first Stable release: new versions now reach the Stable channel only after the live regression passes; Settings > Updates > Channel picks Beta for earlier builds.
+
+New actions, on a par with other computer-use agents:
+- Click with cmd, shift, option or ctrl held (select several files, a range), and middle-click (open a link in a new tab).
+- Hover over a control without clicking (menus that open on hover, tooltips).
+- Press and release the mouse separately, for drawing and free-form drags.
+- Hold a key for a time in every mode (seek in a video, repeat a key), not only in Game mode.
+- Zoom: look at one region at full resolution to read small text.
+- Scroll sideways (wide tables, timelines).
+
+Steadier:
+- A "done" given before doing anything, on a task that asks for an action, is sent back once (it had once claimed a Finder selection it never made).
+- A crop past the screen's edge no longer crashes the core (found by the new panic log).
+
+Test net (0.4.1 work, in this release): update channels, CI on GitHub, a 30-scenario live regression with saved results, and the engine split into smaller modules.
+
 ## 0.4.0 (beta), 2026-12-17
 
 Stability: when something goes wrong, Oxidive recovers or leaves a trace.
