@@ -593,8 +593,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         notify(Recipes.save(name: field.stringValue, run: run) ? "Saved the recipe “\(field.stringValue)”." : "The recipe could not be saved.")
     }
 
+    /// "Stop", "Stop.", "dừng lại", "thôi đi"…: a short phrase that means
+    /// stop, said or typed while a task runs.
+    static func meansStop(_ text: String) -> Bool {
+        let t = text.lowercased().folding(options: .diacriticInsensitive, locale: Locale(identifier: "vi"))
+            .replacingOccurrences(of: "đ", with: "d")
+            .components(separatedBy: CharacterSet.letters.inverted).filter { !$0.isEmpty }
+        guard !t.isEmpty, t.count <= 5 else { return false }
+        let words: Set<String> = ["stop", "cancel", "halt", "abort", "enough", "dung", "ngung", "thoi", "huy"]
+        // "dừng" / "ngừng" / "thôi" / "huỷ" fold to the same plain letters.
+        return t.contains { words.contains($0) }
+    }
+
     private func submit(_ text: String, replay: String? = nil, spoken: Bool = false) {
-        let word = text.lowercased()
+        var word = text.lowercased().trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
+        if store.phase.working && store.hold == nil && AppDelegate.meansStop(text) { word = "stop" }
         if store.phase.working {
             switch word {
             case "stop", "cancel" where store.hold == nil: stop()
@@ -716,7 +729,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Before the first spoken task: a key and the one-time privacy note.
         // Asking in the middle of a held key lost the words, so ask now and
         // listen on the next hold.
-        if !store.phase.working && !voiceTesting && Prefs.voiceEngine != "mac" {
+        if !store.phase.working && !voiceTesting && ["live", "gemini"].contains(Prefs.voiceEngine) {
             let env = ProcessInfo.processInfo.environment
             let hasKey = Keychain.read(Provider.current.id) != nil || env["GEMINI_API_KEY"] != nil || Provider.current.local
             if !hasKey {
@@ -747,6 +760,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         var cmd: [String: Any] = ["cmd": "voice_start"]
         if Prefs.voiceEngine == "mac" {
             // The Mac recognizes the speech; the core is not involved.
+        } else if Prefs.voiceEngine == "zipformer", let local = SpeechModel.command {
+            // Vietnamese recognized on this Mac: no key, nothing sent.
+            cmd["local"] = local
+            cmd["language"] = "vi"
         } else if Prefs.voiceEngine == "whisper" && !Prefs.sttCmd.isEmpty {
             // The voice stays on this Mac: no key goes with it.
             cmd["local"] = Prefs.sttCmd

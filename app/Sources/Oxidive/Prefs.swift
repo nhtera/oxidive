@@ -55,7 +55,19 @@ enum Prefs {
     static var background: Bool { UserDefaults.standard.bool(forKey: "background") }
     /// Private mode: share only this app's windows; empty shares the screen.
     static var privateApp: String { (UserDefaults.standard.string(forKey: "privateApp") ?? "").trimmingCharacters(in: .whitespaces) }
-    static var voiceEngine: String { UserDefaults.standard.string(forKey: "voiceEngine") ?? "mac" }
+    static var chosenVoiceEngine: String { UserDefaults.standard.string(forKey: "voiceEngine") ?? "mac" }
+    /// The engine that actually listens. Without a Gemini key, Gemini's
+    /// engines fall back to this Mac: the Vietnamese model when it is
+    /// downloaded and the language is Vietnamese, else Apple's recognizer.
+    static var voiceEngine: String {
+        let e = chosenVoiceEngine
+        let vi = voiceLanguage.hasPrefix("vi")
+        if e == "zipformer" { return SpeechModel.command != nil ? e : "mac" }
+        guard e == "live" || e == "gemini" else { return e }
+        let hasKey = Keychain.read("gemini") != nil || ProcessInfo.processInfo.environment["GEMINI_API_KEY"] != nil
+        if hasKey { return e }
+        return vi && SpeechModel.command != nil ? "zipformer" : "mac"
+    }
     static var voiceLanguage: String { UserDefaults.standard.string(forKey: "voiceLanguage") ?? "vi-VN" }
     static var replyVoice: String { UserDefaults.standard.string(forKey: "replyVoice") ?? "gemini" }
     static var sttCmd: String { UserDefaults.standard.string(forKey: "sttCmd") ?? "" }

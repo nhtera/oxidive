@@ -183,6 +183,9 @@ impl Desktop for MacDesktop {
 
     fn click_full(&mut self, x: i32, y: i32, button: &str, count: u32, mods: &[String]) -> Result<()> {
         self.move_to(x, y)?;
+        // Browsers take a middle click on a link only once the pointer has
+        // hovered it for a moment.
+        std::thread::sleep(std::time::Duration::from_millis(if button == "middle" { 120 } else { 30 }));
         let keys: Vec<Key> = mods
             .iter()
             .filter_map(|m| match m.trim().to_lowercase().as_str() {

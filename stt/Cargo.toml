@@ -1,0 +1,11 @@
+[package]
+name = "oxidive-stt"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "On-device speech to text for Oxidive (sherpa-onnx zipformer), a helper process"
+
+[dependencies]
+sherpa-rs = { version = "0.6.8", default-features = false, features = ["download-binaries"] }
+serde_json = "1"
+anyhow = "1"

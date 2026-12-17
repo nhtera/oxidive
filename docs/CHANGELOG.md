@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.9.4, 2026-12-17
+
+- Stop always stops: a short phrase that means stop, typed or spoken while a task runs, in English or Vietnamese ("stop", "Stop.", "dừng lại", "thôi đi", "ngừng", "huỷ"), ends the task at once. Before, it went to the model as a new instruction.
+- Games played with keys (2048) run faster: several moves per look and a shorter wait after arrow keys, 0.8 to 1 s per move instead of 1.6 s. The planner keeps going until what you asked for happens (until the game is over) instead of stopping after a few moves.
+- Vietnamese voice on this Mac: Settings > Speech to text > Vietnamese on this Mac, with a one-click model download (about 57 MB, sherpa-onnx zipformer). Spoken tasks are recognized on the Mac in a quarter of a second, with no key. Without a Gemini key, voice now falls back to it (Vietnamese) or to Apple's recognizer instead of asking for a key.
+- Typing into a new window that is not focused yet (TextEdit after its Open panel) raises the window first. A middle click hovers the link a moment first, as browsers need.
+- Full regression: 30 of 33 on the first pass; the two flaky ones then passed 4/4 each (drawing on an unnamed canvas stays weak).
+
 ## 0.9.3, 2026-12-17
 
 - Cmd+V, Cmd+C, Cmd+X, Cmd+A and Cmd+Z work again in Oxidive's text fields (pasting an API key in Settings or in the setup window did nothing): a menu-bar app has no Edit menu of its own, so Oxidive now adds a hidden one.

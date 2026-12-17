@@ -981,6 +981,17 @@ impl Run<'_> {
                         std::thread::sleep(Duration::from_millis(100));
                         focused = self.d.focused();
                     }
+                    // Still nothing: the app's new window may sit behind or
+                    // unfocused (TextEdit after its Open panel). Raise it.
+                    if focused.is_none() {
+                        if let Some(app) = self.d.front_app().filter(|a| !a.is_empty()) {
+                            if self.d.place_window(&app, "front").is_ok() {
+                                std::thread::sleep(Duration::from_millis(250));
+                                focused = self.d.focused();
+                                entry["raised_window"] = json!(focused.is_some());
+                            }
+                        }
+                    }
                 }
                 let mut verdict = if typing { safety::type_verdict(focused.as_ref().map_or("", |e| e.role.as_str()), &v) } else { safety::key_verdict(&v) };
                 if self.cfg.confirm_all && verdict == Verdict::Free {
@@ -1020,7 +1031,15 @@ impl Run<'_> {
                             entry["replace_ignored"] = json!("the focused element is not a one-line field");
                         }
                         let background = self.cfg.background && !needs_real_input(&app);
-                        let (changed, settle) = match self.act((-9999, -9999), self.policy, |d| {
+                        // A game move (an arrow key) shows within a short
+                        // animation: wait less for it than for a window.
+                        let arrow = !typing && matches!(v.trim().to_lowercase().as_str(), "up" | "down" | "left" | "right" | "space" | "w" | "a" | "s" | "d");
+                        let policy = if arrow {
+                            Policy { quiet: Duration::from_millis(80), react: Duration::from_millis(400), patience: Duration::from_millis(250), timeout: Duration::from_millis(1500), ..self.policy }
+                        } else {
+                            self.policy
+                        };
+                        let (changed, settle) = match self.act((-9999, -9999), policy, |d| {
                             if replace {
                                 d.key("cmd+a")?;
                             }

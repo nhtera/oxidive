@@ -4,7 +4,7 @@
 set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
-cargo build --release -p oxidive-core
+cargo build --release -p oxidive-core -p oxidive-stt
 (cd app && swift build -c release)
 APP="$ROOT/dist/Oxidive.app"
 rm -rf "$APP"
@@ -13,6 +13,11 @@ cp assets/Oxidive.icns "$APP/Contents/Resources/Oxidive.icns"
 cp scripts/pointer.py scripts/install-pointer.sh "$APP/Contents/Resources/"
 cp app/.build/release/Oxidive "$APP/Contents/MacOS/Oxidive"
 cp target/release/oxidive-core "$APP/Contents/MacOS/oxidive-core"
+# On-device speech (Vietnamese zipformer): the helper and its two runtime
+# libraries, found next to it through an @executable_path rpath.
+cp target/release/oxidive-stt "$APP/Contents/MacOS/oxidive-stt"
+cp target/release/libonnxruntime.1.17.1.dylib target/release/libsherpa-onnx-c-api.dylib "$APP/Contents/MacOS/"
+ln -sf libonnxruntime.1.17.1.dylib "$APP/Contents/MacOS/libonnxruntime.dylib"
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -24,8 +29,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleExecutable</key><string>Oxidive</string>
   <key>CFBundleIconFile</key><string>Oxidive</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>${OXIDIVE_VERSION:-0.9.3}</string>
-  <key>CFBundleVersion</key><string>${OXIDIVE_BUILD:-18}</string>
+  <key>CFBundleShortVersionString</key><string>${OXIDIVE_VERSION:-0.9.4}</string>
+  <key>CFBundleVersion</key><string>${OXIDIVE_BUILD:-19}</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>LSUIElement</key><true/>
   <key>CFBundleURLTypes</key><array><dict>
@@ -48,6 +53,10 @@ IDENTITY=${IDENTITY:--}
 # Hardened runtime and a secure timestamp, as notarisation requires.
 RUNTIME=""
 if [ "$IDENTITY" != "-" ]; then RUNTIME="--options runtime --timestamp"; fi
+for lib in "$APP/Contents/MacOS/libonnxruntime.1.17.1.dylib" "$APP/Contents/MacOS/libsherpa-onnx-c-api.dylib"; do
+  codesign --force $RUNTIME --sign "$IDENTITY" "$lib"
+done
+codesign --force $RUNTIME --sign "$IDENTITY" --identifier dev.nhtera.oxidive.stt "$APP/Contents/MacOS/oxidive-stt"
 codesign --force $RUNTIME --sign "$IDENTITY" --identifier dev.nhtera.oxidive.core "$APP/Contents/MacOS/oxidive-core"
 codesign --force $RUNTIME --entitlements "$ROOT/scripts/Oxidive.entitlements" --sign "$IDENTITY" "$APP"
 echo "signed with: $IDENTITY" | sed 's/(.*)/(…)/'

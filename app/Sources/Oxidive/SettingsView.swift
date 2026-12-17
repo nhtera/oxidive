@@ -211,6 +211,10 @@ struct SettingsView: View {
                     Text(L("Mac built-in")).tag("mac")
                     Text(L("Gemini")).tag("gemini")
                     Text(L("Whisper on this Mac")).tag("whisper")
+                    Text(L("Vietnamese on this Mac (Zipformer)")).tag("zipformer")
+                }
+                if voiceLanguage.hasPrefix("vi") || voiceEngine == "zipformer" {
+                    SpeechModelRow()
                 }
                 Picker(L("Microphone"), selection: $micUID) {
                     Text(L("System default")).tag("")
@@ -438,6 +442,39 @@ struct MCPServersEditor: View {
     static var current: Any {
         let t = (UserDefaults.standard.string(forKey: "mcpServers") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         return t.isEmpty ? NSNull() : ((try? JSONSerialization.jsonObject(with: Data(t.utf8))) ?? NSNull())
+    }
+}
+
+/// Download the Vietnamese on-device speech model (about 57 MB).
+struct SpeechModelRow: View {
+    @State private var ready = SpeechModel.ready
+    @State private var busy = false
+    @State private var problem = ""
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(L("Vietnamese speech model on this Mac"))
+                Text(problem.isEmpty ? L("About 57 MB. Spoken tasks in Vietnamese are recognized on this Mac, with no Gemini key; used by itself when there is no key.") : problem)
+                    .font(.caption).foregroundStyle(problem.isEmpty ? Color.secondary : Color.orange)
+            }
+            Spacer()
+            if ready {
+                Label(L("Ready"), systemImage: "checkmark.circle.fill").foregroundStyle(.green).font(.caption)
+            } else if busy {
+                ProgressView().controlSize(.small)
+            } else {
+                Button(L("Download")) {
+                    busy = true
+                    problem = ""
+                    SpeechModel.download { p in
+                        busy = false
+                        problem = p ?? ""
+                        ready = SpeechModel.ready
+                    }
+                }
+            }
+        }
     }
 }
 
