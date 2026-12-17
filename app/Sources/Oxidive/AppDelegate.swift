@@ -36,6 +36,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationDidFinishLaunching(_ note: Notification) {
         Prefs.register()
         installEditMenu()
+        scheduler = Scheduler { [weak self] task in
+            guard let self, !self.store.phase.working, self.store.hold == nil else { return false }
+            self.showBar(focus: false)
+            self.submit(task)
+            return true
+        }
         if Prefs.voiceEngine == "mac" && UserDefaults.standard.bool(forKey: "voice") {
             listener.warmUp(locale: Prefs.voiceLanguage)
         }
@@ -64,6 +70,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 return
             }
             self.store.apply(e)
+            // The watchdog restarted a stuck core: carry on with the task
+            // once, from the screen as it is, so a long task does not just end.
+            if e["ev"] as? String == "error", e["fatal"] as? Bool == true, let task = self.lastTask, !self.resumedOnce {
+                self.resumedOnce = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
+                    guard let self, !self.store.phase.working else { return }
+                    self.notify(L("Oxidive got stuck and restarted; carrying on with the task."))
+                    self.submit(task + "\n\n(Oxidive restarted after getting stuck. Continue from the screen as it is now; do not redo parts already done.)", resuming: true)
+                }
+            }
             // The result and any question are read aloud: by a Gemini voice
             // (natural) or the Mac's own voice (offline).
             if Prefs.replyVoice == "mac" || Prefs.replyVoice == "gemini" {
@@ -605,7 +621,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return t.contains { words.contains($0) }
     }
 
-    private func submit(_ text: String, replay: String? = nil, spoken: Bool = false) {
+    /// The last task typed or said, for a one-time resume after a restart.
+    private var lastTask: String?
+    private var scheduler: Scheduler?
+    private var resumedOnce = false
+
+    private func submit(_ text: String, replay: String? = nil, spoken: Bool = false, resuming: Bool = false) {
         var word = text.lowercased().trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
         if store.phase.working && store.hold == nil && AppDelegate.meansStop(text) { word = "stop" }
         if store.phase.working {
@@ -645,6 +666,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // sees and clicks: step back so the app the user was in is in front.
         if NSApp.isActive, [settings, onboarding].contains(where: { $0?.isKeyWindow == true }) {
             NSApp.deactivate()
+        }
+        if !resuming {
+            lastTask = (spoken || replay != nil) ? nil : text
+            resumedOnce = false
         }
         store.beginTask(spoken ? "Listening…" : text)
         var cmd: [String: Any] = [

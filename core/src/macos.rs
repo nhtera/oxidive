@@ -276,9 +276,29 @@ impl Desktop for MacDesktop {
                 x.round(), y.round(), fw.round(), fh.round()
             ));
         }
-        let out = std::process::Command::new("osascript").arg("-e").arg(&script).output()?;
-        if !out.status.success() {
-            bail!("could not place {app}'s window: {}", String::from_utf8_lossy(&out.stderr).trim());
+        // An app in a menu or a modal loop does not answer Apple events, and
+        // osascript then waits forever (a task once hung here for minutes):
+        // give it 4 s, then stop it.
+        let mut child = std::process::Command::new("osascript").arg("-e").arg(&script).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).spawn()?;
+        let t = std::time::Instant::now();
+        let status = loop {
+            if let Some(st) = child.try_wait()? {
+                break st;
+            }
+            if t.elapsed() > std::time::Duration::from_secs(4) {
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!("{app} did not answer (a menu or dialog may be open in it): press escape first");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        if !status.success() {
+            let mut err = String::new();
+            if let Some(mut e) = child.stderr.take() {
+                use std::io::Read;
+                let _ = e.read_to_string(&mut err);
+            }
+            bail!("could not place {app}'s window: {}", err.trim());
         }
         Ok(match frame {
             Some((x, y, fw, fh)) => format!("{place}: {x:.0},{y:.0} {fw:.0}x{fh:.0}"),
@@ -411,6 +431,24 @@ impl Desktop for MacDesktop {
                 el = parent;
             }
             None
+        }
+    }
+
+    fn raise_front_window(&mut self) -> bool {
+        unsafe {
+            let Ok(app) = front_app_element() else { return false };
+            let appr = app.as_CFTypeRef() as AXUIElementRef;
+            AXUIElementSetMessagingTimeout(appr, 1.0);
+            let Some(wins) = copy_attr(appr, "AXWindows").filter(|w| w.instance_of::<CFArray>()) else { return false };
+            let arr: CFArray<CFType> = CFArray::wrap_under_get_rule(wins.as_CFTypeRef() as CFArrayRef);
+            // The first real window (not a panel such as an Open dialog).
+            let Some(w) = arr.iter().find(|w| string_attr(w.as_CFTypeRef() as AXUIElementRef, "AXSubrole") == "AXStandardWindow").map(|w| w.clone()) else { return false };
+            let wr = w.as_CFTypeRef() as AXUIElementRef;
+            let yes = core_foundation::boolean::CFBoolean::true_value();
+            AXUIElementPerformAction(wr, CFString::new("AXRaise").as_concrete_TypeRef());
+            AXUIElementSetAttributeValue(wr, CFString::new("AXMain").as_concrete_TypeRef(), yes.as_CFTypeRef());
+            AXUIElementSetAttributeValue(wr, CFString::new("AXFocused").as_concrete_TypeRef(), yes.as_CFTypeRef());
+            true
         }
     }
 

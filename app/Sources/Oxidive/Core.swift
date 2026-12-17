@@ -101,8 +101,10 @@ final class Core {
                 p.terminate()
                 return
             }
-            if self.taskState == "thinking" && Date().timeIntervalSince(self.lastTaskEvent) > 90 {
-                Log.app("a task was stuck on thinking for 90 s; restarting the core")
+            // OXIDIVE_WATCHDOG_SECS shortens the wait, for testing.
+            let limit = Double(ProcessInfo.processInfo.environment["OXIDIVE_WATCHDOG_SECS"] ?? "") ?? 90
+            if self.taskState == "thinking" && Date().timeIntervalSince(self.lastTaskEvent) > limit {
+                Log.app("a task was stuck on thinking for \(Int(limit)) s; restarting the core")
                 self.taskState = ""
                 self.onEvent?(["ev": "error", "fatal": true, "text": "Oxidive got stuck for 90 seconds and restarted. The task was stopped; you can run it again."])
                 p.terminate()

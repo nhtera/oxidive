@@ -112,6 +112,11 @@ pub trait Desktop {
     fn choose_menu(&mut self, _path: &[String]) -> Result<std::result::Result<(), Vec<String>>> {
         Ok(Err(Vec::new()))
     }
+    /// Bring the front app's first window forward and give it the focus,
+    /// through Accessibility. False when there is no window.
+    fn raise_front_window(&mut self) -> bool {
+        false
+    }
     fn ax_press(&mut self, _x: f64, _y: f64) -> Result<bool> {
         Ok(false)
     }

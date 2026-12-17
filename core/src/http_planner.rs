@@ -77,8 +77,36 @@ impl HttpSession {
         self.messages.push(json!({"role": "user", "content": content}));
     }
 
+    /// Keep a long task's conversation small: screenshots only in the last
+    /// two user turns, and past 30 user turns only the system prompt, the
+    /// task and the last 20 turns. Cut at a user turn, so every tool result
+    /// keeps the assistant call it answers.
+    fn trim(&mut self) {
+        let users: Vec<usize> = self.messages.iter().enumerate().filter(|(_, m)| m["role"] == "user").map(|(i, _)| i).collect();
+        for &i in users.iter().rev().skip(2) {
+            if let Some(parts) = self.messages[i]["content"].as_array_mut() {
+                for p in parts.iter_mut() {
+                    if p["type"] == "image_url" {
+                        *p = json!({"type": "text", "text": "[an older screenshot, removed]"});
+                    }
+                }
+            }
+        }
+        if users.len() > 30 {
+            let first_user = users[0];
+            let keep_from = users[users.len() - 20];
+            if keep_from > first_user + 1 {
+                self.messages.drain(first_user + 1..keep_from);
+                if let Some(parts) = self.messages[first_user + 1]["content"].as_array_mut() {
+                    parts.insert(0, json!({"type": "text", "text": "(Earlier steps of this task were done and are left out here to keep this short.)"}));
+                }
+            }
+        }
+    }
+
     /// Send the conversation in the background; next_events collects it.
     fn request(&mut self) {
+        self.trim();
         let mut body = json!({"model": self.model, "messages": self.messages, "tools": self.tools, "tool_choice": "auto", "max_tokens": 2048});
         // Local thinking models (Qwen3-VL in Ollama) spend the budget reasoning
         // and never call a tool: ask them not to think.
@@ -319,5 +347,30 @@ mod tests {
         let url = server(vec![429, 429, 429]);
         let e = post_with_retries(&url, None, &json!({}), &[10, 10]).unwrap_err().to_string();
         assert!(e.contains("quota"), "{e}");
+    }
+
+    #[test]
+    fn a_long_conversation_is_trimmed() {
+        let mut h = HttpSession::new("http://127.0.0.1:9", None, "m", "sys", &json!([]));
+        h.frame = Some("AAAA".into());
+        h.user_turn("the task");
+        for i in 0..40 {
+            h.messages.push(json!({"role": "assistant", "content": null, "tool_calls": [{"id": format!("c{i}"), "type": "function", "function": {"name": "click", "arguments": "{}"}}]}));
+            h.messages.push(json!({"role": "tool", "tool_call_id": format!("c{i}"), "content": "{}"}));
+            h.frame = Some("AAAA".into());
+            h.user_turn("The screen now.");
+        }
+        h.trim();
+        let users = h.messages.iter().filter(|m| m["role"] == "user").count();
+        assert_eq!(users, 21, "the task and the last 20 turns");
+        let images = serde_json::to_string(&h.messages).unwrap().matches("image_url").count();
+        assert_eq!(images, 4, "screenshots only in the last two turns (each names image_url twice): {}", serde_json::to_string(&h.messages).unwrap().chars().take(600).collect::<String>());
+        // Every tool result still follows the assistant turn that called it.
+        for (i, m) in h.messages.iter().enumerate() {
+            if m["role"] == "tool" {
+                assert_eq!(h.messages[i - 1]["role"], "assistant");
+            }
+        }
+        assert_eq!(h.messages[1]["content"][0]["text"], "the task");
     }
 }

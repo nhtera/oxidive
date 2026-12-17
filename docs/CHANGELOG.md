@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.9.7, 2026-12-18
+
+- Long sessions: a dropped or silent planner connection is reconnected with growing pauses for as long as the task makes progress (only eight failures in a row end it); the API planner's history keeps screenshots only in the last two turns and, past 30 turns, only the task and the last 20 turns; a task stopped for looping hands over to the stronger model; after the stuck-task watchdog restarts Oxidive, the task resumes once by itself from the screen as it is.
+- Scheduled tasks: Settings > Scheduled tasks, one per line, "08:30 task" every day or "every 45m task" / "every 2h task". They run while Oxidive is open and the Mac is awake; one due while another runs waits for it.
+- The Mac does not idle-sleep or dim while a task runs.
+- A rare hang is fixed: raising an app's window went through AppleScript, which waits forever on an app with a menu or dialog open. It now gives up after 4 s, and windows are raised through Accessibility.
+- Leaner looks: in the same window, only the controls that came and went are sent to the planner.
+- TextEdit: the planner closes the Open window before making a new document (cmd+n with it showing makes none).
+- fill_form clicks each field before typing.
+- Full regression 30 of 33 (TextEdit, Save dialog and the multi-app task 9/9 in reruns).
+
 ## 0.9.6, 2026-12-18
 
 - Multi-step tasks about 2.6 times faster: the stronger model writes a short plan once, then Gemini Live carries it out step by step; the stronger model still takes over if Live gets stuck. Six multi-step test tasks took 57 s in all instead of 148 s. The plan shows in the corner pill when you hover it.

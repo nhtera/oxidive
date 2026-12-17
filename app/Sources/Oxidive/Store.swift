@@ -64,7 +64,21 @@ final class Store: ObservableObject {
         var settleMs: Int
     }
 
-    @Published var phase: Phase = .idle
+    @Published var phase: Phase = .idle {
+        didSet { keepAwake(phase.working) }
+    }
+    /// While a task runs, the Mac neither sleeps nor dims for being idle: a
+    /// long task would otherwise stop half done. (Closing the lid still
+    /// sleeps a Mac with no external display; macOS allows nothing else.)
+    private var awake: NSObjectProtocol?
+    private func keepAwake(_ on: Bool) {
+        if on, awake == nil {
+            awake = ProcessInfo.processInfo.beginActivity(options: [.idleSystemSleepDisabled, .idleDisplaySleepDisabled, .userInitiated], reason: "Oxidive is doing a task")
+        } else if !on, let a = awake {
+            ProcessInfo.processInfo.endActivity(a)
+            awake = nil
+        }
+    }
     @Published var status = "Ask Oxidive"
     @Published var draft = ""
     @Published var task = ""

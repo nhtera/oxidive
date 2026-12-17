@@ -48,13 +48,20 @@ def quit_app(name):
 
 def run(task, mode="act", limit=60, timeout=int(os.environ.get("REGRESS_TIMEOUT", "300"))):
     t = time.time()
+    args = [str(CORE), "run", "--task", task, "--mode", mode, "--speed", "fast", "--yes-holds", "--max-actions", str(limit)]
+    args += ["--planner-url", os.environ["REGRESS_PLANNER"]] if os.environ.get("REGRESS_PLANNER") else [] if os.environ.get("REGRESS_NOROUTE") else ["--route"]
+    p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
-        p = subprocess.run([str(CORE), "run", "--task", task, "--mode", mode, "--speed", "fast", "--yes-holds",
-                            "--max-actions", str(limit)] + (["--planner-url", os.environ["REGRESS_PLANNER"]] if os.environ.get("REGRESS_PLANNER") else [] if os.environ.get("REGRESS_NOROUTE") else ["--route"]), capture_output=True, text=True, timeout=timeout)
-        lines = [l for l in p.stdout.splitlines() if l.startswith('{"ev":"done"')]
-        done = json.loads(lines[-1]) if lines else {"outcome": "no_result", "summary": p.stderr[-300:]}
+        out, err = p.communicate(timeout=timeout)
+        lines = [l for l in out.splitlines() if l.startswith('{"ev":"done"')]
+        done = json.loads(lines[-1]) if lines else {"outcome": "no_result", "summary": err[-300:]}
     except subprocess.TimeoutExpired:
-        done = {"outcome": "timeout", "summary": f"no result in {timeout} s"}
+        # A hang: keep where the core is stuck before stopping it.
+        stack = ROOT / "plans" / "regression" / f"hang-{int(time.time())}.txt"
+        subprocess.run(["sample", str(p.pid), "3", "-file", str(stack)], capture_output=True)
+        p.kill()
+        out, err = p.communicate()
+        done = {"outcome": "timeout", "summary": f"no result in {timeout} s; stack in {stack.name}; log: {err[-400:]}"}
     done["wall"] = round(time.time() - t, 1)
     return done
 
@@ -80,9 +87,26 @@ def textedit_ids():
     return set(x.strip() for x in out.split(",") if x.strip())
 
 
+TE_DIR = pathlib.Path.home() / "Library/Mobile Documents/com~apple~TextEdit/Documents"
+TE_FILES = set()
+
+
 def textedit_mark():
     TE_BEFORE.clear()
     TE_BEFORE.update(textedit_ids() if sh("pgrep -x TextEdit") else set())
+    TE_FILES.clear()
+    TE_FILES.update(p.name for p in TE_DIR.glob("*") if TE_DIR.exists())
+
+
+def textedit_trash_new():
+    """TextEdit saves new untitled documents to iCloud by itself: move the
+    ones this test made to the Trash, so later runs do not reopen them."""
+    if not TE_DIR.exists():
+        return
+    trash = pathlib.Path.home() / ".Trash"
+    for p in TE_DIR.glob("Untitled*"):
+        if p.name not in TE_FILES:
+            shutil.move(str(p), str(trash / f"oxidive-test-{int(time.time())}-{p.name}"))
 
 
 def textedit_close(prefix=""):
@@ -100,6 +124,8 @@ def textedit_new_text():
 def te_quit():
     if not TE_BEFORE:
         quit_app("TextEdit")
+    time.sleep(0.5)
+    textedit_trash_new()
 
 
 def finder_windows():

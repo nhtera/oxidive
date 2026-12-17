@@ -562,6 +562,7 @@ fn zoom_sends_one_close_up_then_the_whole_screen() {
 fn only_a_run_that_went_nowhere_is_handed_over() {
     assert!(went_nowhere(&Outcome::NeedsYou, "I tried Play three times and nothing changed. Can you show me what to do?"));
     assert!(went_nowhere(&Outcome::NeedsYou, "The planner stopped without finishing."));
+    assert!(went_nowhere(&Outcome::NeedsYou, "I repeated Sidebar ten times without getting anywhere. Can you show me what to do?"));
     assert!(went_nowhere(&Outcome::Failed, "the planner sent nothing for 45 s"));
     assert!(!went_nowhere(&Outcome::Failed, "The planner refused the API key."));
     assert!(!went_nowhere(&Outcome::NeedsYou, "Which account should I use?"));
@@ -677,4 +678,22 @@ fn done_with_a_check_reads_the_screen_itself() {
     let (_, _, got) = run(script, Mode::Act, &mut d, nothing);
     let sent = got.iter().map(|v| v.to_string()).collect::<String>();
     assert!(sent.contains("you expected"), "a mismatch goes back to the model: {sent}");
+}
+
+/// A long task meets many dropped connections: each one is reconnected,
+/// and only failures in a row with no progress between them would end it.
+#[test]
+fn a_long_task_survives_many_dropped_connections() {
+    let mut d = FakeDesktop::new();
+    let mut script = Vec::new();
+    for i in 0..6 {
+        script.push(calls(&[("key", json!({"combo": format!("f{}", i + 1)}))]));
+        script.push(Turn::Close);
+    }
+    // The second done answers the check before done on a task of 5+ actions.
+    script.push(calls(&[("done", json!({"summary": "finished after six drops"}))]));
+    script.push(calls(&[("done", json!({"summary": "finished after six drops"}))]));
+    let (r, _, _) = run(script, Mode::Act, &mut d, nothing);
+    assert_eq!(r.outcome, Outcome::Done, "{}", r.summary);
+    assert!(r.reconnects >= 6, "reconnected {} times", r.reconnects);
 }

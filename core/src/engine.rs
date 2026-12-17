@@ -221,6 +221,9 @@ struct Run<'a> {
     repeats: u32,
     /// The same action, whatever the screen did, in a row.
     same_in_a_row: u32,
+    /// The control list sent at the last look, and for which window, so the
+    /// next look can send only what changed.
+    sent_names: (String, Vec<String>),
     /// The action count when something was last run (Run, Play, cmd+r),
     /// and whether a second run was already questioned once.
     ran_at: Option<usize>,
@@ -1030,14 +1033,10 @@ impl Run<'_> {
                     }
                     // Still nothing: the app's new window may sit behind or
                     // unfocused (TextEdit after its Open panel). Raise it.
-                    if focused.is_none() {
-                        if let Some(app) = self.d.front_app().filter(|a| !a.is_empty()) {
-                            if self.d.place_window(&app, "front").is_ok() {
-                                std::thread::sleep(Duration::from_millis(250));
-                                focused = self.d.focused();
-                                entry["raised_window"] = json!(focused.is_some());
-                            }
-                        }
+                    if focused.is_none() && self.d.raise_front_window() {
+                        std::thread::sleep(Duration::from_millis(250));
+                        focused = self.d.focused();
+                        entry["raised_window"] = json!(focused.is_some());
                     }
                 }
                 let mut verdict = if typing { safety::type_verdict(focused.as_ref().map_or("", |e| e.role.as_str()), &v) } else { safety::key_verdict(&v) };
@@ -1493,9 +1492,8 @@ impl Run<'_> {
                 let mut done: Vec<Value> = Vec::new();
                 for (label, value) in fields {
                     let call = FnCall { id: String::new(), name: "type_text".into(), args: json!({"label": label, "text": value, "replace": true}) };
-                    let ca = call.args.clone();
-                    let mut sub = json!({});
-                    match self.execute_inner(&call, &ca, &mut sub)? {
+                    // Through execute, which clicks the labelled field first.
+                    match self.execute(&call, 0.0)? {
                         Next::Ok(v) => done.push(json!({"label": label, "result": v})),
                         Next::Failed(v) => {
                             done.push(json!({"label": label, "result": v}));
@@ -1778,7 +1776,26 @@ The assistant reports: {summary}", self.cfg.task.trim());
         };
         let names = visible_names(&self.cached, self.points, 150);
         self.t.find += ms(t.elapsed());
-        let mut ctx = json!({"frontmost_app": app, "visible_controls": names});
+        // Leaner looks: in the same window, only the controls that came and
+        // went since the last look, when that is much shorter than the list.
+        let window = format!("{app}: {}", self.d.window_title().unwrap_or_default());
+        let list: Vec<String> = names.split(" | ").map(str::to_string).filter(|n| !n.is_empty()).collect();
+        let mut ctx = json!({"frontmost_app": app});
+        let (last_window, last) = &self.sent_names;
+        if *last_window == window && !last.is_empty() {
+            let added: Vec<&String> = list.iter().filter(|n| !last.contains(n)).collect();
+            let gone: Vec<&String> = last.iter().filter(|n| !list.contains(n)).collect();
+            if added.len() + gone.len() < list.len() / 2 {
+                ctx["visible_controls"] = json!("unchanged since the last look, except:");
+                ctx["controls_new"] = json!(added.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(" | "));
+                ctx["controls_gone"] = json!(gone.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(" | "));
+            } else {
+                ctx["visible_controls"] = json!(names);
+            }
+        } else {
+            ctx["visible_controls"] = json!(names);
+        }
+        self.sent_names = (window, list);
         // Per-app notes, only for the app in front: the user's, then what
         // Oxidive knows about apps whose controls are not obvious.
         let mut notes: Vec<String> = Vec::new();
@@ -2012,7 +2029,17 @@ The assistant reports: {summary}", self.cfg.task.trim());
         let mut nudges = 0;
         let ctl = self.ctl;
         loop {
-            let events = live.next_events(Duration::from_secs(45), &|| ctl.stopped())?;
+            // A long task outlives connections: a silent or dropped planner is
+            // reconnected with growing pauses (1, 2, 4… up to 30 s), and only
+            // eight failures in a row with no progress between end the task.
+            let events = match live.next_events(Duration::from_secs(45), &|| ctl.stopped()) {
+                Ok(ev) => ev,
+                Err(e) if !e.to_string().contains("refused the API key") && !e.to_string().contains("quota") => {
+                    eprintln!("planner: {e:#}; reconnecting");
+                    vec![live::Event::Closed]
+                }
+                Err(e) => return Err(e),
+            };
             let mut acted = false;
             for ev in events {
                 match ev {
@@ -2030,10 +2057,26 @@ The assistant reports: {summary}", self.cfg.task.trim());
                     live::Event::GoAway => renew = true,
                     live::Event::Closed => {
                         reconnects += 1;
-                        if reconnects > 3 {
+                        if reconnects > 8 {
                             anyhow::bail!("the planner connection kept closing");
                         }
-                        self.reconnect(&mut live, "")?;
+                        let pause = Duration::from_secs((1u64 << (reconnects - 1).min(5)).min(30));
+                        if reconnects > 1 {
+                            self.state(State::Thinking, format!("Planner connection lost; trying again in {} s", pause.as_secs()));
+                            let t = Instant::now();
+                            while t.elapsed() < pause {
+                                if self.ctl.stopped() {
+                                    return Ok((Outcome::Stopped, "Stopped".into()));
+                                }
+                                std::thread::sleep(Duration::from_millis(100));
+                            }
+                        }
+                        if let Err(e) = self.reconnect(&mut live, "") {
+                            eprintln!("reconnect: {e:#}");
+                            if reconnects >= 8 {
+                                return Err(e);
+                            }
+                        }
                         waiting_since = Instant::now();
                         break;
                     }
@@ -2061,6 +2104,8 @@ The assistant reports: {summary}", self.cfg.task.trim());
                     }
                     live::Event::Calls(calls) => {
                         acted = true;
+                        // Progress: dropped connections before this do not count.
+                        reconnects = 0;
                         said.clear();
                         let think = ms(waiting_since.elapsed());
                         self.t.looks += 1;
@@ -2150,6 +2195,11 @@ The assistant reports: {summary}", self.cfg.task.trim());
                         if let Some(first) = results.first_mut() {
                             first.1["frontmost_app"] = ctx["frontmost_app"].clone();
                             first.1["visible_controls"] = ctx["visible_controls"].clone();
+                            for k in ["controls_new", "controls_gone"] {
+                                if let Some(v) = ctx.get(k) {
+                                    first.1[k] = v.clone();
+                                }
+                            }
                             if let Some(n) = ctx.get("notes_for_this_app") {
                                 first.1["notes_for_this_app"] = n.clone();
                             }
@@ -2166,6 +2216,16 @@ The assistant reports: {summary}", self.cfg.task.trim());
                             let note = format!("Results of your last actions: {}", Value::Array(results.iter().map(|(c, r)| json!({"action": c.name, "result": r})).collect()));
                             self.reconnect(&mut live, &note)?;
                         } else {
+                            // OXIDIVE_TEST_STALL=<seconds>: hang once here, as a task
+                            // once did, to test the app's watchdog.
+                            // Once per marker file, so a restarted core does not stall again.
+                            if let Some(secs) = std::env::var("OXIDIVE_TEST_STALL").ok().and_then(|v| v.parse::<u64>().ok()) {
+                                let mark = std::env::temp_dir().join("oxidive-test-stalled");
+                                if !mark.exists() {
+                                    let _ = std::fs::write(&mark, b"1");
+                                    std::thread::sleep(Duration::from_secs(secs));
+                                }
+                            }
                             let phase = Instant::now();
                             let jpeg = self.look()?;
                             if phase.elapsed() > Duration::from_secs(3) {
@@ -2317,6 +2377,7 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         reflex_box: None,
         repeats: 0,
         same_in_a_row: 0,
+        sent_names: (String::new(), Vec::new()),
         ran_at: None,
         zoom_next: None,
         rerun_asked: false,
@@ -2378,7 +2439,7 @@ fn went_nowhere(outcome: &Outcome, summary: &str) -> bool {
     match outcome {
         Outcome::Failed => !summary.contains("API key") && !summary.contains("quota"),
         Outcome::NeedsYou => {
-            summary.starts_with("I tried ") || summary.starts_with("The planner stopped") || summary.contains("nothing changed") || summary.starts_with("Stopped at the limit")
+            summary.starts_with("I tried ") || summary.starts_with("I repeated ") || summary.starts_with("The planner stopped") || summary.contains("nothing changed") || summary.starts_with("Stopped at the limit")
         }
         _ => false,
     }

@@ -165,6 +165,9 @@ struct SettingsView: View {
                 }
                 PointerSetupRow()
             }
+            Section(L("Scheduled tasks")) {
+                ScheduleEditor()
+            }
             Section(L("MCP servers")) {
                 MCPServersEditor()
             }
@@ -475,6 +478,34 @@ struct SpeechModelRow: View {
                 }
             }
         }
+    }
+}
+
+/// Settings > Scheduled tasks: one per line, "08:30 task" or "every 45m task".
+struct ScheduleEditor: View {
+    @AppStorage("scheduleText") private var text = ""
+    @State private var draft = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            TextEditor(text: $draft)
+                .font(.system(.caption, design: .monospaced))
+                .frame(minHeight: 60)
+                .overlay(alignment: .topLeading) {
+                    if draft.isEmpty {
+                        Text("08:30 Open Calendar and tell me today's first meeting\nevery 2h Check Mail for messages from my bank")
+                            .font(.system(.caption, design: .monospaced)).foregroundStyle(.tertiary).padding(.top, 1).padding(.leading, 5).allowsHitTesting(false)
+                    }
+                }
+            let n = Schedule.parse(draft).count
+            HStack {
+                Text(n == 0 ? L("One per line: a time (08:30) runs it every day, \"every 45m\" or \"every 2h\" runs it that often. A task due while another runs waits for it.") : String(format: L("%d scheduled; they run while Oxidive is open and the Mac is awake."), n))
+                    .font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Button(L("Save")) { text = draft; Scheduler.saved(draft) }.disabled(draft == text)
+            }
+        }
+        .onAppear { draft = text }
     }
 }
 
