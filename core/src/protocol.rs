@@ -124,6 +124,15 @@ pub struct TaskConfig {
     /// on Gemini Live.
     #[serde(default)]
     pub route: bool,
+    /// Game mode for real-time games: short bounded waits that ignore what
+    /// moves by itself, keys held for a time, and a local reflex loop the
+    /// planner can set ("when something enters this box, press space").
+    #[serde(default)]
+    pub game: bool,
+    /// After an action, stop waiting at the first answer on screen instead
+    /// of waiting for the screen to go still.
+    #[serde(default)]
+    pub settle_first: bool,
     #[serde(default)]
     pub hard_model: String,
     #[serde(default)]

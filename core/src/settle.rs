@@ -35,6 +35,9 @@ pub struct Policy {
     pub near: i32,
     /// With only feedback seen, keep waiting this long for a real answer.
     pub patience: Duration,
+    /// Stop as soon as the screen has answered (plus `quiet` for the frame
+    /// to finish drawing), instead of waiting for it to go still.
+    pub first_change: bool,
 }
 
 impl Default for Policy {
@@ -45,6 +48,23 @@ impl Default for Policy {
             react: Duration::from_millis(1500),
             near: 300,
             patience: Duration::from_millis(1500),
+            first_change: false,
+        }
+    }
+}
+
+impl Policy {
+    /// Game mode: a real-time game never stops moving, so the wait is short
+    /// and bounded, and tiles that moved on their own before the action
+    /// (see `wait_settled_masked`) do not count.
+    pub fn game() -> Self {
+        Self {
+            quiet: Duration::from_millis(50),
+            timeout: Duration::from_millis(600),
+            react: Duration::from_millis(250),
+            near: 0,
+            patience: Duration::from_millis(200),
+            first_change: false,
         }
     }
 }
@@ -60,14 +80,21 @@ fn is_near(b: (usize, usize, usize, usize), at: (i32, i32), near: i32) -> bool {
 /// Wait for the screen to react to an action at pixel `at`, then to stop
 /// changing. `cancel` ends the wait early.
 pub fn wait_settled(d: &mut dyn Desktop, before: &Frame, t0: Instant, at: (i32, i32), p: Policy, cancel: &dyn Fn() -> bool) -> Result<Settled> {
+    wait_settled_masked(d, before, t0, at, p, None, cancel)
+}
+
+/// As `wait_settled`, ignoring the tiles flagged in `ignore` (one flag per
+/// `vision::TILE` tile): what moves by itself is not an answer.
+pub fn wait_settled_masked(d: &mut dyn Desktop, before: &Frame, t0: Instant, at: (i32, i32), p: Policy, ignore: Option<&[bool]>, cancel: &dyn Fn() -> bool) -> Result<Settled> {
     let mut prev = d.grab()?;
-    let first = vision::tile_diff(before, &prev);
+    let first = vision::tile_diff_masked(before, &prev, ignore);
     let mut reaction = first.bbox.map(|_| t0.elapsed());
     let mut answered = first.bbox.is_some_and(|b| !is_near(b, at, p.near));
     let mut last_change = Instant::now();
+    let mut answered_at: Option<Instant> = None;
     loop {
         let cur = d.grab()?;
-        let step = vision::tile_diff(&prev, &cur);
+        let step = vision::tile_diff_masked(&prev, &cur, ignore);
         if let Some(b) = step.bbox {
             reaction.get_or_insert_with(|| t0.elapsed());
             answered |= !is_near(b, at, p.near);
@@ -86,10 +113,14 @@ pub fn wait_settled(d: &mut dyn Desktop, before: &Frame, t0: Instant, at: (i32, 
         let still = last_change.elapsed() >= p.quiet;
         // A playing video or an animation never goes quiet: once the screen
         // has answered and patience is spent, take it as it is.
-        let settled = (still && (answered || (reaction.is_some() && t0.elapsed() >= p.patience))) || (answered && t0.elapsed() >= p.patience);
+        if answered && answered_at.is_none() {
+            answered_at = Some(Instant::now());
+        }
+        let first = p.first_change && answered_at.is_some_and(|t| t.elapsed() >= p.quiet);
+        let settled = first || (still && (answered || (reaction.is_some() && t0.elapsed() >= p.patience))) || (answered && t0.elapsed() >= p.patience);
         let silent = reaction.is_none() && t0.elapsed() >= p.react;
         if settled || silent || t0.elapsed() >= p.timeout || cancel() {
-            let diff = vision::tile_diff(before, &prev);
+            let diff = vision::tile_diff_masked(before, &prev, ignore);
             return Ok(Settled { reaction, total: t0.elapsed(), diff, after: prev });
         }
         std::thread::sleep(Duration::from_millis(8));

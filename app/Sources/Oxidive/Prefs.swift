@@ -16,6 +16,8 @@ enum Prefs {
             // No action limit: Stop, Esc twice or "stop" end a run.
             "maxActions": 0,
             "routeHard": true,
+            // Install new versions from GitHub Releases between tasks.
+            "autoUpdate": true,
             "hardModel": "gemini-3.8-flash",
             "confirmAll": false,
             "voice": true,

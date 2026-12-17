@@ -12,7 +12,7 @@ use crate::desktop::Desktop;
 use crate::live::{self, FnCall, Live, Session};
 use crate::protocol::{Event, Mode, Outcome, Receipt, State, TaskConfig, UndoStep};
 use crate::safety::{self, Verdict};
-use crate::settle::{Policy, ms, wait_settled};
+use crate::settle::{Policy, ms, wait_settled_masked};
 use crate::target::{Element, Resolved, match_score, resolve};
 use crate::vision;
 
@@ -105,7 +105,39 @@ To read a setting, read its value from visible_controls; never click a slider, s
 In Guide mode, show each step with draw (circle, arrow or highlight, with a short note) and then click it the way the user would; the user does the clicking. \
 Each look comes with frontmost_app and visible_controls, the names Accessibility reports for what is on screen (with = value for the state of sliders, switches, checkboxes and pop-ups; 1 means on): for click, use one of those names as the label whenever one fits; the point only breaks ties. If a click is refused, pick another name from the list.";
 
+const GAME: &str = " GAME MODE: the screen is a real-time game that never stops moving, and each of your looks takes about a second, too slow to react to it. \
+Do not try to time single key presses against moving obstacles. For anything that needs a reaction, call reflex with the player's colour (player_color) so the Mac finds the player itself and watches the space just ahead of it, and the key to press. With player_color it runs until the game stops moving (game over), up to 5 minutes, so leave seconds out. Pass start_key (the key that starts the game) so the game starts and is watched in the same step. \
+The Mac then presses the key every time something enters the box, much faster than you can; afterwards you get a fresh look and the counts. \
+If the player died, call reflex again with start_key set to the key that restarts the game (never restart with a separate key press first: the game would run while you think), adjusting: raise ahead if it died with presses too late, lower it if too early. \
+Your last reflex box is drawn in magenta on later screenshots: check it sits where obstacles pass, just ahead of the player and not over the ground line, and correct it. \
+Use hold_key to hold a key down for a time (to move or steer). Keep calling reflex until the user's goal is reached or the user stops you.";
+
 pub fn declarations() -> Value {
+    declarations_for(false)
+}
+
+/// The tools, with the game tools when `game` is on.
+pub fn declarations_for(game: bool) -> Value {
+    let mut v = base_declarations();
+    if game {
+        let (i, s) = (json!({"type": "INTEGER"}), json!({"type": "STRING"}));
+        let f = |name: &str, desc: &str, props: Value, req: &[&str]| {
+            json!({"name": name, "description": desc, "behavior": "BLOCKING", "parameters": {"type": "OBJECT", "properties": props, "required": req}})
+        };
+        if let Some(a) = v.as_array_mut() {
+            a.push(f("reflex", "Real-time games: watch a box on screen and press key every time something enters it, locally and fast, for seconds (1 to 30; with player_color up to 300 and it ends by itself when the game stops moving, so leave seconds out). Best: give player_color (the colour of the character you control, such as red or #c0392b) and the Mac finds the player and watches the space just ahead of it: direction (right, left, up, down; default right, where obstacles come from), ahead = gap in points between the player and the box (default 20; larger if jumps come too late), reach = box length in points (default 100). start_key presses that key first (start or restart the game) and begins watching at once: use it whenever the game is not running yet or is over, so it never runs unwatched. Otherwise give the box as x, y, w, h on the 0-999 grid. hold_ms holds the key (0 = tap). fill is the share of the box that must be covered (default 0.04). cooldown_ms ignores the box after each press (default 250).",
+                json!({"start_key": s, "player_color": s, "direction": s, "ahead": i, "reach": i, "x": i, "y": i, "w": i, "h": i, "key": s, "seconds": i, "hold_ms": i, "fill": {"type": "NUMBER"}, "cooldown_ms": i}), &["key"]));
+            a.push(f("hold_key", "Hold a key down for ms milliseconds (up to 5000), for example an arrow to move in a game.", json!({"combo": s, "ms": i}), &["combo", "ms"]));
+        }
+    }
+    v
+}
+
+fn system_for(game: bool) -> String {
+    if game { format!("{SYSTEM}{GAME}") } else { SYSTEM.to_string() }
+}
+
+fn base_declarations() -> Value {
     let f = |name: &str, desc: &str, props: Value, req: &[&str]| {
         json!({"name": name, "description": desc, "behavior": "BLOCKING", "parameters": {"type": "OBJECT", "properties": props, "required": req}})
     };
@@ -258,6 +290,9 @@ struct Run<'a> {
     work_app: Option<String>,
     /// The last action and how many times in a row it changed nothing.
     last_sig: Option<String>,
+    /// Game mode: the last reflex box (points), drawn on the next looks so
+    /// the planner sees where it really was.
+    reflex_box: Option<(f64, f64, f64, f64)>,
     repeats: u32,
     /// The screen after the last action and the one before, to tell
     /// whether the app's window changed.
@@ -332,11 +367,19 @@ impl Run<'_> {
     /// Act, then wait for the screen to answer. Returns (changed %, settle ms).
     fn act(&mut self, at: (i32, i32), policy: Policy, f: impl FnOnce(&mut dyn Desktop) -> Result<()>) -> Result<(f64, f64)> {
         let before = self.d.grab()?;
+        // Game mode: what moves on its own in the next 30 ms (the game's
+        // world) is not the answer to this action, so it is masked.
+        let ambient = if self.cfg.game {
+            std::thread::sleep(Duration::from_millis(30));
+            Some(vision::changed_tiles(&before, &self.d.grab()?))
+        } else {
+            None
+        };
         let t0 = Instant::now();
         f(&mut *self.d)?;
         self.state(State::Settling, "Waiting for the screen");
         let ctl = self.ctl;
-        let s = wait_settled(&mut *self.d, &before, t0, at, policy, &|| ctl.stopped())?;
+        let s = wait_settled_masked(&mut *self.d, &before, t0, at, policy, ambient.as_deref(), &|| ctl.stopped())?;
         let settle = ms(s.total);
         self.t.settle += settle;
         let changed = s.diff.fraction() * 100.0;
@@ -534,7 +577,8 @@ impl Run<'_> {
         // changing. With no action limit, this is what ends a run that goes
         // nowhere.
         if let Next::Ok(v) = &next {
-            if !matches!(call.name.as_str(), "wait" | "read_text" | "draw" | "ask_user") {
+            // A game changes all the time and repeats keys on purpose.
+            if !self.cfg.game && !matches!(call.name.as_str(), "wait" | "read_text" | "draw" | "ask_user") {
                 let sig = format!("{}{}", call.name, a);
                 // "Nothing changed" is judged inside the app's own windows:
                 // another app animating (a video, a chat streaming) must not
@@ -1115,6 +1159,108 @@ impl Run<'_> {
                 }
                 Ok(Next::Done(summary))
             }
+            "hold_key" if self.cfg.game => {
+                let combo = a["combo"].as_str().unwrap_or("").to_string();
+                let held = a["ms"].as_u64().unwrap_or(200).clamp(10, 5000);
+                if let Verdict::Refuse(why) | Verdict::Hold(why) = safety::key_verdict(&combo) {
+                    return Ok(Next::Failed(json!({"ok": false, "error": format!("not in game mode: {why}")})));
+                }
+                (self.emit)(Event::Aim { kind: "key".into(), caption: format!("Hold {combo}"), x: -1.0, y: -1.0, w: 0.0, h: 0.0 });
+                if mode != Mode::Act {
+                    return Ok(Next::Ok(json!({"ok": true, "dry_run": true})));
+                }
+                self.state(State::Acting, format!("Hold {combo}"));
+                let (changed, settle) = match self.act((-9999, -9999), self.policy, |d| d.key_hold(&combo, held)) {
+                    Ok(r) => r,
+                    Err(e) => return Ok(Next::Failed(json!({"ok": false, "error": format!("{e:#}")}))),
+                };
+                entry["settle_ms"] = json!(settle.round());
+                Ok(Next::Ok(json!({"ok": true, "screen_changed_percent": round1(changed)})))
+            }
+            "reflex" if self.cfg.game => {
+                let g = |k: &str, d: f64| a[k].as_f64().unwrap_or(d);
+                let (pw, ph) = self.points;
+                let mut alive = None;
+                let mut area = (g("x", 0.0) / 1000.0 * pw, g("y", 0.0) / 1000.0 * ph, (g("w", 50.0) / 1000.0 * pw).max(4.0), (g("h", 50.0) / 1000.0 * ph).max(4.0));
+                // Start (or restart) the game in the same step, so it does
+                // not run unwatched while the planner thinks.
+                if let Some(k) = a["start_key"].as_str().filter(|k| !k.is_empty()) {
+                    if let Verdict::Refuse(why) | Verdict::Hold(why) = safety::key_verdict(k) {
+                        return Ok(Next::Failed(json!({"ok": false, "error": format!("not in game mode: {why}")})));
+                    }
+                    if mode == Mode::Act {
+                        let _ = self.d.key(k);
+                        std::thread::sleep(Duration::from_millis(250));
+                    }
+                }
+                // Placing a box by eye is 100 to 300 points off; with the
+                // player's colour, the Mac finds the player and puts the box
+                // just ahead of it.
+                if let Some(c) = a["player_color"].as_str().filter(|c| !c.is_empty()) {
+                    let Some(rgb) = crate::reflex::parse_color(c) else {
+                        return Ok(Next::Failed(json!({"ok": false, "error": format!("unknown colour {c:?}: use red, green, blue, yellow, orange, purple, pink, white, black or #rrggbb")})));
+                    };
+                    // Only inside the app in front: other windows may hold red too.
+                    let s = self.scale;
+                    let front = self.d.front_app().unwrap_or_default();
+                    let within: Vec<(usize, usize, usize, usize)> = self.d.app_windows(&front).iter().map(|r| ((r[0].max(0.0) * s) as usize, (r[1].max(0.0) * s) as usize, (r[2] * s) as usize, (r[3] * s) as usize)).collect();
+                    let found = self.d.grab().ok().and_then(|f| crate::reflex::find_color(&f, rgb, &within));
+                    let Some(p) = found else {
+                        return Ok(Next::Failed(json!({"ok": false, "error": format!("no single {c} thing on screen: start the game first, or name the player's colour more exactly")})));
+                    };
+                    let player = (p.0 as f64 / s, p.1 as f64 / s, p.2 as f64 / s, p.3 as f64 / s);
+                    area = crate::reflex::box_ahead(player, a["direction"].as_str().unwrap_or("right"), g("ahead", 20.0), g("reach", 100.0));
+                    // The player and the ground under it move while the game
+                    // runs; a still picture there means game over.
+                    alive = Some((player.0 - player.2, player.1 - player.3, player.2 * 3.0, player.3 * 2.0 + 20.0));
+                    entry["player_at"] = json!([player.0.round(), player.1.round(), player.2.round(), player.3.round()]);
+                }
+                let key = a["key"].as_str().unwrap_or("space").to_string();
+                if let Verdict::Refuse(why) | Verdict::Hold(why) = safety::key_verdict(&key) {
+                    return Ok(Next::Failed(json!({"ok": false, "error": format!("not in game mode: {why}")})));
+                }
+                let rule = crate::reflex::Rule {
+                    area,
+                    key: key.clone(),
+                    hold_ms: a["hold_ms"].as_u64().unwrap_or(0).min(1000),
+                    fill: g("fill", 0.04).clamp(0.005, 0.9),
+                    cooldown: Duration::from_millis(a["cooldown_ms"].as_u64().unwrap_or(250).clamp(30, 3000)),
+                    // With the player found, run until the game stops (5 min at most).
+                    run_for: Duration::from_secs_f64(if alive.is_some() { 300.0 } else { g("seconds", 10.0).clamp(1.0, 30.0) }),
+                    alive,
+                };
+                let caption = format!("Press {key} when something reaches the box");
+                (self.emit)(Event::Aim { kind: "guide".into(), caption: caption.clone(), x: area.0, y: area.1, w: area.2, h: area.3 });
+                if mode != Mode::Act {
+                    return Ok(Next::Ok(json!({"ok": true, "dry_run": true})));
+                }
+                self.reflex_box = Some(area);
+                // A box that is already full before anything moves covers
+                // the ground, text or the player: it would press nonstop.
+                if let Ok(f) = self.d.grab_region(area.0, area.1, area.2, area.3) {
+                    let now = crate::reflex::fill(&f);
+                    if now >= (rule.fill * 3.0).max(0.12) {
+                        return Ok(Next::Failed(json!({"ok": false, "error": format!("not started: the box is already {:.0}% covered before anything moved, so it covers the ground, text or the player and would press nonstop. The box is drawn in magenta on the next screenshot: make it smaller and put it in the empty space just ahead of the player, where obstacles pass.", now * 100.0)})));
+                    }
+                }
+                self.state(State::Acting, caption);
+                let ctl = self.ctl;
+                let st = match crate::reflex::run(&mut *self.d, &rule, &|| ctl.stopped()) {
+                    Ok(s) => s,
+                    Err(e) => return Ok(Next::Failed(json!({"ok": false, "error": format!("{e:#}")}))),
+                };
+                entry["reflex"] = json!({"presses": st.presses, "ticks": st.ticks, "tick_ms": round1(st.tick_ms), "max_fill": round1(st.max_fill * 100.0)});
+                // A fresh frame for the next look.
+                let _ = self.act((-9999, -9999), self.policy, |_| Ok(()));
+                let mut r = json!({"ok": true, "presses": st.presses, "box_looked_at_every_ms": round1(st.tick_ms), "box_fullest_percent": round1(st.max_fill * 100.0), "ended": st.ended});
+                if st.presses == 0 {
+                    r["note"] = json!(if st.max_fill < rule.fill { "nothing ever entered the box: move it to where obstacles pass, or lower fill" } else { "nothing pressed" });
+                }
+                if st.ended == "stopped" {
+                    return Ok(Next::End(Outcome::Stopped, "Stopped".into()));
+                }
+                Ok(Next::Ok(r))
+            }
             other => Ok(Next::Failed(json!({"ok": false, "error": format!("unknown tool {other:?}")}))),
         }
     }
@@ -1213,6 +1359,10 @@ The assistant reports: {summary}", self.cfg.task.trim());
                 .collect();
             vision::mask_outside(&mut f, &keep);
         }
+        if let Some(b) = self.reflex_box {
+            let s = self.scale;
+            vision::draw_box(&mut f, ((b.0 * s) as usize, (b.1 * s) as usize, (b.2 * s) as usize, (b.3 * s) as usize), (6.0 * s) as usize);
+        }
         let jpeg = vision::encode_jpeg(&f, None, self.cfg.width, 60)?;
         // For debugging what the planner sees: OXIDIVE_DUMP_FRAMES=<dir>.
         if let Some(dir) = std::env::var_os("OXIDIVE_DUMP_FRAMES") {
@@ -1224,15 +1374,16 @@ The assistant reports: {summary}", self.cfg.task.trim());
     /// The planner session: Gemini Live for a ws:// address, an
     /// OpenAI-compatible chat API for an http(s):// one.
     fn connect(&self, handle: Option<&str>) -> Result<Box<dyn Session>> {
-        if handle.is_none() {
+        // A prewarmed session has the ordinary tools, not the game ones.
+        if handle.is_none() && !self.cfg.game {
             if let Some(s) = take_prewarmed(&self.planner.url, &self.cfg.model) {
                 return Ok(s);
             }
         }
         if self.planner.url.starts_with("http://") || self.planner.url.starts_with("https://") {
-            return Ok(Box::new(crate::http_planner::HttpSession::new(&self.planner.url, self.planner.key.as_deref(), &self.cfg.model, SYSTEM, &declarations())));
+            return Ok(Box::new(crate::http_planner::HttpSession::new(&self.planner.url, self.planner.key.as_deref(), &self.cfg.model, &system_for(self.cfg.game), &declarations_for(self.cfg.game))));
         }
-        let setup = live::setup_message(&self.cfg.model, SYSTEM, declarations(), handle);
+        let setup = live::setup_message(&self.cfg.model, &system_for(self.cfg.game), declarations_for(self.cfg.game), handle);
         Ok(Box::new(Live::connect(&self.planner.url, self.planner.key.as_deref(), &setup)?))
     }
 
@@ -1573,7 +1724,7 @@ pub fn run_task(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &
         d,
         ctl,
         emit,
-        policy: Policy { near: (150.0 * scale) as i32, ..policy },
+        policy: if cfg.game { Policy::game() } else { Policy { near: (150.0 * scale) as i32, first_change: cfg.settle_first, ..policy } },
         points,
         scale,
         pointer: None,
@@ -1585,6 +1736,7 @@ pub fn run_task(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &
         requirements_checked: false,
         work_app: None,
         last_sig: None,
+        reflex_box: None,
         repeats: 0,
         last_after: None,
         prev_after: None,
@@ -1638,7 +1790,7 @@ mod tests {
     }
 
     fn fast() -> Policy {
-        Policy { quiet: Duration::from_millis(15), react: Duration::from_millis(60), patience: Duration::from_millis(60), timeout: Duration::from_millis(500), near: 0 }
+        Policy { quiet: Duration::from_millis(15), react: Duration::from_millis(60), patience: Duration::from_millis(60), timeout: Duration::from_millis(500), near: 0, first_change: false }
     }
 
     /// Run a script against the fake desktop. `react` sees every event and

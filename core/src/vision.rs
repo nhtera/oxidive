@@ -33,12 +33,37 @@ impl Diff {
 /// Exact tile diff: a tile changed if any of its row segments differs. The
 /// comparison is a memcmp per segment, so it stops at the first difference.
 pub fn tile_diff(a: &Frame, b: &Frame) -> Diff {
+    tile_diff_masked(a, b, None)
+}
+
+/// Which tiles differ between two frames, one flag per tile, row by row.
+pub fn changed_tiles(a: &Frame, b: &Frame) -> Vec<bool> {
+    let (tx, ty) = (a.w.div_ceil(TILE), a.h.div_ceil(TILE));
+    if a.w != b.w || a.h != b.h {
+        return vec![true; tx * ty];
+    }
+    let d = tile_diff_inner(a, b, None);
+    d.1
+}
+
+/// As `tile_diff`, but tiles flagged in `ignore` (things that move on their
+/// own: a game's background, a playing video) never count as changed.
+pub fn tile_diff_masked(a: &Frame, b: &Frame, ignore: Option<&[bool]>) -> Diff {
+    tile_diff_inner(a, b, ignore).0
+}
+
+fn tile_diff_inner(a: &Frame, b: &Frame, ignore: Option<&[bool]>) -> (Diff, Vec<bool>) {
     let (w, h) = (a.w, a.h);
     let (tx, ty) = (w.div_ceil(TILE), h.div_ceil(TILE));
     if a.w != b.w || a.h != b.h {
-        return Diff { changed_tiles: tx * ty, total_tiles: tx * ty, bbox: Some((0, 0, w, h)) };
+        return (Diff { changed_tiles: tx * ty, total_tiles: tx * ty, bbox: Some((0, 0, w, h)) }, vec![true; tx * ty]);
     }
+    let ignore = ignore.filter(|m| m.len() == tx * ty);
     let mut changed = vec![false; tx * ty];
+    if let Some(m) = ignore {
+        // Ignored tiles start "changed" so they are skipped, then cleared.
+        changed.copy_from_slice(m);
+    }
     for y in 0..h {
         let row = y * w * 4;
         // Fast path: most rows of a mostly static screen are identical.
@@ -53,6 +78,13 @@ pub fn tile_diff(a: &Frame, b: &Frame) -> Diff {
             let (x0, x1) = (t * TILE, ((t + 1) * TILE).min(w));
             if a.data[row + x0 * 4..row + x1 * 4] != b.data[row + x0 * 4..row + x1 * 4] {
                 changed[trow + t] = true;
+            }
+        }
+    }
+    if let Some(m) = ignore {
+        for (c, i) in changed.iter_mut().zip(m) {
+            if *i {
+                *c = false;
             }
         }
     }
@@ -71,7 +103,22 @@ pub fn tile_diff(a: &Frame, b: &Frame) -> Diff {
         let (x, y) = (minx * TILE, miny * TILE);
         (x, y, ((maxx + 1) * TILE).min(w) - x, ((maxy + 1) * TILE).min(h) - y)
     });
-    Diff { changed_tiles: n, total_tiles: tx * ty, bbox }
+    (Diff { changed_tiles: n, total_tiles: tx * ty, bbox }, changed)
+}
+
+/// Paint a magenta outline `t` pixels thick around `r` (x, y, w, h).
+pub fn draw_box(f: &mut Frame, r: (usize, usize, usize, usize), t: usize) {
+    let (x0, y0) = (r.0.min(f.w), r.1.min(f.h));
+    let (x1, y1) = ((r.0 + r.2).min(f.w), (r.1 + r.3).min(f.h));
+    let px = if f.bgra { [255u8, 0, 255, 255] } else { [255, 0, 255, 255] };
+    for y in y0..y1 {
+        for x in x0..x1 {
+            if x < x0 + t || x + t >= x1 || y < y0 + t || y + t >= y1 {
+                let i = (y * f.w + x) * 4;
+                f.data[i..i + 4].copy_from_slice(&px);
+            }
+        }
+    }
 }
 
 /// A 48x30 grey thumbnail compared (mean absolute difference),
@@ -236,5 +283,27 @@ mod tests {
         let crop = encode_jpeg(&f, Some((64, 64, 128, 64)), 320, 60).unwrap();
         assert!(crop.len() < full.len());
         assert_eq!(&full[..2], &[0xFF, 0xD8]);
+    }
+}
+
+#[cfg(test)]
+mod mask_tests {
+    use super::*;
+
+    #[test]
+    fn masked_tiles_never_count() {
+        let w = 256;
+        let h = 128;
+        let a = Frame { w, h, data: vec![0; w * h * 4], bgra: false };
+        let mut b = Frame { w, h, data: vec![0; w * h * 4], bgra: false };
+        // Change tile (0,0) (the moving game world) and tile (3,1) (the answer).
+        b.data[0] = 9;
+        b.data[((70 * w) + 200) * 4] = 9;
+        let all = tile_diff(&a, &b);
+        assert_eq!(all.changed_tiles, 2);
+        let ambient = changed_tiles(&a, &Frame { w, h, data: { let mut d = vec![0; w * h * 4]; d[0] = 1; d }, bgra: false });
+        let d = tile_diff_masked(&a, &b, Some(&ambient));
+        assert_eq!(d.changed_tiles, 1);
+        assert_eq!(d.bbox, Some((192, 64, 64, 64)));
     }
 }

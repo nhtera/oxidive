@@ -325,6 +325,8 @@ fn run(args: &[String], fake: bool) -> Result<()> {
         "spoken": arg(args, "--audio").is_some(),
         "verify_done": args.iter().any(|a| a == "--verify-done"),
         "route": args.iter().any(|a| a == "--route"),
+        "game": args.iter().any(|a| a == "--game"),
+        "settle_first": arg(args, "--settle").as_deref() == Some("first"),
         "model": arg(args, "--model").unwrap_or_else(|| "gemini-3.8-live".into()),
     }))?;
     if cfg.mode == Mode::Act && !fake {
@@ -487,6 +489,42 @@ fn doctor() -> Result<()> {
     Ok(())
 }
 
+/// Run the local reflex loop alone, with no planner: measure how fast it
+/// looks and whether it keeps a game going. `--area x,y,w,h` in points.
+fn reflex(args: &[String], fake: bool) -> Result<()> {
+    let a: Vec<f64> = arg(args, "--area").context("pass --area x,y,w,h (points)")?.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+    anyhow::ensure!(a.len() == 4, "--area needs four numbers");
+    let rule = oxidive_core::reflex::Rule {
+        area: (a[0], a[1], a[2], a[3]),
+        key: arg(args, "--key").unwrap_or_else(|| "space".into()),
+        hold_ms: arg(args, "--hold-ms").and_then(|v| v.parse().ok()).unwrap_or(0),
+        fill: arg(args, "--fill").and_then(|v| v.parse().ok()).unwrap_or(0.04),
+        cooldown: Duration::from_millis(arg(args, "--cooldown-ms").and_then(|v| v.parse().ok()).unwrap_or(250)),
+        run_for: Duration::from_secs_f64(arg(args, "--secs").and_then(|v| v.parse().ok()).unwrap_or(10.0)),
+        alive: None,
+    };
+    let mut d = open_desktop(fake)?;
+    if args.iter().any(|x| x == "--dry") {
+        // Only look: report the box's fill over time, press nothing.
+        let t = std::time::Instant::now();
+        let mut n = 0;
+        let mut max: f64 = 0.0;
+        while t.elapsed() < rule.run_for {
+            let f = d.grab_region(rule.area.0, rule.area.1, rule.area.2, rule.area.3)?;
+            max = max.max(oxidive_core::reflex::fill(&f));
+            n += 1;
+        }
+        println!("{{\"ticks\": {n}, \"tick_ms\": {:.1}, \"max_fill\": {:.3}}}", t.elapsed().as_secs_f64() * 1e3 / n.max(1) as f64, max);
+        return Ok(());
+    }
+    if args.iter().any(|x| x == "--press-first") {
+        d.key(&rule.key)?;
+    }
+    let s = oxidive_core::reflex::run(&mut *d, &rule, &|| false)?;
+    println!("{}", json!({"presses": s.presses, "ticks": s.ticks, "tick_ms": (s.tick_ms * 10.0).round() / 10.0, "max_fill": (s.max_fill * 1000.0).round() / 1000.0, "ended": s.ended}));
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let fake = args.iter().any(|a| a == "--fake");
@@ -496,6 +534,7 @@ fn main() -> Result<()> {
         Some("transcribe") => transcribe(&args),
         Some("point") => point(&args),
         Some("doctor") => doctor(),
+        Some("reflex") => reflex(&args, fake),
         Some("mcp") => oxidive_core::mcp::serve(&|cfg| planner_for(cfg, fake).map(|(p, m)| {
             // Keep a stand-in planner alive for the whole call.
             std::mem::forget(m);

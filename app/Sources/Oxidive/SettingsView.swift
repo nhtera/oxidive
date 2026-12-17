@@ -20,8 +20,10 @@ struct SettingsView: View {
     @AppStorage("privateApp") private var privateApp = ""
     @AppStorage("holdCountdown") private var holdCountdown = -1
     @AppStorage("verifyDone") private var verifyDone = false
+    @AppStorage("gameMode") private var gameMode = false
     @AppStorage("maxActions") private var maxActions = 0
     @AppStorage("routeHard") private var routeHard = true
+    @AppStorage("autoUpdate") private var autoUpdate = true
     @AppStorage("hardModel") private var hardModel = "gemini-3.8-flash"
     @AppStorage("pointerCmd") private var pointerCmd = ""
     @AppStorage("speed") private var speed = "balanced"
@@ -47,6 +49,11 @@ struct SettingsView: View {
                     }
                     step(3, "Press Option+Space and type a task, such as: open Bluetooth settings. Or hold Right Option and say it.", done: false)
                 }
+            }
+            Section("Updates") {
+                Toggle("Install new versions automatically (between tasks)", isOn: $autoUpdate)
+                Text("Oxidive \(Updater.current). New versions come from github.com/\(Updater.repo) and are checked to be signed by the same developer and notarized before they are installed.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             Section("Permissions") {
                 permission("Accessibility", ok: AXIsProcessTrusted(), core: store.accessibility, pane: "Privacy_Accessibility") {
@@ -100,6 +107,7 @@ struct SettingsView: View {
                 Toggle("Strict mode: hold every click Accessibility cannot confirm", isOn: $strict)
                 Toggle("Ask before every click and keystroke", isOn: $confirmAll)
                 Toggle("Double-check “done” against the screen with Gemini Decision 2 (about +0.7 s, Gemini key)", isOn: $verifyDone)
+                Toggle("Game mode: react to real-time games on the Mac itself (holds keys, presses as things arrive)", isOn: $gameMode)
                 Picker("When Oxidive asks before send, delete or pay", selection: $holdCountdown) {
                     Text("Wait for me").tag(0)
                     Text("Go ahead after 3 s unless I cancel").tag(3)

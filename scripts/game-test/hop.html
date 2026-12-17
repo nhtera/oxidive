@@ -1,0 +1,61 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Hop</title>
+<style>
+  body { margin: 0; background: #f4f4f4; font: 20px -apple-system, sans-serif; color: #333; display: flex; flex-direction: column; align-items: center; }
+  canvas { background: #f4f4f4; margin-top: 40px; }
+  #msg { margin-top: 12px; height: 28px; }
+</style></head>
+<body>
+<canvas id="c" width="900" height="260"></canvas>
+<div id="msg">Press space to start. Space jumps.</div>
+<script>
+// A small endless runner for testing Oxidive's game mode. The square jumps
+// over blocks that come faster and faster. Scores are reported to the local
+// test server (/score?n=...).
+const c = document.getElementById('c'), g = c.getContext('2d'), msg = document.getElementById('msg');
+const GROUND = 220, PX = 80, PS = 30;
+let s = null, best = 0;
+function reset() {
+  s = { y: 0, vy: 0, obs: [], speed: 6, t: 0, next: 60, score: 0, alive: true, jumps: 0 };
+}
+function jump() {
+  if (!s || !s.alive) { reset(); msg.textContent = 'Go!'; return; }
+  if (s.y === 0) { s.vy = 15; s.jumps++; }
+}
+addEventListener('keydown', e => { if (e.code === 'Space' || e.code === 'ArrowUp') { e.preventDefault(); jump(); } });
+function step() {
+  if (s && s.alive) {
+    s.t++;
+    s.speed = 6 + s.t / 400;
+    s.vy -= 0.9; s.y = Math.max(0, s.y + s.vy); if (s.y === 0) s.vy = 0;
+    if (--s.next <= 0) {
+      const h = 25 + Math.random() * 30, w = 18 + Math.random() * 22;
+      s.obs.push({ x: 900, w, h });
+      s.next = 45 + Math.random() * 60;
+    }
+    for (const o of s.obs) o.x -= s.speed;
+    s.obs = s.obs.filter(o => { if (o.x + o.w < 0) { s.score++; return false; } return true; });
+    for (const o of s.obs) {
+      if (o.x < PX + PS && o.x + o.w > PX && s.y < o.h) {
+        s.alive = false; best = Math.max(best, s.score);
+        msg.textContent = `Game over: ${s.score} blocks. Press space to play again.`;
+        fetch(`/score?n=${s.score}&jumps=${s.jumps}&secs=${(s.t / 60).toFixed(1)}`).catch(() => {});
+      }
+    }
+    document.title = `Hop ${s.score} (best ${best})`;
+  }
+  g.fillStyle = '#f4f4f4'; g.fillRect(0, 0, 900, 260);
+  g.fillStyle = '#999'; g.fillRect(0, GROUND, 900, 2);
+  // Ground texture that scrolls, so the screen is never still.
+  g.fillStyle = '#bbb';
+  const off = s ? (s.t * s.speed) % 40 : 0;
+  for (let x = -off; x < 900; x += 40) g.fillRect(x, GROUND + 10, 12, 2);
+  if (s) {
+    g.fillStyle = '#c0392b'; g.fillRect(PX, GROUND - PS - s.y, PS, PS);
+    g.fillStyle = '#222'; for (const o of s.obs) g.fillRect(o.x, GROUND - o.h, o.w, o.h);
+    g.fillStyle = '#333'; g.font = '22px -apple-system'; g.fillText(`Score ${s.score}`, 760, 30);
+  }
+  requestAnimationFrame(step);
+}
+requestAnimationFrame(step);
+</script></body></html>

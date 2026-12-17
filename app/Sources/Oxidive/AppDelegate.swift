@@ -21,6 +21,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let listener = MacListener()
     private let macVoice = MacVoice()
     private let geminiVoice = GeminiVoice()
+    private let updater = Updater()
+    private var updateItem: NSMenuItem!
     /// True while the Settings voice test runs: the words are shown, not run.
     private var voiceTesting = false
     /// Loudest sample seen during the voice test (0...1), to tell a silent mic from a recognizer problem.
@@ -128,6 +130,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NotificationCenter.default.addObserver(forName: NSWindow.didMoveNotification, object: bar, queue: .main) { [weak self] _ in self?.sendOwnRects() }
         NotificationCenter.default.addObserver(forName: NSWindow.didResizeNotification, object: bar, queue: .main) { [weak self] _ in self?.sendOwnRects() }
 
+        // Updates from GitHub Releases: installed between tasks.
+        updater.busy = { [weak self] in self?.store.phase.working ?? false }
+        updater.onChange = { [weak self] in
+            guard let self, let v = self.updater.available else { return }
+            self.updateItem.title = "Install Oxidive \(v) and Relaunch"
+        }
+        updater.start()
+
         // First launch: show what is missing.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
             guard let self else { return }
@@ -167,6 +177,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let rec = NSMenuItem(title: "Flight Recorder", action: #selector(menuRecorder), keyEquivalent: "r")
         rec.target = self
         menu.addItem(rec)
+        updateItem = NSMenuItem(title: "Check for Updates…", action: #selector(menuUpdate), keyEquivalent: "")
+        updateItem.target = self
+        menu.addItem(updateItem)
         let runs = NSMenuItem(title: "Open Runs Folder", action: #selector(menuRuns), keyEquivalent: "")
         runs.target = self
         menu.addItem(runs)
@@ -190,6 +203,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func menuAsk() { showBar(focus: true) }
     @objc private func menuSettings() { openSettings() }
+    @objc private func menuUpdate() {
+        if updater.available != nil { updater.installWhenIdle() } else { updater.check(manual: true) }
+    }
 
     /// Rebuild the Recent Tasks list each time it opens.
     func menuNeedsUpdate(_ menu: NSMenu) {
@@ -422,6 +438,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // Multi-step tasks (judged by Gemini Decision 2) plan with a
             // stronger Gemini model; simple ones stay on Gemini Live.
             "route": Provider.current.id == "gemini" && UserDefaults.standard.bool(forKey: "routeHard"),
+            "game": UserDefaults.standard.bool(forKey: "gameMode"),
             "hard_model": UserDefaults.standard.string(forKey: "hardModel") ?? "gemini-3.8-flash",
         ]
         // The double-check runs on Gemini Decision 2 with the Gemini key,

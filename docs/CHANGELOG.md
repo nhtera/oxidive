@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.0 (beta), 2026-12-17
+
+- Automatic updates. Oxidive checks GitHub Releases a minute after launch and every 6 hours. A new version is installed only when its SHA-256 matches, it is signed by the same developer and notarized by Apple, and no task is running; then Oxidive relaunches. Turn it off in Settings > Updates, or use Check for Updates in the menu.
+- Game mode (off by default, Settings > Behaviour). For real-time games: short waits that ignore what moves by itself, keys held for a set time, and a reflex loop that runs on the Mac and presses a key the moment something enters a box. In our jump-game test it cleared 25 of 25 obstacles, where normal mode scored 0.
+
 ## 0.2.0 (beta), 2026-12-17
 
 - Hard tasks plan with a stronger model. Gemini Decision 2 judges each typed task (about 0.3 s); multi-step ones (several apps, dialogs, editors, searching) plan with Gemini 3.8 Flash, simple ones stay on Gemini Live. In our tests, tasks that Gemini Live got wrong (saving into a new folder, finding a moment in a video, building a Shortcut) came out right, at 2 to 4 times the time. Settings > Planner, on by default.

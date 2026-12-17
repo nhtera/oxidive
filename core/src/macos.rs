@@ -204,60 +204,22 @@ impl Desktop for MacDesktop {
     }
 
     fn key(&mut self, combo: &str) -> Result<()> {
-        let mut mods = Vec::new();
-        let mut main = None;
-        for part in combo.split('+').map(|p| p.trim().to_lowercase()) {
-            // "right_arrow", "arrow right", "ArrowRight" all mean the arrow key.
-            let part = if part.contains("arrow") { part.replace("arrow", "").replace(['_', ' ', '-'], "") } else { part };
-            let k = match part.as_str() {
-                "cmd" | "command" | "meta" | "super" => Key::Meta,
-                "ctrl" | "control" => Key::Control,
-                "alt" | "option" | "opt" => Key::Alt,
-                "shift" => Key::Shift,
-                "return" | "enter" => Key::Return,
-                "tab" => Key::Tab,
-                "space" => Key::Space,
-                "esc" | "escape" => Key::Escape,
-                "backspace" | "delete" => Key::Backspace,
-                "up" => Key::UpArrow,
-                "down" => Key::DownArrow,
-                "left" => Key::LeftArrow,
-                "right" => Key::RightArrow,
-                "pageup" | "page_up" | "pgup" | "page up" => Key::PageUp,
-                "pagedown" | "page_down" | "pgdn" | "page down" => Key::PageDown,
-                "forward_delete" | "fn+delete" => Key::Delete,
-                "f1" => Key::F1,
-                "f2" => Key::F2,
-                "f3" => Key::F3,
-                "f4" => Key::F4,
-                "f5" => Key::F5,
-                "slash" => Key::Unicode('/'),
-                "backslash" => Key::Unicode('\\'),
-                "comma" => Key::Unicode(','),
-                "period" | "dot" => Key::Unicode('.'),
-                "minus" | "hyphen" => Key::Unicode('-'),
-                "equal" | "equals" | "plus" => Key::Unicode('='),
-                "home" => Key::Home,
-                "end" => Key::End,
-                s if s.chars().count() == 1 => Key::Unicode(s.chars().next().unwrap_or(' ')),
-                other => bail!("unknown key {other:?} in {combo:?}"),
-            };
-            if matches!(k, Key::Meta | Key::Control | Key::Alt | Key::Shift) {
-                mods.push(k);
-            } else if main.replace(k).is_some() {
-                bail!("more than one main key in {combo:?}");
-            }
-        }
-        let main = main.context("no main key")?;
-        for m in &mods {
-            self.enigo.key(*m, Direction::Press).map_err(|e| anyhow!("{e}"))?;
-        }
-        let r = self.enigo.key(main, Direction::Click).map_err(|e| anyhow!("{e}"));
-        for m in mods.iter().rev() {
-            let _ = self.enigo.key(*m, Direction::Release);
-        }
-        r
+        self.press_combo(combo, None)
     }
+
+    fn key_hold(&mut self, combo: &str, ms: u64) -> Result<()> {
+        self.press_combo(combo, Some(ms.min(5000)))
+    }
+
+    fn grab_region(&mut self, x: f64, y: f64, w: f64, h: f64) -> Result<Frame> {
+        let (pw, ph) = self.points();
+        let (x0, y0) = (x.clamp(0.0, pw - 1.0), y.clamp(0.0, ph - 1.0));
+        let (w, h) = (w.min(pw - x0).max(1.0), h.min(ph - y0).max(1.0));
+        let img = self.monitor.capture_region(x0 as u32, y0 as u32, w as u32, h as u32)?;
+        let (iw, ih) = (img.width() as usize, img.height() as usize);
+        Ok(Frame { w: iw, h: ih, data: img.into_raw(), bgra: false })
+    }
+
 
     fn cursor(&mut self) -> Option<(i32, i32)> {
         self.enigo.location().ok()
@@ -484,6 +446,74 @@ impl Desktop for MacDesktop {
         unsafe { CGEventSourceCounterForEventType(0, 1) as u64 }
     }
 }
+
+impl MacDesktop {
+    /// Press a key or chord; with `hold`, keep the main key down that long.
+    fn press_combo(&mut self, combo: &str, hold: Option<u64>) -> Result<()> {
+        let mut mods = Vec::new();
+        let mut main = None;
+        for part in combo.split('+').map(|p| p.trim().to_lowercase()) {
+            // "right_arrow", "arrow right", "ArrowRight" all mean the arrow key.
+            let part = if part.contains("arrow") { part.replace("arrow", "").replace(['_', ' ', '-'], "") } else { part };
+            let k = match part.as_str() {
+                "cmd" | "command" | "meta" | "super" => Key::Meta,
+                "ctrl" | "control" => Key::Control,
+                "alt" | "option" | "opt" => Key::Alt,
+                "shift" => Key::Shift,
+                "return" | "enter" => Key::Return,
+                "tab" => Key::Tab,
+                "space" => Key::Space,
+                "esc" | "escape" => Key::Escape,
+                "backspace" | "delete" => Key::Backspace,
+                "up" => Key::UpArrow,
+                "down" => Key::DownArrow,
+                "left" => Key::LeftArrow,
+                "right" => Key::RightArrow,
+                "pageup" | "page_up" | "pgup" | "page up" => Key::PageUp,
+                "pagedown" | "page_down" | "pgdn" | "page down" => Key::PageDown,
+                "forward_delete" | "fn+delete" => Key::Delete,
+                "f1" => Key::F1,
+                "f2" => Key::F2,
+                "f3" => Key::F3,
+                "f4" => Key::F4,
+                "f5" => Key::F5,
+                "slash" => Key::Unicode('/'),
+                "backslash" => Key::Unicode('\\'),
+                "comma" => Key::Unicode(','),
+                "period" | "dot" => Key::Unicode('.'),
+                "minus" | "hyphen" => Key::Unicode('-'),
+                "equal" | "equals" | "plus" => Key::Unicode('='),
+                "home" => Key::Home,
+                "end" => Key::End,
+                s if s.chars().count() == 1 => Key::Unicode(s.chars().next().unwrap_or(' ')),
+                other => bail!("unknown key {other:?} in {combo:?}"),
+            };
+            if matches!(k, Key::Meta | Key::Control | Key::Alt | Key::Shift) {
+                mods.push(k);
+            } else if main.replace(k).is_some() {
+                bail!("more than one main key in {combo:?}");
+            }
+        }
+        let main = main.context("no main key")?;
+        for m in &mods {
+            self.enigo.key(*m, Direction::Press).map_err(|e| anyhow!("{e}"))?;
+        }
+        let r = match hold {
+            None => self.enigo.key(main, Direction::Click).map_err(|e| anyhow!("{e}")),
+            Some(ms) => {
+                let r = self.enigo.key(main, Direction::Press).map_err(|e| anyhow!("{e}"));
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+                let _ = self.enigo.key(main, Direction::Release);
+                r
+            }
+        };
+        for m in mods.iter().rev() {
+            let _ = self.enigo.key(*m, Direction::Release);
+        }
+        r
+    }
+}
+
 
 /// Oxidive's own windows (the overlay covers the whole screen) must never
 /// stand in for what is under a point: the app shell is our parent process.

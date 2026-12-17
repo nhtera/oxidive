@@ -44,6 +44,24 @@ pub trait Desktop {
     fn type_text(&mut self, text: &str) -> Result<()>;
     /// A key or chord such as `cmd+space`, `return`.
     fn key(&mut self, combo: &str) -> Result<()>;
+    /// Hold a key or chord down for `ms` milliseconds (move in a game).
+    fn key_hold(&mut self, combo: &str, _ms: u64) -> Result<()> {
+        self.key(combo)
+    }
+    /// A picture of one region (points), for a fast local loop. The default
+    /// grabs the whole screen and crops it.
+    fn grab_region(&mut self, x: f64, y: f64, w: f64, h: f64) -> Result<Frame> {
+        let f = self.grab()?;
+        let s = f.w as f64 / self.points().0.max(1.0);
+        let (x0, y0) = (((x * s).max(0.0) as usize).min(f.w), ((y * s).max(0.0) as usize).min(f.h));
+        let (x1, y1) = ((((x + w) * s) as usize).min(f.w).max(x0), (((y + h) * s) as usize).min(f.h).max(y0));
+        let (cw, ch) = (x1 - x0, y1 - y0);
+        let mut data = Vec::with_capacity(cw * ch * 4);
+        for row in y0..y1 {
+            data.extend_from_slice(&f.data[(row * f.w + x0) * 4..(row * f.w + x1) * 4]);
+        }
+        Ok(Frame { w: cw, h: ch, data, bgra: f.bgra })
+    }
     fn cursor(&mut self) -> Option<(i32, i32)>;
     /// Scroll at a point by whole wheel steps; positive `dy` scrolls down.
     fn scroll(&mut self, x: i32, y: i32, dy: i32) -> Result<()>;
