@@ -42,230 +42,276 @@ struct SettingsView: View {
     @AppStorage("customURL") private var customURL = ""
     @State private var providerModel = Provider.model
 
+    @State private var tab = "general"
+
+    private static let tabs: [(id: String, title: String, icon: String)] = [
+        ("general", "General", "gearshape"),
+        ("planner", "Planner", "brain"),
+        ("voice", "Voice", "waveform"),
+        ("actions", "Actions & Safety", "hand.raised"),
+        ("automation", "Automation", "clock.arrow.circlepath"),
+    ]
+
     var body: some View {
-        Form {
-            if !(AXIsProcessTrusted() && CGPreflightScreenCaptureAccess() && keySaved) {
-                Section(L("Get started (about a minute)")) {
-                    step(1, "Allow Accessibility and Screen Recording below, then quit and reopen Oxidive if macOS asks.", done: AXIsProcessTrusted() && CGPreflightScreenCaptureAccess())
-                    HStack {
-                        step(2, "Get a free Gemini API key and paste it under Planner, or pick Claude Code or Codex there.", done: keySaved || Provider.by(provider).cli)
-                        Spacer()
-                        Button(L("Get a key")) { NSWorkspace.shared.open(URL(string: "https://aistudio.google.com/apikey")!) }
+        VStack(spacing: 0) {
+            // Toolbar-style tabs, as in macOS's own Settings windows.
+            HStack(spacing: 4) {
+                ForEach(SettingsView.tabs, id: \.id) { t in
+                    Button { tab = t.id } label: {
+                        VStack(spacing: 3) {
+                            Image(systemName: t.icon).font(.system(size: 17)).frame(height: 20)
+                            Text(L(t.title)).font(.system(size: 11)).lineLimit(1)
+                        }
+                        .frame(minWidth: 74).padding(.vertical, 6).padding(.horizontal, 4)
+                        .background(RoundedRectangle(cornerRadius: 7).fill(tab == t.id ? Color.primary.opacity(0.1) : .clear))
+                        .contentShape(Rectangle())
                     }
-                    step(3, "Press Option+Space and type a task, such as: open Bluetooth settings. Or hold Right Option and say it.", done: false)
+                    .buttonStyle(.plain)
+                    .focusable(false)
+                    .foregroundStyle(tab == t.id ? Color.accentColor : Color.secondary)
+                    .accessibilityLabel(L(t.title))
                 }
             }
-            Section(L("Interface language")) {
-                Picker(L("Interface language"), selection: $uiLanguage) {
-                    Text(L("System")).tag("system")
-                    Text("English").tag("en")
-                    Text("Tiếng Việt").tag("vi")
-                }
-            }
-            Section(L("Shortcuts")) {
-                Picker(L("Open the bar with"), selection: $barShortcut) {
-                    Text(L("Option+Space or double-tap Option")).tag("both")
-                    Text(L("Option+Space")).tag("option_space")
-                    Text(L("Double-tap Left Option")).tag("double_option")
-                }
-                Text(L("Hold Right Option to speak a task. Esc hides the bar; during a task the same shortcut shrinks it to a corner pill. Up and Down recall earlier tasks. Text you have selected goes with the task."))
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-            Section(L("Updates")) {
-                Toggle(L("Install new versions automatically (between tasks)"), isOn: $autoUpdate)
-                Picker(L("Channel"), selection: $updateChannel) {
-                    Text(L("Stable")).tag("stable")
-                    Text(L("Beta (earlier, less tested)")).tag("beta")
-                }
-                Text("Oxidive \(Updater.current). New versions come from github.com/\(Updater.repo) and are checked to be signed by the same developer and notarized before they are installed.")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-            Section(L("Permissions")) {
-                permission("Accessibility", ok: AXIsProcessTrusted(), core: store.accessibility, pane: "Privacy_Accessibility") {
-                    let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
-                    _ = AXIsProcessTrustedWithOptions(opts)
-                }
-                permission("Screen Recording", ok: CGPreflightScreenCaptureAccess(), core: store.screenRecording, pane: "Privacy_ScreenCapture") {
-                    _ = CGRequestScreenCaptureAccess()
-                }
-                Button(L("Check again"), action: recheck)
-            }
-            Section(L("Planner")) {
-                Toggle(L("Plan multi-step tasks with a stronger model (Gemini Live stays for simple ones)"), isOn: $routeHard)
-                if routeHard {
-                    Picker(L("Stronger model"), selection: Binding(
-                        get: { hardModel.hasPrefix("cli:claude") ? "cli:claude" : hardModel.hasPrefix("cli:codex") ? "cli:codex" : "gemini" },
-                        set: { kind in hardModel = kind == "gemini" ? "gemini-3.8-flash" : kind }
-                    )) {
-                        Text("Gemini").tag("gemini")
-                        Text(L("Claude Code (your Claude plan)")).tag("cli:claude")
-                        Text(L("Codex (your ChatGPT plan)")).tag("cli:codex")
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity)
+            Divider()
+            Form {
+                switch tab {
+                case "planner":
+                Section(L("Planner")) {
+                    Toggle(L("Plan multi-step tasks with a stronger model (Gemini Live stays for simple ones)"), isOn: $routeHard)
+                    if routeHard {
+                        Picker(L("Stronger model"), selection: Binding(
+                            get: { hardModel.hasPrefix("cli:claude") ? "cli:claude" : hardModel.hasPrefix("cli:codex") ? "cli:codex" : "gemini" },
+                            set: { kind in hardModel = kind == "gemini" ? "gemini-3.8-flash" : kind }
+                        )) {
+                            Text("Gemini").tag("gemini")
+                            Text(L("Claude Code (your Claude plan)")).tag("cli:claude")
+                            Text(L("Codex (your ChatGPT plan)")).tag("cli:codex")
+                        }
+                        ModelField(
+                            title: L("Model for multi-step tasks"),
+                            listURL: hardModel.hasPrefix("cli:claude") ? "cli:claude" : hardModel.hasPrefix("cli:codex") ? "cli:codex" : "",
+                            keyAccount: "gemini",
+                            filter: hardModel.hasPrefix("cli:") ? .all : .geminiText,
+                            model: Binding(
+                                get: {
+                                    for k in ["cli:claude", "cli:codex"] where hardModel.hasPrefix(k) {
+                                        return hardModel.count > k.count + 1 ? String(hardModel.dropFirst(k.count + 1)) : ""
+                                    }
+                                    return hardModel
+                                },
+                                set: { m in
+                                    for k in ["cli:claude", "cli:codex"] where hardModel.hasPrefix(k) {
+                                        hardModel = m.isEmpty ? k : "\(k):\(m)"
+                                        return
+                                    }
+                                    hardModel = m.isEmpty ? "gemini-3.8-flash" : m
+                                }
+                            )
+                        )
+                        if hardModel.hasPrefix("cli:") {
+                            CLIStatusRow(url: hardModel)
+                        }
+                    }
+                    Picker(L("Provider"), selection: $provider) {
+                        ForEach(Provider.all) { Text($0.title).tag($0.id) }
+                    }
+                    .onChange(of: provider) { _, p in
+                        keySaved = Keychain.read(p) != nil
+                        providerModel = Provider.model
+                    }
+                    if provider == "custom" {
+                        TextField(L("Server address (OpenAI-compatible, ends in /v1)"), text: $customURL)
+                    }
+                    if !Provider.by(provider).local {
+                        HStack {
+                            SecureField(keySaved ? "Key saved in the Keychain" : "API key for \(Provider.by(provider).title)", text: $key)
+                            Button(L("Save")) {
+                                keySaved = Keychain.save(key.trimmingCharacters(in: .whitespacesAndNewlines), account: provider)
+                                key = ""
+                            }
+                            .disabled(key.trimmingCharacters(in: .whitespaces).isEmpty)
+                            if keySaved {
+                                Button(L("Remove")) { Keychain.delete(provider); keySaved = false }
+                            }
+                        }
                     }
                     ModelField(
-                        title: L("Model for multi-step tasks"),
-                        listURL: hardModel.hasPrefix("cli:claude") ? "cli:claude" : hardModel.hasPrefix("cli:codex") ? "cli:codex" : "",
-                        keyAccount: "gemini",
-                        filter: hardModel.hasPrefix("cli:") ? .all : .geminiText,
-                        model: Binding(
-                            get: {
-                                for k in ["cli:claude", "cli:codex"] where hardModel.hasPrefix(k) {
-                                    return hardModel.count > k.count + 1 ? String(hardModel.dropFirst(k.count + 1)) : ""
-                                }
-                                return hardModel
-                            },
-                            set: { m in
-                                for k in ["cli:claude", "cli:codex"] where hardModel.hasPrefix(k) {
-                                    hardModel = m.isEmpty ? k : "\(k):\(m)"
-                                    return
-                                }
-                                hardModel = m.isEmpty ? "gemini-3.8-flash" : m
-                            }
-                        )
+                        title: L("Model"),
+                        listURL: provider == "custom" ? customURL : Provider.by(provider).url,
+                        keyAccount: provider,
+                        filter: provider == "gemini" ? .geminiLive : .all,
+                        model: $providerModel
                     )
-                    if hardModel.hasPrefix("cli:") {
-                        CLIStatusRow(url: hardModel)
+                    .onChange(of: providerModel) { _, m in UserDefaults.standard.set(m, forKey: "model.\(provider)") }
+                    if Provider.by(provider).cli {
+                        CLIStatusRow(url: Provider.by(provider).url)
+                    } else if provider != "gemini" {
+                        Text(Provider.by(provider).local ? "Runs on this Mac: the screen never leaves it, but each step is slower." : "Each step is one request; Gemini Live is faster.")
+                            .font(.caption).foregroundStyle(.secondary)
                     }
+                    PointerSetupRow()
                 }
-                Picker(L("Provider"), selection: $provider) {
-                    ForEach(Provider.all) { Text($0.title).tag($0.id) }
-                }
-                .onChange(of: provider) { _, p in
-                    keySaved = Keychain.read(p) != nil
-                    providerModel = Provider.model
-                }
-                if provider == "custom" {
-                    TextField(L("Server address (OpenAI-compatible, ends in /v1)"), text: $customURL)
-                }
-                if !Provider.by(provider).local {
+                case "voice":
+                Section(L("Voice")) {
+                    Toggle(L("Hold Right Option to talk"), isOn: $voice)
+                    Picker(L("Speech to text"), selection: $voiceEngine) {
+                        Text(L("Straight to Gemini Live (fastest)")).tag("live")
+                        Text(L("Mac built-in")).tag("mac")
+                        Text(L("Gemini")).tag("gemini")
+                        Text(L("Whisper on this Mac")).tag("whisper")
+                        Text(L("Vietnamese on this Mac (Zipformer)")).tag("zipformer")
+                    }
+                    if voiceLanguage.hasPrefix("vi") || voiceEngine == "zipformer" {
+                        SpeechModelRow()
+                    }
+                    Toggle(L("Hands-free: listen without holding a key (a pause ends what you say)"), isOn: Binding(
+                        get: { UserDefaults.standard.bool(forKey: "handsFree") },
+                        set: { UserDefaults.standard.set($0, forKey: "handsFree"); NotificationCenter.default.post(name: Notification.Name("handsFreeChanged"), object: nil) }
+                    ))
+                    Picker(L("Microphone"), selection: $micUID) {
+                        Text(L("System default")).tag("")
+                        ForEach(mics) { Text($0.name).tag($0.uid) }
+                        if !micUID.isEmpty && !mics.contains(where: { $0.uid == micUID }) {
+                            Text(L("Chosen microphone (not connected)")).tag(micUID)
+                        }
+                    }
+                    .onAppear { mics = Microphones.all() }
+                    Picker(L("Language you speak"), selection: $voiceLanguage) {
+                        Text("Tiếng Việt").tag("vi-VN")
+                        Text("English").tag("en-US")
+                    }
+                    if voiceEngine == "mac" {
+                        Text(MacListener.onDevice(voiceLanguage) ? "Recognized on this Mac." : "This language goes through Apple's servers. Pick Whisper to keep it on this Mac.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                     HStack {
-                        SecureField(keySaved ? "Key saved in the Keychain" : "API key for \(Provider.by(provider).title)", text: $key)
-                        Button(L("Save")) {
-                            keySaved = Keychain.save(key.trimmingCharacters(in: .whitespacesAndNewlines), account: provider)
-                            key = ""
+                        Button(L("Test voice (speak for 5 s)"), action: testVoice)
+                        Text(store.voiceTest).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                    }
+                    Picker(L("Read replies aloud"), selection: $replyVoice) {
+                        Text(L("Gemini voice (natural)")).tag("gemini")
+                        Text(L("Mac voice (offline)")).tag("mac")
+                        Text(L("Off")).tag("off")
+                    }
+                    if replyVoice == "gemini" {
+                        Picker(L("Gemini voice"), selection: $geminiVoice) {
+                            ForEach(GeminiVoice.voices, id: \.self) { Text($0).tag($0) }
                         }
-                        .disabled(key.trimmingCharacters(in: .whitespaces).isEmpty)
-                        if keySaved {
-                            Button(L("Remove")) { Keychain.delete(provider); keySaved = false }
+                    }
+                    if voiceEngine == "whisper" {
+                        TextField(L("On-device speech-to-text command"), text: $sttCmd)
+                            .help(L("e.g. /path/.venv/bin/python /path/scripts/stt.py"))
+                    }
+                }
+                case "actions":
+                Section(L("How it works")) {
+                    Toggle(L("Work in the background: act through Accessibility, your pointer stays free"), isOn: $background)
+                    Picker(L("Stop a task after"), selection: $maxActions) {
+                        Text(L("40 actions")).tag(40)
+                        Text(L("80 actions")).tag(80)
+                        Text(L("150 actions")).tag(150)
+                        Text(L("No limit (Stop or Esc twice still work)")).tag(0)
+                    }
+                    Picker(L("Action speed"), selection: $speed) {
+                        Text(L("Fast")).tag("fast")
+                        Text(L("Balanced")).tag("balanced")
+                        Text(L("Deliberate")).tag("deliberate")
+                    }
+                    Toggle(L("Show the watch overlay"), isOn: $overlay)
+                    TextField(L("Standing instructions"), text: $instructions, axis: .vertical).lineLimit(2...4)
+                    TextField(L("Notes for one app, one per line (Mail: sign emails with Best, Alex)"), text: $appNotes, axis: .vertical).lineLimit(2...6)
+                }
+                Section(L("Safety")) {
+                    Toggle(L("Strict mode: hold every click Accessibility cannot confirm"), isOn: $strict)
+                    Toggle(L("Ask before every click and keystroke"), isOn: $confirmAll)
+                    Toggle(L("Double-check “done” against the screen with Gemini Decision 2 (about +0.7 s, Gemini key)"), isOn: $verifyDone)
+                    Toggle(L("Game mode: react to real-time games on the Mac itself (holds keys, presses as things arrive)"), isOn: $gameMode)
+                    Picker(L("When Oxidive asks before send, delete or pay"), selection: $holdCountdown) {
+                        Text(L("Wait for me")).tag(0)
+                        Text(L("Go ahead after 3 s unless I cancel")).tag(3)
+                        Text(L("Go ahead after 5 s unless I cancel")).tag(5)
+                        Text(L("Go ahead after 10 s unless I cancel")).tag(10)
+                        Text(L("Never ask (bypass)")).tag(-1)
+                    }
+                    if holdCountdown == -1 {
+                        Text(L("Oxidive will send, delete, pay, allow and click unchecked spots without asking. Password fields are still never touched. Stop with Esc twice."))
+                            .font(.caption).foregroundStyle(.orange)
+                    }
+                    TextField(L("Excluded apps (comma separated)"), text: $excluded)
+                    TextField(L("Private mode: share only this app (empty shares the whole screen)"), text: $privateApp)
+                    if !privateApp.trimmingCharacters(in: .whitespaces).isEmpty {
+                        Text("Only \(privateApp)'s windows are sent; everything else is painted over, and Oxidive will not act outside it.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                case "automation":
+                Section(L("Scheduled tasks")) {
+                    ScheduleEditor()
+                }
+                Section(L("MCP servers")) {
+                    MCPServersEditor()
+                }
+                Section(L("Recordings")) {
+                    Button(L("Open the runs folder")) {
+                        let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Oxidive/runs")
+                        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+                        NSWorkspace.shared.open(url)
+                    }
+                }
+                default:
+                if !(AXIsProcessTrusted() && CGPreflightScreenCaptureAccess() && keySaved) {
+                    Section(L("Get started (about a minute)")) {
+                        step(1, "Allow Accessibility and Screen Recording below, then quit and reopen Oxidive if macOS asks.", done: AXIsProcessTrusted() && CGPreflightScreenCaptureAccess())
+                        HStack {
+                            step(2, "Get a free Gemini API key and paste it under Planner, or pick Claude Code or Codex there.", done: keySaved || Provider.by(provider).cli)
+                            Spacer()
+                            Button(L("Get a key")) { NSWorkspace.shared.open(URL(string: "https://aistudio.google.com/apikey")!) }
                         }
+                        step(3, "Press Option+Space and type a task, such as: open Bluetooth settings. Or hold Right Option and say it.", done: false)
                     }
                 }
-                ModelField(
-                    title: L("Model"),
-                    listURL: provider == "custom" ? customURL : Provider.by(provider).url,
-                    keyAccount: provider,
-                    filter: provider == "gemini" ? .geminiLive : .all,
-                    model: $providerModel
-                )
-                .onChange(of: providerModel) { _, m in UserDefaults.standard.set(m, forKey: "model.\(provider)") }
-                if Provider.by(provider).cli {
-                    CLIStatusRow(url: Provider.by(provider).url)
-                } else if provider != "gemini" {
-                    Text(Provider.by(provider).local ? "Runs on this Mac: the screen never leaves it, but each step is slower." : "Each step is one request; Gemini Live is faster.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                PointerSetupRow()
-            }
-            Section(L("Scheduled tasks")) {
-                ScheduleEditor()
-            }
-            Section(L("MCP servers")) {
-                MCPServersEditor()
-            }
-            Section(L("Safety")) {
-                Toggle(L("Strict mode: hold every click Accessibility cannot confirm"), isOn: $strict)
-                Toggle(L("Ask before every click and keystroke"), isOn: $confirmAll)
-                Toggle(L("Double-check “done” against the screen with Gemini Decision 2 (about +0.7 s, Gemini key)"), isOn: $verifyDone)
-                Toggle(L("Game mode: react to real-time games on the Mac itself (holds keys, presses as things arrive)"), isOn: $gameMode)
-                Picker(L("When Oxidive asks before send, delete or pay"), selection: $holdCountdown) {
-                    Text(L("Wait for me")).tag(0)
-                    Text(L("Go ahead after 3 s unless I cancel")).tag(3)
-                    Text(L("Go ahead after 5 s unless I cancel")).tag(5)
-                    Text(L("Go ahead after 10 s unless I cancel")).tag(10)
-                    Text(L("Never ask (bypass)")).tag(-1)
-                }
-                if holdCountdown == -1 {
-                    Text(L("Oxidive will send, delete, pay, allow and click unchecked spots without asking. Password fields are still never touched. Stop with Esc twice."))
-                        .font(.caption).foregroundStyle(.orange)
-                }
-                TextField(L("Excluded apps (comma separated)"), text: $excluded)
-                TextField(L("Private mode: share only this app (empty shares the whole screen)"), text: $privateApp)
-                if !privateApp.trimmingCharacters(in: .whitespaces).isEmpty {
-                    Text("Only \(privateApp)'s windows are sent; everything else is painted over, and Oxidive will not act outside it.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-            }
-            Section(L("Behaviour")) {
-                Toggle(L("Work in the background: act through Accessibility, your pointer stays free"), isOn: $background)
-                Picker(L("Stop a task after"), selection: $maxActions) {
-                    Text(L("40 actions")).tag(40)
-                    Text(L("80 actions")).tag(80)
-                    Text(L("150 actions")).tag(150)
-                    Text(L("No limit (Stop or Esc twice still work)")).tag(0)
-                }
-                Picker(L("Action speed"), selection: $speed) {
-                    Text(L("Fast")).tag("fast")
-                    Text(L("Balanced")).tag("balanced")
-                    Text(L("Deliberate")).tag("deliberate")
-                }
-                Toggle(L("Show the watch overlay"), isOn: $overlay)
-                Toggle(L("Hold Right Option to talk"), isOn: $voice)
-                Picker(L("Speech to text"), selection: $voiceEngine) {
-                    Text(L("Straight to Gemini Live (fastest)")).tag("live")
-                    Text(L("Mac built-in")).tag("mac")
-                    Text(L("Gemini")).tag("gemini")
-                    Text(L("Whisper on this Mac")).tag("whisper")
-                    Text(L("Vietnamese on this Mac (Zipformer)")).tag("zipformer")
-                }
-                if voiceLanguage.hasPrefix("vi") || voiceEngine == "zipformer" {
-                    SpeechModelRow()
-                }
-                Picker(L("Microphone"), selection: $micUID) {
-                    Text(L("System default")).tag("")
-                    ForEach(mics) { Text($0.name).tag($0.uid) }
-                    if !micUID.isEmpty && !mics.contains(where: { $0.uid == micUID }) {
-                        Text(L("Chosen microphone (not connected)")).tag(micUID)
+                Section(L("Interface language")) {
+                    Picker(L("Interface language"), selection: $uiLanguage) {
+                        Text(L("System")).tag("system")
+                        Text("English").tag("en")
+                        Text("Tiếng Việt").tag("vi")
                     }
                 }
-                .onAppear { mics = Microphones.all() }
-                Picker(L("Language you speak"), selection: $voiceLanguage) {
-                    Text("Tiếng Việt").tag("vi-VN")
-                    Text("English").tag("en-US")
-                }
-                if voiceEngine == "mac" {
-                    Text(MacListener.onDevice(voiceLanguage) ? "Recognized on this Mac." : "This language goes through Apple's servers. Pick Whisper to keep it on this Mac.")
+                Section(L("Shortcuts")) {
+                    Picker(L("Open the bar with"), selection: $barShortcut) {
+                        Text(L("Option+Space or double-tap Option")).tag("both")
+                        Text(L("Option+Space")).tag("option_space")
+                        Text(L("Double-tap Left Option")).tag("double_option")
+                    }
+                    Text(L("Hold Right Option to speak a task. Esc hides the bar; during a task the same shortcut shrinks it to a corner pill. Up and Down recall earlier tasks. Text you have selected goes with the task."))
                         .font(.caption).foregroundStyle(.secondary)
                 }
-                HStack {
-                    Button(L("Test voice (speak for 5 s)"), action: testVoice)
-                    Text(store.voiceTest).font(.caption).foregroundStyle(.secondary).lineLimit(2)
-                }
-                Picker(L("Read replies aloud"), selection: $replyVoice) {
-                    Text(L("Gemini voice (natural)")).tag("gemini")
-                    Text(L("Mac voice (offline)")).tag("mac")
-                    Text(L("Off")).tag("off")
-                }
-                if replyVoice == "gemini" {
-                    Picker(L("Gemini voice"), selection: $geminiVoice) {
-                        ForEach(GeminiVoice.voices, id: \.self) { Text($0).tag($0) }
+                Section(L("Updates")) {
+                    Toggle(L("Install new versions automatically (between tasks)"), isOn: $autoUpdate)
+                    Picker(L("Channel"), selection: $updateChannel) {
+                        Text(L("Stable")).tag("stable")
+                        Text(L("Beta (earlier, less tested)")).tag("beta")
                     }
+                    Text("Oxidive \(Updater.current). New versions come from github.com/\(Updater.repo) and are checked to be signed by the same developer and notarized before they are installed.")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
-                if voiceEngine == "whisper" {
-                    TextField(L("On-device speech-to-text command"), text: $sttCmd)
-                        .help(L("e.g. /path/.venv/bin/python /path/scripts/stt.py"))
+                Section(L("Permissions")) {
+                    permission("Accessibility", ok: AXIsProcessTrusted(), core: store.accessibility, pane: "Privacy_Accessibility") {
+                        let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+                        _ = AXIsProcessTrustedWithOptions(opts)
+                    }
+                    permission("Screen Recording", ok: CGPreflightScreenCaptureAccess(), core: store.screenRecording, pane: "Privacy_ScreenCapture") {
+                        _ = CGRequestScreenCaptureAccess()
+                    }
+                    Button(L("Check again"), action: recheck)
                 }
-                TextField(L("Standing instructions"), text: $instructions, axis: .vertical).lineLimit(2...4)
-                TextField(L("Notes for one app, one per line (Mail: sign emails with Best, Alex)"), text: $appNotes, axis: .vertical).lineLimit(2...6)
+                }
             }
-            Section(L("Recordings")) {
-                Button(L("Open the runs folder")) {
-                    let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Oxidive/runs")
-                    try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-                    NSWorkspace.shared.open(url)
-                }
-            }
+            .formStyle(.grouped)
         }
-        .formStyle(.grouped)
-        .frame(width: 520, height: 600)
+        .frame(width: 560, height: 560)
     }
 
     /// `ok` is what macOS says for the app; `core` is what the core process

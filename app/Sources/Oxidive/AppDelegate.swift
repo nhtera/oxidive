@@ -19,6 +19,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var escape: DoubleEscape?
     private var doubleOption: DoubleOption?
     private let voice = Voice()
+    private lazy var handsFree = HandsFree(voice: voice)
     private let speaker = Speaker()
     private let listener = MacListener()
     private let macVoice = MacVoice()
@@ -36,6 +37,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationDidFinishLaunching(_ note: Notification) {
         Prefs.register()
         installEditMenu()
+        // Hands-free voice, from Settings > Voice.
+        let applyHandsFree = { [weak self] in
+            guard let self else { return }
+            self.handsFree.setEnabled(UserDefaults.standard.bool(forKey: "voice") && UserDefaults.standard.bool(forKey: "handsFree"))
+        }
+        applyHandsFree()
+        NotificationCenter.default.addObserver(forName: Notification.Name("handsFreeChanged"), object: nil, queue: .main) { _ in applyHandsFree() }
         scheduler = Scheduler { [weak self] task in
             guard let self, !self.store.phase.working, self.store.hold == nil else { return false }
             self.showBar(focus: false)

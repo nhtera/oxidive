@@ -97,7 +97,11 @@ final class MacVoice {
         u.voice = AVSpeechSynthesisVoice(language: MacVoice.isVietnamese(t) ? "vi-VN" : "en-US")
         synth.stopSpeaking(at: .immediate)
         synth.speak(u)
+        // About 14 characters a second, plus a margin.
+        Talking.until = Date().addingTimeInterval(Double(t.count) / 14 + 1)
     }
+
+    var isSpeaking: Bool { synth.isSpeaking }
 
     func hush() {
         synth.stopSpeaking(at: .immediate)

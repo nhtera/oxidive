@@ -26,6 +26,15 @@ final class Voice {
     /// A hold whose audio started: its end must always be reported, or the
     /// spoken task waits forever.
     private var active = false
+    /// Hands-free: the microphone stays open between turns; audio goes out
+    /// only while `gate` is open (a turn).
+    private var openMic = false
+    private var gate = true
+    /// The last 0.4 s heard while the gate was closed: a turn starts a
+    /// moment after speech does, and these are its first words.
+    private var preroll = Data()
+    /// The peak level of each buffer, for hands-free turn taking.
+    var onLevel: ((Float) -> Void)?
     private var configObserver: NSObjectProtocol?
     private let target = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true)!
 
@@ -41,10 +50,10 @@ final class Voice {
         let isDown = e.modifierFlags.contains(.option)
         if isDown && !down {
             down = true
-            start()
+            if openMic { beginTurn() } else { start() }
         } else if !isDown && down {
             down = false
-            stop()
+            if openMic { endTurn() } else { stop() }
         }
     }
 
@@ -113,8 +122,7 @@ final class Voice {
         let failure = OXTry {
             input.removeTap(onBus: 0)
             input.installTap(onBus: 0, bufferSize: 2048, format: format) { [weak self] buf, _ in
-                self?.onBuffer?(buf)
-                self?.convert(buf)
+                self?.tapped(buf)
             }
             do { try self.engine.start(); started = true } catch { startError = error }
         }
@@ -128,7 +136,7 @@ final class Voice {
             guard started else { return }
             active = true
             Log.app("microphone started: \(format.sampleRate) Hz, \(format.channelCount) ch")
-            onStart?()
+            if gate { onStart?() }
             // A chosen input that is not the system default can stop the
             // engine right after it starts (its graph is reconfigured): start
             // it again once with the input's settled format.
@@ -148,13 +156,66 @@ final class Voice {
         if let failure = OXTry({
             input.removeTap(onBus: 0)
             input.installTap(onBus: 0, bufferSize: 2048, format: format) { [weak self] buf, _ in
-                self?.onBuffer?(buf)
-                self?.convert(buf)
+                self?.tapped(buf)
             }
             try? self.engine.start()
         }) {
             Log.app("audio exception at restart: \(failure)")
         }
+    }
+
+    private func tapped(_ buf: AVAudioPCMBuffer) {
+        if let ch = buf.floatChannelData?[0], let cb = onLevel {
+            var peak: Float = 0
+            for i in 0..<Int(buf.frameLength) { peak = max(peak, abs(ch[i])) }
+            DispatchQueue.main.async { cb(peak) }
+        }
+        if !gate {
+            if openMic { convert(buf) }
+            return
+        }
+        onBuffer?(buf)
+        convert(buf)
+    }
+
+    /// Hands-free: open the microphone and keep it open, sending nothing
+    /// until a turn starts.
+    func openHandsFree() {
+        guard !openMic else { return }
+        openMic = true
+        gate = false
+        down = false
+        start()
+    }
+
+    func closeHandsFree() {
+        guard openMic else { return }
+        if gate && active { endTurn() }
+        openMic = false
+        gate = true
+        stop()
+    }
+
+    var handsFreeOpen: Bool { openMic && active }
+
+    /// A turn of speech starts (hands-free).
+    func beginTurn() {
+        guard openMic, active, !gate else { return }
+        pending = preroll
+        preroll.removeAll()
+        gate = true
+        onStart?()
+    }
+
+    /// The turn ends: flush its audio and finish it, keeping the mic open.
+    func endTurn() {
+        guard openMic, gate else { return }
+        gate = false
+        if !pending.isEmpty {
+            onChunk?(pending.base64EncodedString())
+            pending.removeAll()
+        }
+        onEnd?()
     }
 
     /// Resample the microphone's float audio to 16 kHz PCM16 by linear
@@ -178,6 +239,11 @@ final class Voice {
         let bytes = samples.withUnsafeBufferPointer { Data(buffer: $0) }
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
+            if !self.gate {
+                self.preroll.append(bytes)
+                if self.preroll.count > 12800 { self.preroll.removeFirst(self.preroll.count - 12800) }
+                return
+            }
             self.pending.append(bytes)
             // 100 ms of 16 kHz PCM16 is 3200 bytes.
             while self.pending.count >= 3200 {

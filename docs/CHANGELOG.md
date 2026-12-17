@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.9.8, 2026-12-18
+
+- Settings in tabs, like the Mac's own settings windows: General, Planner, Voice, Actions & Safety, Automation. No more one long page.
+- Hands-free voice (beta, off by default): Settings > Voice > Hands-free. The microphone stays open; speaking starts a request and a pause ends it, with no key to hold. It does not listen while Oxidive itself is talking. The first moment of speech is kept so the first word is not cut.
+- Games: in 2048, Oxidive plays about one move a second until the game is over. Chrome's dinosaur game needs reactions within tens of milliseconds: normal mode cannot keep up, and Game mode (local reflexes) jumps the first cacti but does not last long yet.
+
 ## 0.9.7, 2026-12-18
 
 - Long sessions: a dropped or silent planner connection is reconnected with growing pauses for as long as the task makes progress (only eight failures in a row end it); the API planner's history keeps screenshots only in the last two turns and, past 30 turns, only the task and the last 20 turns; a task stopped for looping hands over to the stronger model; after the stuck-task watchdog restarts Oxidive, the task resumes once by itself from the screen as it is.

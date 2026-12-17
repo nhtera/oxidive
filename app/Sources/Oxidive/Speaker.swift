@@ -1,6 +1,13 @@
 import AVFoundation
 import OxidiveObjC
 
+/// When Oxidive's own voice stops talking, as best known: hands-free
+/// listening waits until then so it does not hear itself.
+enum Talking {
+    static var until = Date.distantPast
+    static var now: Bool { Date() < until }
+}
+
 /// Plays the planner's spoken replies (PCM16 mono at 24 kHz) as they arrive.
 final class Speaker {
     private let engine = AVAudioEngine()
@@ -30,6 +37,8 @@ final class Speaker {
             let src = raw.bindMemory(to: Int16.self)
             for i in 0..<n { out[i] = Float(Int16(littleEndian: src[i])) / 32768 }
         }
+        let secs = Double(n) / 24000
+        Talking.until = max(Talking.until, Date()).addingTimeInterval(secs + 0.3)
         if let failure = OXTry({ self.player.scheduleBuffer(buf, completionHandler: nil) }) {
             Log.app("audio exception scheduling the reply voice: \(failure)")
         }
@@ -37,6 +46,7 @@ final class Speaker {
 
     /// Stop talking at once (on Stop).
     func hush() {
+        Talking.until = .distantPast
         guard started else { return }
         _ = OXTry {
             self.player.stop()
