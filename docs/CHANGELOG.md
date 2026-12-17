@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.0 (beta), 2026-12-17
+
+- Recipes: after a task goes well, the bookmark on its result card saves it under a name. Typing that name (or picking it in Menu > Recipes) repeats the steps without the model, finding every control again by name; if the screen is different, Gemini Live takes over from there. Rename or delete recipes in Finder (Menu > Recipes). Measured: a 4-page System Settings tour went from 12.5 s to 6.0 s; the Shortcuts demo rebuilt its shortcut in 25 s instead of 232 s.
+- A task the fast planner gets stuck on (or gives up on) is handed to the stronger model, which continues from the screen as it is. With "Double-check done" on, the stronger model also checks the fast planner's result on hard tasks.
+- Hard tasks still plan with the stronger model from the start: letting the fast one try first was measured slower on the hardest tasks.
+
 ## 0.5.0, 2026-12-17
 
 The first Stable release: new versions now reach the Stable channel only after the live regression passes; Settings > Updates > Channel picks Beta for earlier builds.

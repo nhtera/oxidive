@@ -553,3 +553,13 @@ fn zoom_sends_one_close_up_then_the_whole_screen() {
     assert_eq!(r.outcome, Outcome::Done);
     assert!(got.iter().any(|v| v.to_string().contains("full resolution")), "{got:?}");
 }
+
+#[test]
+fn only_a_run_that_went_nowhere_is_handed_over() {
+    assert!(went_nowhere(&Outcome::NeedsYou, "I tried Play three times and nothing changed. Can you show me what to do?"));
+    assert!(went_nowhere(&Outcome::NeedsYou, "The planner stopped without finishing."));
+    assert!(went_nowhere(&Outcome::Failed, "the planner sent nothing for 45 s"));
+    assert!(!went_nowhere(&Outcome::Failed, "The planner refused the API key."));
+    assert!(!went_nowhere(&Outcome::NeedsYou, "Which account should I use?"));
+    assert!(!went_nowhere(&Outcome::Done, "Done"));
+}

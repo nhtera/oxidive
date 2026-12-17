@@ -52,15 +52,20 @@ fn route(cfg: &mut TaskConfig) -> Option<String> {
         return None;
     }
     let key = cfg.key.clone().filter(|k| !k.is_empty()).or_else(|| std::env::var("GEMINI_API_KEY").ok())?;
-    let url = std::env::var("OXIDIVE_DECISION_URL").unwrap_or_else(|_| oxidive_core::decision::URL.to_string());
-    if !oxidive_core::decision::is_hard(&url, &key, &cfg.task).ok()? {
-        return None;
-    }
     let model = Some(cfg.hard_model.trim().to_string()).filter(|m| !m.is_empty()).unwrap_or_else(|| "gemini-3.8-flash".into());
-    cfg.planner_url = GEMINI_OPENAI.into();
-    cfg.model = model.clone();
-    cfg.key = Some(key);
-    Some(format!("A multi-step task: planning with {model}"))
+    let url = std::env::var("OXIDIVE_DECISION_URL").unwrap_or_else(|_| oxidive_core::decision::URL.to_string());
+    cfg.key = Some(key.clone());
+    // Hard tasks plan with the stronger model from the start: measured,
+    // letting Gemini Live try first made them slower (it often claimed a
+    // result it did not have). Easy ones stay on Live, and the stronger
+    // model takes over only if Live gets stuck or gives up.
+    if oxidive_core::decision::is_hard(&url, &key, &cfg.task).unwrap_or(false) {
+        cfg.planner_url = GEMINI_OPENAI.into();
+        cfg.model = model.clone();
+        return Some(format!("A multi-step task: planning with {model}"));
+    }
+    cfg.escalate_model = model;
+    None
 }
 
 fn planner_for(cfg: &TaskConfig, fake: bool) -> Result<(Planner, Option<MockServer>)> {

@@ -154,6 +154,22 @@ struct Totals {
     reconnects: usize,
 }
 
+impl Totals {
+    fn add(&mut self, o: &Totals) {
+        self.looks += o.looks;
+        self.actions += o.actions;
+        self.think += o.think;
+        self.find += o.find;
+        self.settle += o.settle;
+        self.refused += o.refused;
+        self.held += o.held;
+        self.unverified += o.unverified;
+        self.undo.extend(o.undo.iter().cloned());
+        self.undo_partial |= o.undo_partial;
+        self.reconnects += o.reconnects;
+    }
+}
+
 struct Run<'a> {
     cfg: &'a TaskConfig,
     planner: &'a Planner,
@@ -1692,8 +1708,11 @@ pub fn run_undo(steps: &[UndoStep], d: &mut dyn Desktop, emit: &dyn Fn(Event)) -
 
 /// Run one task and report it. Emits `Sharing`, `State`, `Aim`, `Hold`,
 /// `Step`, `Refused`, `Said` along the way and `Done` at the end.
-pub fn run_task(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Control, policy: Policy, emit: &dyn Fn(Event)) -> Receipt {
-    crate::pointer::warm(&cfg.pointer_cmd);
+/// Where the stronger planner lives (Gemini's OpenAI-compatible API).
+pub const ESCALATE_URL: &str = "https://generativelanguage.googleapis.com/v1beta/openai";
+
+/// One pass of a task with one planner: its outcome, its words and its totals.
+fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Control, policy: Policy, emit: &dyn Fn(Event)) -> (Outcome, String, Totals) {
     let points = d.points();
     let scale = d.grab().map(|f| f.w as f64 / points.0.max(1.0)).unwrap_or(1.0);
     let mut run = Run {
@@ -1726,23 +1745,117 @@ pub fn run_task(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &
         start: Instant::now(),
     };
     // Instant commands run without the planner: no network, no key.
-    let instant = crate::instant::parse(&cfg.task);
-    let result = match instant {
+    let result = match crate::instant::parse(&cfg.task) {
         Some(list) => run.run_instant(list),
         None => run.drive(),
     };
-    let (outcome, summary) = match result {
-        Ok(r) => r,
-        Err(e) => (Outcome::Failed, format!("{e:#}")),
-    };
+    let (outcome, summary) = result.unwrap_or_else(|e| (Outcome::Failed, format!("{e:#}")));
+    (outcome, summary, run.t)
+}
+
+/// Ask the stronger model whether the screen shows the task complete.
+/// Some(what is missing) when it is not; None when it is, or the check failed.
+fn strong_check(cfg: &TaskConfig, d: &mut dyn Desktop, summary: &str) -> Option<String> {
+    use base64::Engine as _;
+    let f = d.grab().ok()?;
+    let jpeg = vision::encode_jpeg(&f, None, 1280, 70).ok()?;
+    let key = cfg.key.clone().filter(|k| !k.is_empty()).or_else(|| std::env::var("GEMINI_API_KEY").ok());
+    let img = format!("data:image/jpeg;base64,{}", base64::engine::general_purpose::STANDARD.encode(&jpeg));
+    let body = json!({
+        "model": cfg.escalate_model,
+        "response_format": {"type": "json_object"},
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": format!(
+                "A Mac assistant was asked: {}\nIt says it finished: {summary}\nLook at the screenshot of the Mac now. Is every part of the request visibly done, and is the answer it gave supported by what is on screen? \
+                 Reply as JSON: {{\"complete\": true or false, \"missing\": \"what is not done or not supported, in a few words\"}}. Say complete only when the screen shows it.",
+                cfg.task)},
+            {"type": "image_url", "image_url": {"url": img}}
+        ]}]
+    });
+    let url = format!("{ESCALATE_URL}/chat/completions");
+    let v = crate::http_planner::post_with_retries(&url, key.as_deref(), &body, &[1000]).ok()?;
+    let text = v["choices"][0]["message"]["content"].as_str()?;
+    let start = text.find('{')?;
+    let end = text.rfind('}')?;
+    let verdict: Value = serde_json::from_str(&text[start..=end]).ok()?;
+    (verdict["complete"].as_bool() == Some(false)).then(|| verdict["missing"].as_str().unwrap_or("not shown on screen").to_string())
+}
+
+/// Whether a first pass with the fast planner went nowhere (stuck, gave
+/// up, failed), so a stronger planner should take over from the screen as it is.
+fn went_nowhere(outcome: &Outcome, summary: &str) -> bool {
+    match outcome {
+        Outcome::Failed => !summary.contains("API key") && !summary.contains("quota"),
+        Outcome::NeedsYou => {
+            summary.starts_with("I tried ") || summary.starts_with("The planner stopped") || summary.contains("nothing changed") || summary.starts_with("Stopped at the limit")
+        }
+        _ => false,
+    }
+}
+
+pub fn run_task(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Control, policy: Policy, emit: &dyn Fn(Event)) -> Receipt {
+    crate::pointer::warm(&cfg.pointer_cmd);
+    let start = Instant::now();
+    let (mut outcome, mut summary, mut t) = run_once(cfg, planner, d, ctl, policy, emit);
+    // Escalation: Gemini Live goes first; only if it gets nowhere does the
+    // stronger planner take over, from the screen as it is now.
+    // A recipe replays a recorded run step by step, each target found again
+    // by name. If the screen is not what it expects, Gemini Live takes over.
+    if cfg.recipe_fallback && cfg.planner_url.starts_with("replay:") && outcome != Outcome::Done && !ctl.stopped() {
+        let mut live_cfg = cfg.clone();
+        live_cfg.planner_url = String::new();
+        live_cfg.recipe_fallback = false;
+        live_cfg.task = format!(
+            "{}\n\n(A saved recipe for this task stopped with: \"{summary}\". Some of it may already be done: check the screen and continue from it.)",
+            cfg.task
+        );
+        let key = cfg.key.clone().filter(|k| !k.is_empty()).or_else(|| std::env::var("GEMINI_API_KEY").ok());
+        let p2 = Planner { url: crate::live::GOOGLE_WS.into(), key };
+        emit(Event::State { state: State::Thinking, text: "The recipe met a different screen: planning from here".into(), step: t.actions, elapsed_ms: start.elapsed().as_millis() as u64 });
+        let (o2, s2, t2) = run_once(&live_cfg, &p2, d, ctl, policy, emit);
+        outcome = o2;
+        summary = s2;
+        t.add(&t2);
+    }
+    // A "done" from the fast planner on a hard task is checked once by the
+    // stronger model against the screen: in tests the fast one claimed a
+    // saved file and a feed title it never had.
+    let mut doubt = String::new();
+    if cfg.verify_done && !cfg.escalate_model.trim().is_empty() && !ctl.stopped() && outcome == Outcome::Done && cfg.mode == Mode::Act {
+        emit(Event::State { state: State::Thinking, text: format!("Checking the result with {}", cfg.escalate_model), step: t.actions, elapsed_ms: start.elapsed().as_millis() as u64 });
+        if let Some(missing) = strong_check(cfg, d, &summary) {
+            doubt = missing;
+        }
+    }
+    if !cfg.escalate_model.trim().is_empty() && !ctl.stopped() && (went_nowhere(&outcome, &summary) || !doubt.is_empty()) {
+        if !doubt.is_empty() {
+            summary = format!("{summary} (a check found this not finished: {doubt})");
+        }
+        let mut strong = cfg.clone();
+        strong.planner_url = ESCALATE_URL.into();
+        strong.model = cfg.escalate_model.clone();
+        strong.escalate_model = String::new();
+        strong.task = format!(
+            "{}\n\n(A faster assistant started this task and stopped with: \"{summary}\". Some of it may already be done: check the screen, continue from it as it is now, and do not redo finished parts.)",
+            cfg.task
+        );
+        let key = cfg.key.clone().filter(|k| !k.is_empty()).or_else(|| std::env::var("GEMINI_API_KEY").ok());
+        let p2 = Planner { url: ESCALATE_URL.into(), key };
+        emit(Event::State { state: State::Thinking, text: format!("Taking over with {}", strong.model), step: t.actions, elapsed_ms: start.elapsed().as_millis() as u64 });
+        let (o2, s2, t2) = run_once(&strong, &p2, d, ctl, policy, emit);
+        outcome = o2;
+        summary = s2;
+        t.add(&t2);
+    }
+    let run_t = t;
     emit(Event::Sharing { on: false });
-    let t = &run.t;
+    let t = &run_t;
     let receipt = Receipt {
         outcome,
         summary: summary.clone(),
         looks: t.looks,
         actions: t.actions,
-        secs: (run.start.elapsed().as_secs_f64() * 10.0).round() / 10.0,
+        secs: (start.elapsed().as_secs_f64() * 10.0).round() / 10.0,
         think_ms: t.think.round(),
         find_ms: t.find.round(),
         settle_ms: t.settle.round(),
@@ -1753,7 +1866,7 @@ pub fn run_task(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &
         undo_partial: t.undo_partial,
         reconnects: t.reconnects,
     };
-    run.state(State::Done, summary);
+    emit(Event::State { state: State::Done, text: summary, step: t.actions, elapsed_ms: start.elapsed().as_millis() as u64 });
     emit(Event::Done(receipt.clone()));
     receipt
 }

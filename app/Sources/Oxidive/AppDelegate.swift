@@ -10,6 +10,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
     private var sharedItem: NSMenuItem!
     private var recentItem: NSMenuItem!
+    private var recipesItem: NSMenuItem!
     private var bar: BarPanel!
     private var overlay: NSWindow!
     private var settings: NSWindow?
@@ -49,6 +50,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             answer: { [weak self] in self?.answerHold($0) },
             undo: { [weak self] in self?.undo() },
             details: { [weak self] in self?.openRecorder() },
+            saveRecipe: { [weak self] in self?.saveRecipe() },
             hide: { [weak self] in self?.hideBar() },
             setCompact: { [weak self] in self?.setCompact($0) }
         ))
@@ -208,6 +210,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updateItem = NSMenuItem(title: "Check for Updates…", action: #selector(menuUpdate), keyEquivalent: "")
         updateItem.target = self
         menu.addItem(updateItem)
+        recipesItem = NSMenuItem(title: "Recipes", action: nil, keyEquivalent: "")
+        let recipesMenu = NSMenu()
+        recipesMenu.delegate = self
+        recipesItem.submenu = recipesMenu
+        menu.addItem(recipesItem)
         let diag = NSMenuItem(title: "Copy Diagnostics", action: #selector(menuDiagnostics), keyEquivalent: "")
         diag.target = self
         menu.addItem(diag)
@@ -240,6 +247,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// Rebuild the Recent Tasks list each time it opens.
     func menuNeedsUpdate(_ menu: NSMenu) {
+        if menu == recipesItem.submenu {
+            menu.removeAllItems()
+            let all = Recipes.all()
+            if all.isEmpty {
+                let none = NSMenuItem(title: "No recipes yet: save one from a task's result card", action: nil, keyEquivalent: "")
+                none.isEnabled = false
+                menu.addItem(none)
+            }
+            for r in all {
+                let item = NSMenuItem(title: r.name, action: #selector(menuRecipe(_:)), keyEquivalent: "")
+                item.representedObject = r.name
+                item.target = self
+                menu.addItem(item)
+            }
+            menu.addItem(.separator())
+            let open = NSMenuItem(title: "Rename or Delete in Finder…", action: #selector(menuRecipesFolder), keyEquivalent: "")
+            open.target = self
+            menu.addItem(open)
+            return
+        }
         guard menu == recentItem.submenu else { return }
         menu.removeAllItems()
         let recent = Prefs.recent
@@ -296,6 +323,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
         return out
+    }
+
+    @objc private func menuRecipe(_ sender: NSMenuItem) {
+        guard let name = sender.representedObject as? String, !store.phase.working else { return }
+        showBar(focus: false)
+        submit(name)
+    }
+
+    @objc private func menuRecipesFolder() {
+        try? FileManager.default.createDirectory(at: Recipes.dir, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(Recipes.dir)
     }
 
     @objc private func menuReplay(_ sender: NSMenuItem) {
@@ -492,6 +530,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// `replay`: a recorded run to repeat step by step without the model.
     /// `spoken`: the task is said, not typed; its audio streams to Gemini Live.
+    /// Save the last finished task as a recipe, under a name the user picks.
+    private func saveRecipe() {
+        let task = store.task
+        guard let run = AppDelegate.replayableRuns()[task] else {
+            notify("This run cannot be saved as a recipe.")
+            return
+        }
+        let a = NSAlert()
+        a.messageText = "Save as a recipe"
+        a.informativeText = "Type this name in the bar (or pick it from the menu) to repeat these steps without the model. If the screen is different, Gemini Live takes over."
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 300, height: 24))
+        field.stringValue = task.count > 60 ? String(task.prefix(60)) : task
+        a.accessoryView = field
+        a.addButton(withTitle: "Save")
+        a.addButton(withTitle: "Cancel")
+        NSApp.activate(ignoringOtherApps: true)
+        guard a.runModal() == .alertFirstButtonReturn else { return }
+        notify(Recipes.save(name: field.stringValue, run: run) ? "Saved the recipe “\(field.stringValue)”." : "The recipe could not be saved.")
+    }
+
     private func submit(_ text: String, replay: String? = nil, spoken: Bool = false) {
         let word = text.lowercased()
         if store.phase.working {
@@ -517,6 +575,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             openSettings()
             return
         }
+        // A task that names a saved recipe repeats its steps without the model.
+        let recipe = replay == nil && !spoken ? Recipes.match(text) : nil
         store.draft = ""
         store.notice = nil
         if !spoken { Prefs.remember(text) }
@@ -542,7 +602,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             "instructions": Prefs.instructions,
             "language": Prefs.voiceLanguage,
             "model": Provider.model,
-            "planner_url": replay.map { "replay:" + $0 } ?? Provider.url,
+            "planner_url": (replay ?? recipe?.path).map { "replay:" + $0 } ?? Provider.url,
+            "recipe_fallback": recipe != nil,
             "spoken": spoken,
             // 0 means no limit; Stop, double Escape and "stop" still end a run.
             "max_actions": { let m = UserDefaults.standard.object(forKey: "maxActions") as? Int ?? 0; return m == 0 ? 100_000 : m }(),

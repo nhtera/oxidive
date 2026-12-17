@@ -11,6 +11,7 @@ struct CommandBarView: View {
     var answer: (Bool) -> Void
     var undo: () -> Void = {}
     var details: () -> Void = {}
+    var saveRecipe: () -> Void = {}
     var hide: () -> Void = {}
     var setCompact: (Bool) -> Void = { _ in }
     @FocusState private var focused: Bool
@@ -68,7 +69,7 @@ struct CommandBarView: View {
             if let hold = store.hold {
                 HoldCard(text: hold, needsYou: store.holdKind == "needs_you", countdown: store.holdKind == "confirm" ? max(0, UserDefaults.standard.object(forKey: "holdCountdown") as? Int ?? -1) : 0, answer: answer)
             } else if let r = store.receipt, store.showReceipt, !store.phase.working {
-                ReceiptCard(receipt: r, undo: undo, details: details, dismiss: { store.showReceipt = false })
+                ReceiptCard(receipt: r, undo: undo, details: details, saveRecipe: saveRecipe, dismiss: { store.showReceipt = false })
             }
             pill
         }
@@ -274,6 +275,7 @@ struct ReceiptCard: View {
     var receipt: Store.Receipt
     var undo: () -> Void
     var details: () -> Void
+    var saveRecipe: () -> Void = {}
     var dismiss: () -> Void
     var body: some View {
         HStack(spacing: 12) {
@@ -296,6 +298,9 @@ struct ReceiptCard: View {
                 }
                 if receipt.actions > 0 {
                     small("list.bullet.rectangle", "Details: every step of this task", action: details).accessibilityLabel("Details")
+                }
+                if receipt.actions > 0 && receipt.outcome == "done" {
+                    small("bookmark", "Save as a recipe: next time, typing its name repeats these steps without the model", action: saveRecipe).accessibilityLabel("Save as recipe")
                 }
                 if receipt.undoSteps > 0 {
                     small("arrow.uturn.backward", receipt.undoPartial ? "Undo typing and switches" : "Undo this task", action: undo).accessibilityLabel("Undo")

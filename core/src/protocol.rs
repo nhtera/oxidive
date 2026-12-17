@@ -139,6 +139,14 @@ pub struct TaskConfig {
     pub settle_first: bool,
     #[serde(default)]
     pub hard_model: String,
+    /// Set by routing: the stronger model that takes over if the first
+    /// planner gets stuck or gives up. Empty: no hand-over.
+    #[serde(default)]
+    pub escalate_model: String,
+    /// A saved recipe (planner_url "replay:<file>") that meets a screen it
+    /// does not expect hands the task to Gemini Live from there.
+    #[serde(default)]
+    pub recipe_fallback: bool,
     #[serde(default)]
     pub decision_key: Option<String>,
     /// The Gemini API key. Comes over the pipe from the Keychain; never
