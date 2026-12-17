@@ -169,6 +169,72 @@ fn parse_invokes(t: &str, turn: usize) -> Vec<FnCall> {
     calls
 }
 
+/// The models a CLI offers, as (id, name, is default). Claude Code takes
+/// aliases for its latest models; Codex lists its own (those that see
+/// images, not hidden).
+pub fn list_models(kind: Kind) -> Result<Vec<(String, String, bool)>> {
+    match kind {
+        Kind::Claude => Ok(vec![
+            ("sonnet".into(), "Sonnet (latest, balanced)".into(), true),
+            ("opus".into(), "Opus (latest, stronger)".into(), false),
+            ("fable".into(), "Fable (latest, strongest, slowest)".into(), false),
+            ("haiku".into(), "Haiku (latest, fastest)".into(), false),
+        ]),
+        Kind::Codex => {
+            let bin = find_binary(kind).ok_or_else(|| anyhow!("Codex is not installed"))?;
+            let mut child = Command::new(&bin)
+                .args(["app-server", "-c", "mcp_servers={}"])
+                .current_dir(work_dir()?)
+                .env("PATH", path_for(&bin))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()?;
+            let mut stdin = child.stdin.take().context("no stdin")?;
+            let stdout = child.stdout.take().context("no stdout")?;
+            let (tx, rx) = channel();
+            std::thread::spawn(move || {
+                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                    if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                        if v.get("method").is_none() && tx.send(v).is_err() {
+                            return;
+                        }
+                    }
+                }
+            });
+            let wait = |id: u64| -> Result<Value> {
+                loop {
+                    let v = rx.recv_timeout(Duration::from_secs(20)).map_err(|_| anyhow!("Codex did not answer"))?;
+                    if v["id"].as_u64() == Some(id) {
+                        return v.get("error").map(|e| Err(anyhow!("Codex: {e}"))).unwrap_or_else(|| Ok(v["result"].clone()));
+                    }
+                }
+            };
+            writeln!(stdin, "{}", json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"clientInfo": {"name": "oxidive", "title": null, "version": env!("CARGO_PKG_VERSION")}, "capabilities": null}}))?;
+            let r = wait(1).and_then(|_| {
+                writeln!(stdin, "{}", json!({"jsonrpc": "2.0", "method": "initialized"}))?;
+                writeln!(stdin, "{}", json!({"jsonrpc": "2.0", "id": 2, "method": "model/list", "params": {}}))?;
+                wait(2)
+            });
+            let _ = child.kill();
+            let _ = child.wait();
+            Ok(r?["data"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|m| !m["hidden"].as_bool().unwrap_or(false))
+                .filter(|m| m["inputModalities"].as_array().map(|a| a.iter().any(|x| x == "image")).unwrap_or(true))
+                .map(|m| {
+                    let id = m["id"].as_str().unwrap_or("").to_string();
+                    let name = m["displayName"].as_str().filter(|n| !n.is_empty()).unwrap_or(&id).to_string();
+                    (id, name, m["isDefault"].as_bool().unwrap_or(false))
+                })
+                .filter(|(id, _, _)| !id.is_empty())
+                .collect())
+        }
+    }
+}
+
 pub struct CliSession {
     kind: Kind,
     child: Child,

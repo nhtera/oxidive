@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.9.1 (beta), 2026-12-17
+
+- Settings > Planner: the Model field has a list of the models the chosen provider offers. Codex lists its own models; Claude Code offers Sonnet, Opus, Fable and Haiku; Gemini and OpenAI-compatible APIs list theirs from /models. A model name can still be typed in.
+- The stronger model for multi-step tasks is picked in two steps: Gemini, Claude Code or Codex, then its model.
+- Claude Code and Codex answers that hold several steps in one reply are read in full.
+
 ## 0.9.0 (beta), 2026-12-17
 
 - Plan with the subscription you already have: Claude Code (your Claude plan) or Codex (your ChatGPT plan), installed and signed in on this Mac. No API key for Oxidive. Pick it in Settings > Planner > Provider, or only for multi-step tasks under Stronger model; the setup window offers it instead of a Gemini key.

@@ -48,7 +48,7 @@ struct SettingsView: View {
                 Section(L("Get started (about a minute)")) {
                     step(1, "Allow Accessibility and Screen Recording below, then quit and reopen Oxidive if macOS asks.", done: AXIsProcessTrusted() && CGPreflightScreenCaptureAccess())
                     HStack {
-                        step(2, "Get a free Gemini API key and paste it under Planner.", done: keySaved)
+                        step(2, "Get a free Gemini API key and paste it under Planner, or pick Claude Code or Codex there.", done: keySaved || Provider.by(provider).cli)
                         Spacer()
                         Button(L("Get a key")) { NSWorkspace.shared.open(URL(string: "https://aistudio.google.com/apikey")!) }
                     }
@@ -93,14 +93,35 @@ struct SettingsView: View {
             Section(L("Planner")) {
                 Toggle(L("Plan multi-step tasks with a stronger model (Gemini Live stays for simple ones)"), isOn: $routeHard)
                 if routeHard {
-                    Picker(L("Stronger model"), selection: $hardModel) {
-                        Text("Gemini 3.8 Flash").tag("gemini-3.8-flash")
+                    Picker(L("Stronger model"), selection: Binding(
+                        get: { hardModel.hasPrefix("cli:claude") ? "cli:claude" : hardModel.hasPrefix("cli:codex") ? "cli:codex" : "gemini" },
+                        set: { kind in hardModel = kind == "gemini" ? "gemini-3.8-flash" : kind }
+                    )) {
+                        Text("Gemini").tag("gemini")
                         Text(L("Claude Code (your Claude plan)")).tag("cli:claude")
                         Text(L("Codex (your ChatGPT plan)")).tag("cli:codex")
-                        if !["gemini-3.8-flash", "cli:claude", "cli:codex"].contains(hardModel) {
-                            Text(hardModel).tag(hardModel)
-                        }
                     }
+                    ModelField(
+                        title: L("Model for multi-step tasks"),
+                        listURL: hardModel.hasPrefix("cli:claude") ? "cli:claude" : hardModel.hasPrefix("cli:codex") ? "cli:codex" : "",
+                        keyAccount: "gemini",
+                        filter: hardModel.hasPrefix("cli:") ? .all : .geminiText,
+                        model: Binding(
+                            get: {
+                                for k in ["cli:claude", "cli:codex"] where hardModel.hasPrefix(k) {
+                                    return hardModel.count > k.count + 1 ? String(hardModel.dropFirst(k.count + 1)) : ""
+                                }
+                                return hardModel
+                            },
+                            set: { m in
+                                for k in ["cli:claude", "cli:codex"] where hardModel.hasPrefix(k) {
+                                    hardModel = m.isEmpty ? k : "\(k):\(m)"
+                                    return
+                                }
+                                hardModel = m.isEmpty ? "gemini-3.8-flash" : m
+                            }
+                        )
+                    )
                     if hardModel.hasPrefix("cli:") {
                         CLIStatusRow(url: hardModel)
                     }
@@ -128,9 +149,14 @@ struct SettingsView: View {
                         }
                     }
                 }
-                TextField(L("Model"), text: $providerModel)
-                    .onSubmit { UserDefaults.standard.set(providerModel, forKey: "model.\(provider)") }
-                    .onChange(of: providerModel) { _, m in UserDefaults.standard.set(m, forKey: "model.\(provider)") }
+                ModelField(
+                    title: L("Model"),
+                    listURL: provider == "custom" ? customURL : Provider.by(provider).url,
+                    keyAccount: provider,
+                    filter: provider == "gemini" ? .geminiLive : .all,
+                    model: $providerModel
+                )
+                .onChange(of: providerModel) { _, m in UserDefaults.standard.set(m, forKey: "model.\(provider)") }
                 if Provider.by(provider).cli {
                     CLIStatusRow(url: Provider.by(provider).url)
                 } else if provider != "gemini" {
@@ -279,6 +305,90 @@ struct CLIStatusRow: View {
     private func run() {
         ok = nil
         CLIStatus.check(url) { good, t in ok = good; text = t }
+    }
+}
+
+/// A model name with a list to pick from: the models the provider offers
+/// (asked from the CLI or the API's /models), or any name typed in.
+struct ModelField: View {
+    enum Filter { case all, geminiLive, geminiText }
+    let title: String
+    let listURL: String
+    let keyAccount: String
+    let filter: Filter
+    @Binding var model: String
+    @State private var models: [(id: String, name: String, isDefault: Bool)] = []
+    @State private var loading = false
+    @State private var problem = ""
+
+    var body: some View {
+        HStack {
+            TextField(title, text: $model, prompt: Text(models.first(where: { $0.isDefault }).map { "\($0.name) (\(L("default")))" } ?? L("Default")))
+            Menu {
+                if models.isEmpty {
+                    Text(loading ? L("Loading models…") : problem.isEmpty ? L("No list from this provider: type a model name") : problem)
+                }
+                ForEach(models, id: \.id) { m in
+                    Button {
+                        model = m.id
+                    } label: {
+                        if m.id == model { Label(m.name, systemImage: "checkmark") } else { Text(m.name) }
+                    }
+                }
+                Divider()
+                Button(L("Refresh list")) { load() }
+            } label: {
+                if loading { ProgressView().controlSize(.small) } else { Image(systemName: "list.bullet") }
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .help(L("Choose from the models this provider offers"))
+        }
+        .onAppear(perform: load)
+        .onChange(of: listURL) { _, _ in load() }
+    }
+
+    private func load() {
+        let url = listURL
+        if url.isEmpty && filter == .all { models = []; return }
+        loading = true
+        problem = ""
+        let account = keyAccount
+        let f = filter
+        DispatchQueue.global().async {
+            let p = Process()
+            p.executableURL = Bundle.main.executableURL!.deletingLastPathComponent().appendingPathComponent("oxidive-core")
+            p.arguments = ["models", "--planner-url", url]
+            var env = ProcessInfo.processInfo.environment
+            if let k = Keychain.read(url.isEmpty ? "gemini" : account) { env[url.isEmpty ? "GEMINI_API_KEY" : "OXIDIVE_PLANNER_KEY"] = k }
+            p.environment = env
+            let out = Pipe()
+            p.standardOutput = out
+            p.standardError = Pipe()
+            var list: [(id: String, name: String, isDefault: Bool)] = []
+            if (try? p.run()) != nil {
+                let data = out.fileHandleForReading.readDataToEndOfFile()
+                p.waitUntilExit()
+                if let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
+                    list = arr.compactMap { d in
+                        guard let id = d["id"] as? String else { return nil }
+                        return (id, (d["name"] as? String) ?? id, (d["default"] as? Bool) ?? false)
+                    }
+                }
+            }
+            let bad = ["tts", "image", "embedding", "aqa", "imagen", "veo", "learnlm", "gemma", "robotics", "computer-use"]
+            switch f {
+            case .geminiLive: list = list.filter { $0.id.contains("live") || $0.id.contains("native-audio") }
+            case .geminiText: list = list.filter { $0.id.hasPrefix("gemini") && !$0.id.contains("live") && !$0.id.contains("audio") && !bad.contains(where: $0.id.contains) }
+            case .all: break
+            }
+            list.sort { a, b in a.isDefault != b.isDefault ? a.isDefault : (f == .all ? false : a.id > b.id) }
+            DispatchQueue.main.async {
+                models = list
+                loading = false
+                if list.isEmpty { problem = L("Could not get the list (key or connection): type a model name") }
+            }
+        }
     }
 }
 

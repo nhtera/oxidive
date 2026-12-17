@@ -565,6 +565,41 @@ fn install_panic_hook() {
     }));
 }
 
+/// The models a planner offers, one JSON array on stdout:
+/// `oxidive-core models --planner-url <cli:claude|cli:codex|https://…/v1|"">`.
+/// An API's list needs its key in OXIDIVE_PLANNER_KEY (or GEMINI_API_KEY
+/// for Gemini, whose address is empty).
+fn models(args: &[String]) -> Result<()> {
+    let url = arg(args, "--planner-url").unwrap_or_default();
+    let list: Vec<(String, String, bool)> = if let Some((kind, _)) = oxidive_core::cli_planner::parse(&url) {
+        oxidive_core::cli_planner::list_models(kind)?
+    } else {
+        let gemini = url.trim().is_empty();
+        let base = if gemini { GEMINI_OPENAI.to_string() } else { url.trim().trim_end_matches('/').to_string() };
+        let key = std::env::var(if gemini { "GEMINI_API_KEY" } else { "OXIDIVE_PLANNER_KEY" }).ok().filter(|k| !k.is_empty());
+        let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(15))).build().into();
+        let mut req = agent.get(&format!("{base}/models"));
+        if let Some(k) = &key {
+            req = req.header("authorization", &format!("Bearer {k}"));
+        }
+        let v: serde_json::Value = req.call().map_err(|e| anyhow::anyhow!("listing models: {}", e.to_string().replace(key.as_deref().unwrap_or("\u{0}"), "<key>")))?.into_body().read_json()?;
+        let mut out: Vec<(String, String, bool)> = v["data"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|m| m["id"].as_str())
+            .map(|id| id.trim_start_matches("models/").to_string())
+            .map(|id| (id.clone(), id, false))
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    };
+    let arr: Vec<serde_json::Value> = list.into_iter().map(|(id, name, d)| json!({"id": id, "name": name, "default": d})).collect();
+    println!("{}", serde_json::Value::Array(arr));
+    Ok(())
+}
+
 fn main() -> Result<()> {
     install_panic_hook();
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -575,6 +610,7 @@ fn main() -> Result<()> {
         Some("transcribe") => transcribe(&args),
         Some("point") => point(&args),
         Some("doctor") => doctor(),
+        Some("models") => models(&args),
         // Checks the panic hook: oxidive-core panic-test
         Some("panic-test") => panic!("panic-test asked for a panic"),
         Some("reflex") => reflex(&args, fake),
