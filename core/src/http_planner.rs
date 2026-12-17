@@ -263,7 +263,10 @@ mod tests {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap();
         std::thread::spawn(move || {
-            for code in statuses {
+            // After the list, keep answering with its last status, so a
+            // client that opens an extra connection is never refused.
+            let last = *statuses.last().unwrap_or(&200);
+            for code in statuses.into_iter().chain(std::iter::repeat(last).take(20)) {
                 let Ok((mut c, _)) = l.accept() else { return };
                 let mut buf = [0u8; 65536];
                 let _ = c.read(&mut buf);
