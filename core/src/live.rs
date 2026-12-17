@@ -49,12 +49,19 @@ pub struct Live {
 const POLL: Duration = Duration::from_millis(100);
 
 fn set_read_timeout(s: &MaybeTlsStream<TcpStream>, d: Duration) {
-    let _ = match s {
-        MaybeTlsStream::Plain(t) => t.set_read_timeout(Some(d)),
+    // Writes get a bound too: on a connection that died without closing, a
+    // screenshot frame filled the send buffer and the write waited forever
+    // (a task sat on "Looking at the screen" for minutes).
+    let tcp = match s {
+        MaybeTlsStream::Plain(t) => Some(t),
         #[cfg(target_os = "macos")]
-        MaybeTlsStream::NativeTls(t) => t.get_ref().set_read_timeout(Some(d)),
-        _ => Ok(()),
+        MaybeTlsStream::NativeTls(t) => Some(t.get_ref()),
+        _ => None,
     };
+    if let Some(t) = tcp {
+        let _ = t.set_read_timeout(Some(d));
+        let _ = t.set_write_timeout(Some(Duration::from_secs(10)));
+    }
 }
 
 /// The setup message: model, voice-only replies with a transcript, tools,

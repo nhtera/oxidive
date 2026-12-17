@@ -82,6 +82,8 @@ final class Store: ObservableObject {
     @Published var screenRecording = false
     @Published var coreReady = false
     @Published var recorder: [Step] = []
+    /// The plan of a multi-step task, from the stronger model.
+    @Published var plan: [String] = []
     @Published var heard = ""
     /// The Settings voice test: what was heard, or where it is.
     @Published var voiceTest = ""
@@ -122,6 +124,8 @@ final class Store: ObservableObject {
         case "hold":
             holdKind = e["kind"] as? String ?? "confirm"
             hold = e["text"] as? String
+        case "plan":
+            plan = (e["steps"] as? [String]) ?? []
         case "said":
             said += e["text"] as? String ?? ""
             // The transcript is always shown, whether or not the voice plays.
@@ -156,7 +160,8 @@ final class Store: ObservableObject {
             heardDone = e["done"] as? Bool ?? false
         case "error":
             status = e["text"] as? String ?? "Something went wrong"
-            if !phase.working { phase = .idle }
+            // The core was restarted: no task is running any more.
+            if !phase.working || e["fatal"] as? Bool == true { phase = .idle }
         default:
             break
         }
@@ -169,6 +174,7 @@ final class Store: ObservableObject {
         showReceipt = false
         ink = []
         recorder = []
+        plan = []
         step = 0
         elapsedMs = 0
         phase = .thinking

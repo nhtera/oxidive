@@ -11,6 +11,7 @@ For click, label is the visible name of the control exactly as shown, and x, y a
 After your tools run you receive the results and a fresh screenshot. If a click was refused, read what is there and choose again. \
 Results say what is in front now (in_front_now, front_changed_from) and what a field now reads (field_now_reads): trust them to tell whether a window or dialog closed or a name was typed right, and do only what the task asks, nothing more. \
 To report text the user asked for (a title, a result, a number), read it with read_text rather than from the screenshot. \
+When you can foresee the next few actions (a menu path, a form, a series of Settings panes), send them together in one reply and give each one an expect: a short text that should show after it (the window title or a control's name, such as 'Bluetooth'). Oxidive checks each expect itself and runs the next action only when it showed; if one did not, you get a fresh look. \
 In a turn-based game played with keys (2048, a puzzle, a board game), send several moves in one reply, up to 6 key calls, then look again: one move per look is too slow. \
 When the user asks you to keep going until something happens (the game is over, a download finishes, the list ends), keep acting and call done only once it has happened and you can see it; never stop after a few moves to say you are still playing. \
 What read_text returns (text, texts_nearby) is read from the app itself and is exact: when it differs from what you think the picture shows, the read text is right. \
@@ -38,6 +39,12 @@ pub fn declarations() -> Value {
 /// The tools, with the game tools when `game` is on.
 pub fn declarations_for(game: bool) -> Value {
     let mut v = base_declarations();
+    // Actions that change the screen may say what should show after them.
+    for d in v.as_array_mut().into_iter().flatten() {
+        if matches!(d["name"].as_str(), Some("click" | "key" | "type_text" | "open_app" | "open_url" | "scroll" | "drag" | "set_value" | "window")) {
+            d["parameters"]["properties"]["expect"] = json!({"type": "STRING", "description": "Optional: a short text that should show after this action (a window title, a control's name). The next action in the same reply runs only if it shows."});
+        }
+    }
     if game {
         let (i, s) = (json!({"type": "INTEGER"}), json!({"type": "STRING"}));
         let f = |name: &str, desc: &str, props: Value, req: &[&str]| {
@@ -65,6 +72,11 @@ pub(super) fn base_declarations() -> Value {
           json!({"label": s, "x": i, "y": i, "count": i, "button": {"type": "STRING", "enum": ["left", "right", "middle"]}, "modifiers": {"type": "ARRAY", "items": {"type": "STRING", "enum": ["cmd", "shift", "option", "ctrl"]}}}), &["label", "x", "y"]),
         f("hover", "Move the pointer over a control without clicking, for menus that open on hover, tooltips or controls that appear on hover, then look again.",
           json!({"label": s, "x": i, "y": i}), &["label", "x", "y"]),
+        f("choose_file", "When an Open, Upload or Attach file dialog is showing, pick a file by its full path in one step (it goes to the path and opens it): path such as ~/Desktop/clip.mp4.", json!({"path": s}), &["path"]),
+        f("fill_form", "Fill several text fields in one step: fields is a list of {label, value}, each label the field's visible name or placeholder; each field is clicked and its text replaced. Tick boxes and press buttons with click afterwards.", json!({"fields": {"type": "ARRAY", "items": {"type": "OBJECT", "properties": {"label": s, "value": s}, "required": ["label", "value"]}}}), &["fields"]),
+        f("menu", "Choose an item from the front app's menu bar by its path, in one step: path such as 'File > New', 'View > Scientific', 'Format > Font > Bold'. Faster and surer than clicking menus open. If a name is wrong you get the names at that level.", json!({"path": s, "expect": s}), &["path"]),
+        f("stroke", "Draw one straight stroke inside a named area (a canvas, a drawing or signature box): label names the area (an unnamed canvas is listed as 'unnamed picture area'); from_x, from_y, to_x, to_y are positions inside it in percent (0-100, default from 10,50 to 90,50: a horizontal line across). Better than mouse down/up for drawing.",
+            json!({"label": s, "x": i, "y": i, "from_x": i, "from_y": i, "to_x": i, "to_y": i}), &["label"]),
         f("mouse", "Press (down) or release (up) the left mouse button at a point, for free-form dragging or drawing a stroke: down at the start, then up at the end (the pointer moves there pressed). x, y on the 0-999 grid.",
           json!({"action": {"type": "STRING", "enum": ["down", "up"]}, "x": i, "y": i}), &["action", "x", "y"]),
         f("hold_key", "Hold a key down for ms milliseconds (up to 5000): an arrow to seek in a video or move in a game, a key that repeats while held.", json!({"combo": s, "ms": i}), &["combo", "ms"]),
@@ -88,7 +100,7 @@ pub(super) fn base_declarations() -> Value {
           json!({"shape": {"type": "STRING", "enum": ["circle", "arrow", "highlight"]}, "label": s, "x": i, "y": i, "note": s, "clear": {"type": "BOOLEAN"}}), &["shape", "label"]),
         f("ask_user", "Hand over to the user for something only they can do, such as signing in, entering a code, or answering a question or choice. The run waits until they press Continue; any words they typed come back as user_says.", json!({"question": s}), &["question"]),
         f("wait", "Wait for the screen to change. Give label (a control's name) or text to wait until it appears instead, up to seconds (default 30, at most 120): a download finishing, a page loading, a result showing.", json!({"why": s, "label": s, "text": s, "seconds": i}), &[]),
-        f("done", "The request is complete, or cannot be completed.", json!({"summary": s}), &["summary"]),
+        f("done", "The request is complete, or cannot be completed. When the result shows on screen as text (a number, a name, a title, a status), also give check_label (the control or area where it shows, as in visible_controls) and expect (the text it should read, such as 69104): Oxidive reads it itself and ends the task at once if it matches, so no extra check is needed. x, y aim at that place.", json!({"summary": s, "check_label": s, "expect": s, "x": i, "y": i}), &["summary"]),
     ])
 }
 
@@ -112,6 +124,8 @@ pub(super) fn builtin_app_notes(app: &str) -> Option<&'static str> {
     match app {
         "Shortcuts" => Some("Facts about the shortcut editor: the action library is on the right with its own search field; a single click only selects an action, a double-click (or a drag into the editor) adds it. A new action's parameters hold sample values (a sample URL): click the value, press cmd+a, type the new one, press return, all four in one reply. Likewise search the library and add the action in one reply (click the search field, type the name, double-click the result). The shortcut's name is the field named Shortcut Name (Editor) at the top; Oxidive presses return after you type it. Play (cmd+r) runs the shortcut once; its result then shows inside the editor window, below the actions (a Show Result panel with the content), readable with read_text. Read it there; do not run it again. A permission prompt may appear first (allow access to a website)."),
         "iPhone Mirroring" => Some("This window mirrors the user's iPhone: its screen is a picture with no named controls, so click by aiming x, y at the icon or button you see (the label is just what you see). Home screen: cmd+1. App Switcher: cmd+2. Search on the iPhone (Spotlight): cmd+3, then type the app's name and press return; this is the surest way to open an app. Scroll by scroll with a label of what is under it. Type with type_text after tapping a field. If it asks to unlock the iPhone, call ask_user."),
+        "Finder" => Some("In icon view, Shift-click adds one more item but does not select the items in between. To select a range, switch the window to list view first (cmd+2), click the first item, then Shift-click the last; or Cmd-click each item."),
+        "TextEdit" => Some("To make a new document press cmd+n, even when the Open window is showing: it opens an empty document with the cursor in it, ready for type_text. Check what you typed with read_text on the document."),
         "QuickTime Player" => Some("Keep the video paused while looking for a moment; move through it with set_value on the timeline slider."),
         _ => None,
     }

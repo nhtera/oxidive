@@ -658,3 +658,23 @@ fn words_said_mid_task_skip_the_rest_of_the_reply() {
     assert!(sent.contains("use the right arrow instead"), "the words went to the model");
     assert!(sent.contains("the user spoke"), "and the skipped actions say why");
 }
+
+#[test]
+fn a_result_no_text_on_screen_showed_is_caught() {
+    assert_eq!(made_up_numbers("1234 × 56 = 69104.", "compute 1234 times 56", "Result 1×56 56 Change Mode"), vec!["69104".to_string()]);
+    assert!(made_up_numbers("1234 × 56 = 69,104", "compute 1234 times 56", "Result 1234×56 69104").is_empty());
+    assert!(made_up_numbers("The release code is 4711.", "read the code", "code.txt 4711").is_empty());
+}
+
+#[test]
+fn done_with_a_check_reads_the_screen_itself() {
+    let mut d = FakeDesktop::new();
+    // The fake screen has a control named Appearance; ask done to find "Dark" there.
+    let script = vec![
+        calls(&[("done", json!({"summary": "set", "check_label": "Appearance", "expect": "something not there"}))]),
+        calls(&[("done", json!({"summary": "set"}))]),
+    ];
+    let (_, _, got) = run(script, Mode::Act, &mut d, nothing);
+    let sent = got.iter().map(|v| v.to_string()).collect::<String>();
+    assert!(sent.contains("you expected"), "a mismatch goes back to the model: {sent}");
+}

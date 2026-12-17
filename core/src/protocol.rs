@@ -254,6 +254,9 @@ pub struct Receipt {
     pub think_ms: f64,
     pub find_ms: f64,
     pub settle_ms: f64,
+    /// Screen grabs, encoding and reading the controls, in all.
+    #[serde(default)]
+    pub look_ms: f64,
     pub refused: usize,
     pub held: usize,
     pub unverified: usize,
@@ -302,6 +305,8 @@ pub enum Event {
     Hold { kind: String, text: String, x: f64, y: f64, w: f64, h: f64 },
     /// What the model said, as text.
     Said { text: String },
+    /// The plan a multi-step task follows, one short step per line.
+    Plan { steps: Vec<String> },
     /// One action and its timings, for the flight recorder.
     Step { entry: serde_json::Value },
     Refused { text: String },
@@ -342,7 +347,7 @@ mod tests {
         let e = serde_json::to_value(Event::State { state: State::Thinking, text: "Looking at the screen".into(), step: 0, elapsed_ms: 5 }).unwrap();
         assert_eq!(e["ev"], "state");
         assert_eq!(e["state"], "thinking");
-        let r = Receipt { outcome: Outcome::Done, summary: "ok".into(), looks: 1, actions: 2, secs: 1.0, think_ms: 0.0, find_ms: 0.0, settle_ms: 0.0, refused: 0, held: 0, unverified: 0, undo: vec![], undo_partial: false, reconnects: 0 };
+        let r = Receipt { outcome: Outcome::Done, summary: "ok".into(), looks: 1, actions: 2, secs: 1.0, think_ms: 0.0, find_ms: 0.0, settle_ms: 0.0, look_ms: 0.0, refused: 0, held: 0, unverified: 0, undo: vec![], undo_partial: false, reconnects: 0 };
         let e = serde_json::to_value(Event::Done(r)).unwrap();
         assert_eq!((e["ev"].as_str(), e["outcome"].as_str()), (Some("done"), Some("done")));
     }

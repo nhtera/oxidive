@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.9.6, 2026-12-18
+
+- Multi-step tasks about 2.6 times faster: the stronger model writes a short plan once, then Gemini Live carries it out step by step; the stronger model still takes over if Live gets stuck. Six multi-step test tasks took 57 s in all instead of 148 s. The plan shows in the corner pill when you hover it.
+- "Done" can carry a check Oxidive reads itself (where the result shows and what it should read): a match ends the task at once, a mismatch goes back with what the screen really says. A web form now takes about 6 s instead of 13 s.
+- A made-up result is caught: a number in the answer that neither the task nor any text read on screen contains is sent back once.
+- New tools: choose a menu item by its path ("View > Scientific") in one step; fill several form fields in one step; pick a file in an Open or Upload dialog by its path; draw a stroke inside a named area such as a canvas (canvas drawing 4/4, was 1/3).
+- Chrome-based browsers and Electron apps are asked for their full accessibility tree, so web pages expose their links, fields and buttons.
+- Actions can say what should show after them; the rest of a reply runs only if it did.
+- The same action four times in a row brings a warning, and ten stops the task. A Settings scroll that looped for 160 s now takes 17 to 32 s.
+- Finder: Shift-click range selection works (the planner switches to list view first).
+- Safety nets: writes to the planner connection give up after 10 s; a task stuck on "thinking" for 90 s restarts the core and says so; slow phases are logged.
+- Full regression: 31 of 33, run in 10 minutes (was about 40).
+
 ## 0.9.5, 2026-12-17
 
 - Talk over a running task: holding the talk key pauses the task's actions at once; when you let go, what you said reaches the planner with a fresh look and the actions it planned before your words are skipped. Say "Thôi, đổi ý, chỉ mở Bluetooth" in the middle of a long task and it switches without finishing the old plan first. Typed words mid-task skip the old plan the same way.

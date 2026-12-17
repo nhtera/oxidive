@@ -106,6 +106,12 @@ pub trait Desktop {
     /// Background mode: act on the control at a point through Accessibility
     /// (press it, or select its row) without moving the pointer. False when
     /// the control offers no such action.
+    /// Choose a menu item of the front app by its path, such as
+    /// ["File", "New"], through Accessibility. The names it found at the
+    /// level where the path broke, when it did.
+    fn choose_menu(&mut self, _path: &[String]) -> Result<std::result::Result<(), Vec<String>>> {
+        Ok(Err(Vec::new()))
+    }
     fn ax_press(&mut self, _x: f64, _y: f64) -> Result<bool> {
         Ok(false)
     }

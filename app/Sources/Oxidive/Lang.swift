@@ -179,6 +179,8 @@ enum Lang {
         "Minimize": "Thu nhỏ",
         "Continue": "Tiếp tục",
         "Cancel": "Huỷ",
+        "Plan": "Kế hoạch",
+        "Done so far": "Đã làm",
         "Vietnamese on this Mac (Zipformer)": "Tiếng Việt trên máy này (Zipformer)",
         "Vietnamese speech model on this Mac": "Model nhận giọng tiếng Việt trên máy",
         "About 57 MB. Spoken tasks in Vietnamese are recognized on this Mac, with no Gemini key; used by itself when there is no key.": "Khoảng 57 MB. Câu nói tiếng Việt được nhận dạng ngay trên máy, không cần Gemini key; tự dùng khi không có key.",

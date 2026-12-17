@@ -31,8 +31,17 @@ struct CommandBarView: View {
     /// Hovering shows the last steps under it.
     private var mini: some View {
         VStack(alignment: .trailing, spacing: 4) {
-            if pillHover && !store.recorder.isEmpty {
+            if pillHover && !(store.recorder.isEmpty && store.plan.isEmpty) {
                 VStack(alignment: .leading, spacing: 3) {
+                    if !store.plan.isEmpty {
+                        Text(L("Plan")).font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.dim)
+                        ForEach(Array(store.plan.prefix(8).enumerated()), id: \.offset) { _, step in
+                            Text(step).font(.system(size: 11)).foregroundStyle(.white.opacity(0.7)).lineLimit(1)
+                        }
+                        if !store.recorder.isEmpty {
+                            Text(L("Done so far")).font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.dim).padding(.top, 3)
+                        }
+                    }
                     ForEach(store.recorder.suffix(5)) { st in
                         HStack(spacing: 6) {
                             Image(systemName: st.ok ? "checkmark" : "xmark").font(.system(size: 8, weight: .bold))
@@ -43,7 +52,7 @@ struct CommandBarView: View {
                     }
                 }
                 .padding(.horizontal, 12).padding(.vertical, 8)
-                .frame(maxWidth: 260, alignment: .leading)
+                .frame(maxWidth: 300, alignment: .leading)
                 .background(RoundedRectangle(cornerRadius: 12).fill(Theme.surface))
                 .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.white.opacity(0.08)))
                 .padding(.horizontal, 6)

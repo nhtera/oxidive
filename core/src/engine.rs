@@ -150,6 +150,8 @@ struct Totals {
     think: f64,
     find: f64,
     settle: f64,
+    /// Grabbing, masking and encoding the screen, and reading the controls.
+    look: f64,
     refused: usize,
     held: usize,
     unverified: usize,
@@ -165,6 +167,7 @@ impl Totals {
         self.think += o.think;
         self.find += o.find;
         self.settle += o.settle;
+        self.look += o.look;
         self.refused += o.refused;
         self.held += o.held;
         self.unverified += o.unverified;
@@ -199,6 +202,13 @@ struct Run<'a> {
     done_doubted: bool,
     /// The model was asked once to check every part of the task.
     requirements_checked: bool,
+    /// The model read the screen's text after its last action that changed
+    /// something: the result is already checked.
+    read_since_change: bool,
+    /// Every text read_text returned this task: the evidence a result in
+    /// "done" can be checked against.
+    seen_text: String,
+    numbers_checked: bool,
     /// A done with no action yet was sent back once.
     nothing_done_checked: bool,
     /// The app the task works in, to return to after a system dialog.
@@ -209,6 +219,8 @@ struct Run<'a> {
     /// the planner sees where it really was.
     reflex_box: Option<(f64, f64, f64, f64)>,
     repeats: u32,
+    /// The same action, whatever the screen did, in a row.
+    same_in_a_row: u32,
     /// The action count when something was last run (Run, Play, cmd+r),
     /// and whether a second run was already questioned once.
     ran_at: Option<usize>,
@@ -572,6 +584,26 @@ impl Run<'_> {
                 } else {
                     self.repeats = 0;
                 }
+                // The same action again and again with small changes each
+                // time (a scroll bar flashing) is going nowhere too: say so
+                // at 4, stop at 10.
+                if self.last_sig.as_deref() == Some(sig.as_str()) {
+                    self.same_in_a_row += 1;
+                } else {
+                    self.same_in_a_row = 0;
+                }
+                if self.same_in_a_row == 3 {
+                    if let Next::Ok(v) = &mut next {
+                        v["warning"] = json!(if call.name == "scroll" {
+                            "you have scrolled the same way 4 times: if what you need is not showing, it may be the other way (a negative amount scrolls up or left), or click it by name: controls scrolled out of view can still be clicked by name"
+                        } else {
+                            "you have done the same action 4 times in a row: it is not working; try another way"
+                        });
+                    }
+                } else if self.same_in_a_row >= 9 {
+                    let what = a["label"].as_str().or(a["combo"].as_str()).unwrap_or(call.name.as_str()).to_string();
+                    next = Next::End(Outcome::NeedsYou, format!("I repeated {} ten times without getting anywhere. Can you show me what to do?", safety::short(&what)));
+                }
                 self.last_sig = Some(sig);
                 if self.repeats >= 2 {
                     let what = a["label"].as_str().or(a["combo"].as_str()).unwrap_or(call.name.as_str()).to_string();
@@ -629,6 +661,14 @@ impl Run<'_> {
             Next::Done(s) => json!({"ok": true, "summary": s}),
             Next::End(_, s) => json!({"ok": false, "error": s}),
         };
+        // What has been checked since the last change on screen.
+        if matches!(next, Next::Ok(_)) {
+            match call.name.as_str() {
+                "read_text" => self.read_since_change = true,
+                "click" | "drag" | "type_text" | "key" | "set_value" | "open_app" | "open_url" | "scroll" | "mouse" | "clipboard" => self.read_since_change = false,
+                _ => {}
+            }
+        }
         entry["result"] = result;
         (self.emit)(Event::Step { entry });
         Ok(next)
@@ -919,6 +959,7 @@ impl Run<'_> {
                     if safety::injection_text(&text) || longer.iter().chain(near.iter()).any(|l| safety::injection_text(l)) {
                         self.injected = true;
                     }
+                    self.seen_text.push_str(&format!(" {text} {} {} ", near.join(" "), longer.join(" ")));
                     Ok(Next::Ok(json!({"ok": true, "text": text, "texts_nearby": near, "longer_texts_in_window": longer})))
                 }
             }
@@ -1309,6 +1350,35 @@ impl Run<'_> {
             }
             "done" => {
                 let summary = a["summary"].as_str().unwrap_or("").to_string();
+                // A result the Mac can check itself: the model names where
+                // the result shows and what it should read; Oxidive reads it.
+                // A match ends the task at once, with no extra look; a
+                // mismatch goes back with what the screen really reads.
+                if let (Some(where_), Some(expect)) = (a["check_label"].as_str().filter(|l| !l.trim().is_empty()), a["expect"].as_str().filter(|e| !e.trim().is_empty())) {
+                    if mode == Mode::Act {
+                        let probe = FnCall { id: String::new(), name: "read_text".into(), args: json!({"label": where_, "x": a["x"], "y": a["y"]}) };
+                        let pa = probe.args.clone();
+                        let mut scratch = json!({});
+                        let read = match self.execute_inner(&probe, &pa, &mut scratch)? {
+                            Next::Ok(v) | Next::Failed(v) => v,
+                            _ => json!({}),
+                        };
+                        let shown = format!("{} {} {}", read["text"].as_str().unwrap_or(""), read["texts_nearby"], read["longer_texts_in_window"]);
+                        let norm = |t: &str| t.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect::<String>();
+                        if norm(&shown).contains(&norm(expect)) {
+                            entry["checked"] = json!(format!("{where_} reads {expect}"));
+                            // The checked text is the answer: make sure the user sees it.
+                            if !norm(&summary).contains(&norm(expect)) && norm(expect) != norm(where_) {
+                                return Ok(Next::Done(format!("{} {}", summary.trim_end(), format!("It reads: \"{}\".", expect.trim()))));
+                            }
+                            return Ok(Next::Done(summary));
+                        }
+                        return Ok(Next::Failed(json!({"ok": false, "error": format!(
+                            "not done: you expected {where_:?} to read {expect:?}, but it reads: {}. Fix what is wrong, or report what the screen really shows.",
+                            shown.chars().take(400).collect::<String>()
+                        )})));
+                    }
+                }
                 // Before a multi-step task ends, have the model check each
                 // part of the request against the screen, once. Tasks that
                 // drop a step (a value left at its sample, a name not saved,
@@ -1319,9 +1389,26 @@ impl Run<'_> {
                     self.nothing_done_checked = true;
                     return Ok(Next::Failed(json!({"ok": false, "error": "not done: you have not acted yet, and the task asks you to do something. Look at the screen: if it is truly already done, say how you can see that; otherwise do it now, then call done."})));
                 }
-                if mode == Mode::Act && self.t.actions >= 5 && !self.requirements_checked {
+                // Skipped when the model already read the result back after
+                // its last change: the check would only repeat that (and on a
+                // rename once argued for a minute over a name it had read).
+                if mode == Mode::Act && self.t.actions >= 5 && !self.requirements_checked && !self.read_since_change {
                     self.requirements_checked = true;
-                    return Ok(Next::Failed(json!({"ok": false, "error": "not finished yet: first check the task part by part. For each thing the user asked for (every value, name, setting, file and answer), confirm it on the current screen or with read_text. Do whatever is missing, then call done again, giving the answer the user asked for in the summary."})));
+                    return Ok(Next::Failed(json!({"ok": false, "error": "not finished yet: first check the task part by part. For each thing the user asked for (every value, name, setting, file and answer), confirm it on the current screen or with read_text. If the screen already shows everything, call done again at once. Otherwise do whatever is missing, then call done again, giving the answer the user asked for in the summary."})));
+                }
+                // A number in the answer that the task did not give and no
+                // text read on screen showed was made up (a model once read
+                // "1×56 = 56" and reported "1234 × 56 = 69104"). Ask once.
+                if !self.numbers_checked && !self.seen_text.trim().is_empty() {
+                    let unseen = made_up_numbers(&summary, &self.cfg.task, &self.seen_text);
+                    if !unseen.is_empty() {
+                        self.numbers_checked = true;
+                        let recent: String = self.seen_text.split_whitespace().rev().take(25).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join(" ");
+                        return Ok(Next::Failed(json!({"ok": false, "error": format!(
+                            "not done: your summary says {}, but no text read on screen shows it (the screen read: {recent}). Check the screen: if the result is wrong, fix it; report only what the screen shows.",
+                            unseen.join(", ")
+                        )})));
+                    }
                 }
                 if let Some(why) = self.doubt_done(&summary, entry) {
                     return Ok(Next::Failed(json!({"ok": false, "error": why})));
@@ -1364,6 +1451,125 @@ impl Run<'_> {
                 self.pointer = self.d.cursor();
                 entry["settle_ms"] = json!(settle.round());
                 Ok(Next::Ok(json!({"ok": true, "screen_changed_percent": round1(changed), "with_real_pointer": true})))
+            }
+            "choose_file" => {
+                // In an open file dialog (Open, Upload, Attach): go to the
+                // path and open it, in one step.
+                let path = a["path"].as_str().unwrap_or("").trim().to_string();
+                if path.is_empty() {
+                    return Ok(Next::Failed(json!({"ok": false, "error": "give the file's full path (~ is fine)"})));
+                }
+                let steps = [
+                    json!({"name": "key", "args": {"combo": "cmd+shift+g"}}),
+                    json!({"name": "type_text", "args": {"text": path, "replace": true}}),
+                    json!({"name": "key", "args": {"combo": "return"}}),
+                    json!({"name": "key", "args": {"combo": "return"}}),
+                ];
+                for st in steps {
+                    let call = FnCall { id: String::new(), name: st["name"].as_str().unwrap_or("").into(), args: st["args"].clone() };
+                    let ca = call.args.clone();
+                    let mut sub = json!({});
+                    match self.execute_inner(&call, &ca, &mut sub)? {
+                        Next::Ok(_) => std::thread::sleep(Duration::from_millis(250)),
+                        Next::Failed(v) => return Ok(Next::Failed(json!({"ok": false, "error": format!("the file dialog did not take it: {}", v["error"])}))),
+                        other => return Ok(other),
+                    }
+                }
+                let now = format!("{}: {}", self.d.front_app().unwrap_or_default(), self.d.window_title().unwrap_or_default());
+                Ok(Next::Ok(json!({"ok": true, "chose": path, "in_front_now": now})))
+            }
+            "fill_form" => {
+                // Several fields in one step: each is typed into by its label,
+                // like type_text with a label, replacing what was there.
+                let fields: Vec<(String, String)> = a["fields"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|f| Some((f["label"].as_str()?.to_string(), f["value"].as_str().unwrap_or("").to_string())))
+                    .collect();
+                if fields.is_empty() {
+                    return Ok(Next::Failed(json!({"ok": false, "error": "give fields as a list of {label, value}"})));
+                }
+                let mut done: Vec<Value> = Vec::new();
+                for (label, value) in fields {
+                    let call = FnCall { id: String::new(), name: "type_text".into(), args: json!({"label": label, "text": value, "replace": true}) };
+                    let ca = call.args.clone();
+                    let mut sub = json!({});
+                    match self.execute_inner(&call, &ca, &mut sub)? {
+                        Next::Ok(v) => done.push(json!({"label": label, "result": v})),
+                        Next::Failed(v) => {
+                            done.push(json!({"label": label, "result": v}));
+                            return Ok(Next::Failed(json!({"ok": false, "error": format!("stopped at the field {label:?}"), "fields": done})));
+                        }
+                        other => return Ok(other),
+                    }
+                }
+                Ok(Next::Ok(json!({"ok": true, "fields": done})))
+            }
+            "menu" => {
+                // A menu item by its path ("File > Export > PDF"), chosen
+                // through Accessibility in one step: no menu opened by hand.
+                let path: Vec<String> = a["path"].as_str().unwrap_or("").split(['>', '›', '→']).map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect();
+                if path.is_empty() {
+                    return Ok(Next::Failed(json!({"ok": false, "error": "give the menu path, such as File > New"})));
+                }
+                let caption = format!("Menu {}", path.join(" › "));
+                let last = path.last().cloned().unwrap_or_default();
+                if let Verdict::Refuse(why) = safety::click_verdict(&last, &last, "AXMenuItem", true, false) {
+                    return Ok(self.refuse(&last, format!("I won't choose {last}: {why}"), format!("not chosen: {why}")));
+                }
+                (self.emit)(Event::Aim { kind: "click".into(), caption: caption.clone(), x: -1.0, y: -1.0, w: 0.0, h: 0.0 });
+                if mode != Mode::Act {
+                    return Ok(Next::Ok(json!({"ok": true, "dry_run": mode == Mode::DryRun})));
+                }
+                if safety::risky(&last) {
+                    match self.wait_hold(&format!("Choose {}", path.join(" › ")), [-1.0, -1.0, 0.0, 0.0], true) {
+                        None => return Ok(Next::End(Outcome::Stopped, "Stopped".into())),
+                        Some(false) => return Ok(Next::Failed(json!({"ok": false, "error": "the user said no to this action"}))),
+                        Some(true) => {}
+                    }
+                }
+                self.state(State::Acting, caption);
+                let mut found = Ok(());
+                let (changed, settle) = self.act((-9999, -9999), self.policy, |d| {
+                    found = d.choose_menu(&path)?;
+                    Ok(())
+                })?;
+                entry["settle_ms"] = json!(settle.round());
+                match found {
+                    Ok(()) => {
+                        self.t.undo_partial = true;
+                        Ok(Next::Ok(json!({"ok": true, "chosen": path.join(" > "), "screen_changed_percent": round1(changed)})))
+                    }
+                    Err(names) => Ok(Next::Failed(json!({"ok": false, "error": format!("no such menu item; at that level the menu has: {}", names.join(", "))}))),
+                }
+            }
+            "stroke" => {
+                // Draw inside a named area (a canvas, a signature box): points
+                // are in percent of the area, so the stroke lands inside it
+                // whatever the model's guess of its place on screen.
+                let label = a["label"].as_str().unwrap_or("").to_string();
+                let aim = (a["x"].as_f64().unwrap_or(500.0) / 1000.0 * self.points.0, a["y"].as_f64().unwrap_or(500.0) / 1000.0 * self.points.1);
+                let (r, _) = self.locate(&label, aim, entry);
+                let Resolved::Click { el: Some(e), .. } = r else {
+                    return Ok(Next::Failed(json!({"ok": false, "error": format!("no area named {label:?}: name one from visible_controls (an unnamed canvas is listed as 'unnamed picture area')")})));
+                };
+                let pct = |k: &str, d: f64| a[k].as_f64().unwrap_or(d).clamp(2.0, 98.0) / 100.0;
+                let from = ((e.x + e.w * pct("from_x", 10.0)).round() as i32, (e.y + e.h * pct("from_y", 50.0)).round() as i32);
+                let to = ((e.x + e.w * pct("to_x", 90.0)).round() as i32, (e.y + e.h * pct("to_y", 50.0)).round() as i32);
+                if safety::inside(&self.ctl.own_rects(), from.0 as f64, from.1 as f64) || safety::inside(&self.ctl.own_rects(), to.0 as f64, to.1 as f64) {
+                    return Ok(Next::Failed(json!({"ok": false, "error": "not drawn: that area is under Oxidive's own window"})));
+                }
+                let caption = format!("Draw in {}", safety::short(&label));
+                (self.emit)(Event::Aim { kind: "click".into(), caption: caption.clone(), x: e.x, y: e.y, w: e.w, h: e.h });
+                if mode != Mode::Act {
+                    return Ok(Next::Ok(json!({"ok": true, "dry_run": mode == Mode::DryRun})));
+                }
+                self.state(State::Acting, caption);
+                let (changed, settle) = self.act(from, self.policy, |d| d.drag(from, to))?;
+                self.pointer = self.d.cursor();
+                entry["settle_ms"] = json!(settle.round());
+                Ok(Next::Ok(json!({"ok": true, "drew_from": [from.0, from.1], "to": [to.0, to.1], "in": e.describe(), "screen_changed_percent": round1(changed)})))
             }
             "zoom" => {
                 let g = |k: &str, d: f64| a[k].as_f64().unwrap_or(d).clamp(0.0, 1000.0) / 1000.0;
@@ -1553,6 +1759,13 @@ The assistant reports: {summary}", self.cfg.task.trim());
     /// What the model should know besides the picture: the frontmost app
     /// and the names of its visible controls.
     fn context(&mut self) -> Value {
+        let t = Instant::now();
+        let v = self.context_inner();
+        self.t.look += ms(t.elapsed());
+        v
+    }
+
+    fn context_inner(&mut self) -> Value {
         let private = self.private().map(str::to_string);
         let app = private.clone().unwrap_or_else(|| self.d.front_app().unwrap_or_default());
         if private.is_none() {
@@ -1599,6 +1812,13 @@ The assistant reports: {summary}", self.cfg.task.trim());
     }
 
     fn look(&mut self) -> Result<Vec<u8>> {
+        let t = Instant::now();
+        let r = self.look_inner();
+        self.t.look += ms(t.elapsed());
+        r
+    }
+
+    fn look_inner(&mut self) -> Result<Vec<u8>> {
         let mut f = self.d.grab()?;
         // zoom: this one picture is a region at full resolution.
         if let Some((x, y, w, h)) = self.zoom_next.take() {
@@ -1625,6 +1845,33 @@ The assistant reports: {summary}", self.cfg.task.trim());
             let _ = std::fs::write(std::path::Path::new(&dir).join(format!("look-{:03}.jpg", self.t.looks)), &jpeg);
         }
         Ok(jpeg)
+    }
+
+    /// Whether `want` shows within a second: in the front window's title or
+    /// among the names and values of its controls.
+    fn expect_seen(&mut self, want: &str) -> bool {
+        let norm = |t: &str| t.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect::<String>();
+        let w = norm(want);
+        if w.is_empty() {
+            return true;
+        }
+        let t = Instant::now();
+        loop {
+            let title = self.d.window_title().unwrap_or_default();
+            let app = self.d.front_app().unwrap_or_default();
+            if norm(&title).contains(&w) || norm(&app).contains(&w) {
+                return true;
+            }
+            let els = self.d.elements();
+            if els.iter().any(|e| norm(&e.name).contains(&w) || norm(&e.value).contains(&w)) {
+                self.cached = els;
+                return true;
+            }
+            if t.elapsed() > Duration::from_millis(1000) {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
     }
 
     /// Oxidive's tools, then the tools of the user's MCP servers.
@@ -1848,6 +2095,19 @@ The assistant reports: {summary}", self.cfg.task.trim());
                             }
                             self.t.actions += 1;
                             match self.execute(call, think)? {
+                                // An action that says what should show after it is
+                                // checked through Accessibility: the rest of the
+                                // reply runs only if it did.
+                                Next::Ok(mut v) if call.args["expect"].as_str().is_some_and(|e| !e.trim().is_empty()) && self.cfg.mode == Mode::Act => {
+                                    let want = call.args["expect"].as_str().unwrap_or("").to_string();
+                                    let seen = self.expect_seen(&want);
+                                    v["expect_met"] = json!(seen);
+                                    results.push((call.clone(), v));
+                                    if !seen && i + 1 < calls.len() {
+                                        results.extend(calls[i + 1..].iter().map(|c| (c.clone(), skipped("the previous action's expect did not show, so these did not run"))));
+                                        break;
+                                    }
+                                }
                                 Next::Ok(v) => results.push((call.clone(), v)),
                                 Next::Failed(v) => {
                                     results.push((call.clone(), v));
@@ -1880,7 +2140,13 @@ The assistant reports: {summary}", self.cfg.task.trim());
                         }
                         self.state(State::Thinking, "Looking at the screen");
                         let more = self.ctl.take_said();
+                        // Slow phases are written to the log: a task once sat here
+                        // for minutes and the cause was not visible.
+                        let phase = Instant::now();
                         let ctx = self.context();
+                        if phase.elapsed() > Duration::from_secs(3) {
+                            eprintln!("slow: reading the controls took {:.1} s", phase.elapsed().as_secs_f64());
+                        }
                         if let Some(first) = results.first_mut() {
                             first.1["frontmost_app"] = ctx["frontmost_app"].clone();
                             first.1["visible_controls"] = ctx["visible_controls"].clone();
@@ -1900,12 +2166,20 @@ The assistant reports: {summary}", self.cfg.task.trim());
                             let note = format!("Results of your last actions: {}", Value::Array(results.iter().map(|(c, r)| json!({"action": c.name, "result": r})).collect()));
                             self.reconnect(&mut live, &note)?;
                         } else {
+                            let phase = Instant::now();
                             let jpeg = self.look()?;
+                            if phase.elapsed() > Duration::from_secs(3) {
+                                eprintln!("slow: grabbing the screen took {:.1} s", phase.elapsed().as_secs_f64());
+                            }
+                            let phase = Instant::now();
                             if self.cfg.frame_in_stream {
                                 live.send_results(&results, None)?;
                                 live.send_frame(&jpeg)?;
                             } else {
                                 live.send_results(&results, Some(&jpeg))?;
+                            }
+                            if phase.elapsed() > Duration::from_secs(3) {
+                                eprintln!("slow: sending to the planner took {:.1} s", phase.elapsed().as_secs_f64());
                             }
                         }
                         waiting_since = Instant::now();
@@ -1978,6 +2252,35 @@ fn clean_text(t: &str) -> String {
     t.chars().filter(|c| !matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')).collect::<String>().trim().to_string()
 }
 
+/// Numbers (three digits or more) in `summary` that appear neither in the
+/// task nor in the text read on screen. Separators are ignored, so
+/// "69,104" and "69104" match.
+pub(crate) fn made_up_numbers(summary: &str, task: &str, seen: &str) -> Vec<String> {
+    let nums = |t: &str| -> Vec<String> {
+        let mut out = Vec::new();
+        let mut cur = String::new();
+        let chars: Vec<char> = t.chars().collect();
+        for (i, c) in chars.iter().enumerate() {
+            if c.is_ascii_digit() {
+                cur.push(*c);
+            } else if matches!(c, ',' | '.' | '\u{a0}' | '\u{202f}') && !cur.is_empty() && chars.get(i + 1).is_some_and(|n| n.is_ascii_digit()) {
+                continue;
+            } else if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+        }
+        if !cur.is_empty() {
+            out.push(cur);
+        }
+        out
+    };
+    let known: std::collections::HashSet<String> = nums(task).into_iter().chain(nums(seen)).collect();
+    // Three digits or more, and not a run of zeros ("0:00" in a player).
+    let mut bad: Vec<String> = nums(summary).into_iter().filter(|n| n.len() >= 3 && n.trim_start_matches('0').len() >= 2 && !known.contains(n)).collect();
+    bad.dedup();
+    bad
+}
+
 fn a_label(a: &Value) -> Option<&str> {
     a["label"].as_str().filter(|l| !l.trim().is_empty())
 }
@@ -2005,11 +2308,15 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         last_front: None,
         done_doubted: false,
         requirements_checked: false,
+        read_since_change: false,
+        seen_text: String::new(),
+        numbers_checked: false,
         nothing_done_checked: false,
         work_app: None,
         last_sig: None,
         reflex_box: None,
         repeats: 0,
+        same_in_a_row: 0,
         ran_at: None,
         zoom_next: None,
         rerun_asked: false,
@@ -2145,6 +2452,7 @@ pub fn run_task(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &
         think_ms: t.think.round(),
         find_ms: t.find.round(),
         settle_ms: t.settle.round(),
+        look_ms: t.look.round(),
         refused: t.refused,
         held: t.held,
         unverified: t.unverified,

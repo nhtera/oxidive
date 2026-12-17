@@ -414,6 +414,45 @@ impl Desktop for MacDesktop {
         }
     }
 
+    fn choose_menu(&mut self, path: &[String]) -> Result<std::result::Result<(), Vec<String>>> {
+        unsafe {
+            let app = front_app_element()?;
+            let appr = app.as_CFTypeRef() as AXUIElementRef;
+            AXUIElementSetMessagingTimeout(appr, 2.0);
+            let Some(bar) = copy_attr(appr, "AXMenuBar") else { return Ok(Err(vec![])) };
+            let norm = |t: &str| t.to_lowercase().replace('…', "").replace("...", "").trim().to_string();
+            let mut level = bar;
+            for (i, want) in path.iter().enumerate() {
+                // A menu bar item's children are one AXMenu; a menu's are items.
+                let mut items: Vec<CFType> = Vec::new();
+                let kids = |e: AXUIElementRef| -> Vec<CFType> {
+                    copy_attr(e, "AXChildren")
+                        .filter(|c| c.instance_of::<CFArray>())
+                        .map(|c| CFArray::<CFType>::wrap_under_get_rule(c.as_CFTypeRef() as CFArrayRef).iter().map(|x| x.clone()).collect())
+                        .unwrap_or_default()
+                };
+                for k in kids(level.as_CFTypeRef() as AXUIElementRef) {
+                    if string_attr(k.as_CFTypeRef() as AXUIElementRef, "AXRole") == "AXMenu" {
+                        items.extend(kids(k.as_CFTypeRef() as AXUIElementRef));
+                    } else {
+                        items.push(k);
+                    }
+                }
+                let names: Vec<String> = items.iter().map(|k| string_attr(k.as_CFTypeRef() as AXUIElementRef, "AXTitle")).filter(|t| !t.is_empty()).collect();
+                let w = norm(want);
+                let hit = items.iter().find(|k| norm(&string_attr(k.as_CFTypeRef() as AXUIElementRef, "AXTitle")) == w)
+                    .or_else(|| items.iter().find(|k| norm(&string_attr(k.as_CFTypeRef() as AXUIElementRef, "AXTitle")).starts_with(&w)));
+                let Some(hit) = hit.cloned() else { return Ok(Err(names)) };
+                if i + 1 == path.len() {
+                    AXUIElementPerformAction(hit.as_CFTypeRef() as AXUIElementRef, CFString::new("AXPress").as_concrete_TypeRef());
+                    return Ok(Ok(()));
+                }
+                level = hit;
+            }
+            Ok(Err(vec![]))
+        }
+    }
+
     fn ax_press(&mut self, x: f64, y: f64) -> Result<bool> {
         unsafe {
             let sys = CFType::wrap_under_create_rule(AXUIElementCreateSystemWide() as CFTypeRef);
@@ -712,9 +751,38 @@ unsafe fn front_app_element() -> Result<CFType> {
         // The frontmost app by process first: keyboard focus can lag behind
         // an app that was just brought forward.
         if let Ok(pid) = front_pid() {
-            return Ok(CFType::wrap_under_create_rule(AXUIElementCreateApplication(pid) as CFTypeRef));
+            let app = CFType::wrap_under_create_rule(AXUIElementCreateApplication(pid) as CFTypeRef);
+            full_tree(pid, app.as_CFTypeRef() as AXUIElementRef);
+            return Ok(app);
         }
         copy_attr(sys.as_CFTypeRef() as AXUIElementRef, "AXFocusedApplication").context("no frontmost application")
+    }
+}
+
+/// Chrome-based browsers and Electron apps build their full accessibility
+/// tree (the page's links, fields and buttons) only when asked: Chrome
+/// with AXEnhancedUserInterface, Electron with AXManualAccessibility. Set
+/// once per process, only for those apps (the first can upset window
+/// managers in other apps).
+unsafe fn full_tree(pid: i32, app: AXUIElementRef) {
+    static DONE: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
+    let Ok(mut done) = DONE.lock() else { return };
+    if done.contains(&pid) {
+        return;
+    }
+    done.push(pid);
+    let path = std::process::Command::new("ps").args(["-p", &pid.to_string(), "-o", "comm="]).output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+    let bundle = path.find(".app/").map(|i| &path[..i + 4]).unwrap_or("");
+    let chromium = ["Google Chrome", "Chromium", "Brave Browser", "Microsoft Edge", "Arc.app", "Vivaldi", "Opera"].iter().any(|n| path.contains(n));
+    let electron = !bundle.is_empty() && std::path::Path::new(bundle).join("Contents/Frameworks/Electron Framework.framework").exists();
+    let yes = core_foundation::boolean::CFBoolean::true_value();
+    unsafe {
+        if chromium {
+            AXUIElementSetAttributeValue(app, CFString::new("AXEnhancedUserInterface").as_concrete_TypeRef(), yes.as_CFTypeRef());
+        }
+        if electron || chromium {
+            AXUIElementSetAttributeValue(app, CFString::new("AXManualAccessibility").as_concrete_TypeRef(), yes.as_CFTypeRef());
+        }
     }
 }
 
@@ -888,7 +956,12 @@ unsafe fn collect(el: AXUIElementRef, out: &mut Vec<Element>, budget: &mut usize
             return;
         }
         *budget -= 1;
-        let e = describe(el);
+        let mut e = describe(el);
+        // A drawing surface (a canvas, an image map, a game) has no name:
+        // list it by what it is, so the planner can find its edges.
+        if e.name.is_empty() && e.w >= 80.0 && e.h >= 40.0 && matches!(e.role.as_str(), "AXImage" | "AXCanvas") {
+            e.name = format!("unnamed {} area", if e.role == "AXImage" { "picture" } else { "canvas" });
+        }
         if !e.name.is_empty() && e.w > 0.0 && e.h > 0.0 && e.name.len() <= 80 {
             out.push(e);
         }

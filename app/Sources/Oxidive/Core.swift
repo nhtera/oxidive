@@ -17,6 +17,11 @@ final class Core {
     private var quitting = false
     private var lastHeard = Date()
     private var heartbeat: Timer?
+    /// The task's last state and when the core last said anything about it.
+    /// "thinking" for 90 s with nothing else is a stuck task (the planner
+    /// itself gives up after 45 s): the core is restarted.
+    private var taskState = ""
+    private var lastTaskEvent = Date()
     let fake: Bool
 
     init() {
@@ -96,6 +101,13 @@ final class Core {
                 p.terminate()
                 return
             }
+            if self.taskState == "thinking" && Date().timeIntervalSince(self.lastTaskEvent) > 90 {
+                Log.app("a task was stuck on thinking for 90 s; restarting the core")
+                self.taskState = ""
+                self.onEvent?(["ev": "error", "fatal": true, "text": "Oxidive got stuck for 90 seconds and restarted. The task was stopped; you can run it again."])
+                p.terminate()
+                return
+            }
             self.send(["cmd": "ping"])
         }
     }
@@ -108,6 +120,9 @@ final class Core {
             buffer.removeSubrange(buffer.startIndex...nl)
             if let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any] {
                 if obj["ev"] as? String == "pong" { continue }
+                lastTaskEvent = Date()
+                if obj["ev"] as? String == "state" { taskState = obj["state"] as? String ?? "" }
+                if obj["ev"] as? String == "done" { taskState = "" }
                 if obj["ev"] as? String == "error", let t = obj["text"] as? String { Log.app("core error: \(t)") }
                 onEvent?(obj)
             }

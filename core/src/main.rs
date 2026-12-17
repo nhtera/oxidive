@@ -66,12 +66,40 @@ fn route(cfg: &mut TaskConfig) -> Option<String> {
             cfg.model = String::new();
             return Some(format!("A multi-step task: planning with {}", oxidive_core::cli_planner::label(kind)));
         }
+        // Plan with the stronger model once, then let Gemini Live carry the
+        // plan out step by step (fast), with the stronger model taking over
+        // if Live goes nowhere. OXIDIVE_PLAN_FIRST=0 plans every step with
+        // the stronger model instead.
+        if std::env::var("OXIDIVE_PLAN_FIRST").map(|v| v != "0").unwrap_or(true) {
+            if let Some(plan) = plan_once(&key, &model, &cfg.task, &cfg.language) {
+                cfg.task = format!("{}\n\nA plan for this task from a stronger model (follow it, adapt it to what the screen shows, and check the result before done):\n{plan}", cfg.task);
+                cfg.escalate_model = model.clone();
+                return Some(format!("A multi-step task: planned with {model}\n{plan}"));
+            }
+        }
         cfg.planner_url = GEMINI_OPENAI.into();
         cfg.model = model.clone();
         return Some(format!("A multi-step task: planning with {model}"));
     }
     cfg.escalate_model = model;
     None
+}
+
+/// A short numbered plan of UI steps, from the stronger model, text only.
+fn plan_once(key: &str, model: &str, task: &str, language: &str) -> Option<String> {
+    let lang = if language.starts_with("vi") { " Write the steps in Vietnamese." } else { "" };
+    let body = json!({
+        "model": model,
+        "reasoning_effort": "low",
+        "max_tokens": 400,
+        "messages": [
+            {"role": "system", "content": format!("You plan tasks for an assistant that operates a Mac's apps with clicks, typing and keys. Reply with a numbered list of at most 8 short, concrete UI steps (which app, which control, what to type, which shortcut), and nothing else. Prefer keyboard shortcuts and direct addresses where they are reliable.{lang}")},
+            {"role": "user", "content": task},
+        ],
+    });
+    let v = oxidive_core::http_planner::post_with_retries(&format!("{GEMINI_OPENAI}/chat/completions"), Some(key), &body, &[800]).ok()?;
+    let text = v["choices"][0]["message"]["content"].as_str()?.trim().to_string();
+    (text.lines().filter(|l| l.trim_start().chars().next().is_some_and(|c| c.is_ascii_digit())).count() >= 2).then_some(text)
 }
 
 fn planner_for(cfg: &TaskConfig, fake: bool) -> Result<(Planner, Option<MockServer>)> {
@@ -202,7 +230,14 @@ fn serve(fake: bool) -> Result<()> {
                         emit3(e);
                     };
                     if let Some(note) = route(&mut cfg) {
-                        log(Event::State { state: oxidive_core::protocol::State::Thinking, text: note, step: 0, elapsed_ms: 0 });
+                        // The first line is the note; any lines after it are the plan.
+                        let mut lines = note.lines();
+                        let head = lines.next().unwrap_or("").to_string();
+                        let steps: Vec<String> = lines.map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
+                        log(Event::State { state: oxidive_core::protocol::State::Thinking, text: head, step: 0, elapsed_ms: 0 });
+                        if !steps.is_empty() {
+                            log(Event::Plan { steps });
+                        }
                     }
                     let started = planner_for(&cfg, fake).and_then(|(p, m)| open_desktop(fake).map(|d| (p, m, d)));
                     match started {
@@ -295,7 +330,7 @@ fn serve(fake: bool) -> Result<()> {
                     let result = open_desktop(fake).and_then(|mut d| run_undo(&steps, d.as_mut(), &*emit2));
                     let summary = result.unwrap_or_else(|e| format!("Undo failed: {e:#}"));
                     emit2(Event::Done(Receipt {
-                        outcome: Outcome::Done, summary, looks: 0, actions: 0, secs: 0.0, think_ms: 0.0, find_ms: 0.0, settle_ms: 0.0,
+                        outcome: Outcome::Done, summary, looks: 0, actions: 0, secs: 0.0, think_ms: 0.0, find_ms: 0.0, settle_ms: 0.0, look_ms: 0.0,
                         refused: 0, held: 0, unverified: 0, undo: vec![], undo_partial: false, reconnects: 0,
                     }));
                 });
