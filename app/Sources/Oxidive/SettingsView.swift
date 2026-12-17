@@ -68,6 +68,7 @@ struct SettingsView: View {
                     }
                     .buttonStyle(.plain)
                     .focusable(false)
+                    .focusEffectDisabled()
                     .foregroundStyle(tab == t.id ? Color.accentColor : Color.secondary)
                     .accessibilityLabel(L(t.title))
                 }

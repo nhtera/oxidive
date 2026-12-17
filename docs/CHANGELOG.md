@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.9.9, 2026-12-18
+
+- Settings: the first tab no longer shows a blue focus ring all the time; only the selected tab is highlighted.
+
 ## 0.9.8, 2026-12-18
 
 - Settings in tabs, like the Mac's own settings windows: General, Planner, Voice, Actions & Safety, Automation. No more one long page.

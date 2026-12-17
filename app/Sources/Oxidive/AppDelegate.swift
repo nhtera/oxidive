@@ -952,5 +952,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         core.send(["cmd": "status"])
         NSApp.activate(ignoringOtherApps: true)
         settings?.makeKeyAndOrderFront(nil)
+        // No control starts with the keyboard focus (it drew a ring around
+        // the first tab).
+        DispatchQueue.main.async { [weak self] in self?.settings?.makeFirstResponder(nil) }
     }
 }
