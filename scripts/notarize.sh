@@ -10,9 +10,21 @@ APP="$ROOT/dist/Oxidive.app"
 ZIP="$ROOT/dist/Oxidive.zip"
 codesign --verify --strict --deep "$APP"
 ditto -c -k --keepParent "$APP" "$ZIP"
-xcrun notarytool submit "$ZIP" --keychain-profile "$PROFILE" --wait
+OUT=$(mktemp)
+xcrun notarytool submit "$ZIP" --keychain-profile "$PROFILE" --wait --output-format json > "$OUT" || true
+# --wait returns 0 for an Invalid status too: accept "Accepted" only.
+grep -q '"status" *: *"Accepted"' "$OUT" || {
+  cat "$OUT" >&2
+  id=$(sed -n 's/.*"id" *: *"\([^"]*\)".*/\1/p' "$OUT" | head -1)
+  [ -n "$id" ] && xcrun notarytool log "$id" --keychain-profile "$PROFILE" >&2 || true
+  exit 1
+}
+rm -f "$OUT"
 xcrun stapler staple "$APP"
+xcrun stapler validate "$APP"
 rm -f "$ZIP"
-ditto -c -k --keepParent "$APP" "$ZIP"
+# The update archive: Oxidive.app alone, without resource forks or extended attributes.
+ditto -c -k --norsrc --noextattr --keepParent "$APP" "$ZIP"
+[ "$(unzip -Z1 "$ZIP" | cut -d/ -f1 | sort -u)" = "Oxidive.app" ] || { echo "the zip must hold Oxidive.app alone" >&2; exit 1; }
 spctl --assess --type execute --verbose "$APP"
 echo "notarised: $ZIP"

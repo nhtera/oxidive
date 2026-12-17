@@ -1,31 +1,35 @@
 #!/bin/sh
-# Package the notarised dist/Oxidive.app into dist/Oxidive.dmg with a
-# drag-to-Applications background, then sign, notarise and staple the DMG.
-# Run after scripts/notarize.sh.
+# Package the notarised dist/Oxidive.app into dist/Oxidive.dmg: the app, an
+# Applications link and a background that says to drag one onto the other,
+# laid out by dmgbuild (pinned by hash in assets/dmg/requirements.txt) with no
+# Finder needed. Then sign, notarise (Accepted only), staple and check it.
+# Run after scripts/notarize.sh. OXIDIVE_DMG_PREVIEW=1 stops before signing.
 set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 PROFILE=${OXIDIVE_NOTARY_PROFILE:-oxidive}
 APP="$ROOT/dist/Oxidive.app"
 DMG="$ROOT/dist/Oxidive.dmg"
-STAGE=$(mktemp -d)
-trap 'rm -rf "$STAGE"' EXIT
-ditto "$APP" "$STAGE/Oxidive.app"
-SetFile -a E "$STAGE/Oxidive.app" 2>/dev/null || true
+VENV="$ROOT/.dmgbuild"
+if [ ! -x "$VENV/bin/dmgbuild" ]; then
+  python3 -m venv "$VENV"
+  "$VENV/bin/pip" install --quiet --require-hashes --no-deps --only-binary :all: -r "$ROOT/assets/dmg/requirements.txt"
+fi
 rm -f "$DMG"
-create-dmg \
-  --volname "Oxidive" \
-  --volicon "$ROOT/assets/Oxidive.icns" \
-  --background "$ROOT/assets/dmg/background.tiff" \
-  --window-pos 200 160 --window-size 660 448 \
-  --icon-size 112 --text-size 13 \
-  --icon "Oxidive.app" 180 232 --hide-extension "Oxidive.app" \
-  --app-drop-link 480 232 \
-  --no-internet-enable \
-  "$DMG" "$STAGE"
+"$VENV/bin/dmgbuild" -s "$ROOT/assets/dmg/settings.py" -D app="$APP" -D here="$ROOT/assets/dmg" Oxidive "$DMG"
 [ "${OXIDIVE_DMG_PREVIEW:-}" = 1 ] && { echo "preview: $DMG"; exit 0; }
 IDENTITY=$(security find-identity -v -p codesigning | awk -F'"' '/Developer ID Application/ {print $2; exit}')
-codesign --force --sign "$IDENTITY" --timestamp "$DMG"
-xcrun notarytool submit "$DMG" --keychain-profile "$PROFILE" --wait
+codesign --force --timestamp --sign "$IDENTITY" "$DMG"
+OUT=$(mktemp)
+xcrun notarytool submit "$DMG" --keychain-profile "$PROFILE" --wait --output-format json > "$OUT" || true
+# --wait returns 0 for an Invalid status too: accept "Accepted" only.
+grep -q '"status" *: *"Accepted"' "$OUT" || {
+  cat "$OUT" >&2
+  id=$(sed -n 's/.*"id" *: *"\([^"]*\)".*/\1/p' "$OUT" | head -1)
+  [ -n "$id" ] && xcrun notarytool log "$id" --keychain-profile "$PROFILE" >&2 || true
+  exit 1
+}
+rm -f "$OUT"
 xcrun stapler staple "$DMG"
-spctl --assess --type open --context context:primary-signature --verbose "$DMG"
+xcrun stapler validate "$DMG"
+spctl -a -vv -t install "$DMG"
 echo "dmg: $DMG"
