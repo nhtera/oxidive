@@ -10,6 +10,7 @@ pub mod http_planner;
 pub mod instant;
 pub mod live;
 pub mod mcp;
+pub mod mcp_client;
 #[cfg(target_os = "macos")]
 pub mod macos;
 pub mod pointer;

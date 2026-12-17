@@ -151,6 +151,9 @@ pub struct TaskConfig {
     /// paying and opening addresses not in the request ask the user first.
     #[serde(default = "yes")]
     pub injection_guard: bool,
+    /// The user's MCP servers (`mcpServers` JSON), offered as extra tools.
+    #[serde(default)]
+    pub mcp_servers: serde_json::Value,
     #[serde(default)]
     pub decision_key: Option<String>,
     /// The Gemini API key. Comes over the pipe from the Keychain; never

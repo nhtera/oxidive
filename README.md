@@ -15,7 +15,7 @@ Oxidive is a macOS menu-bar app that operates your apps for you. It looks at the
   <img src="docs/images/settings.png" width="49%" alt="Settings with the Get started list">
 </p>
 
-> **Beta (0.9.1).** It works on everyday tasks and is still rough on complex ones. It acts on your real Mac: try it on things you can undo.
+> **Beta (0.9.2).** It works on everyday tasks and is still rough on complex ones. It acts on your real Mac: try it on things you can undo.
 
 ## Install
 
@@ -71,6 +71,7 @@ After each task a card shows the result, how long it took, **Details** (every st
 - **Read replies aloud:** a Gemini voice (natural, streamed), the Mac's voice (offline), or off.
 - **Safety:** by default Oxidive does not ask before acting. Turn on confirmation before send, delete or pay (wait for you, or a 3 to 10 s countdown), strict mode, excluded apps, private mode (only one app is shared and touched) or an action limit if you want them.
 - **Planner:** Gemini Live by default, or any OpenAI-compatible API (OpenAI, Anthropic, OpenRouter, Vercel AI Gateway, Ollama, LM Studio), or **Claude Code or Codex already signed in on your Mac**, which plan with your Claude or ChatGPT subscription and need no API key (the CLI only plans, with its own tools off; your use is under Anthropic's or OpenAI's terms). Multi-step tasks plan with a stronger model (Gemini 3.8 Flash): slower, but they come out right far more often; turn it off under Planner if you prefer speed.
+- **MCP servers:** add your own local MCP servers in Settings (the usual `mcpServers` JSON); their tools join Oxidive's, and any tool not marked read-only asks you first.
 - **Background:** acts through Accessibility so your pointer stays free.
 
 ## How it compares

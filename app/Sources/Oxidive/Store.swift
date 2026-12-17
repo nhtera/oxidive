@@ -208,3 +208,30 @@ final class Store: ObservableObject {
         (v as? NSNumber)?.doubleValue ?? 0
     }
 }
+
+extension Store.Step {
+    /// One plain line for the corner pill: "Click Wi-Fi", "Type “hi”".
+    var plain: String {
+        var what = detail
+        // "AXStaticText "Wi-Fi"" -> "Wi-Fi"
+        if what.hasPrefix("AX"), let q = what.firstIndex(of: "\""), what.hasSuffix("\"") {
+            what = String(what[what.index(after: q)..<what.index(before: what.endIndex)])
+        }
+        let verb: String
+        switch action {
+        case "click": verb = L("Click")
+        case "type_text": verb = L("Type")
+        case "key": verb = L("Press")
+        case "scroll": verb = L("Scroll")
+        case "open_app", "open_url": verb = L("Open")
+        case "read_text": verb = L("Read")
+        case "wait": verb = L("Wait")
+        case "done": verb = L("Done")
+        default:
+            let a = action.hasPrefix("mcp__") ? (action.split(separator: "_").last.map(String.init) ?? action) : action.replacingOccurrences(of: "_", with: " ")
+            verb = a.prefix(1).uppercased() + a.dropFirst()
+        }
+        return what.isEmpty || action == "done" ? verb : "\(verb) \(what)"
+    }
+}
+

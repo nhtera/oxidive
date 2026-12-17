@@ -165,6 +165,9 @@ struct SettingsView: View {
                 }
                 PointerSetupRow()
             }
+            Section(L("MCP servers")) {
+                MCPServersEditor()
+            }
             Section(L("Safety")) {
                 Toggle(L("Strict mode: hold every click Accessibility cannot confirm"), isOn: $strict)
                 Toggle(L("Ask before every click and keystroke"), isOn: $confirmAll)
@@ -389,6 +392,52 @@ struct ModelField: View {
                 if list.isEmpty { problem = L("Could not get the list (key or connection): type a model name") }
             }
         }
+    }
+}
+
+/// The user's MCP servers, as the usual `mcpServers` JSON. Their tools are
+/// offered to the planner next to Oxidive's own.
+struct MCPServersEditor: View {
+    @AppStorage("mcpServers") private var text = ""
+    @State private var draft = ""
+
+    private var status: (ok: Bool, text: String) {
+        let t = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.isEmpty { return (true, L("None yet. Local (stdio) servers only; Oxidive asks before any tool that is not marked read-only.")) }
+        guard let obj = try? JSONSerialization.jsonObject(with: Data(t.utf8)) as? [String: Any] else { return (false, L("Not valid JSON")) }
+        let servers = (obj["mcpServers"] as? [String: Any]) ?? obj
+        let names = servers.keys.sorted()
+        if names.isEmpty { return (false, L("No servers in it")) }
+        let missing = names.filter { ((servers[$0] as? [String: Any])?["command"] as? String ?? "").isEmpty }
+        if !missing.isEmpty { return (false, L("Needs a command (only local servers work): ") + missing.joined(separator: ", ")) }
+        return (true, L("Servers: ") + names.joined(separator: ", "))
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            TextEditor(text: $draft)
+                .font(.system(.caption, design: .monospaced))
+                .frame(minHeight: 90)
+                .overlay(alignment: .topLeading) {
+                    if draft.isEmpty {
+                        Text(#"{"mcpServers": {"files": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "~/Documents"]}}}"#)
+                            .font(.system(.caption, design: .monospaced)).foregroundStyle(.tertiary).padding(.top, 1).padding(.leading, 5).allowsHitTesting(false)
+                    }
+                }
+            HStack {
+                Image(systemName: status.ok ? "checkmark.circle" : "exclamationmark.triangle.fill").foregroundStyle(status.ok ? Color.secondary : Color.orange)
+                Text(status.text).font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Button(L("Save")) { text = draft }.disabled(!status.ok || draft == text)
+            }
+        }
+        .onAppear { draft = text }
+    }
+
+    /// What the core gets: the parsed JSON, or nothing.
+    static var current: Any {
+        let t = (UserDefaults.standard.string(forKey: "mcpServers") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return t.isEmpty ? NSNull() : ((try? JSONSerialization.jsonObject(with: Data(t.utf8))) ?? NSNull())
     }
 }
 

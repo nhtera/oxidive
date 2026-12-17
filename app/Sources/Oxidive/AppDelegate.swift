@@ -52,7 +52,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             details: { [weak self] in self?.openRecorder() },
             saveRecipe: { [weak self] in self?.saveRecipe() },
             hide: { [weak self] in self?.hideBar() },
-            setCompact: { [weak self] in self?.setCompact($0) }
+            setCompact: { [weak self] in self?.setCompact($0) },
+            relayout: { [weak self] in self?.resizeBar() }
         ))
         overlay = Windows.overlay(OverlayView(store: store))
         core.onEvent = { [weak self] e in
@@ -629,6 +630,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // stronger Gemini model; simple ones stay on Gemini Live.
             "route": Provider.current.id == "gemini" && UserDefaults.standard.bool(forKey: "routeHard"),
             "game": UserDefaults.standard.bool(forKey: "gameMode"),
+            "mcp_servers": MCPServersEditor.current,
             "hard_model": UserDefaults.standard.string(forKey: "hardModel") ?? "gemini-3.8-flash",
         ]
         // The double-check runs on Gemini Decision 2 with the Gemini key,

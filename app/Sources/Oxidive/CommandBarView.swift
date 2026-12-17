@@ -14,6 +14,7 @@ struct CommandBarView: View {
     var saveRecipe: () -> Void = {}
     var hide: () -> Void = {}
     var setCompact: (Bool) -> Void = { _ in }
+    var relayout: () -> Void = {}
     @FocusState private var focused: Bool
 
     var body: some View {
@@ -24,8 +25,41 @@ struct CommandBarView: View {
         }
     }
 
+    @State private var pillHover = false
+
     /// The small pill: state, step and Stop. Click it to bring the bar back.
+    /// Hovering shows the last steps under it.
     private var mini: some View {
+        VStack(alignment: .trailing, spacing: 4) {
+            if pillHover && !store.recorder.isEmpty {
+                VStack(alignment: .leading, spacing: 3) {
+                    ForEach(store.recorder.suffix(5)) { st in
+                        HStack(spacing: 6) {
+                            Image(systemName: st.ok ? "checkmark" : "xmark").font(.system(size: 8, weight: .bold))
+                                .foregroundStyle(st.ok ? Theme.teal : Theme.amber).frame(width: 10)
+                            Text(st.plain)
+                                .font(.system(size: 11)).foregroundStyle(.white.opacity(0.85)).lineLimit(1)
+                        }
+                    }
+                }
+                .padding(.horizontal, 12).padding(.vertical, 8)
+                .frame(maxWidth: 260, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 12).fill(Theme.surface))
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.white.opacity(0.08)))
+                .padding(.horizontal, 6)
+            }
+            miniPill
+        }
+        .onHover { h in
+            pillHover = h
+            // Once SwiftUI has laid the list out, fit the panel to it.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { relayout() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { relayout() }
+        }
+        .fixedSize()
+    }
+
+    private var miniPill: some View {
         HStack(spacing: 8) {
             Button { setCompact(false) } label: {
                 HStack(spacing: 8) {

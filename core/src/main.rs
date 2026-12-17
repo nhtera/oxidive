@@ -342,6 +342,8 @@ fn run(args: &[String], fake: bool) -> Result<()> {
         "verify_done": args.iter().any(|a| a == "--verify-done"),
         "route": args.iter().any(|a| a == "--route"),
         "game": args.iter().any(|a| a == "--game"),
+        // --mcp-config <file>: the user's MCP servers, as mcpServers JSON.
+        "mcp_servers": arg(args, "--mcp-config").and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()).unwrap_or_default(),
         "settle_first": arg(args, "--settle").as_deref() == Some("first"),
         "model": arg(args, "--model").unwrap_or_else(|| "gemini-3.8-live".into()),
     }))?;

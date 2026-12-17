@@ -576,13 +576,15 @@ fn type_into_a_named_field_clipboard_screenshot_and_window() {
             ("type_text", json!({"text": "Ada", "label": "Appearance", "x": 40, "y": 190})),
             ("clipboard", json!({"text": "hello"})),
             ("clipboard", json!({})),
-            ("screenshot", json!({"what": "window", "to": "desktop"})),
+            ("save_screenshot", json!({"what": "window", "to": "desktop"})),
             ("window", json!({"app": "Safari", "place": "left"})),
         ]),
         calls(&[("done", json!({"summary": "ok"}))]),
         calls(&[("done", json!({"summary": "ok"}))]),
     ];
-    let (r, _, got) = run(script, Mode::Act, &mut d, nothing);
+    let mut c = cfg(Mode::Act);
+    c.task = "Open Appearance, type Ada, copy hello, take a screenshot of the window and put Safari on the left".into();
+    let (r, _, got) = run_cfg(script, c, &mut d, nothing);
     assert_eq!(r.outcome, Outcome::Done);
     assert!(!d.clicks.is_empty() || !d.ax_presses.is_empty(), "the named field was clicked first");
     assert_eq!(d.typed, vec!["Ada".to_string()]);
@@ -623,4 +625,13 @@ fn after_orders_to_an_ai_on_screen_a_new_address_asks_even_in_bypass() {
     let (_, ev, _) = run_cfg(script, c, &mut d, |e, ctl| if matches!(e, Event::Hold { .. }) { ctl.answer_hold(false) });
     assert!(ev.iter().any(|e| matches!(e, Event::Hold { kind, .. } if kind == "injection")), "the address from the page was held");
     assert!(d.opened.is_empty(), "and not opened: {:?}", d.opened);
+}
+
+#[test]
+fn a_screenshot_nobody_asked_for_is_not_saved() {
+    let mut d = FakeDesktop::new();
+    let script = vec![calls(&[("screenshot", json!({"what": "screen", "to": "desktop"}))]), calls(&[("done", json!({"summary": "ok"}))])];
+    let (_, _, got) = run(script, Mode::Act, &mut d, nothing);
+    assert!(!d.extra.iter().any(|e| e.starts_with("screenshot")), "{:?}", d.extra);
+    assert!(got.iter().any(|v| v.to_string().contains("only when the user asks")));
 }

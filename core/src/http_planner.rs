@@ -84,6 +84,12 @@ impl HttpSession {
         // and never call a tool: ask them not to think.
         if self.base.contains("://localhost") || self.base.contains("://127.0.0.1") {
             body["reasoning_effort"] = json!("none");
+        } else if let Ok(e) = std::env::var("OXIDIVE_REASONING") {
+            body["reasoning_effort"] = json!(e);
+        } else if self.base.contains("generativelanguage.googleapis.com") {
+            // Measured on multi-step tasks: low thinking plans as well and
+            // answers sooner (a 4-pane Settings tour 30 s instead of 48 s).
+            body["reasoning_effort"] = json!("low");
         }
         let url = format!("{}/chat/completions", self.base);
         let key = self.key.clone();

@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.9.2, 2026-12-17
+
+Stable again: every change since 0.5.0 (recipes, Vietnamese interface, new tools, injection guard, Homebrew, Claude Code and Codex planners) with the fixes below. Full regression: 32 of 33 tasks on the first pass (0.5.0: 21 of 30); the one miss was a test that checked too early.
+
+- Web forms: reading a result now also returns the short texts near the spot, so the line under a form after Send is found (web form 4/4, 9 to 20 s; before 2/3, 28 to 49 s).
+- Read text beats the picture: the planner is told that what read_text returns is exact (Calculator's display 4/4).
+- Typing into a window that is still opening waits for it to take the focus, and says so when the text went nowhere. TextEdit: cmd+n makes the new document (TextEdit and Save dialog 3/3).
+- Multi-step tasks are quicker: the stronger Gemini model thinks less (a 4-pane Settings tour 30 s instead of 48 s), and is told when the pane it clicked is already open, instead of clicking it again.
+- The screenshot tool is now save_screenshot and saves a file only when you ask for one (it was leaving files on the Desktop).
+- MCP servers: add your own in Settings > MCP servers (the usual mcpServers JSON, local servers). Their tools are offered to the planner; one its server marks read-only runs straight away, any other asks you first, unless bypass is on.
+- The corner pill shows the last steps when you hover it.
+
 ## 0.9.1 (beta), 2026-12-17
 
 - Settings > Planner: the Model field has a list of the models the chosen provider offers. Codex lists its own models; Claude Code offers Sonnet, Opus, Fable and Haiku; Gemini and OpenAI-compatible APIs list theirs from /models. A model name can still be typed in.

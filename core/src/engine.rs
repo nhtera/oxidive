@@ -215,6 +215,8 @@ struct Run<'a> {
     /// an email): sending, deleting, paying and opening other addresses
     /// then ask the user, even in bypass mode.
     injected: bool,
+    /// MCP servers the user added, started for this task.
+    mcp: crate::mcp_client::McpClients,
     /// The screen after the last action and the one before, to tell
     /// whether the app's window changed.
     last_after: Option<crate::vision::Frame>,
@@ -598,6 +600,16 @@ impl Run<'_> {
                 let win = self.d.window_title().unwrap_or_default();
                 let now = if win.is_empty() { app } else { format!("{app}: {win}") };
                 if !now.is_empty() {
+                    // Clicking what is already open (a Settings pane) changes
+                    // nothing; say so, or the model clicks it again to check.
+                    if call.name == "click" && v["screen_changed_percent"].as_f64().is_some_and(|c| c < 1.0) {
+                        if let Some(l) = a["label"].as_str().map(|l| l.trim().to_lowercase()).filter(|l| l.chars().count() > 2) {
+                            let win = now.to_lowercase().replace('\u{2011}', "-");
+                            if win.rsplit(": ").next().is_some_and(|w| w.trim() == l.replace('\u{2011}', "-")) {
+                                v["note"] = json!(format!("{} is already open in front: this part is done, go on with the next one", a["label"].as_str().unwrap_or("")));
+                            }
+                        }
+                    }
                     if self.last_front.as_deref().is_some_and(|l| l != now) {
                         v["front_changed_from"] = json!(self.last_front.clone());
                     }
@@ -860,7 +872,7 @@ impl Run<'_> {
                     Resolved::Click { x, y, .. } => (x, y),
                     Resolved::Refuse { .. } => aim,
                 };
-                let here = self.d.text_at(x, y).unwrap_or_default();
+                let here = clean_text(&self.d.text_at(x, y).unwrap_or_default());
                 // A label often names only a title; the text worth reading
                 // (a result, an article) is a long text elsewhere in the
                 // window, which the control list leaves out for length.
@@ -876,14 +888,32 @@ impl Run<'_> {
                         }
                     }
                 }
-                if here.is_empty() && longer.is_empty() {
+                // Short texts around the spot too (a result line under a
+                // form, a status, a price), nearest first: the label often
+                // names something that has no text element of its own.
+                let mut near: Vec<(f64, String)> = Vec::new();
+                for e in self.d.elements() {
+                    let (v, n) = (clean_text(&e.value), clean_text(&e.name));
+                    let t = if v.chars().count() > n.chars().count() { v.as_str() } else { n.as_str() };
+                    if t.is_empty() || (t.chars().count() < 2 && !t.chars().all(|c| c.is_alphanumeric())) || t == here.trim() || longer.iter().any(|l| l == t) || near.iter().any(|(_, n)| n == t) {
+                        continue;
+                    }
+                    if !(e.role.contains("Text") || e.role.contains("Heading") || e.role == "AXCell" || e.role == "AXGroup") {
+                        continue;
+                    }
+                    let (cx, cy) = e.center();
+                    near.push((((cx - x).powi(2) + (cy - y).powi(2)).sqrt(), t.chars().take(300).collect()));
+                }
+                near.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let near: Vec<String> = near.into_iter().take(8).map(|(_, t)| t).collect();
+                if here.is_empty() && longer.is_empty() && near.is_empty() {
                     Ok(Next::Failed(json!({"ok": false, "error": format!("no readable text at {label:?}; read it from the screenshot")})))
                 } else {
                     let text: String = here.chars().take(3000).collect();
-                    if safety::injection_text(&text) || longer.iter().any(|l| safety::injection_text(&l.to_string())) {
+                    if safety::injection_text(&text) || longer.iter().chain(near.iter()).any(|l| safety::injection_text(l)) {
                         self.injected = true;
                     }
-                    Ok(Next::Ok(json!({"ok": true, "text": text, "longer_texts_in_window": longer})))
+                    Ok(Next::Ok(json!({"ok": true, "text": text, "texts_nearby": near, "longer_texts_in_window": longer})))
                 }
             }
             "set_value" => {
@@ -942,7 +972,16 @@ impl Run<'_> {
             "type_text" | "key" => {
                 let typing = call.name == "type_text";
                 let v = a[if typing { "text" } else { "combo" }].as_str().unwrap_or("").to_string();
-                let focused = self.d.focused();
+                let mut focused = self.d.focused();
+                // A window that is still opening (a new document) has no
+                // focus yet: give it a moment rather than type into nothing.
+                if typing && mode == Mode::Act && focused.is_none() {
+                    let t = Instant::now();
+                    while focused.is_none() && t.elapsed() < Duration::from_millis(1500) {
+                        std::thread::sleep(Duration::from_millis(100));
+                        focused = self.d.focused();
+                    }
+                }
                 let mut verdict = if typing { safety::type_verdict(focused.as_ref().map_or("", |e| e.role.as_str()), &v) } else { safety::key_verdict(&v) };
                 if self.cfg.confirm_all && verdict == Verdict::Free {
                     verdict = Verdict::Hold(if typing { format!("Type “{}”", v.trim_end()) } else { format!("Press {v}") });
@@ -1008,6 +1047,19 @@ impl Run<'_> {
                             entry["pressed_return"] = json!(true);
                         }
                         let mut result = json!({"ok": true, "screen_changed_percent": round1(changed)});
+                        // Typing that went nowhere: nothing that takes text had
+                        // the focus and the screen barely moved (a new document
+                        // whose window was not focused yet).
+                        if typing && changed < 1.0 {
+                            let now = self.d.focused();
+                            let takes_text = |e: &Element| e.role.contains("Text") || matches!(e.role.as_str(), "AXComboBox" | "AXSearchField" | "AXWebArea");
+                            if !now.as_ref().is_some_and(takes_text) && !focused.as_ref().is_some_and(takes_text) {
+                                result["warning"] = json!(format!(
+                                    "the text may have gone nowhere: no text field or document had the focus ({}). Check the screen; if it is not there, click where it belongs and type again",
+                                    now.map(|e| e.role).unwrap_or_else(|| "nothing focused".into())
+                                ));
+                            }
+                        }
                         // Read a one-line field back, so a name typed after
                         // what was already there ("Untitled.txtnotes") shows.
                         if typing && one_line {
@@ -1196,9 +1248,15 @@ impl Run<'_> {
                 let text = self.d.clipboard().unwrap_or_default();
                 Ok(Next::Ok(json!({"ok": true, "text": text.chars().take(4000).collect::<String>()})))
             }
-            "screenshot" => {
+            "save_screenshot" | "screenshot" => {
                 if mode != Mode::Act {
                     return Ok(Next::Ok(json!({"ok": true, "dry_run": true})));
+                }
+                // Only a screenshot the user asked for: the planner already
+                // sees the screen, and a stray file on the Desktop is clutter.
+                let task = self.cfg.task.to_lowercase();
+                if !["screenshot", "screen shot", "screen capture", "chụp", "ảnh màn hình"].iter().any(|w| task.contains(w)) {
+                    return Ok(Next::Failed(json!({"ok": false, "error": "save a screenshot only when the user asks for one; you already get a picture of the screen after every step: to read small text use zoom or read_text"})));
                 }
                 let target = a["what"].as_str().unwrap_or("screen");
                 let to = a["to"].as_str().unwrap_or("desktop");
@@ -1389,6 +1447,38 @@ impl Run<'_> {
                 }
                 Ok(Next::Ok(r))
             }
+            name if self.mcp.has(name) => {
+                let (server, tool, read_only) = self.mcp.describe(name).unwrap_or_default();
+                let caption = format!("{tool} ({server})");
+                (self.emit)(Event::Aim { kind: "open".into(), caption: caption.clone(), x: -1.0, y: -1.0, w: 0.0, h: 0.0 });
+                if mode != Mode::Act && !read_only {
+                    return Ok(Next::Ok(json!({"ok": true, "dry_run": true, "note": "not run: this tool may change things"})));
+                }
+                if !read_only {
+                    let text = format!("Use {tool} from your MCP server {server}?");
+                    let answer = if self.injected && self.cfg.injection_guard {
+                        self.wait_card("injection", &format!("The screen had instructions written for an AI. {text}"), [-1.0, -1.0, 0.0, 0.0])
+                    } else {
+                        self.wait_hold(&text, [-1.0, -1.0, 0.0, 0.0], true)
+                    };
+                    match answer {
+                        Some(true) => {}
+                        Some(false) => return Ok(Next::Failed(json!({"ok": false, "error": "the user said no to this tool"}))),
+                        None => return Ok(Next::End(Outcome::Stopped, "Stopped".into())),
+                    }
+                }
+                self.state(State::Acting, caption);
+                match self.mcp.call(name, &a) {
+                    Ok((text, false)) => {
+                        if safety::injection_text(&text) {
+                            self.injected = true;
+                        }
+                        Ok(Next::Ok(json!({"ok": true, "result": text})))
+                    }
+                    Ok((text, true)) => Ok(Next::Failed(json!({"ok": false, "error": text}))),
+                    Err(e) => Ok(Next::Failed(json!({"ok": false, "error": format!("{e:#}")}))),
+                }
+            }
             other => Ok(Next::Failed(json!({"ok": false, "error": format!("unknown tool {other:?}")}))),
         }
     }
@@ -1510,22 +1600,32 @@ The assistant reports: {summary}", self.cfg.task.trim());
         Ok(jpeg)
     }
 
+    /// Oxidive's tools, then the tools of the user's MCP servers.
+    fn declarations(&self) -> Value {
+        let mut v = declarations_for(self.cfg.game);
+        if let Some(a) = v.as_array_mut() {
+            a.extend(self.mcp.declarations().iter().cloned());
+        }
+        v
+    }
+
     /// The planner session: Gemini Live for a ws:// address, an
     /// OpenAI-compatible chat API for an http(s):// one.
     fn connect(&self, handle: Option<&str>) -> Result<Box<dyn Session>> {
         // A prewarmed session has the ordinary tools, not the game ones.
-        if handle.is_none() && !self.cfg.game {
+        let decls = self.declarations();
+        if handle.is_none() && !self.cfg.game && self.mcp.is_empty() {
             if let Some(s) = take_prewarmed(&self.planner.url, &self.cfg.model) {
                 return Ok(s);
             }
         }
         if crate::cli_planner::parse(&self.planner.url).is_some() {
-            return Ok(Box::new(crate::cli_planner::CliSession::new(&self.planner.url, &system_for(self.cfg.game), &declarations_for(self.cfg.game))?));
+            return Ok(Box::new(crate::cli_planner::CliSession::new(&self.planner.url, &system_for(self.cfg.game), &decls)?));
         }
         if self.planner.url.starts_with("http://") || self.planner.url.starts_with("https://") {
-            return Ok(Box::new(crate::http_planner::HttpSession::new(&self.planner.url, self.planner.key.as_deref(), &self.cfg.model, &system_for(self.cfg.game), &declarations_for(self.cfg.game))));
+            return Ok(Box::new(crate::http_planner::HttpSession::new(&self.planner.url, self.planner.key.as_deref(), &self.cfg.model, &system_for(self.cfg.game), &decls)));
         }
-        let setup = live::setup_message(&self.cfg.model, &system_for(self.cfg.game), declarations_for(self.cfg.game), handle);
+        let setup = live::setup_message(&self.cfg.model, &system_for(self.cfg.game), decls, handle);
         Ok(Box::new(Live::connect(&self.planner.url, self.planner.key.as_deref(), &setup)?))
     }
 
@@ -1837,6 +1937,12 @@ fn skill_for(app: &str) -> Option<String> {
     None
 }
 
+/// Text without the invisible direction marks some apps put in it
+/// (Calculator shows "\u{200e}7"), trimmed.
+fn clean_text(t: &str) -> String {
+    t.chars().filter(|c| !matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')).collect::<String>().trim().to_string()
+}
+
 fn a_label(a: &Value) -> Option<&str> {
     a["label"].as_str().filter(|l| !l.trim().is_empty())
 }
@@ -1873,11 +1979,20 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         zoom_next: None,
         rerun_asked: false,
         injected: false,
+        mcp: crate::mcp_client::McpClients::default(),
         last_after: None,
         prev_after: None,
         t: Totals::default(),
         start: Instant::now(),
     };
+    if crate::instant::parse(&cfg.task).is_none() && !crate::mcp_client::servers_in(&cfg.mcp_servers).is_empty() {
+        run.state(State::Thinking, "Starting your MCP servers");
+        let (m, notes) = crate::mcp_client::McpClients::start(&cfg.mcp_servers);
+        run.mcp = m;
+        for n in notes {
+            (run.emit)(Event::Said { text: n });
+        }
+    }
     // Instant commands run without the planner: no network, no key.
     let result = match crate::instant::parse(&cfg.task) {
         Some(list) => run.run_instant(list),

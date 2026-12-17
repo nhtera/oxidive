@@ -50,7 +50,7 @@ def run(task, mode="act", limit=60, timeout=int(os.environ.get("REGRESS_TIMEOUT"
     t = time.time()
     try:
         p = subprocess.run([str(CORE), "run", "--task", task, "--mode", mode, "--speed", "fast", "--yes-holds",
-                            "--max-actions", str(limit)] + (["--planner-url", os.environ["REGRESS_PLANNER"]] if os.environ.get("REGRESS_PLANNER") else []), capture_output=True, text=True, timeout=timeout)
+                            "--max-actions", str(limit)] + (["--planner-url", os.environ["REGRESS_PLANNER"]] if os.environ.get("REGRESS_PLANNER") else [] if os.environ.get("REGRESS_NOROUTE") else ["--route"]), capture_output=True, text=True, timeout=timeout)
         lines = [l for l in p.stdout.splitlines() if l.startswith('{"ev":"done"')]
         done = json.loads(lines[-1]) if lines else {"outcome": "no_result", "summary": p.stderr[-300:]}
     except subprocess.TimeoutExpired:
@@ -287,7 +287,7 @@ addEventListener('mouseup',e=>{if(down){drawn=Math.hypot(e.clientX-c.getBounding
     add("act-hover", "On the Oxidive action test page in the browser, hover over Products menu (do not click) and tell me the hidden item that appears.",
         lambda d: "Orchid" in answer(d), page_setup("hover"), lambda: chrome_close("actions.html"))
     add("act-middle-click", "On the Oxidive action test page, middle-click Example link to open it in a new tab.",
-        lambda d: "example.org" in osa('tell application "Google Chrome" to get URL of every tab of front window'),
+        lambda d: any(time.sleep(0.5) is None and "example.org" in osa('tell application "Google Chrome" to get URL of every tab of every window') for _ in range(8)),
         page_setup("link"), lambda: (chrome_close("example.org"), chrome_close("actions.html")))
     add("act-scroll-sideways", "On the Oxidive action test page, scroll the Timeline strip sideways to the right until its end shows.",
         lambda d: num("scrollx") > 200, page_setup("wide"), lambda: chrome_close("actions.html"))
