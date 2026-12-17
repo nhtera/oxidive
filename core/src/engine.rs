@@ -1519,6 +1519,9 @@ The assistant reports: {summary}", self.cfg.task.trim());
                 return Ok(s);
             }
         }
+        if crate::cli_planner::parse(&self.planner.url).is_some() {
+            return Ok(Box::new(crate::cli_planner::CliSession::new(&self.planner.url, &system_for(self.cfg.game), &declarations_for(self.cfg.game))?));
+        }
         if self.planner.url.starts_with("http://") || self.planner.url.starts_with("https://") {
             return Ok(Box::new(crate::http_planner::HttpSession::new(&self.planner.url, self.planner.key.as_deref(), &self.cfg.model, &system_for(self.cfg.game), &declarations_for(self.cfg.game))));
         }
@@ -1952,7 +1955,8 @@ pub fn run_task(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &
     // stronger model against the screen: in tests the fast one claimed a
     // saved file and a feed title it never had.
     let mut doubt = String::new();
-    if cfg.verify_done && !cfg.escalate_model.trim().is_empty() && !ctl.stopped() && outcome == Outcome::Done && cfg.mode == Mode::Act {
+    let cli_escalate = crate::cli_planner::parse(&cfg.escalate_model).is_some();
+    if cfg.verify_done && !cli_escalate && !cfg.escalate_model.trim().is_empty() && !ctl.stopped() && outcome == Outcome::Done && cfg.mode == Mode::Act {
         emit(Event::State { state: State::Thinking, text: format!("Checking the result with {}", cfg.escalate_model), step: t.actions, elapsed_ms: start.elapsed().as_millis() as u64 });
         if let Some(missing) = strong_check(cfg, d, &summary) {
             doubt = missing;
@@ -1963,16 +1967,17 @@ pub fn run_task(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &
             summary = format!("{summary} (a check found this not finished: {doubt})");
         }
         let mut strong = cfg.clone();
-        strong.planner_url = ESCALATE_URL.into();
-        strong.model = cfg.escalate_model.clone();
+        strong.planner_url = if cli_escalate { cfg.escalate_model.clone() } else { ESCALATE_URL.into() };
+        strong.model = if cli_escalate { String::new() } else { cfg.escalate_model.clone() };
         strong.escalate_model = String::new();
         strong.task = format!(
             "{}\n\n(A faster assistant started this task and stopped with: \"{summary}\". Some of it may already be done: check the screen, continue from it as it is now, and do not redo finished parts.)",
             cfg.task
         );
         let key = cfg.key.clone().filter(|k| !k.is_empty()).or_else(|| std::env::var("GEMINI_API_KEY").ok());
-        let p2 = Planner { url: ESCALATE_URL.into(), key };
-        emit(Event::State { state: State::Thinking, text: format!("Taking over with {}", strong.model), step: t.actions, elapsed_ms: start.elapsed().as_millis() as u64 });
+        let p2 = Planner { url: strong.planner_url.clone(), key };
+        let who = crate::cli_planner::parse(&cfg.escalate_model).map(|(k, _)| crate::cli_planner::label(k).to_string()).unwrap_or_else(|| strong.model.clone());
+        emit(Event::State { state: State::Thinking, text: format!("Taking over with {who}"), step: t.actions, elapsed_ms: start.elapsed().as_millis() as u64 });
         let (o2, s2, t2) = run_once(&strong, &p2, d, ctl, policy, emit);
         outcome = o2;
         summary = s2;

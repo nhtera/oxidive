@@ -60,6 +60,12 @@ fn route(cfg: &mut TaskConfig) -> Option<String> {
     // result it did not have). Easy ones stay on Live, and the stronger
     // model takes over only if Live gets stuck or gives up.
     if oxidive_core::decision::is_hard(&url, &key, &cfg.task).unwrap_or(false) {
+        // The user's own Claude Code or Codex plan, when picked in Settings.
+        if let Some((kind, _)) = oxidive_core::cli_planner::parse(&model) {
+            cfg.planner_url = model.clone();
+            cfg.model = String::new();
+            return Some(format!("A multi-step task: planning with {}", oxidive_core::cli_planner::label(kind)));
+        }
         cfg.planner_url = GEMINI_OPENAI.into();
         cfg.model = model.clone();
         return Some(format!("A multi-step task: planning with {model}"));
@@ -88,6 +94,10 @@ fn planner_for(cfg: &TaskConfig, fake: bool) -> Result<(Planner, Option<MockServ
         let (_, turns) = oxidive_core::live::replay_script(&log)?;
         let m = oxidive_core::live::mock_server(turns, std::time::Duration::from_millis(0))?;
         return Ok((Planner { url: m.url.clone(), key: None }, Some(m)));
+    }
+    // Claude Code or Codex, signed in on this Mac: no key of Oxidive's.
+    if oxidive_core::cli_planner::parse(&cfg.planner_url).is_some() {
+        return Ok((Planner { url: cfg.planner_url.trim().to_string(), key: None }, None));
     }
     // Another provider: its own address, and a key unless it runs locally.
     if !cfg.planner_url.trim().is_empty() {

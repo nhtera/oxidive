@@ -17,7 +17,8 @@ struct OnboardingView: View {
     @State private var mic = AVCaptureDevice.authorizationStatus(for: .audio)
     @State private var speech = SFSpeechRecognizer.authorizationStatus()
     @State private var key = ""
-    @State private var keySaved = Keychain.read() != nil || ProcessInfo.processInfo.environment["GEMINI_API_KEY"] != nil
+    @State private var keySaved = Keychain.read() != nil || ProcessInfo.processInfo.environment["GEMINI_API_KEY"] != nil || Provider.current.cli
+    @State private var checkingPlan = false
     @State private var keyNote = ""
     @State private var keyBad = false
     @State private var checkingKey = false
@@ -60,7 +61,7 @@ struct OnboardingView: View {
                 if keySaved && !replacing {
                     HStack {
                         Image(systemName: "key.fill").foregroundStyle(Theme.teal)
-                        Text(keyNote.isEmpty ? L("A key is saved.") : keyNote).font(.callout)
+                        Text(keyNote.isEmpty ? (Provider.current.cli ? Provider.current.title : L("A key is saved.")) : keyNote).font(.callout)
                         Spacer()
                         Button(L("Replace")) { replacing = true; keyNote = "" }.buttonStyle(.link).font(.callout).tint(Theme.teal)
                     }
@@ -86,6 +87,14 @@ struct OnboardingView: View {
                         }
                     }
                     .font(.caption).foregroundStyle(keyNote.isEmpty ? .secondary : Theme.amber)
+                    HStack(spacing: 4) {
+                        Text(L("Or plan with a subscription you are signed in to:")).foregroundStyle(.secondary)
+                        Button("Claude Code") { usePlan("claude-code") }.buttonStyle(.link)
+                        Text("·").foregroundStyle(.secondary)
+                        Button("Codex") { usePlan("codex") }.buttonStyle(.link)
+                        if checkingPlan { ProgressView().controlSize(.mini) }
+                    }
+                    .font(.caption)
                 }
             }
             card(3, L("Check and try it"), L("A real round trip to the planner, then a first task."), state: checksDone ? .done : .todo) {
@@ -235,6 +244,20 @@ struct OnboardingView: View {
     }
 
     /// Ask Google whether the key works before keeping it.
+    /// Plan with Claude Code or Codex, if it is installed and signed in.
+    private func usePlan(_ id: String) {
+        checkingPlan = true
+        CLIStatus.check(Provider.by(id).url) { ok, text in
+            checkingPlan = false
+            keyNote = text
+            if ok {
+                UserDefaults.standard.set(id, forKey: "provider")
+                keySaved = true
+                replacing = false
+            }
+        }
+    }
+
     private func checkKey() {
         let k = key.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !k.isEmpty else { return }
@@ -286,6 +309,9 @@ struct OnboardingView: View {
                 var body = String(l.dropFirst(5))
                 body = body.prefix(1).uppercased() + body.dropFirst()
                 body = body.replacingOccurrences(of: " (optional; see docs/DEVELOPMENT.md)", with: " (optional)")
+                if l.contains("GEMINI_API_KEY") && Provider.current.cli {
+                    return (true, Provider.current.title)
+                }
                 if l.contains("GEMINI_API_KEY") {
                     return l.hasPrefix("ok") ? (true, "Gemini key") : (false, L("No Gemini key yet: add one in step 2"))
                 }

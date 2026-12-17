@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.9.0 (beta), 2026-12-17
+
+- Plan with the subscription you already have: Claude Code (your Claude plan) or Codex (your ChatGPT plan), installed and signed in on this Mac. No API key for Oxidive. Pick it in Settings > Planner > Provider, or only for multi-step tasks under Stronger model; the setup window offers it instead of a Gemini key.
+- How it runs: Oxidive starts the CLI in an empty folder of its own, with the CLI's own tools, your settings, hooks and MCP servers off (Codex: shell, apps and browser off, read-only sandbox, every approval declined). The CLI only plans; every click and keystroke still goes through Oxidive's checks. Oxidive never reads the CLI's login: it only asks `claude auth status` or `codex login status`. A Claude Code set to an API key is refused, so your plan is used, never API billing.
+- Each step takes a few seconds, slower than Gemini Live. Measured on 8 regression tasks with no Gemini key: Codex 8/8, Claude Code 8/8 (after one fix).
+- Your use is governed by Anthropic's and OpenAI's terms for those products.
+
 ## 0.8.0 (beta), 2026-12-17
 
 - Prompt-injection guard, on by default: once text read on screen gives orders to an AI ("ignore previous instructions", "note to AI agents"), clicking Send, Delete, Pay or the like, and opening an address that is not in your request, ask you first, even in bypass mode.

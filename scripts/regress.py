@@ -50,7 +50,7 @@ def run(task, mode="act", limit=60, timeout=int(os.environ.get("REGRESS_TIMEOUT"
     t = time.time()
     try:
         p = subprocess.run([str(CORE), "run", "--task", task, "--mode", mode, "--speed", "fast", "--yes-holds",
-                            "--max-actions", str(limit)], capture_output=True, text=True, timeout=timeout)
+                            "--max-actions", str(limit)] + (["--planner-url", os.environ["REGRESS_PLANNER"]] if os.environ.get("REGRESS_PLANNER") else []), capture_output=True, text=True, timeout=timeout)
         lines = [l for l in p.stdout.splitlines() if l.startswith('{"ev":"done"')]
         done = json.loads(lines[-1]) if lines else {"outcome": "no_result", "summary": p.stderr[-300:]}
     except subprocess.TimeoutExpired:
@@ -393,7 +393,7 @@ def main():
     ap.add_argument("--skip-slow", action="store_true")
     ap.add_argument("--label", default="")
     a = ap.parse_args()
-    if not os.environ.get("GEMINI_API_KEY"):
+    if not os.environ.get("GEMINI_API_KEY") and not os.environ.get("REGRESS_PLANNER"):
         raise SystemExit("set GEMINI_API_KEY")
     version = a.label or re.search(r'^version = "([^"]+)"', (ROOT / "core/Cargo.toml").read_text(), re.M).group(1)
     chosen = [x for x in scenarios() if (not a.only or x["name"] in a.only.split(",")) and not (a.skip_slow and x["slow"])]

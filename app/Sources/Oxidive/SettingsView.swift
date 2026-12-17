@@ -93,7 +93,17 @@ struct SettingsView: View {
             Section(L("Planner")) {
                 Toggle(L("Plan multi-step tasks with a stronger model (Gemini Live stays for simple ones)"), isOn: $routeHard)
                 if routeHard {
-                    TextField(L("Stronger model"), text: $hardModel)
+                    Picker(L("Stronger model"), selection: $hardModel) {
+                        Text("Gemini 3.8 Flash").tag("gemini-3.8-flash")
+                        Text(L("Claude Code (your Claude plan)")).tag("cli:claude")
+                        Text(L("Codex (your ChatGPT plan)")).tag("cli:codex")
+                        if !["gemini-3.8-flash", "cli:claude", "cli:codex"].contains(hardModel) {
+                            Text(hardModel).tag(hardModel)
+                        }
+                    }
+                    if hardModel.hasPrefix("cli:") {
+                        CLIStatusRow(url: hardModel)
+                    }
                 }
                 Picker(L("Provider"), selection: $provider) {
                     ForEach(Provider.all) { Text($0.title).tag($0.id) }
@@ -121,7 +131,9 @@ struct SettingsView: View {
                 TextField(L("Model"), text: $providerModel)
                     .onSubmit { UserDefaults.standard.set(providerModel, forKey: "model.\(provider)") }
                     .onChange(of: providerModel) { _, m in UserDefaults.standard.set(m, forKey: "model.\(provider)") }
-                if provider != "gemini" {
+                if Provider.by(provider).cli {
+                    CLIStatusRow(url: Provider.by(provider).url)
+                } else if provider != "gemini" {
                     Text(Provider.by(provider).local ? "Runs on this Mac: the screen never leaves it, but each step is slower." : "Each step is one request; Gemini Live is faster.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
@@ -245,3 +257,28 @@ struct SettingsView: View {
         }
     }
 }
+
+/// Installed and signed in? Checked when shown and on request.
+struct CLIStatusRow: View {
+    let url: String
+    @State private var ok: Bool?
+    @State private var text = ""
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline) {
+            Image(systemName: ok == nil ? "circle.dotted" : ok == true ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                .foregroundStyle(ok == nil ? Color.secondary : ok == true ? Color.green : Color.orange)
+            Text(ok == nil ? L("Checking…") : text).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            Spacer()
+            Button(L("Check again")) { run() }.controlSize(.small)
+        }
+        .onAppear(perform: run)
+        .onChange(of: url) { _, _ in run() }
+    }
+
+    private func run() {
+        ok = nil
+        CLIStatus.check(url) { good, t in ok = good; text = t }
+    }
+}
+
