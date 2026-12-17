@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.1 (beta), 2026-12-17
+
+- Setup window on first run (and from the menu: Set Up Oxidive…). It shows each permission with an Allow button and updates by itself as you switch them on, offers to reopen Oxidive when Screen Recording needs it, checks a pasted Gemini key with Google before saving it to the Keychain, runs a full check (permissions, key, a real round trip to the planner and the voice model), and lets you try a first task.
+
 ## 0.3.0 (beta), 2026-12-17
 
 - Automatic updates. Oxidive checks GitHub Releases a minute after launch and every 6 hours. A new version is installed only when its SHA-256 matches, it is signed by the same developer and notarized by Apple, and no task is running; then Oxidive relaunches. Turn it off in Settings > Updates, or use Check for Updates in the menu.

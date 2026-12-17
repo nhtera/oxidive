@@ -484,7 +484,7 @@ fn doctor() -> Result<()> {
             Ok(_) => println!("ok   local pointing model starts"),
             Err(e) => println!("FIX  local pointing model: {e:#}"),
         },
-        None => println!("--   local pointing model not configured (optional; see docs/README.md)"),
+        None => println!("--   local pointing model not configured (optional; see docs/DEVELOPMENT.md)"),
     }
     Ok(())
 }

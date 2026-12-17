@@ -57,4 +57,16 @@ enum Windows {
         w.center()
         return w
     }
+
+    static func onboarding<V: View>(_ view: V) -> NSWindow {
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 560, height: 560), styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        w.title = "Set up Oxidive"
+        w.isReleasedWhenClosed = false
+        w.sharingType = sharing
+        let host = NSHostingController(rootView: view)
+        host.sizingOptions = [.preferredContentSize]
+        w.contentViewController = host
+        w.center()
+        return w
+    }
 }

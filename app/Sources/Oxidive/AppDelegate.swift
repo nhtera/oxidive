@@ -143,8 +143,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let self else { return }
             let envKey = ProcessInfo.processInfo.environment["GEMINI_API_KEY"] != nil
             let missing = !self.store.accessibility || !self.store.screenRecording || (Keychain.read() == nil && !self.core.fake && !envKey)
-            self.showBar(focus: !missing)
-            if missing { self.openSettings() }
+            let fresh = !UserDefaults.standard.bool(forKey: "onboarded")
+            self.showBar(focus: !missing && !fresh)
+            if missing || fresh { self.openOnboarding() }
         }
     }
 
@@ -177,6 +178,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let rec = NSMenuItem(title: "Flight Recorder", action: #selector(menuRecorder), keyEquivalent: "r")
         rec.target = self
         menu.addItem(rec)
+        let setup = NSMenuItem(title: "Set Up Oxidive…", action: #selector(menuSetup), keyEquivalent: "")
+        setup.target = self
+        menu.addItem(setup)
         updateItem = NSMenuItem(title: "Check for Updates…", action: #selector(menuUpdate), keyEquivalent: "")
         updateItem.target = self
         menu.addItem(updateItem)
@@ -575,6 +579,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSApp.activate(ignoringOtherApps: true)
         recorderWindow?.makeKeyAndOrderFront(nil)
     }
+
+    private var onboarding: NSWindow?
+    private func openOnboarding() {
+        if onboarding == nil {
+            onboarding = Windows.onboarding(OnboardingView(store: store, tryTask: { [weak self] t in
+                self?.core.send(["cmd": "status"])
+                self?.showBar(focus: false)
+                self?.submit(t)
+            }, finish: { [weak self] in
+                UserDefaults.standard.set(true, forKey: "onboarded")
+                self?.core.send(["cmd": "status"])
+                self?.onboarding?.close()
+            }))
+        }
+        core.send(["cmd": "status"])
+        NSApp.activate(ignoringOtherApps: true)
+        onboarding?.makeKeyAndOrderFront(nil)
+    }
+    @objc private func menuSetup() { openOnboarding() }
 
     private func openSettings() {
         if settings == nil {
