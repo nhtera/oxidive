@@ -133,6 +133,10 @@ pub struct TaskConfig {
     /// planner can set ("when something enters this box, press space").
     #[serde(default)]
     pub game: bool,
+    /// Reasoning effort for OpenAI-style planners (none, low, medium, high);
+    /// empty keeps the default.
+    #[serde(default)]
+    pub reasoning: String,
     /// After an action, stop waiting at the first answer on screen instead
     /// of waiting for the screen to go still.
     #[serde(default)]

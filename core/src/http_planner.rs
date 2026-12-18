@@ -52,6 +52,8 @@ pub struct HttpSession {
     inflight: Option<Receiver<Result<Value>>>,
     /// Calls of the last reply, kept to write the assistant turn.
     last_calls: Vec<FnCall>,
+    /// Reasoning effort to ask for, when set.
+    pub reasoning: Option<String>,
 }
 
 impl HttpSession {
@@ -66,6 +68,7 @@ impl HttpSession {
             waiting_frame: false,
             inflight: None,
             last_calls: Vec::new(),
+            reasoning: None,
         }
     }
 
@@ -83,7 +86,9 @@ impl HttpSession {
     /// keeps the assistant call it answers.
     fn trim(&mut self) {
         let users: Vec<usize> = self.messages.iter().enumerate().filter(|(_, m)| m["role"] == "user").map(|(i, _)| i).collect();
-        for &i in users.iter().rev().skip(2) {
+        // Only the newest screenshot: every older picture made each turn
+        // slower to send and to read (Terra took about 2.2 s a turn).
+        for &i in users.iter().rev().skip(1) {
             if let Some(parts) = self.messages[i]["content"].as_array_mut() {
                 for p in parts.iter_mut() {
                     if p["type"] == "image_url" {
@@ -92,9 +97,9 @@ impl HttpSession {
                 }
             }
         }
-        if users.len() > 30 {
+        if users.len() > 16 {
             let first_user = users[0];
-            let keep_from = users[users.len() - 20];
+            let keep_from = users[users.len() - 12];
             if keep_from > first_user + 1 {
                 self.messages.drain(first_user + 1..keep_from);
                 if let Some(parts) = self.messages[first_user + 1]["content"].as_array_mut() {
@@ -107,10 +112,18 @@ impl HttpSession {
     /// Send the conversation in the background; next_events collects it.
     fn request(&mut self) {
         self.trim();
-        let mut body = json!({"model": self.model, "messages": self.messages, "tools": self.tools, "tool_choice": "auto", "max_tokens": 2048});
+        let mut body = json!({"model": self.model, "messages": self.messages, "tools": self.tools, "tool_choice": "auto"});
+        // OpenAI's newer models refuse max_tokens and want max_completion_tokens.
+        body[if self.base.contains("api.openai.com") { "max_completion_tokens" } else { "max_tokens" }] = json!(2048);
+        // OpenAI's fast tier answers sooner; Open Voice Cursor uses it too.
+        if self.base.contains("api.openai.com") {
+            body["service_tier"] = json!("fast");
+        }
         // Local thinking models (Qwen3-VL in Ollama) spend the budget reasoning
         // and never call a tool: ask them not to think.
-        if self.base.contains("://localhost") || self.base.contains("://127.0.0.1") {
+        if let Some(e) = self.reasoning.as_deref().filter(|e| !e.is_empty()) {
+            body["reasoning_effort"] = json!(e);
+        } else if self.base.contains("://localhost") || self.base.contains("://127.0.0.1") {
             body["reasoning_effort"] = json!("none");
         } else if let Ok(e) = std::env::var("OXIDIVE_REASONING") {
             body["reasoning_effort"] = json!(e);
@@ -123,10 +136,25 @@ impl HttpSession {
         let key = self.key.clone();
         let (tx, rx) = channel();
         std::thread::spawn(move || {
-            let _ = tx.send(post_with_retries(&url, key.as_deref(), &body, &[1000, 2000]));
+            let t = std::time::Instant::now();
+            let r = post_with_retries(&url, key.as_deref(), &body, &[1000, 2000]);
+            trace(t.elapsed(), body.to_string().len(), r.as_ref().ok());
+            let _ = tx.send(r);
         });
         self.inflight = Some(rx);
     }
+}
+
+/// Time and token use of one planner request, appended to
+/// ~/Library/Logs/Oxidive/http-trace.log only while that file exists.
+pub fn trace(took: Duration, sent: usize, reply: Option<&Value>) {
+    let file = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Library/Logs/Oxidive/http-trace.log");
+    let Some(v) = reply.filter(|_| file.exists()) else { return };
+    let u = &v["usage"];
+    let pick = |a: &str, b: &str| if u[a].is_null() { u[b].clone() } else { u[a].clone() };
+    let cached = if u["prompt_tokens_details"].is_null() { &u["input_tokens_details"] } else { &u["prompt_tokens_details"] };
+    let line = format!("{} ms, sent {} KB, prompt {} (cached {}), out {}\n", took.as_millis(), sent / 1024, pick("prompt_tokens", "input_tokens"), cached["cached_tokens"], pick("completion_tokens", "output_tokens"));
+    let _ = std::fs::OpenOptions::new().append(true).open(&file).and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
 }
 
 /// Events in one chat completion reply.
@@ -138,7 +166,10 @@ pub fn post_with_retries(url: &str, key: Option<&str>, body: &Value, waits: &[u6
         Some(k) if !k.is_empty() => e.replace(k, "<key>"),
         _ => e,
     };
-    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(90))).build().into();
+    // One agent for the whole run: its kept-alive connection saves a new
+    // TLS handshake on every turn.
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    let agent = AGENT.get_or_init(|| ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(90))).build().into());
     let mut attempt = 0;
     loop {
         let mut req = agent.post(url);
@@ -365,9 +396,9 @@ mod tests {
         }
         h.trim();
         let users = h.messages.iter().filter(|m| m["role"] == "user").count();
-        assert_eq!(users, 21, "the task and the last 20 turns");
+        assert_eq!(users, 13, "the task and the last 12 turns");
         let images = serde_json::to_string(&h.messages).unwrap().matches("image_url").count();
-        assert_eq!(images, 4, "screenshots only in the last two turns (each names image_url twice): {}", serde_json::to_string(&h.messages).unwrap().chars().take(600).collect::<String>());
+        assert_eq!(images, 2, "a screenshot only in the last turn (each names image_url twice): {}", serde_json::to_string(&h.messages).unwrap().chars().take(600).collect::<String>());
         // Every tool result still follows the assistant turn that called it.
         for (i, m) in h.messages.iter().enumerate() {
             if m["role"] == "tool" {

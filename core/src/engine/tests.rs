@@ -993,3 +993,26 @@ fn a_done_right_after_a_return_that_changed_nothing_goes_back_once() {
     assert_eq!(r.outcome, Outcome::Done);
     assert!(got.iter().any(|v| v.to_string().contains("last Return changed nothing")));
 }
+
+#[test]
+fn the_goal_number_of_a_task_is_found() {
+    assert_eq!(goal_number("Reach 256 in 2048").as_deref(), Some("256"));
+    assert_eq!(goal_number("Play 2048 until you get to 1024").as_deref(), Some("1024"));
+    assert_eq!(goal_number("Open Calculator and compute 12 x 7"), None);
+    assert!(is_move_key("Left") && !is_move_key("return"));
+}
+
+#[test]
+fn a_done_before_the_goal_number_shows_goes_back_and_arrows_never_count_as_a_loop() {
+    let mut d = FakeDesktop::new();
+    d.static_screen = true;
+    let mut c = cfg(Mode::Act);
+    c.task = "Reach 256 in 2048".into();
+    let mut turns: Vec<Turn> = (0..8).map(|_| calls(&[("key", json!({"combo": "left"})), ("key", json!({"combo": "down"}))])).collect();
+    for _ in 0..3 {
+        turns.push(calls(&[("done", json!({"summary": "Reached 64"}))]));
+    }
+    let (r, _, got) = run_cfg(turns, c, &mut d, nothing);
+    assert_ne!(r.summary.contains("loop"), true, "{}", r.summary);
+    assert!(got.iter().any(|v| v.to_string().contains("the task is to reach 256")));
+}

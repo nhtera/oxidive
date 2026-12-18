@@ -182,6 +182,8 @@ enum Lang {
         "Continue": "Tiếp tục",
         "Cancel": "Huỷ",
         "Mode": "Chế độ",
+        "Reasoning effort": "Mức suy luận",
+        "None (fastest)": "Không (nhanh nhất)",
         "Gemini Live (cloud)": "Gemini Live (trên mây)",
         "Fastest, no download. Your voice goes with your request to Google.": "Nhanh nhất, không cần tải. Giọng bạn được gửi cùng yêu cầu tới Google.",
         "Mac built-in": "Có sẵn trên Mac",

@@ -266,6 +266,15 @@ struct Run<'a> {
     /// The last key was Return and nothing on screen changed: a page that
     /// searches only with its button. A done right after goes back once.
     return_noop: bool,
+    /// Times a done was sent back because the number the task aims for
+    /// (Reach 256) is not on screen yet.
+    goal_checks: u8,
+    /// How often the goal number showed on screen when the task began
+    /// (a page that says "reach 256" in its instructions).
+    goal_base: Option<usize>,
+    /// Move keys (2048's arrows) that changed nothing since the board last
+    /// changed: sending one again would be wasted.
+    dead_moves: std::collections::BTreeSet<String>,
     numbers_checked: bool,
     /// A done with no action yet was sent back once.
     nothing_done_checked: bool,
@@ -582,6 +591,12 @@ impl Run<'_> {
         }
     }
 
+    /// How many controls and texts on screen show this number.
+    fn goal_count(&mut self, n: &str) -> usize {
+        let has = |t: &str| t.split(|c: char| !c.is_ascii_digit()).any(|w| w == n);
+        self.d.elements().iter().filter(|e| has(&e.name) || has(&e.value)).count()
+    }
+
     fn execute(&mut self, call: &FnCall, think_ms: f64) -> Result<Next> {
         // type_text with a label: click that field first, then type. One
         // call instead of two for every field of a form.
@@ -596,6 +611,63 @@ impl Run<'_> {
                 o.remove("label");
             }
             return self.execute(&FnCall { id: call.id.clone(), name: call.name.clone(), args: rest }, 0.0);
+        }
+        // A run of moves in one call ("down, left, down, left"): pressed one
+        // by one, each checked, and a direction that moved nothing is not
+        // pressed again until something moves. One call per reply is what
+        // the live model sends most of the time, so this is how a key-played
+        // game gets several moves per look.
+        if call.name == "key" && call.args["combo"].as_str().is_some_and(|c| c.contains(',')) {
+            let combos: Vec<String> = call.args["combo"].as_str().unwrap_or("").split(',').map(|c| c.trim().to_string()).filter(|c| !c.is_empty()).take(12).collect();
+            let (mut pressed, mut moved_nothing, mut skipped) = (Vec::new(), Vec::new(), Vec::new());
+            for c in combos {
+                if is_move_key(&c) && self.dead_moves.contains(&c.to_lowercase()) {
+                    skipped.push(c);
+                    continue;
+                }
+                let one = FnCall { id: call.id.clone(), name: "key".into(), args: json!({"combo": c}) };
+                match self.execute(&one, think_ms)? {
+                    Next::Ok(v) => {
+                        if v["screen_changed_percent"].as_f64().is_some_and(|x| x < 0.5) {
+                            moved_nothing.push(c.clone());
+                        }
+                        pressed.push(c);
+                    }
+                    Next::Failed(v) if pressed.is_empty() => return Ok(Next::Failed(v)),
+                    Next::Failed(_) => break,
+                    other => return Ok(other),
+                }
+                // Two moves in a row that moved nothing: the plan no longer fits the board.
+                if self.dead_moves.len() >= 2 {
+                    break;
+                }
+            }
+            let mut r = json!({"ok": true, "pressed": pressed, "moved_nothing": moved_nothing});
+            if !skipped.is_empty() {
+                r["not_pressed"] = json!(format!("{} moved nothing last time and nothing has moved since", skipped.join(", ")));
+            }
+            if !self.dead_moves.is_empty() {
+                let left: Vec<&str> = ["up", "down", "left", "right"].into_iter().filter(|d| !self.dead_moves.contains(*d)).collect();
+                r["note"] = json!(format!("now moving nothing: {}; still possible: {}", self.dead_moves.iter().cloned().collect::<Vec<_>>().join(", "), left.join(", ")));
+            }
+            return Ok(Next::Ok(r));
+        }
+        // The same move again while it is known to move nothing.
+        if call.name == "key" && self.cfg.mode == Mode::Act {
+            let k = call.args["combo"].as_str().unwrap_or("").trim().to_lowercase();
+            if is_move_key(&k) && self.dead_moves.contains(&k) {
+                let left: Vec<&str> = ["up", "down", "left", "right"].into_iter().filter(|d| !self.dead_moves.contains(*d)).collect();
+                return Ok(Next::Failed(json!({"ok": false, "error": format!("not pressed: {k} moved nothing last time and nothing has moved since. Use a direction that still moves: {}", left.join(", "))})));
+            }
+        }
+        if self.goal_base.is_none() {
+            // Oxidive's own bar may still be the active app for a moment
+            // after the task starts: let the user's app come back first.
+            let t = Instant::now();
+            while self.d.front_app().as_deref() == Some("Oxidive") && t.elapsed() < Duration::from_millis(800) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            self.goal_base = Some(goal_number(&self.cfg.task).map_or(0, |n| self.goal_count(&n)));
         }
         let a = &call.args;
         let mut entry = json!({"action": call.name, "args": a, "think_ms": think_ms.round()});
@@ -664,7 +736,10 @@ impl Run<'_> {
         // nowhere.
         if let Next::Ok(v) = &next {
             // A game changes all the time and repeats keys on purpose.
-            if !self.cfg.game && !matches!(call.name.as_str(), "wait" | "read_text" | "draw" | "ask_user") {
+            // Arrow keys in a key-played game (2048) repeat on purpose; a move
+            // that did nothing gets a hint instead of ending the game.
+            let arrow = call.name == "key" && is_move_key(a["combo"].as_str().unwrap_or(""));
+            if !self.cfg.game && !arrow && !matches!(call.name.as_str(), "wait" | "read_text" | "draw" | "ask_user") {
                 let sig = format!("{}{}", call.name, a);
                 // "Nothing changed" is judged inside the app's own windows:
                 // another app animating (a video, a chat streaming) must not
@@ -717,6 +792,17 @@ impl Run<'_> {
                 if self.repeats >= 2 {
                     let what = a["label"].as_str().or(a["combo"].as_str()).unwrap_or(call.name.as_str()).to_string();
                     next = Next::End(Outcome::NeedsYou, format!("I tried {} three times and nothing changed. Can you show me what to do?", safety::short(&what)));
+                }
+            }
+        }
+        if let Next::Ok(v) = &mut next {
+            let k = a["combo"].as_str().unwrap_or("").trim().to_lowercase();
+            if call.name == "key" && is_move_key(&k) {
+                if v["screen_changed_percent"].as_f64().is_some_and(|c| c < 0.5) {
+                    self.dead_moves.insert(k);
+                    v["note"] = json!("that move changed nothing (the tiles cannot go that way): use another direction");
+                } else {
+                    self.dead_moves.clear();
                 }
             }
         }
@@ -1227,7 +1313,7 @@ impl Run<'_> {
                         // animation: wait less for it than for a window.
                         let arrow = !typing && matches!(v.trim().to_lowercase().as_str(), "up" | "down" | "left" | "right" | "space" | "w" | "a" | "s" | "d");
                         let policy = if arrow {
-                            Policy { quiet: Duration::from_millis(80), react: Duration::from_millis(400), patience: Duration::from_millis(250), timeout: Duration::from_millis(1500), ..self.policy }
+                            Policy { quiet: Duration::from_millis(40), react: Duration::from_millis(180), patience: Duration::from_millis(100), timeout: Duration::from_millis(800), ..self.policy }
                         } else {
                             self.policy
                         };
@@ -1616,6 +1702,20 @@ impl Run<'_> {
                 }
                 // Text typed into nothing (the click missed the field) is
                 // not a search done, whatever was pressed after it.
+                // "Reach 256": a done before 256 shows anywhere on screen was
+                // the model giving up early (it once stopped at a 64 tile).
+                // It goes back every time while the summary claims success, and once
+                // when it says the goal cannot be reached (the game is over).
+                let gave_up = ["cannot", "can't", "could not", "game over", "no moves", "không thể", "kết thúc", "hết nước", "không đạt", "chưa đạt"].iter().any(|w| summary.to_lowercase().contains(w));
+                if mode == Mode::Act && self.goal_checks < if gave_up { 1 } else { 6 } {
+                    if let Some(n) = goal_number(&self.cfg.task) {
+                        let shown = self.goal_count(&n) > self.goal_base.unwrap_or(0);
+                        if !shown {
+                            self.goal_checks += 1;
+                            return Ok(Next::Failed(json!({"ok": false, "error": format!("not done: the task is to reach {n}, and {n} does not show on the screen yet. Keep going (several moves per reply) until it shows; call done early only if it truly cannot be reached (the game is over), and say so.")})));
+                        }
+                    }
+                }
                 if mode == Mode::Act && std::mem::take(&mut self.return_noop) {
                     return Ok(Next::Failed(json!({"ok": false, "error": "not done: your last Return changed nothing on the screen, so the search or form may not have run. Look at the page: if no result shows, press its button (Search, Add, Go) and check the result shows, then call done."})));
                 }
@@ -2353,7 +2453,17 @@ The assistant reports: {summary}", self.cfg.task.trim());
             return Ok(Box::new(crate::cli_planner::CliSession::new(&self.planner.url, &self.system(), &decls)?));
         }
         if self.planner.url.starts_with("http://") || self.planner.url.starts_with("https://") {
-            return Ok(Box::new(crate::http_planner::HttpSession::new(&self.planner.url, self.planner.key.as_deref(), &self.cfg.model, &self.system(), &decls)));
+            let reasoning = Some(self.cfg.reasoning.clone()).filter(|r| !r.is_empty());
+            // OpenAI: the Responses API over one WebSocket, a third faster a turn.
+            if self.planner.url.contains("api.openai.com") && std::env::var("OXIDIVE_OPENAI_HTTP").is_err() {
+                if let Some(k) = self.planner.key.as_deref() {
+                    let tools = crate::http_planner::tools_from(&decls);
+                    return Ok(Box::new(crate::responses_ws::WsResponses::new(&self.planner.url, k, &self.cfg.model, &self.system(), &tools, reasoning)));
+                }
+            }
+            let mut h = crate::http_planner::HttpSession::new(&self.planner.url, self.planner.key.as_deref(), &self.cfg.model, &self.system(), &decls);
+            h.reasoning = Some(self.cfg.reasoning.clone()).filter(|r| !r.is_empty());
+            return Ok(Box::new(h));
         }
         let setup = live::setup_message(&self.cfg.model, &self.system(), decls, handle);
         Ok(Box::new(Live::connect(&self.planner.url, self.planner.key.as_deref(), &setup)?))
@@ -2938,6 +3048,9 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         typed_missing: None,
         last_field: None,
         return_noop: false,
+        goal_checks: 0,
+        goal_base: None,
+        dead_moves: Default::default(),
         numbers_checked: false,
         nothing_done_checked: false,
         work_app: None,
@@ -3107,4 +3220,25 @@ mod tests;
 pub(crate) fn is_browser(app: &str) -> bool {
     let a = app.to_lowercase();
     ["chrome", "safari", "firefox", "arc", "brave", "edge", "chromium", "vivaldi", "opera", "orion", "zen"].iter().any(|b| a.contains(b))
+}
+
+/// An arrow key or WASD: how key-played games (2048) are moved.
+pub(crate) fn is_move_key(k: &str) -> bool {
+    matches!(k.trim().to_lowercase().as_str(), "up" | "down" | "left" | "right" | "w" | "a" | "s" | "d")
+}
+
+/// The number a task aims for: "Reach 256 in 2048", "get to 1000 points",
+/// "đạt 512". The first number of two or more digits after such a word,
+/// not one that names the game (2048 in "in 2048").
+pub(crate) fn goal_number(task: &str) -> Option<String> {
+    let t = task.to_lowercase();
+    for w in ["reach ", "get to ", "get a ", "until ", "score of ", "score ", "đạt ", "tới ", "lên "] {
+        if let Some(i) = t.find(w) {
+            let n: String = t[i + w.len()..].trim_start().chars().take_while(|c| c.is_ascii_digit()).collect();
+            if n.len() >= 2 {
+                return Some(n);
+            }
+        }
+    }
+    None
 }

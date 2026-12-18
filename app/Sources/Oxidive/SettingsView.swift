@@ -114,6 +114,18 @@ struct SettingsView: View {
                         model: $providerModel
                     )
                     .onChange(of: providerModel) { _, m in UserDefaults.standard.set(m, forKey: "model.\(provider)") }
+                    if provider != "gemini" && !Provider.by(provider).cli {
+                        Picker(L("Reasoning effort"), selection: Binding(
+                            get: { UserDefaults.standard.string(forKey: "reasoningEffort") ?? "" },
+                            set: { UserDefaults.standard.set($0, forKey: "reasoningEffort"); providerModel = providerModel }
+                        )) {
+                            Text(L("Default")).tag("")
+                            Text(L("None (fastest)")).tag("none")
+                            Text(L("Low")).tag("low")
+                            Text(L("Medium")).tag("medium")
+                            Text(L("High")).tag("high")
+                        }
+                    }
                     if Provider.by(provider).cli {
                         CLIStatusRow(url: Provider.by(provider).url)
                     } else if provider != "gemini" {

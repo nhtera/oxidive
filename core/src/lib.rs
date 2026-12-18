@@ -11,6 +11,7 @@ pub mod engine;
 pub mod fake;
 pub mod flyer;
 pub mod http_planner;
+pub mod responses_ws;
 pub mod instant;
 pub mod live;
 pub mod mcp;

@@ -105,6 +105,14 @@ pub fn resolve(label: &str, aim: (f64, f64), under: Option<&Element>, all: &[Ele
                 return Resolved::Click { x: aim.0, y: aim.1, what: u.describe(), how: "aim on the area (the name matched only a text elsewhere)", verified: true, el: Some(u.clone()) };
             }
         }
+        // Part of the label matching something far from the aim ("2048"
+        // in a browser tab for "2048 game board") while the aim is on a
+        // large area: the label described the area, so use the aim.
+        if dist(e) > SNAP && match_score(label, &e.name) == 1 {
+            if let Some(u) = under.filter(|u| u.w * u.h >= 40_000.0) {
+                return Resolved::Click { x: aim.0, y: aim.1, what: u.describe(), how: "aim on the area (the name matched only part of a control elsewhere)", verified: true, el: Some(u.clone()) };
+            }
+        }
         let (x, y) = e.center();
         let how = if dist(e) <= SNAP { "snapped to the named control nearby" } else { "found by name elsewhere in the app" };
         return Resolved::Click { x, y, what: e.describe(), how, verified: true, el: Some(e.clone()) };
@@ -125,6 +133,17 @@ pub fn resolve(label: &str, aim: (f64, f64), under: Option<&Element>, all: &[Ele
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_part_of_the_name_far_away_does_not_pull_a_click_off_a_large_area() {
+        let el = |role: &str, name: &str, x: f64, y: f64, w: f64, h: f64| Element { role: role.into(), name: name.into(), x, y, w, h, ..Default::default() };
+        let board = el("AXGroup", "", 300.0, 200.0, 400.0, 400.0);
+        let all = vec![el("AXRadioButton", "2048", 600.0, 10.0, 150.0, 25.0), board.clone()];
+        match resolve("2048 game board", (500.0, 400.0), Some(&board), &all) {
+            Resolved::Click { x, y, .. } => assert_eq!((x, y), (500.0, 400.0)),
+            r => panic!("{r:?}"),
+        }
+    }
 
     #[test]
     fn a_whole_name_elsewhere_beats_a_part_of_it_under_the_aim() {

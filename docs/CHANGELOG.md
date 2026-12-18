@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.12.5, 2026-12-19
+
+- OpenAI planners talk to OpenAI over one open connection (the Responses API on a WebSocket, fast tier), sending only what is new each turn. With gpt-6.1-terra a turn takes about 1.05 s instead of 1.6 s. Chat Completions stays for other servers, and OpenAI's newer models get max_completion_tokens instead of max_tokens, which they refused.
+- Settings > Planner has a Reasoning effort choice (None to High) for planners other than Gemini.
+- Key-played games such as 2048: arrow keys never count as "going round in a loop" (it ended two of three games); a move that changed nothing is reported and not sent again until the board moves; the model is asked for one move chosen from the board each reply; a "done" before the number the task asks for ("Reach 256") shows on screen goes back, so it no longer claims 256 at a 64 tile; Oxidive never restarts a game on its own. Measured on a seeded 2048 page with Terra: 0 wasted keys a game (was a quarter to a third).
+- A click described as an area ("2048 game board") is no longer pulled to a browser tab whose name is part of the label.
+- Only the newest screenshot is sent to Chat Completions planners, and their history is shorter.
+- Regression with Terra over the new connection: 33 of 35 (clipboard read and Shortcuts feed failed).
+
 ## 0.12.4, 2026-12-19
 
 - A task started from the bar or a link no longer leaves Oxidive itself in front. Keys and background presses went to Oxidive instead of the page, so a search box stayed empty.
