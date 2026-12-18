@@ -306,6 +306,11 @@ fn serve(fake: bool) -> Result<()> {
                     let _ = voice_tx.send(oxidive_core::voice::VoiceMsg::Audio(data));
                 }
             },
+            Command::VoicePartial { text } => {
+                if let Some(c) = running.as_ref().filter(|_| spoken_task) {
+                    c.set_partial(&text);
+                }
+            }
             Command::VoiceEnd => match running.as_ref().filter(|_| spoken_task) {
                 Some(c) => {
                     c.end_audio();
@@ -412,6 +417,24 @@ fn run(args: &[String], fake: bool) -> Result<()> {
             }
             c.end_audio();
             eprintln!("(talk key released)");
+        });
+    }
+    // --partials words.tsv: what the Mac's recognizer heard and when, one
+    // "milliseconds<TAB>text so far" per line, replayed alongside --audio
+    // (a recording of a real recognizer run, for repeatable tests).
+    if let Some(path) = arg(args, "--partials") {
+        let lines: Vec<(u64, String)> = std::fs::read_to_string(&path)?
+            .lines()
+            .filter_map(|l| l.split_once('\t').and_then(|(t, x)| Some((t.trim().parse().ok()?, x.to_string()))))
+            .collect();
+        let c = ctl.clone();
+        std::thread::spawn(move || {
+            let t0 = std::time::Instant::now();
+            for (at, text) in lines {
+                let wait = std::time::Duration::from_millis(at).saturating_sub(t0.elapsed());
+                std::thread::sleep(wait);
+                c.set_partial(&text);
+            }
         });
     }
     // --prewarm: open the planner session first, as the command bar does.

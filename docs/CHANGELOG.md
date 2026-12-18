@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.11.3, 2026-12-18
+
+- Starts while you are still talking. Gemini sends its transcript only after the talk key comes up, so the Mac's own speech recognizer now listens alongside it (on this Mac, nothing sent). A finished part of a spoken task that is a plain, safe command ("open Calculator, then...", "click Wi-Fi and...") runs at once. Measured on "Open Calculator, then compute 12 times 7", 3 runs each: first word to first action 2.6 s instead of 4.2 s, and the first action starts 0.55 s before you finish speaking (it came 0.8 to 1.2 s after). The answer was right every time.
+- Corrections win: "Click Wi-Fi. No, wait, click Bluetooth instead" clicked Wi-Fi 0 of 3 times and opened Bluetooth 3 of 3. Sending, paying, deleting, closing and typing never start early.
+- Settings > Voice: "Start while I'm still talking" (on). It needs speech recognition that runs on the Mac for your language: English does; Vietnamese on macOS 15 does not, so it stays off there.
+
 ## 0.11.2, 2026-12-18
 
 Drawing, after a side-by-side with another agent's drawing demos (Excalidraw, jspaint, Freeform):

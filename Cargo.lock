@@ -1614,7 +1614,7 @@ dependencies = [
 
 [[package]]
 name = "oxidive-core"
-version = "0.11.2"
+version = "0.11.3"
 dependencies = [
  "accessibility-sys",
  "anyhow",

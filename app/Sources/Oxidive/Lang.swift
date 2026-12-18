@@ -180,6 +180,7 @@ enum Lang {
         "Continue": "Tiếp tục",
         "Cancel": "Huỷ",
         "Mode": "Chế độ",
+        "Start while I'm still talking (a finished part such as “open Calculator, then…”; needs speech recognition on this Mac)": "Bắt đầu khi tôi còn đang nói (phần đã nói xong như “mở Calculator, rồi…”; cần nhận dạng giọng nói ngay trên máy)",
         "Multi-step tasks": "Tác vụ nhiều bước",
         "Second look at plain buttons (OK, Continue, Confirm): ask first if the text around them means send, pay or delete (about +0.3 s, Gemini key)": "Xem kỹ các nút chung chung (OK, Tiếp tục, Xác nhận): hỏi trước nếu chữ xung quanh cho thấy nút đó gửi, trả tiền hay xoá (thêm khoảng 0,3 giây, cần khoá Gemini)",
         "Push to talk": "Giữ để nói",

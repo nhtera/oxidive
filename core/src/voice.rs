@@ -30,9 +30,15 @@ pub fn setup(smart: bool) -> Value {
     json!({"setup": {
         "model": format!("models/{MODEL}"),
         "generationConfig": {"responseModalities": ["TEXT"]},
-        "realtimeInputConfig": {"automaticActivityDetection": {"disabled": true}},
+        "realtimeInputConfig": {"automaticActivityDetection": {"disabled": !vad()}},
         "inputAudioTranscription": transcription,
     }})
+}
+
+/// OXIDIVE_STT_VAD=1: the server finds speech itself (to try words as
+/// they are heard, before the talk key comes up).
+fn vad() -> bool {
+    std::env::var("OXIDIVE_STT_VAD").is_ok_and(|v| v == "1")
 }
 
 /// Text of an input transcription message, if this is one.
@@ -82,7 +88,7 @@ pub fn run(url: &str, rx: Receiver<VoiceMsg>, emit: &dyn Fn(Event)) {
                     live = connect(url, key.as_deref()).map_err(|e| emit(Event::Error { text: format!("voice: {e:#}") })).ok();
                 }
                 if let Some(l) = live.as_mut() {
-                    if l.send_raw(&json!({"realtimeInput": {"activityStart": {}}})).is_err() {
+                    if !vad() && l.send_raw(&json!({"realtimeInput": {"activityStart": {}}})).is_err() {
                         live = None;
                     } else {
                         talking = true;
@@ -116,7 +122,7 @@ pub fn run(url: &str, rx: Receiver<VoiceMsg>, emit: &dyn Fn(Event)) {
             }
             Some(VoiceMsg::End) => {
                 if let Some(l) = live.as_mut() {
-                    let _ = l.send_raw(&json!({"realtimeInput": {"activityEnd": {}}}));
+                    let _ = l.send_raw(&json!({"realtimeInput": if vad() { json!({"audioStreamEnd": true}) } else { json!({"activityEnd": {}}) }}));
                 }
                 talking = false;
                 ending = Some(Instant::now());
