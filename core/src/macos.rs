@@ -354,11 +354,19 @@ impl Desktop for MacDesktop {
     }
 
     fn key(&mut self, combo: &str) -> Result<()> {
-        self.press_combo(combo, None)
+        self.press_combo(combo, Press::Click)
     }
 
     fn key_hold(&mut self, combo: &str, ms: u64) -> Result<()> {
-        self.press_combo(combo, Some(ms.min(5000)))
+        self.press_combo(combo, Press::Hold(ms.min(5000)))
+    }
+
+    fn key_down(&mut self, key: &str) -> Result<()> {
+        self.press_combo(key, Press::Down)
+    }
+
+    fn key_up(&mut self, key: &str) -> Result<()> {
+        self.press_combo(key, Press::Up)
     }
 
     fn grab_region(&mut self, x: f64, y: f64, w: f64, h: f64) -> Result<Frame> {
@@ -654,9 +662,20 @@ impl Desktop for MacDesktop {
     }
 }
 
+/// How a key goes down and comes back up.
+#[derive(Clone, Copy)]
+enum Press {
+    Click,
+    /// Down, wait this many milliseconds, up.
+    Hold(u64),
+    /// Down only; `Up` releases it later.
+    Down,
+    Up,
+}
+
 impl MacDesktop {
-    /// Press a key or chord; with `hold`, keep the main key down that long.
-    fn press_combo(&mut self, combo: &str, hold: Option<u64>) -> Result<()> {
+    /// Press a key or chord; with `Press::Hold`, keep the main key down that long.
+    fn press_combo(&mut self, combo: &str, hold: Press) -> Result<()> {
         let mut mods = Vec::new();
         let mut main = None;
         for part in combo.split('+').map(|p| p.trim().to_lowercase()) {
@@ -706,8 +725,10 @@ impl MacDesktop {
             self.enigo.key(*m, Direction::Press).map_err(|e| anyhow!("{e}"))?;
         }
         let r = match hold {
-            None => self.enigo.key(main, Direction::Click).map_err(|e| anyhow!("{e}")),
-            Some(ms) => {
+            Press::Click => self.enigo.key(main, Direction::Click).map_err(|e| anyhow!("{e}")),
+            Press::Down => self.enigo.key(main, Direction::Press).map_err(|e| anyhow!("{e}")),
+            Press::Up => self.enigo.key(main, Direction::Release).map_err(|e| anyhow!("{e}")),
+            Press::Hold(ms) => {
                 let r = self.enigo.key(main, Direction::Press).map_err(|e| anyhow!("{e}"));
                 std::thread::sleep(std::time::Duration::from_millis(ms));
                 let _ = self.enigo.key(main, Direction::Release);

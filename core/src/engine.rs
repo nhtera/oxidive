@@ -1597,6 +1597,93 @@ impl Run<'_> {
                 entry["settle_ms"] = json!(settle.round());
                 Ok(Next::Ok(json!({"ok": true, "screen_changed_percent": round1(changed)})))
             }
+            "runner" if self.cfg.game => {
+                // An endless runner (Chrome's Dino): track each obstacle and
+                // jump by time to contact; see `runner.rs`.
+                let key_of = |k: &str, d: Option<&str>| a[k].as_str().filter(|v| !v.is_empty()).or(d).map(str::to_string);
+                let cfg = crate::runner::Config {
+                    jump_key: key_of("jump_key", Some("space")).unwrap_or_default(),
+                    drop_key: key_of("drop_key", None),
+                    start_key: key_of("start_key", None),
+                    games: a["games"].as_u64().unwrap_or(1).clamp(1, 10) as usize,
+                    max_secs: a["seconds"].as_f64().unwrap_or(600.0).clamp(5.0, 1800.0),
+                    ..Default::default()
+                };
+                for k in [Some(&cfg.jump_key), cfg.drop_key.as_ref(), cfg.start_key.as_ref()].into_iter().flatten() {
+                    if let Verdict::Refuse(why) | Verdict::Hold(why) = safety::key_verdict(k) {
+                        return Ok(Next::Failed(json!({"ok": false, "error": format!("not in game mode: {why}")})));
+                    }
+                }
+                let (pw, ph) = self.points;
+                let front = self.d.front_app().unwrap_or_default();
+                let area = self.d.app_windows(&front).first().map(|w| (w[0].max(0.0), w[1].max(0.0), w[2].min(pw), w[3].min(ph))).unwrap_or((0.0, 0.0, pw, ph));
+                let caption = "Playing: jumping each obstacle as it comes".to_string();
+                (self.emit)(Event::Aim { kind: "guide".into(), caption: caption.clone(), x: area.0, y: area.1, w: area.2, h: area.3 });
+                if mode != Mode::Act {
+                    return Ok(Next::Ok(json!({"ok": true, "dry_run": true})));
+                }
+                self.state(State::Acting, caption);
+                let ctl = self.ctl;
+                let mut host = crate::runner::DesktopHost { d: &mut *self.d, start: Instant::now() };
+                let games = match crate::runner::run(&mut host, &cfg, area, &|| ctl.stopped()) {
+                    Ok(g) => g,
+                    Err(e) => return Ok(Next::Failed(json!({"ok": false, "error": format!("{e:#}")}))),
+                };
+                let list: Vec<Value> = games.iter().map(|g| json!({"seconds_survived": round1(g.secs), "obstacles_passed": g.jumps, "ended": g.ended, "looked_every_ms": round1(g.tick_ms), "key_lag_ms": round1(g.lag_ms)})).collect();
+                entry["runner"] = json!(list);
+                let _ = self.act((-9999, -9999), self.policy, |_| Ok(()));
+                if games.last().is_some_and(|g| g.ended == "stopped") {
+                    return Ok(Next::End(Outcome::Stopped, "Stopped".into()));
+                }
+                Ok(Next::Ok(json!({"ok": true, "games": list, "note": "the score is on screen: read it from the next look"})))
+            }
+            "flyer" | "tapper" if self.cfg.game => {
+                // Fly through gaps (`flyer.rs`) or press notes in time (`tapper.rs`).
+                let text = |k: &str| a[k].as_str().filter(|v| !v.is_empty()).map(str::to_string);
+                let keys: Vec<String> = match &a["keys"] {
+                    Value::Array(v) => v.iter().filter_map(|k| k.as_str()).map(str::to_string).collect(),
+                    Value::String(v) => v.split([',', ' ']).filter(|k| !k.is_empty()).map(str::to_string).collect(),
+                    _ => Vec::new(),
+                };
+                let key = text("key").unwrap_or_else(|| "space".into());
+                let start = text("start_key");
+                for k in keys.iter().chain([&key]).chain(start.as_ref()) {
+                    if let Verdict::Refuse(why) | Verdict::Hold(why) = safety::key_verdict(k) {
+                        return Ok(Next::Failed(json!({"ok": false, "error": format!("not in game mode: {why}")})));
+                    }
+                }
+                let secs = a["seconds"].as_f64().unwrap_or(600.0).clamp(5.0, 1800.0);
+                let (pw, ph) = self.points;
+                let front = self.d.front_app().unwrap_or_default();
+                let area = self.d.app_windows(&front).first().map(|w| (w[0].max(0.0), w[1].max(0.0), w[2].min(pw), w[3].min(ph))).unwrap_or((0.0, 0.0, pw, ph));
+                let caption = if call.name == "flyer" { "Playing: flying through each gap" } else { "Playing: pressing each note on time" }.to_string();
+                (self.emit)(Event::Aim { kind: "guide".into(), caption: caption.clone(), x: area.0, y: area.1, w: area.2, h: area.3 });
+                if mode != Mode::Act {
+                    return Ok(Next::Ok(json!({"ok": true, "dry_run": true})));
+                }
+                self.state(State::Acting, caption);
+                let ctl = self.ctl;
+                let mut host = crate::runner::DesktopHost { d: &mut *self.d, start: Instant::now() };
+                let (result, stopped) = if call.name == "flyer" {
+                    let cfg = crate::flyer::Config { key, start_key: start, games: a["games"].as_u64().unwrap_or(1).clamp(1, 10) as usize, max_secs: secs, ..Default::default() };
+                    match crate::flyer::run(&mut host, &cfg, area, &|| ctl.stopped()) {
+                        Ok(g) => (json!(g.iter().map(|g| json!({"seconds_survived": round1(g.secs), "gates_passed": g.gates, "ended": g.ended, "looked_every_ms": round1(g.tick_ms)})).collect::<Vec<_>>()), g.last().is_some_and(|g| g.ended == "stopped")),
+                        Err(e) => return Ok(Next::Failed(json!({"ok": false, "error": format!("{e:#}")}))),
+                    }
+                } else {
+                    let cfg = crate::tapper::Config { keys, start_key: start, max_secs: secs, ..Default::default() };
+                    match crate::tapper::run(&mut host, &cfg, area, &|| ctl.stopped()) {
+                        Ok(g) => (json!({"seconds": round1(g.secs), "notes_pressed": g.presses, "ended": g.ended, "looked_every_ms": round1(g.tick_ms), "key_lag_ms": round1(g.lag_ms)}), g.ended == "stopped"),
+                        Err(e) => return Ok(Next::Failed(json!({"ok": false, "error": format!("{e:#}")}))),
+                    }
+                };
+                entry[call.name.as_str()] = result.clone();
+                let _ = self.act((-9999, -9999), self.policy, |_| Ok(()));
+                if stopped {
+                    return Ok(Next::End(Outcome::Stopped, "Stopped".into()));
+                }
+                Ok(Next::Ok(json!({"ok": true, "result": result, "note": "the score is on screen: read it from the next look"})))
+            }
             "reflex" if self.cfg.game => {
                 let g = |k: &str, d: f64| a[k].as_f64().unwrap_or(d);
                 let (pw, ph) = self.points;
