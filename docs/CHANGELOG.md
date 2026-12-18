@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.10.5, 2026-12-18
+
+- AirPods microphone, rebuilt: the microphone is now captured with an Audio Queue that asks for 16 kHz mono, instead of AVAudioEngine. AirPods change their rate the moment their microphone opens (48 to 24 or 16 kHz); the engine then stopped itself or refused its tap ("Input HW format and tap format not matching", -10868). The queue converts from whatever the device gives, so the change no longer matters: tested by changing the input's rate mid-sentence, and the sentence came through whole. Other Mac dictation apps made the same move for the same reason.
+- If no sound arrives (a Bluetooth microphone can take 2 to 3 s to come up the first time), Oxidive restarts the microphone, and after two tries uses the Mac's own microphone for that request.
+
 ## 0.10.4, 2026-12-18
 
 - AirPods microphone, third fix: "Input HW format and tap format not matching" at the start of listening. A Bluetooth input can change format between reading it and starting; Oxidive now retries at once with the input's own format, tries again half a second later, and if it still cannot start, listens with the Mac's own microphone for that request instead of showing an error.
