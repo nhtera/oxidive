@@ -23,6 +23,8 @@ enum Prefs {
             // held key leaves nothing on screen to judge) and caught none.
             "verifyDone": false,
             "checkRisky": true,
+            // Chrome link (beta): WebMCP tools and page elements by name.
+            "webLink": false,
             // Install new versions from GitHub Releases between tasks.
             "autoUpdate": true,
             "updateChannel": "stable",

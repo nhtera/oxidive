@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Chrome link (beta, off by default; Settings > Automation): with Chrome in front, Oxidive reads the tools a web page declares through WebMCP and calls them directly (`web_tool`), and clicks and fills page elements by name through the page (`web_click`, `web_fill`), with no aiming. Turn on remote debugging once at chrome://inspect/#remote-debugging. Cloud bench, whole loop with a stand-in planner and headless Chromium 158: 25 task/path pairs x 3 runs, 75 of 75 passed; the link adds about 12 ms to each look in Chrome. Not yet measured with a real planner on a Mac (`scripts/web_ab.sh`).
+
 ## 0.11.1, 2026-12-18
 
 - Drawing apps on the web (Excalidraw and the like): a click aimed inside the drawing area went to the area's hidden caption elsewhere on the page ("Drawing canvas", at the top), so text meant for a shape landed outside it. When a label matches only a plain caption far away while the aim is on a large area, the click now stays where it was aimed. On excalidraw.com, Oxidive draws a rectangle, a circle and an arrow between them in about 20 s.

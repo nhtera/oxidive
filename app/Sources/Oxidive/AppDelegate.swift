@@ -710,6 +710,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // stronger Gemini model; simple ones stay on Gemini Live.
             "route": Provider.current.id == "gemini" && UserDefaults.standard.bool(forKey: "routeHard"),
             "game": UserDefaults.standard.bool(forKey: "gameMode"),
+            "web_link": UserDefaults.standard.bool(forKey: "webLink"),
             "mcp_servers": MCPServersEditor.current,
             "hard_model": UserDefaults.standard.string(forKey: "hardModel") ?? "gemini-3.8-flash",
         ]

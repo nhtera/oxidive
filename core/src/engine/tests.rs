@@ -739,3 +739,184 @@ fn a_long_task_survives_many_dropped_connections() {
     assert_eq!(r.outcome, Outcome::Done, "{}", r.summary);
     assert!(r.reconnects >= 6, "reconnected {} times", r.reconnects);
 }
+
+#[test]
+fn web_tools_say_why_they_cannot_run() {
+    // Link off: the tools answer with the reason and the run goes on.
+    let mut d = FakeDesktop::new();
+    d.front = "Google Chrome".into();
+    let script = vec![calls(&[("web_click", json!({"text": "Search"}))]), calls(&[("done", json!({"summary": "ok"}))])];
+    let (r, _, got) = run(script, Mode::Act, &mut d, nothing);
+    assert_eq!(r.outcome, Outcome::Done, "{}", r.summary);
+    assert!(got.iter().any(|m| m.to_string().contains("the Chrome link is off in Settings")));
+    // Link on, but another app in front: nothing is sent to any browser.
+    let mut d = FakeDesktop::new();
+    let mut c = cfg(Mode::Act);
+    c.web_link = true;
+    let script = vec![calls(&[("web_tool", json!({"name": "x"}))]), calls(&[("done", json!({"summary": "ok"}))])];
+    let (r, _, got) = run_cfg(script, c, &mut d, nothing);
+    assert_eq!(r.outcome, Outcome::Done, "{}", r.summary);
+    assert!(got.iter().any(|m| m.to_string().contains("a Chrome tab must be in front")));
+}
+
+#[test]
+fn web_tools_are_declared_only_with_the_link_on() {
+    let names = |v: &Value| v.as_array().unwrap().iter().map(|d| d["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert!(!names(&declarations()).contains(&"web_tool".to_string()));
+    let w = names(&web_declarations());
+    assert_eq!(w, vec!["web_tool", "web_click", "web_fill"]);
+}
+
+/// The Chrome link bench: the whole loop (stand-in planner, fake screen)
+/// against a real Chromium whose DevTools address is in OXIDIVE_CDP and
+/// the pages of assets/webbench served at OXIDIVE_WEBBENCH (see
+/// scripts/web_bench.sh). Each task runs by the page's WebMCP tools (A)
+/// and by clicking and filling page elements by name (B), 3 times each.
+#[test]
+#[ignore]
+fn web_bench() {
+    let base = std::env::var("OXIDIVE_WEBBENCH").expect("OXIDIVE_WEBBENCH");
+    let app = "Google Chrome";
+    let go = |page: &str| {
+        crate::chrome::with_link(app, |c| {
+            let p = c.front_page("")?;
+            c.evaluate(&p, &format!("location.href = {}", json!(format!("{base}/{page}"))))
+        })
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(400));
+    };
+    let check = |expr: &str| -> bool {
+        crate::chrome::with_link(app, |c| {
+            let p = c.front_page("")?;
+            c.evaluate(&p, expr)
+        })
+        .map(|v| v == json!(true))
+        .unwrap_or(false)
+    };
+    let t = |name: &str, input: Value| ("web_tool", json!({"name": name, "input": input.to_string()}));
+    let click = |text: &str| ("web_click", json!({"text": text}));
+    let fill = |pairs: &[(&str, &str)]| ("web_fill", json!({"fields": pairs.iter().map(|(l, v)| json!({"label": l, "value": v})).collect::<Vec<_>>()}));
+    // A done after several actions is sent back once to be checked; the
+    // planner then calls it again, so every script ends with two.
+    let done = || calls(&[("done", json!({"summary": "done"}))]);
+
+    // (task, page, check, WebMCP script, element script, on-screen actions the
+    // current path needs: clicks, typing and keys, counted by hand)
+    type Script = Vec<Turn>;
+    type BenchTask<'a> = (&'a str, &'a str, &'a str, Option<Script>, Script, usize);
+    let tasks_raw: Vec<BenchTask> = vec![
+        ("Add 2 Road Racer 2 (search running)", "shop.html", "document.getElementById('total').textContent === '238'",
+            Some(vec![calls(&[t("search_products", json!({"query": "running"}))]), calls(&[t("add_to_cart", json!({"id": "p3", "qty": 2}))]), done()]),
+            vec![calls(&[fill(&[("Search products", "running")]), click("Search")]), calls(&[fill(&[("Quantity for Road Racer 2", "2")]), click("Add Road Racer 2 to cart")]), done()], 6),
+        ("Add 1 City Walker (search walking)", "shop.html", "document.getElementById('total').textContent === '59'",
+            Some(vec![calls(&[t("search_products", json!({"query": "walking"}))]), calls(&[t("add_to_cart", json!({"id": "p2"}))]), done()]),
+            vec![calls(&[fill(&[("Search products", "walking")]), click("Search")]), calls(&[click("Add City Walker to cart")]), done()], 4),
+        ("Find flights HAN to SGN on 24 Dec", "flights.html", "document.querySelectorAll('#list .f').length === 3 && document.getElementById('from').value === 'HAN'",
+            Some(vec![calls(&[t("search_flights", json!({"from": "HAN", "to": "SGN", "date": "2026-12-24"}))]), done()]),
+            vec![calls(&[fill(&[("From", "Hanoi (HAN)"), ("To", "Ho Chi Minh City (SGN)"), ("Date", "2026-12-24")]), click("Find flights")]), done()], 8),
+        ("Book the cheapest flight HAN to SGN", "flights.html", "window.bookedId === 'VJ133'",
+            Some(vec![calls(&[t("search_flights", json!({"from": "HAN", "to": "SGN", "date": "2026-12-24"}))]), calls(&[t("book_flight", json!({"id": "VJ133"}))]), done()]),
+            vec![calls(&[fill(&[("From", "Hanoi (HAN)"), ("To", "Ho Chi Minh City (SGN)"), ("Date", "2026-12-24")]), click("Find flights")]), calls(&[click("Choose VJ133")]), done()], 9),
+        ("Add three todos", "todo.html", "window.todos.length === 3",
+            Some(vec![calls(&[t("add_todos", json!({"items": ["milk", "eggs", "bread"]}))]), done()]),
+            vec![calls(&[fill(&[("New todo", "milk")]), click("Add todo"), fill(&[("New todo", "eggs")]), click("Add todo"), fill(&[("New todo", "bread")]), click("Add todo")]), done()], 6),
+        ("Add milk and tick it off", "todo.html", "window.todos.length === 1 && window.todos[0].done === true",
+            Some(vec![calls(&[t("add_todos", json!({"items": ["milk"]}))]), calls(&[t("complete_todo", json!({"todo": "milk"}))]), done()]),
+            vec![calls(&[fill(&[("New todo", "milk")]), click("Add todo")]), calls(&[click("milk")]), done()], 3),
+        ("Send a returns message", "contact.html", "document.getElementById('sent').textContent.includes('Returns')",
+            Some(vec![calls(&[t("send_message", json!({"name": "Tien", "email": "tien@example.com", "topic": "Returns", "message": "Wrong size"}))]), done()]),
+            vec![calls(&[fill(&[("Your name", "Tien"), ("Email", "tien@example.com"), ("Topic", "Returns"), ("Message", "Wrong size")]), click("Send message")]), done()], 8),
+        ("Vietnamese recipes under an hour", "recipes.html", "document.querySelectorAll('#l .r').length === 2",
+            Some(vec![calls(&[t("filter_recipes", json!({"cuisine": "Vietnamese", "max_minutes": 60}))]), done()]),
+            vec![calls(&[fill(&[("Cuisine", "Vietnamese"), ("Max minutes", "60")]), click("Filter")]), done()], 5),
+        ("Open the Pho recipe", "recipes.html", "window.openRecipe === 'Pho'",
+            Some(vec![calls(&[t("open_recipe", json!({"name": "Pho"}))]), done()]),
+            vec![calls(&[click("Pho")]), done()], 1),
+        ("Set servings to 4", "recipes.html", "document.getElementById('s').value === '4'",
+            Some(vec![calls(&[t("set_servings", json!({"servings": 4}))]), done()]),
+            vec![calls(&[fill(&[("Servings", "4")])]), done()], 3),
+        // Pages with no WebMCP tools: elements only.
+        ("Sign up on the Team plan", "signup.html", "window.made && window.made.plan === 'Team' && window.made.email === 'tien@example.com'",
+            None, vec![calls(&[fill(&[("Full name", "Tien"), ("Work email", "tien@example.com"), ("Plan", "Team"), ("I agree to the terms", "on")]), click("Create account")]), done()], 8),
+        ("Open the Pricing tab (below the fold)", "pricing.html", "window.tab === 'Pricing'",
+            None, vec![calls(&[click("Pricing")]), done()], 2),
+        ("Search the docs for deploy", "search.html", "window.searched === 'deploy'",
+            None, vec![calls(&[fill(&[("Search the docs", "deploy")]), click("Run search")]), done()], 3),
+        ("Dark mode, Vietnamese, new name, save", "settings.html", "window.saved && window.saved.dark && window.saved.lang === 'vi' && window.saved.name === 'Tien'",
+            None, vec![calls(&[fill(&[("Dark mode", "on"), ("Language", "Tiếng Việt"), ("Display name", "Tien")]), click("Save changes")]), done()], 7),
+        ("Fill a React-style address form", "controlled.html", "(() => new Promise(r => setTimeout(() => r(window.addr && window.addr.street === '12 Hang Bac' && window.addr.city === 'Hanoi'), 150)))()",
+            None, vec![calls(&[fill(&[("Street", "12 Hang Bac"), ("City", "Hanoi")])]), calls(&[click("Continue to payment")]), done()], 5),
+    ];
+    let tasks: Vec<BenchTask> = tasks_raw
+        .into_iter()
+        .map(|(n, p, c, a, mut b, k)| {
+            b.push(done());
+            (n, p, c, a.map(|mut a| {
+                a.push(done());
+                a
+            }), b, k)
+        })
+        .collect();
+    let mut rows = Vec::new();
+    let only = std::env::var("OXIDIVE_WEBBENCH_ONLY").unwrap_or_default();
+    for (name, page, ok_expr, a_script, b_script, screen_steps) in tasks {
+        if !only.is_empty() && !name.contains(&only) {
+            continue;
+        }
+        for (path, script) in [("A webmcp", a_script), ("B element", Some(b_script))] {
+            let Some(script) = script else { continue };
+            let (mut oks, mut secs, mut looks, mut actions, mut held) = (0, Vec::new(), 0, 0, 0);
+            for _ in 0..3 {
+                go(page);
+                let mut d = FakeDesktop::new();
+                d.front = app.into();
+                let mut c = cfg(Mode::Act);
+                c.task = name.into();
+                c.web_link = true;
+                let t0 = Instant::now();
+                let (r, _, got) = run_cfg(script.clone(), c, &mut d, |e, c| if matches!(e, Event::Hold { .. }) { c.answer_hold(true) });
+                if !only.is_empty() {
+                    for m in &got {
+                        if let Some(fr) = m["toolResponse"]["functionResponses"].as_array() {
+                            for f in fr {
+                                println!("  {} -> {}", f["name"], f["response"]);
+                            }
+                        }
+                    }
+                }
+                secs.push(t0.elapsed().as_secs_f64() * 1000.0);
+                looks = r.looks;
+                actions = r.actions;
+                held = r.held;
+                if r.outcome == Outcome::Done && check(ok_expr) {
+                    oks += 1;
+                }
+            }
+            secs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            rows.push(format!("| {name} | {path} | {oks}/3 | {looks} | {actions} | {held} | {:.0} | {screen_steps} |", secs[1]));
+        }
+    }
+    // What each look costs when the link is on: find the tab and read its
+    // tools, on a page with tools and one without.
+    let mut overhead = Vec::new();
+    for page in ["shop.html", "settings.html"] {
+        go(page);
+        let mut ms_list = Vec::new();
+        for _ in 0..20 {
+            let t0 = Instant::now();
+            crate::chrome::with_link(app, |c| {
+                let p = c.front_page("")?;
+                c.tools(&p)
+            })
+            .unwrap();
+            ms_list.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        ms_list.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        overhead.push(format!("{page}: median {:.1} ms, worst {:.1} ms", ms_list[10], ms_list[19]));
+    }
+    println!("\n| Task | Path | Passed | Looks | Actions | Asked user | Median ms (stand-in planner) | On-screen actions today |\n|---|---|---|---|---|---|---|---|");
+    for r in &rows {
+        println!("{r}");
+    }
+    println!("\nLook overhead with the link on: {}", overhead.join("; "));
+}

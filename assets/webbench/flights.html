@@ -1,0 +1,23 @@
+<!doctype html><meta charset=utf-8><title>Fly Cheap</title>
+<style>body{font:15px sans-serif;margin:20px}.f{border:1px solid #ccc;padding:8px;margin:6px 0}</style>
+<h1>Fly Cheap</h1>
+<label>From <select id=from><option value="">Choose</option><option value=HAN>Hanoi (HAN)</option><option value=SGN>Ho Chi Minh City (SGN)</option><option value=DAD>Da Nang (DAD)</option></select></label>
+<label>To <select id=to><option value="">Choose</option><option value=HAN>Hanoi (HAN)</option><option value=SGN>Ho Chi Minh City (SGN)</option><option value=DAD>Da Nang (DAD)</option></select></label>
+<label>Date <input id=date type=date></label> <button id=go>Find flights</button>
+<div id=list></div><p id=booked></p>
+<script>
+let found=[];window.bookedId=null;
+function find(from,to,date){if(!from||!to||!date)throw new Error('from, to and date are needed');
+ found=[{id:'VN201',dep:'07:00',price:1890000},{id:'VJ133',dep:'09:30',price:1290000},{id:'QH205',dep:'13:15',price:1490000}].map(f=>({...f,from,to,date}));
+ document.getElementById('list').innerHTML=found.map(f=>`<div class=f>${f.id} ${f.from}→${f.to} ${f.date} ${f.dep} ${f.price.toLocaleString('vi-VN')} ₫ <button data-id=${f.id}>Choose ${f.id}</button></div>`).join('');
+ document.querySelectorAll('#list button').forEach(b=>b.onclick=()=>book(b.dataset.id));return found;}
+function book(id){if(!found.find(f=>f.id===id))throw new Error('search first');window.bookedId=id;document.getElementById('booked').textContent='Booked '+id;return 'booked '+id;}
+document.getElementById('go').onclick=()=>find(from.value,to.value,date.value);
+const mc=document.modelContext||navigator.modelContext;
+if(mc){
+ mc.registerTool({name:'search_flights',description:'Find flights between two airports (IATA codes HAN, SGN, DAD) on a date (YYYY-MM-DD); returns flights with id, departure time and price in VND',inputSchema:{type:'object',properties:{from:{type:'string',enum:['HAN','SGN','DAD']},to:{type:'string',enum:['HAN','SGN','DAD']},date:{type:'string'}},required:['from','to','date']},annotations:{readOnlyHint:true},
+  async execute({from,to,date}){document.getElementById('from').value=from;document.getElementById('to').value=to;document.getElementById('date').value=date;return JSON.stringify(find(from,to,date))}});
+ mc.registerTool({name:'book_flight',description:'Book a flight found by search_flights, by its id',inputSchema:{type:'object',properties:{id:{type:'string'}},required:['id']},annotations:{consequentialHint:true},
+  async execute({id}){return book(id)}});
+}
+</script>

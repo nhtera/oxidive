@@ -1,0 +1,15 @@
+<!doctype html><meta charset=utf-8><title>Checkout details</title>
+<style>body{font:15px sans-serif;margin:20px}label{display:block;margin:8px 0}</style>
+<h1>Delivery address</h1>
+<div id=app></div>
+<script>
+// A controlled input like React's: the shown value comes from state, and
+// only input events update the state (a script that sets .value alone is undone).
+const state={street:'',city:''};
+function field(key,label){const l=document.createElement('label');l.textContent=label+' ';const i=document.createElement('input');i.placeholder=label;
+ i.addEventListener('input',e=>{state[key]=e.target.value;});
+ setInterval(()=>{if(i.value!==state[key])i.value=state[key];},50);l.appendChild(i);app.appendChild(l);}
+field('street','Street');field('city','City');
+const b=document.createElement('button');b.textContent='Continue to payment';b.onclick=()=>{window.addr={...state};};app.appendChild(b);
+window.addr=null;
+</script>

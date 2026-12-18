@@ -18,6 +18,7 @@ use crate::vision;
 
 mod names;
 mod prompt;
+mod web;
 use names::*;
 use prompt::*;
 pub use prompt::{declarations, declarations_for};
@@ -236,6 +237,10 @@ struct Run<'a> {
     injected: bool,
     /// MCP servers the user added, started for this task.
     mcp: crate::mcp_client::McpClients,
+    /// Chrome link: the page tools sent at the last look, and the last
+    /// reason the link was off (each said once).
+    web_sent: String,
+    web_error: String,
     /// The screen after the last action and the one before, to tell
     /// whether the app's window changed.
     last_after: Option<crate::vision::Frame>,
@@ -1768,6 +1773,7 @@ impl Run<'_> {
                 }
                 Ok(Next::Ok(r))
             }
+            "web_tool" | "web_click" | "web_fill" => self.web_action(call, a, entry),
             name if self.mcp.has(name) => {
                 let (server, tool, read_only) = self.mcp.describe(name).unwrap_or_default();
                 let caption = format!("{tool} ({server})");
@@ -1951,6 +1957,7 @@ The assistant reports: {summary}", self.cfg.task.trim());
         if !notes.is_empty() {
             ctx["notes_for_this_app"] = json!(notes.join(" "));
         }
+        self.web_context(&mut ctx);
         ctx
     }
 
@@ -2031,9 +2038,17 @@ The assistant reports: {summary}", self.cfg.task.trim());
     fn declarations(&self) -> Value {
         let mut v = declarations_for(self.cfg.game);
         if let Some(a) = v.as_array_mut() {
+            if self.cfg.web_link && !self.cfg.game {
+                a.extend(web_declarations().as_array().into_iter().flatten().cloned());
+            }
             a.extend(self.mcp.declarations().iter().cloned());
         }
         v
+    }
+
+    fn system(&self) -> String {
+        let s = system_for(self.cfg.game);
+        if self.cfg.web_link && !self.cfg.game { format!("{s}{WEB}") } else { s }
     }
 
     /// The planner session: Gemini Live for a ws:// address, an
@@ -2041,18 +2056,18 @@ The assistant reports: {summary}", self.cfg.task.trim());
     fn connect(&self, handle: Option<&str>) -> Result<Box<dyn Session>> {
         // A prewarmed session has the ordinary tools, not the game ones.
         let decls = self.declarations();
-        if handle.is_none() && !self.cfg.game && self.mcp.is_empty() {
+        if handle.is_none() && !self.cfg.game && !self.cfg.web_link && self.mcp.is_empty() {
             if let Some(s) = take_prewarmed(&self.planner.url, &self.cfg.model) {
                 return Ok(s);
             }
         }
         if crate::cli_planner::parse(&self.planner.url).is_some() {
-            return Ok(Box::new(crate::cli_planner::CliSession::new(&self.planner.url, &system_for(self.cfg.game), &decls)?));
+            return Ok(Box::new(crate::cli_planner::CliSession::new(&self.planner.url, &self.system(), &decls)?));
         }
         if self.planner.url.starts_with("http://") || self.planner.url.starts_with("https://") {
-            return Ok(Box::new(crate::http_planner::HttpSession::new(&self.planner.url, self.planner.key.as_deref(), &self.cfg.model, &system_for(self.cfg.game), &decls)));
+            return Ok(Box::new(crate::http_planner::HttpSession::new(&self.planner.url, self.planner.key.as_deref(), &self.cfg.model, &self.system(), &decls)));
         }
-        let setup = live::setup_message(&self.cfg.model, &system_for(self.cfg.game), decls, handle);
+        let setup = live::setup_message(&self.cfg.model, &self.system(), decls, handle);
         Ok(Box::new(Live::connect(&self.planner.url, self.planner.key.as_deref(), &setup)?))
     }
 
@@ -2519,6 +2534,8 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         rerun_asked: false,
         injected: false,
         mcp: crate::mcp_client::McpClients::default(),
+        web_sent: String::new(),
+        web_error: String::new(),
         last_after: None,
         prev_after: None,
         t: Totals::default(),

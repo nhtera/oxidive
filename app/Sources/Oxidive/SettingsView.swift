@@ -24,6 +24,7 @@ struct SettingsView: View {
     @AppStorage("verifyDone") private var verifyDone = false
     @AppStorage("checkRisky") private var checkRisky = true
     @AppStorage("gameMode") private var gameMode = false
+    @AppStorage("webLink") private var webLink = false
     @AppStorage("maxActions") private var maxActions = 0
     @AppStorage("routeHard") private var routeHard = true
     @AppStorage("autoUpdate") private var autoUpdate = true
@@ -255,6 +256,11 @@ struct SettingsView: View {
                 }
                 Section(L("MCP servers")) {
                     MCPServersEditor()
+                }
+                Section(L("Chrome link (beta)")) {
+                    Toggle(L("In Chrome, use the web page's own tools (WebMCP) and click and fill pages by name"), isOn: $webLink)
+                    Text(L("Turn it on in Chrome too: open chrome://inspect/#remote-debugging and allow remote debugging. Chrome asks you once to allow the connection."))
+                        .font(.caption).foregroundStyle(.secondary)
                 }
                 Section(L("Recordings")) {
                     Button(L("Open the runs folder")) {

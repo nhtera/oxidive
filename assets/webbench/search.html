@@ -1,0 +1,5 @@
+<!doctype html><meta charset=utf-8><title>Docs search</title>
+<style>body{font:15px sans-serif;margin:20px}</style>
+<h1>Docs</h1><input id=q aria-label="Search the docs" placeholder="Search"><button id=b aria-label="Run search">🔍</button>
+<ol id=r></ol>
+<script>window.searched=null;b.onclick=()=>{window.searched=q.value;r.innerHTML=['Install','Configure','Deploy'].filter(x=>x.toLowerCase().includes(q.value.toLowerCase())||!q.value).map(x=>'<li><a href="#'+x+'">'+x+'</a></li>').join('')||'<li>No results</li>';};</script>

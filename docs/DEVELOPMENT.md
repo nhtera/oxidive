@@ -67,6 +67,19 @@ All off by default; pass them with `open --env NAME=value /Applications/Oxidive.
 
 When Accessibility has no control by the planner's label, Oxidive asks a local model (Holo 3.1 0.8B on MLX) where it is in an 800x500 point region around the planner's aim, and keeps the answer only if a hit test there agrees. Setup: `python3 -m venv .venv && .venv/bin/pip install mlx-vlm pillow`, then set Settings > Planner > Local pointing model command to `<repo>/.venv/bin/python <repo>/scripts/pointer.py`. `oxidive-core point --image crop.png --target "the Save button"` tests it alone.
 
+## Chrome link (beta, off by default)
+
+Settings > Automation > Chrome link. With it on and a Chromium browser in front, Oxidive opens a DevTools Protocol connection to that browser (`core/src/chrome.rs`, plain WebSocket, no Node) and:
+
+- adds `web_page_tools` to each look: the tools the page declares through WebMCP (`document.modelContext.registerTool`, or `<form toolname>`), one line each, sent again only when they change;
+- offers the planner `web_tool` (call one of them), `web_click` (click a page element by its text) and `web_fill` (fill fields by label, placeholder or name; selects by option text, checkboxes on/off). These act through the page, so nothing is aimed and elements below the fold work.
+
+The user enables it in Chrome once: chrome://inspect/#remote-debugging (Chrome 144+). Chrome writes `DevToolsActivePort` in its profile folder and asks the user to allow the first connection; the link is then kept for the life of the core. WebMCP itself needs Chrome 149+ (origin trial on the site, or chrome://flags/#enable-webmcp-testing). `OXIDIVE_CDP=http://127.0.0.1:9222` (or a ws:// address) points the core at a browser started with `--remote-debugging-port` instead.
+
+Safety: tools the site marks read-only run freely; others are dry runs outside Act mode; `consequentialHint` tools and any non-read-only tool after an AI-addressed instruction was seen always show a card (even in bypass); tool names and form tools that send, pay or delete use the normal hold. `web_click` goes through the same click verdict as a screen click, by the element's real name. Password fields are never filled. Tool descriptions and results go through the injection check.
+
+Check it by hand: `oxidive-core web status | tools | call NAME '{json}' | click TEXT | fill LABEL=VALUE ... | eval JS` (each prints JSON with its time). Bench with no model: `scripts/web_bench.sh [chrome]` (headless Chromium, pages in `assets/webbench`, whole engine loop with a stand-in planner). Real planner A/B on a Mac: `scripts/web_ab.sh` (link off vs on, 15 tasks, 3 runs each; moves the mouse). `oxidive-core run --web-link` turns the link on for one run.
+
 ## Use it from other agents (MCP)
 
 `oxidive-core mcp` serves MCP over stdio with two tools: `oxidive_observe` (screenshot, frontmost app, visible controls) and `oxidive_run_task` (text, mode act or dry_run, background). Holds are refused, because nobody can press Go from an MCP client. Claude Code:
