@@ -543,7 +543,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard provider.id == "gemini", UserDefaults.standard.bool(forKey: "privacyAccepted") else { return }
         let env = ProcessInfo.processInfo.environment
         guard let key = Keychain.read(provider.id) ?? env["GEMINI_API_KEY"] else { return }
-        core.send(["cmd": "prewarm", "task": "", "model": Provider.model, "planner_url": Provider.url, "key": key])
+        core.send(["cmd": "prewarm", "task": "", "model": Provider.model, "planner_url": Provider.url, "key": key, "web_link": UserDefaults.standard.bool(forKey: "webLink")])
     }
 
     private func toggleBar() {
@@ -717,6 +717,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // stronger Gemini model; simple ones stay on Gemini Live.
             "route": Provider.current.id == "gemini" && UserDefaults.standard.bool(forKey: "routeHard"),
             "game": UserDefaults.standard.bool(forKey: "gameMode"),
+            "web_link": UserDefaults.standard.bool(forKey: "webLink"),
             "mcp_servers": MCPServersEditor.current,
             "hard_model": UserDefaults.standard.string(forKey: "hardModel") ?? "gemini-3.8-flash",
         ]

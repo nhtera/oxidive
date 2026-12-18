@@ -73,6 +73,26 @@ pub(super) fn system_for(game: bool) -> String {
     if game { format!("{SYSTEM}{GAME}") } else { SYSTEM.to_string() }
 }
 
+/// Added to the system prompt when the Chrome link is on.
+pub(super) const WEB: &str = " CHROME LINK: while a Chrome tab is in front, each look may carry web_page_tools, tools the web page itself offers (name: what it does; input fields). When one of them does what the next steps would do by clicking and typing (search, filter, add to cart, book, fill and send a form), call web_tool with its name and input instead: one call replaces many clicks. \
+For the page's own links, buttons and fields (not the browser's tabs, address bar or menus), web_click and web_fill act through the page by visible name, with no aiming, even below the fold; use them before click and type_text inside a web page. If they say nothing is named so, use click as usual.";
+
+/// The Chrome link's tools.
+pub(super) fn web_declarations() -> Value {
+    let s = json!({"type": "STRING"});
+    let f = |name: &str, desc: &str, props: Value, req: &[&str]| {
+        json!({"name": name, "description": desc, "behavior": "BLOCKING", "parameters": {"type": "OBJECT", "properties": props, "required": req}})
+    };
+    json!([
+        f("web_tool", "Call a tool the web page in front offers (listed in web_page_tools): name is the tool's name, input its fields as a JSON object in a string, such as {\"query\": \"red shoes\", \"size\": \"M\"}.",
+          json!({"name": s, "input": s}), &["name"]),
+        f("web_click", "In a Chrome tab, click a link, button, tab or checkbox of the page by its visible text or label, through the page itself (no aiming; it scrolls to it).",
+          json!({"text": s, "expect": s}), &["text"]),
+        f("web_fill", "In a Chrome tab, fill the page's fields in one step: fields is a list of {label, value}, each label the field's visible label, placeholder or name. A drop-down takes the option's text; a checkbox takes on or off. Press the page's button with web_click afterwards.",
+          json!({"fields": {"type": "ARRAY", "items": {"type": "OBJECT", "properties": {"label": s, "value": s}, "required": ["label", "value"]}}}), &["fields"]),
+    ])
+}
+
 pub(super) fn base_declarations() -> Value {
     let f = |name: &str, desc: &str, props: Value, req: &[&str]| {
         json!({"name": name, "description": desc, "behavior": "BLOCKING", "parameters": {"type": "OBJECT", "properties": props, "required": req}})

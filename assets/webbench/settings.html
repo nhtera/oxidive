@@ -1,0 +1,8 @@
+<!doctype html><meta charset=utf-8><title>Settings</title>
+<style>body{font:15px sans-serif;margin:20px}label{display:block;margin:8px 0}</style>
+<h1>Settings</h1>
+<label><input type=checkbox id=dark> Dark mode</label>
+<label>Language <select id=lang><option value=en>English</option><option value=vi>Tiếng Việt</option><option value=ja>日本語</option></select></label>
+<label>Display name <input id=dn value="old name"></label>
+<button id=save>Save changes</button><p id=st></p>
+<script>window.saved=null;save.onclick=()=>{window.saved={dark:dark.checked,lang:lang.value,name:dn.value};st.textContent='Saved';};</script>

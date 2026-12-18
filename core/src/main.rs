@@ -291,7 +291,7 @@ fn serve(fake: bool) -> Result<()> {
                     std::thread::spawn(move || {
                         // Only a real planner: a stand-in lives with its task.
                         if let Ok((planner, None)) = planner_for(&cfg, fake) {
-                            oxidive_core::engine::prewarm(&planner, &cfg.model);
+                            oxidive_core::engine::prewarm(&planner, &cfg.model, cfg.web_link);
                         }
                     });
                 }
@@ -382,6 +382,7 @@ fn run(args: &[String], fake: bool) -> Result<()> {
         "verify_done": args.iter().any(|a| a == "--verify-done"),
         "route": args.iter().any(|a| a == "--route"),
         "game": args.iter().any(|a| a == "--game"),
+        "web_link": args.iter().any(|a| a == "--web-link"),
         // --mcp-config <file>: the user's MCP servers, as mcpServers JSON.
         "mcp_servers": arg(args, "--mcp-config").and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()).unwrap_or_default(),
         "settle_first": arg(args, "--settle").as_deref() == Some("first"),
@@ -439,7 +440,7 @@ fn run(args: &[String], fake: bool) -> Result<()> {
     }
     // --prewarm: open the planner session first, as the command bar does.
     if args.iter().any(|a| a == "--prewarm") {
-        oxidive_core::engine::prewarm(&planner, &cfg.model);
+        oxidive_core::engine::prewarm(&planner, &cfg.model, cfg.web_link);
     }
     // Terminal runs are recorded too, so they can be replayed.
     let rec = if fake { None } else { recorder(&cfg.task) };
@@ -814,6 +815,88 @@ fn models(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// The Chrome link by hand, to check it and to time it:
+/// `oxidive-core web [--app "Google Chrome"] [--url PREFIX] [--timeout S] status | tools | call NAME JSON | click TEXT | fill LABEL=VALUE... | eval JS`.
+/// Each line printed is JSON with the step's time in ms.
+fn web(args: &[String]) -> Result<()> {
+    // Never hang a script: the whole command has a deadline (default 20 s).
+    let secs = arg(args, "--timeout").and_then(|s| s.parse::<f64>().ok()).unwrap_or(20.0);
+    let owned: Vec<String> = args.to_vec();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(web_inner(&owned));
+    });
+    match rx.recv_timeout(std::time::Duration::from_secs_f64(secs)) {
+        Ok(r) => r,
+        Err(_) => {
+            println!("{}", serde_json::json!({"error": format!("no answer from Chrome in {secs} s"), "out": null}));
+            std::process::exit(2);
+        }
+    }
+}
+
+fn web_inner(args: &[String]) -> Result<()> {
+    use oxidive_core::chrome;
+    let app = arg(args, "--app").unwrap_or_else(|| "Google Chrome".into());
+    let rest: Vec<&String> = {
+        let mut v = Vec::new();
+        let mut skip = false;
+        for a in &args[1..] {
+            if skip {
+                skip = false;
+                continue;
+            }
+            if a == "--app" || a == "--title" || a == "--url" || a == "--timeout" {
+                skip = true;
+                continue;
+            }
+            v.push(a);
+        }
+        v
+    };
+    let title = arg(args, "--title").unwrap_or_default();
+    let what = rest.first().map(|s| s.as_str()).unwrap_or("status");
+    let t = std::time::Instant::now();
+    let url = arg(args, "--url").unwrap_or_default();
+    let page = chrome::with_link(&app, |c| c.front_page_at(&title, &url))?;
+    let link_ms = t.elapsed().as_secs_f64() * 1000.0;
+    let t = std::time::Instant::now();
+    let out: serde_json::Value = match what {
+        "status" => chrome::with_link(&app, |c| Ok(serde_json::json!({"endpoint": c.endpoint, "page": page, "url": c.evaluate(&page, "location.href")?})))?,
+        "tools" => {
+            let tools = chrome::with_link(&app, |c| c.tools(&page))?;
+            serde_json::json!(tools.iter().map(chrome::WebTool::line).collect::<Vec<_>>())
+        }
+        "call" => {
+            let name = rest.get(1).map(|s| s.as_str()).unwrap_or("");
+            let input: serde_json::Value = serde_json::from_str(rest.get(2).map(|s| s.as_str()).unwrap_or("{}"))?;
+            let o = chrome::with_link(&app, |c| c.call_tool(&page, name, &input, std::time::Duration::from_secs(30)))?;
+            serde_json::json!({"ok": o.ok, "text": o.text, "navigated": o.navigated})
+        }
+        "click" => {
+            let text = rest.get(1).map(|s| s.as_str()).unwrap_or("");
+            let f = chrome::with_link(&app, |c| {
+                let f = c.find_clickable(&page, text)?;
+                c.click_found(&page)?;
+                Ok(f)
+            })?;
+            serde_json::json!({"clicked": f.name, "role": f.role})
+        }
+        "fill" => {
+            let mut done = Vec::new();
+            for pair in &rest[1..] {
+                let (l, v) = pair.split_once('=').unwrap_or((pair.as_str(), ""));
+                done.push(serde_json::json!({"label": l, "now": chrome::with_link(&app, |c| c.fill(&page, l, v))?}));
+            }
+            serde_json::json!(done)
+        }
+        "eval" => chrome::with_link(&app, |c| c.evaluate(&page, rest.get(1).map(|s| s.as_str()).unwrap_or("1")))?,
+        other => bail!("unknown web command {other:?}"),
+    };
+    println!("{}", serde_json::json!({"what": what, "link_ms": (link_ms * 10.0).round() / 10.0, "ms": (t.elapsed().as_secs_f64() * 10000.0).round() / 10.0, "out": out}));
+    Ok(())
+}
+
 fn main() -> Result<()> {
     install_panic_hook();
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -831,6 +914,16 @@ fn main() -> Result<()> {
         Some("runner") => runner(&args, fake),
         Some("flyer") => flyer(&args, fake),
         Some("tapper") => tapper(&args, fake),
+        Some("web") => web(&args),
+        // The resident Chrome link holder (started by the first user of the link).
+        #[cfg(unix)]
+        Some("web-link") => {
+            let path = oxidive_core::chrome_hold::socket_path();
+            match oxidive_core::chrome_hold::bind(&path)? {
+                Some(l) => oxidive_core::chrome_hold::serve(l, &path, Some(oxidive_core::chrome_hold::idle())),
+                None => Ok(()),
+            }
+        }
         Some("mcp") => oxidive_core::mcp::serve(&|cfg| planner_for(cfg, fake).map(|(p, m)| {
             // Keep a stand-in planner alive for the whole call.
             std::mem::forget(m);

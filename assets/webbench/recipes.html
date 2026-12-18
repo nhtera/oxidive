@@ -1,0 +1,21 @@
+<!doctype html><meta charset=utf-8><title>Recipes</title>
+<style>body{font:15px sans-serif;margin:20px}.r{padding:4px}</style>
+<h1>Recipes</h1>
+<label>Cuisine <select id=c><option value="">Any</option><option>Vietnamese</option><option>Italian</option><option>Japanese</option></select></label>
+<label>Max minutes <input id=m type=number value=120></label> <button id=fb>Filter</button>
+<div id=l></div><div id=detail></div><label>Servings <input id=s type=number value=2></label>
+<script>
+const R=[{name:'Pho',c:'Vietnamese',min:180},{name:'Goi cuon',c:'Vietnamese',min:30},{name:'Banh xeo',c:'Vietnamese',min:45},{name:'Carbonara',c:'Italian',min:25},{name:'Ramen',c:'Japanese',min:90}];
+window.openRecipe=null;
+function filt(c,m){const r=R.filter(x=>(!c||x.c===c)&&x.min<=m);l.innerHTML=r.map(x=>`<div class=r><a href="#${x.name}" data-n="${x.name}">${x.name}</a> ${x.min} min</div>`).join('');l.querySelectorAll('a').forEach(a=>a.onclick=e=>{e.preventDefault();openR(a.dataset.n)});return r;}
+function openR(n){const x=R.find(r=>r.name.toLowerCase()===n.toLowerCase());if(!x)throw new Error('no recipe '+n);window.openRecipe=x.name;detail.textContent='Open: '+x.name;return 'opened '+x.name;}
+fb.onclick=()=>filt(c.value,+m.value);filt('',999);
+for(let i=0;i<40;i++)document.body.insertAdjacentHTML('beforeend','<p>Notes on cooking, part '+i+'.</p>');
+document.body.insertAdjacentHTML('beforeend','<button id=pr>Print shopping list</button><p id=printed></p>');pr.onclick=()=>printed.textContent='printed';
+const mc=document.modelContext||navigator.modelContext;
+if(mc){
+ mc.registerTool({name:'filter_recipes',description:'List recipes by cuisine and maximum cooking time',inputSchema:{type:'object',properties:{cuisine:{type:'string',enum:['Vietnamese','Italian','Japanese']},max_minutes:{type:'number'}}},annotations:{readOnlyHint:true},async execute({cuisine='',max_minutes=999}){c.value=cuisine;m.value=max_minutes;return JSON.stringify(filt(cuisine,max_minutes))}});
+ mc.registerTool({name:'open_recipe',description:'Open a recipe by name',inputSchema:{type:'object',properties:{name:{type:'string'}},required:['name']},annotations:{readOnlyHint:true},async execute({name}){return openR(name)}});
+ mc.registerTool({name:'set_servings',description:'Set the number of servings',inputSchema:{type:'object',properties:{servings:{type:'number'}},required:['servings']},async execute({servings}){s.value=servings;return 'servings '+servings}});
+}
+</script>

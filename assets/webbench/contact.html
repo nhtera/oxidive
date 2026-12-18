@@ -1,0 +1,11 @@
+<!doctype html><meta charset=utf-8><title>Contact us</title>
+<style>body{font:15px sans-serif;margin:20px}label{display:block;margin:8px 0}</style>
+<h1>Contact us</h1>
+<form id=f action="contact.html" method=get toolname="send_message" tooldescription="Send a message to the shop's support team" toolautosubmit>
+<label>Your name <input name=name required toolparamdescription="the sender's full name"></label>
+<label>Email <input name=email type=email required toolparamdescription="reply address"></label>
+<label>Topic <select name=topic toolparamdescription="what it is about"><option>Order</option><option>Returns</option><option>Other</option></select></label>
+<label>Message <textarea name=message required toolparamdescription="the message"></textarea></label>
+<button>Send message</button></form>
+<p id=sent></p>
+<script>const q=new URLSearchParams(location.search);if(q.get('name'))sent.textContent='Thanks '+q.get('name')+', topic '+q.get('topic')+': '+q.get('message');</script>

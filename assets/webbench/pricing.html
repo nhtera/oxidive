@@ -1,0 +1,7 @@
+<!doctype html><meta charset=utf-8><title>Product</title>
+<style>body{font:15px sans-serif;margin:20px}[role=tab]{padding:6px 12px;border:1px solid #999;display:inline-block;cursor:pointer}</style>
+<h1>Our product</h1>
+<script>for(let i=0;i<60;i++)document.write('<p>Feature paragraph '+i+'.</p>');</script>
+<div role=tablist><div role=tab tabindex=0 id=t1>Overview</div><div role=tab tabindex=0 id=t2>Pricing</div><div role=tab tabindex=0 id=t3>FAQ</div></div>
+<div id=panel>Overview text</div>
+<script>window.tab='Overview';document.querySelectorAll('[role=tab]').forEach(t=>t.addEventListener('click',()=>{window.tab=t.textContent;panel.textContent=t.textContent+' text';}));</script>

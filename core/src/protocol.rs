@@ -151,6 +151,11 @@ pub struct TaskConfig {
     /// paying and opening addresses not in the request ask the user first.
     #[serde(default = "yes")]
     pub injection_guard: bool,
+    /// Chrome link (beta): when a Chromium browser is in front and the user
+    /// allowed remote debugging in it, offer the page's WebMCP tools and
+    /// click and fill page elements by name through the page itself.
+    #[serde(default)]
+    pub web_link: bool,
     /// The user's MCP servers (`mcpServers` JSON), offered as extra tools.
     #[serde(default)]
     pub mcp_servers: serde_json::Value,

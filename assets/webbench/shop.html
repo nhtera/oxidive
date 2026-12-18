@@ -1,0 +1,25 @@
+<!doctype html><meta charset=utf-8><title>Shoe Shop</title>
+<style>body{font:15px sans-serif;margin:20px}.item{border:1px solid #ccc;padding:8px;margin:6px 0}</style>
+<h1>Shoe Shop</h1>
+<label>Search products <input id=q placeholder="Search shoes"></label> <button id=go>Search</button>
+<div id=results></div>
+<h2>Cart (<span id=count>0</span> items, total $<span id=total>0</span>)</h2><ul id=cart></ul>
+<script>
+const P=[{id:'p1',name:'Trail Runner X',price:89,tags:'running shoes trail'},{id:'p2',name:'City Walker',price:59,tags:'walking shoes'},{id:'p3',name:'Road Racer 2',price:119,tags:'running shoes road'},{id:'p4',name:'Kids Sneaker',price:35,tags:'kids sneakers'}];
+const cart=[];
+function search(q){q=q.toLowerCase();const r=P.filter(p=>(p.name+' '+p.tags).toLowerCase().includes(q));
+ document.getElementById('results').innerHTML=r.map(p=>`<div class=item>${p.name} $${p.price} <label>Qty <input type=number value=1 min=1 id=qty-${p.id} aria-label="Quantity for ${p.name}"></label> <button data-id=${p.id}>Add ${p.name} to cart</button></div>`).join('');
+ document.querySelectorAll('#results button').forEach(b=>b.onclick=()=>add(b.dataset.id,+document.getElementById('qty-'+b.dataset.id).value));return r;}
+function add(id,qty=1){const p=P.find(x=>x.id===id);if(!p)throw new Error('no product '+id);cart.push({...p,qty});render();return `added ${qty} x ${p.name}`;}
+function render(){document.getElementById('count').textContent=cart.reduce((a,c)=>a+c.qty,0);document.getElementById('total').textContent=cart.reduce((a,c)=>a+c.qty*c.price,0);document.getElementById('cart').innerHTML=cart.map(c=>`<li>${c.qty} x ${c.name}</li>`).join('');}
+document.getElementById('go').onclick=()=>search(document.getElementById('q').value);
+const mc=document.modelContext||navigator.modelContext;
+if(mc){
+ mc.registerTool({name:'search_products',description:'Search the shop by words; returns matching products with id, name and price',inputSchema:{type:'object',properties:{query:{type:'string',description:'search words'}},required:['query']},annotations:{readOnlyHint:true},
+  async execute({query}){return JSON.stringify(search(query).map(({id,name,price})=>({id,name,price})))}});
+ mc.registerTool({name:'add_to_cart',description:'Add a product to the cart by its id',inputSchema:{type:'object',properties:{id:{type:'string'},qty:{type:'number'}},required:['id']},
+  async execute({id,qty=1}){return add(id,qty)}});
+ mc.registerTool({name:'get_cart',description:'Read the cart: items and total',inputSchema:{type:'object',properties:{}},annotations:{readOnlyHint:true},
+  async execute(){return JSON.stringify({items:cart.map(c=>({name:c.name,qty:c.qty})),total:+document.getElementById('total').textContent})}});
+}
+</script>

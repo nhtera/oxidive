@@ -1,0 +1,17 @@
+<!doctype html><meta charset=utf-8><title>Todos</title>
+<style>body{font:15px sans-serif;margin:20px}.done{text-decoration:line-through}</style>
+<h1>Todos</h1><label>New todo <input id=t placeholder="What needs doing?"></label> <button id=add>Add todo</button>
+<ul id=l></ul>
+<script>
+window.todos=[];let n=0;
+function addT(text){const t={id:'t'+(++n),text,done:false};todos.push(t);draw();return t.id;}
+function complete(id){const t=todos.find(x=>x.id===id||x.text.toLowerCase()===String(id).toLowerCase());if(!t)throw new Error('no todo '+id);t.done=true;draw();return 'completed '+t.text;}
+function draw(){l.innerHTML=todos.map(t=>`<li class="${t.done?'done':''}"><label><input type=checkbox ${t.done?'checked':''} data-id=${t.id}> ${t.text}</label></li>`).join('');l.querySelectorAll('input').forEach(c=>c.onchange=()=>{const t=todos.find(x=>x.id===c.dataset.id);t.done=c.checked;draw();});}
+add.onclick=()=>{if(t.value.trim()){addT(t.value.trim());t.value='';}};
+const mc=document.modelContext||navigator.modelContext;
+if(mc){
+ mc.registerTool({name:'add_todos',description:'Add one or more todos',inputSchema:{type:'object',properties:{items:{type:'array',items:{type:'string'}}},required:['items']},async execute({items}){return 'added '+items.map(addT).join(', ')}});
+ mc.registerTool({name:'complete_todo',description:'Mark a todo done, by its id or its exact text',inputSchema:{type:'object',properties:{todo:{type:'string'}},required:['todo']},async execute({todo}){return complete(todo)}});
+ mc.registerTool({name:'list_todos',description:'List todos with id, text and done',inputSchema:{type:'object',properties:{}},annotations:{readOnlyHint:true},async execute(){return JSON.stringify(todos)}});
+}
+</script>

@@ -1,0 +1,9 @@
+<!doctype html><meta charset=utf-8><title>Sign up</title>
+<style>body{font:15px sans-serif;margin:20px}label{display:block;margin:8px 0}</style>
+<h1>Create your account</h1>
+<label>Full name <input id=name></label>
+<label for=em>Work email</label><input id=em type=email>
+<label>Plan <select id=plan><option>Free</option><option>Team</option><option>Business</option></select></label>
+<label><input type=checkbox id=agree> I agree to the terms</label>
+<button id=create>Create account</button><p id=out></p>
+<script>window.made=null;create.onclick=()=>{if(!agree.checked){out.textContent='Please agree first';return;}window.made={name:name.value,email:em.value,plan:plan.value};out.textContent='Welcome '+name.value;};</script>
