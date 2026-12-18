@@ -252,6 +252,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         setIcon(.idle)
         let menu = NSMenu()
+        // Most used first; maintenance at the bottom, just above Quit.
         let ask = NSMenuItem(title: L("Ask Oxidive"), action: #selector(menuAsk), keyEquivalent: " ")
         ask.keyEquivalentModifierMask = [.option]
         ask.target = self
@@ -261,6 +262,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         recentMenu.delegate = self
         recentItem.submenu = recentMenu
         menu.addItem(recentItem)
+        recipesItem = NSMenuItem(title: L("Recipes"), action: nil, keyEquivalent: "")
+        let recipesMenu = NSMenu()
+        recipesMenu.delegate = self
+        recipesItem.submenu = recipesMenu
+        menu.addItem(recipesItem)
         sharedItem = NSMenuItem(title: L("Screen shared with the planner"), action: nil, keyEquivalent: "")
         sharedItem.isHidden = true
         menu.addItem(sharedItem)
@@ -271,23 +277,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let rec = NSMenuItem(title: L("Flight Recorder"), action: #selector(menuRecorder), keyEquivalent: "r")
         rec.target = self
         menu.addItem(rec)
+        menu.addItem(.separator())
         let setup = NSMenuItem(title: L("Set Up Oxidive…"), action: #selector(menuSetup), keyEquivalent: "")
         setup.target = self
         menu.addItem(setup)
-        updateItem = NSMenuItem(title: L("Check for Updates…"), action: #selector(menuUpdate), keyEquivalent: "")
-        updateItem.target = self
-        menu.addItem(updateItem)
-        recipesItem = NSMenuItem(title: L("Recipes"), action: nil, keyEquivalent: "")
-        let recipesMenu = NSMenu()
-        recipesMenu.delegate = self
-        recipesItem.submenu = recipesMenu
-        menu.addItem(recipesItem)
-        let diag = NSMenuItem(title: L("Copy Diagnostics"), action: #selector(menuDiagnostics), keyEquivalent: "")
-        diag.target = self
-        menu.addItem(diag)
         let runs = NSMenuItem(title: L("Open Runs Folder"), action: #selector(menuRuns), keyEquivalent: "")
         runs.target = self
         menu.addItem(runs)
+        let diag = NSMenuItem(title: L("Copy Diagnostics"), action: #selector(menuDiagnostics), keyEquivalent: "")
+        diag.target = self
+        menu.addItem(diag)
+        updateItem = NSMenuItem(title: L("Check for Updates…"), action: #selector(menuUpdate), keyEquivalent: "")
+        updateItem.target = self
+        menu.addItem(updateItem)
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: L("Quit Oxidive"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         statusItem.menu = menu

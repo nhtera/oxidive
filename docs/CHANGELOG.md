@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.10.2, 2026-12-18
+
+- The menu and Settings put what you use most first. Menu: Ask, Recent Tasks, Recipes; then Settings and Flight Recorder; then Set Up, Runs Folder, Diagnostics and Check for Updates just above Quit.
+- Settings > General: Shortcuts, Interface language, Permissions, and Updates last. Planner: provider, key and model first, then multi-step tasks. Voice: mode, language, microphone, test and reply voice first; the speech-to-text engine in its own section below. Actions & Safety: speed, limits and your instructions first; in Safety, the ask-before choice first and the rarely changed switches last.
+
 ## 0.10.1, 2026-12-18
 
 - AirPods and other Bluetooth microphones: when the microphone turns on, AirPods switch profile and their rate changes (44.1 to 48 kHz). Oxidive now taps the input in its real format and, after a change, waits for it to settle and opens the microphone again, instead of hearing nothing or failing with "Input HW format and tap format not matching".
