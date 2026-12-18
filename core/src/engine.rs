@@ -258,6 +258,11 @@ struct Run<'a> {
     /// "done" can be checked against.
     seen_text: String,
     quotes_checked: bool,
+    /// Text typed this task that no field showed afterwards (the click
+    /// before it missed the field): a done is sent back once while it is set.
+    typed_missing: Option<String>,
+    /// The text field the last click went to: typing should land there.
+    last_field: Option<String>,
     numbers_checked: bool,
     /// A done with no action yet was sent back once.
     nothing_done_checked: bool,
@@ -910,7 +915,12 @@ impl Run<'_> {
                         let app = self.d.front_app().unwrap_or_default();
                         // Background: press through Accessibility and leave the
                         // pointer alone; real input only if that is not possible.
-                        let background = self.cfg.background && !needs_real_input(&app);
+                        // A text field in a web page: Chrome takes the
+                        // Accessibility press but keeps the focus where it was,
+                        // and text inserted that way never shows. Use the
+                        // pointer for it, even in the background mode.
+                        let page_field = is_browser(&app) && matches!(role.as_str(), "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField");
+                        let background = self.cfg.background && !needs_real_input(&app) && !page_field;
                         let mut by_ax = false;
                         let fancy = button == "middle" || !mods.is_empty();
                         let plain = !right && count == 1 && !fancy;
@@ -928,6 +938,18 @@ impl Run<'_> {
                             }
                         })?;
                         entry["by_accessibility"] = json!(by_ax);
+                        // A click on a text field must leave the focus in it:
+                        // it once landed while Chrome kept its address bar
+                        // focused, and the search text went into the address.
+                        let field = matches!(role.as_str(), "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField");
+                        self.last_field = if field { Some(name.clone()) } else { None };
+                        if field && plain {
+                            let inside = |e: &Element| e.name == name || (e.x <= x && x <= e.x + e.w && e.y <= y && y <= e.y + e.h);
+                            if !self.d.focused().as_ref().is_some_and(inside) {
+                                let ok = self.d.focus_field(x, y).unwrap_or(false) && self.d.focused().as_ref().is_some_and(inside);
+                                entry["focused_by_accessibility"] = json!(ok);
+                            }
+                        }
                         // Switches and checkboxes flip back with a second click;
                         // other clicks may change things Undo cannot reach.
                         if plain && matches!(role.as_str(), "AXCheckBox" | "AXSwitch" | "AXRadioButton") {
@@ -1192,7 +1214,8 @@ impl Run<'_> {
                         if typing && a["replace"].as_bool() == Some(true) && !one_line {
                             entry["replace_ignored"] = json!("the focused element is not a one-line field");
                         }
-                        let background = self.cfg.background && !needs_real_input(&app);
+                        // Web pages ignore text set through Accessibility: keys.
+                        let background = self.cfg.background && !needs_real_input(&app) && !is_browser(&app);
                         // A game move (an arrow key) shows within a short
                         // animation: wait less for it than for a window.
                         let arrow = !typing && matches!(v.trim().to_lowercase().as_str(), "up" | "down" | "left" | "right" | "space" | "w" | "a" | "s" | "d");
@@ -1250,6 +1273,41 @@ impl Run<'_> {
                             if let Some(now) = self.d.focused_value().filter(|t| !t.is_empty() && *t != v && !v.ends_with(t.as_str())) {
                                 let shown: String = now.chars().take(160).collect();
                                 result["field_now_reads"] = json!(shown);
+                            }
+                        }
+                        // Did the text go in? Read the focused field back: a
+                        // click that missed the field leaves it empty, and the
+                        // model would press Search and call it done.
+                        if typing && v.trim().chars().count() >= 2 && !v.contains('\n') && !v.contains('\t') {
+                            let now = self.d.focused();
+                            let norm = |t: &str| t.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect::<String>();
+                            let field = now.as_ref().is_some_and(|e| matches!(e.role.as_str(), "AXTextField" | "AXComboBox" | "AXSearchField" | "AXTextArea"));
+                            let browser = is_browser(&app);
+                            // In the browser's address bar after a click on a
+                            // field in the page: the text went to the address.
+                            let address = |n: &str| n.to_lowercase().contains("address");
+                            let in_address = browser && now.as_ref().is_some_and(|e| address(&e.name)) && self.last_field.as_deref().is_some_and(|f| !address(f));
+                            if in_address {
+                                let _ = self.d.key("escape");
+                            }
+                            let missing = if in_address {
+                                true
+                            } else if field {
+                                self.d.focused_value().is_some_and(|t| !norm(&t).contains(&norm(&v)) && !(!t.trim().is_empty() && v.ends_with(t.trim())))
+                            } else {
+                                browser && now.as_ref().map_or(true, |e| e.role == "AXWebArea")
+                            };
+                            if missing {
+                                result["warning"] = json!(if in_address {
+                                    format!("the text went into the browser's address bar, not into “{}” (put back with Escape). Click that field by its name and type again", self.last_field.clone().unwrap_or_default())
+                                } else if field {
+                                    format!("the text did not go in: the focused field does not show “{}”. Click the field itself (by its name) and type again", v.trim())
+                                } else {
+                                    "the text went nowhere: no field on the page had the focus. Click the field itself (by its name) and type again".to_string()
+                                });
+                                self.typed_missing = Some(v.trim().to_string());
+                            } else {
+                                self.typed_missing = None;
                             }
                         }
                         Ok(Next::Ok(result))
@@ -1543,6 +1601,15 @@ impl Run<'_> {
                                 missing.iter().map(|m| format!("\"{m}\"")).collect::<Vec<_>>().join(", ")
                             )})));
                         }
+                    }
+                }
+                // Text typed into nothing (the click missed the field) is
+                // not a search done, whatever was pressed after it.
+                if mode == Mode::Act {
+                    if let Some(t) = self.typed_missing.take() {
+                        return Ok(Next::Failed(json!({"ok": false, "error": format!(
+                            "not done: the text you typed (“{t}”) never showed in a field, so what came after it ran without it. Click the field by its name, type it again, check the field shows it, then finish the step."
+                        )})));
                     }
                 }
                 if let Some(why) = self.doubt_done(&summary, entry) {
@@ -2854,6 +2921,8 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         read_since_change: false,
         seen_text: String::new(),
         quotes_checked: false,
+        typed_missing: None,
+        last_field: None,
         numbers_checked: false,
         nothing_done_checked: false,
         work_app: None,
@@ -3018,3 +3087,9 @@ pub fn run_task(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &
 #[cfg(test)]
 mod tests;
 
+
+/// A web browser, by the name the Mac shows in front ("Chrome", "Safari").
+pub(crate) fn is_browser(app: &str) -> bool {
+    let a = app.to_lowercase();
+    ["chrome", "safari", "firefox", "arc", "brave", "edge", "chromium", "vivaldi", "opera", "orion", "zen"].iter().any(|b| a.contains(b))
+}

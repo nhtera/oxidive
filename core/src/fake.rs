@@ -113,7 +113,7 @@ impl Desktop for FakeDesktop {
         Some(self.front.clone())
     }
     fn focused_value(&mut self) -> Option<String> {
-        Some(self.typed.concat())
+        Some(format!("{}{}", self.typed.concat(), self.ax_inserted.concat()))
     }
     fn click(&mut self, x: i32, y: i32) -> Result<()> {
         self.clicks.push((x, y));

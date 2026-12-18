@@ -584,6 +584,34 @@ impl Desktop for MacDesktop {
         }
     }
 
+    fn focus_field(&mut self, x: f64, y: f64) -> Result<bool> {
+        unsafe {
+            let sys = CFType::wrap_under_create_rule(AXUIElementCreateSystemWide() as CFTypeRef);
+            let mut hit: AXUIElementRef = std::ptr::null_mut();
+            if AXUIElementCopyElementAtPosition(sys.as_CFTypeRef() as AXUIElementRef, x as f32, y as f32, &mut hit) != kAXErrorSuccess || hit.is_null() {
+                return Ok(false);
+            }
+            let mut el = CFType::wrap_under_create_rule(hit as CFTypeRef);
+            if is_own(el.as_CFTypeRef() as AXUIElementRef) {
+                return Ok(false);
+            }
+            for _ in 0..4 {
+                let e = el.as_CFTypeRef() as AXUIElementRef;
+                let role = string_attr(e, "AXRole");
+                if role == "AXSecureTextField" || role == "AXWindow" || role == "AXWebArea" {
+                    return Ok(false);
+                }
+                if role.contains("Text") || role == "AXComboBox" || role == "AXSearchField" {
+                    let yes = core_foundation::boolean::CFBoolean::true_value();
+                    return Ok(AXUIElementSetAttributeValue(e, CFString::new("AXFocused").as_concrete_TypeRef(), yes.as_CFTypeRef()) == kAXErrorSuccess);
+                }
+                let Some(parent) = copy_attr(e, "AXParent") else { return Ok(false) };
+                el = parent;
+            }
+            Ok(false)
+        }
+    }
+
     fn ax_insert(&mut self, text: &str) -> Result<bool> {
         unsafe {
             let Ok(app) = front_app_element() else { return Ok(false) };

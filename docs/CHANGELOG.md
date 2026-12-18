@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.12.3, 2026-12-19
+
+- Typing into a field on a web page works in the background mode again. Chrome took the Accessibility click on a search box but kept the focus elsewhere, so the text went nowhere or into the address bar, and Oxidive still reported the search done. Text fields in web pages now get the real pointer and keys. Checked through the app: 9 of 10 bench runs ended with the right page state (Todos 5 of 5, Docs search 4 of 5, the fifth still running at 45 s), against 0 of 10 before.
+- After typing, Oxidive reads the field back. If the text is not there, or it landed in the browser's address bar (put back with Escape), the model is told, and a "done" after it goes back once.
+- A click on a text field that leaves the focus elsewhere moves the focus into the field.
+
 ## 0.12.2, 2026-12-18
 
 - Settings > Voice > Speech to text is now a list of speech models, like OxiMux's: Gemini Live (cloud, fastest), the Mac's own recognizer, and seven models that run on this Mac and download when picked, each with its size and what it is good at, and a Recommended mark for your language: Zipformer Vietnamese (57 MB, 10.2% of words wrong on real Vietnamese speech, fast), Whisper Turbo, Whisper Large v3, Whisper Small, Parakeet v2 (English), Parakeet v3 (25 European languages) and SenseVoice (Chinese, English, Japanese, Korean, Cantonese). A model on this Mac keeps your voice here and needs no key; it can be removed again. The on-device helper now runs Zipformer, Whisper, Parakeet and SenseVoice. Checked: a Vietnamese sentence through Zipformer came back word for word.

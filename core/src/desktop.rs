@@ -152,6 +152,11 @@ pub trait Desktop {
     fn ax_press(&mut self, _x: f64, _y: f64) -> Result<bool> {
         Ok(false)
     }
+    /// Give the text field under this point the keyboard focus through
+    /// Accessibility (a click that landed but left the focus elsewhere).
+    fn focus_field(&mut self, _x: f64, _y: f64) -> Result<bool> {
+        Ok(false)
+    }
     /// Background mode: insert text at the focused field's caret through
     /// Accessibility. False when the field does not take it.
     fn ax_insert(&mut self, _text: &str) -> Result<bool> {

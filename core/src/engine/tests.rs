@@ -944,3 +944,42 @@ fn quoted_names_are_found_in_a_summary() {
     assert!(quoted_names("No quotes here").is_empty());
 }
 
+
+#[test]
+fn text_typed_into_no_field_sends_done_back_once() {
+    let mut d = FakeDesktop::new();
+    d.front = "Chrome".into();
+    d.elements.push(Element { role: "AXWebArea".into(), name: "Docs".into(), x: 0.0, y: 80.0, w: 1000.0, h: 500.0, ..Default::default() });
+    d.focused_role = "AXWebArea".into();
+    let script = vec![calls(&[("type_text", json!({"text": "deploy"}))]), calls(&[("done", json!({"summary": "Searched for deploy"}))]), calls(&[("done", json!({"summary": "Searched for deploy"}))])];
+    let (r, _, got) = run(script, Mode::Act, &mut d, nothing);
+    assert_eq!(r.outcome, Outcome::Done, "{}", r.summary);
+    let rs: Vec<String> = got.iter().filter_map(|v| v.get("toolResponse")).map(|t| t.to_string()).collect();
+    assert!(rs.iter().any(|t| t.contains("the text went nowhere")), "{rs:?}");
+    assert!(rs.iter().any(|t| t.contains("never showed in a field")), "{rs:?}");
+}
+
+#[test]
+fn text_that_shows_in_the_field_is_not_questioned() {
+    assert!(is_browser("Chrome") && is_browser("Safari") && !is_browser("TextEdit"));
+    let mut d = FakeDesktop::new();
+    d.front = "Chrome".into();
+    let script = vec![calls(&[("type_text", json!({"text": "deploy"}))]), calls(&[("done", json!({"summary": "Searched"}))])];
+    let (r, _, got) = run(script, Mode::Act, &mut d, nothing);
+    assert_eq!(r.outcome, Outcome::Done);
+    assert!(!got.iter().any(|v| v.to_string().contains("never showed")));
+}
+
+#[test]
+fn text_that_lands_in_the_address_bar_is_caught() {
+    let mut d = FakeDesktop::new();
+    d.front = "Chrome".into();
+    d.elements.insert(0, Element { role: "AXTextField".into(), name: "Address and search bar".into(), x: 100.0, y: 5.0, w: 600.0, h: 25.0, ..Default::default() });
+    let script = vec![calls(&[click("Search", at(450.0, 50.0)), ("type_text", json!({"text": "deploy"}))]), calls(&[("done", json!({"summary": "Searched"}))]), calls(&[("done", json!({"summary": "Searched"}))])];
+    let (r, _, got) = run(script, Mode::Act, &mut d, nothing);
+    assert_eq!(r.outcome, Outcome::Done);
+    let all: String = got.iter().map(|v| v.to_string()).collect();
+    assert!(all.contains("address bar"), "{all}");
+    assert!(all.contains("never showed in a field"));
+    assert!(d.keys.contains(&"escape".to_string()));
+}
