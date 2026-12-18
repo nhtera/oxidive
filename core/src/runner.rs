@@ -645,6 +645,9 @@ pub fn run(host: &mut dyn Host, cfg: &Config, area: Rect, cancel: &dyn Fn() -> b
         // place) without making a game with no such scene wait for nothing;
         // `intro_secs` is only the longest such a scene may last.
         let need = if cfg.start_key.is_some() && cfg.intro_secs > 0.0 { 5 } else { 1 };
+        // On a dense screen the box wobbles by a few pixels up and down from
+        // look to look; sideways it must not move at all (Dino slides in).
+        let tol = |p: (usize, usize, usize, usize)| (p.3 / 8).max(2);
         let give_up = host.now() + cfg.intro_secs.max(0.0) + 2.0;
         let mut found: Option<(Rect, f64)> = None;
         let mut anchor: Option<(usize, usize, usize, usize)> = None;
@@ -654,7 +657,7 @@ pub fn run(host: &mut dyn Host, cfg: &Config, area: Rect, cancel: &dyn Fn() -> b
             let k = f.w as f64 / area.2.max(1.0);
             let p = locate(&f);
             match (p, anchor) {
-                (Some(p), Some(l)) if p.0.abs_diff(l.0) <= 2 && p.1.abs_diff(l.1) <= 2 && p.3.abs_diff(l.3) <= 2 => same += 1,
+                (Some(p), Some(l)) if p.0.abs_diff(l.0) <= 2 && p.1.abs_diff(l.1) <= tol(p) && p.3.abs_diff(l.3) <= tol(p) => same += 1,
                 _ => {
                     anchor = p;
                     same = 0;
