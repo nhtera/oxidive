@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Game mode, three new local reflexes that play at the screen's speed (about 20 ms a look) with no model in the loop. They assume nothing about a game's numbers: each finds the player, measures speed, key lag and jump or lift from what it sees, and plays until game over.
+  - `runner`, for side-scrolling jump games such as Chrome Dino: tracks every obstacle with its own speed, jumps on time to contact, holds the key for a full jump, can fall fast, and keeps going through the night colours. On the real Chrome Dino on a Mac it ran 5 minutes without dying, twice (417 s without fast fall, 300 s with it).
+  - `flyer`, for fly-through-the-gap games such as Flappy Bird, also over busy, scrolling backgrounds: on the open-source Floppy Bird it passed 28, 27 and 106 pipes in three games on a Mac, and 366 pipes without dying in a longer run on Linux.
+  - `tapper`, for games where notes fall onto targets: 146 of 146 notes within 50 ms on the test game.
+- Limits: the page must have keyboard focus; the flyer's player must have colours the background lacks; the tapper needs targets that light up on a press and has no held notes. These tools were tested from the command line (`oxidive-core runner|flyer|tapper`), not yet through the app's Game mode.
+
 ## 0.10.5, 2026-12-18
 
 - AirPods microphone, rebuilt: the microphone is now captured with an Audio Queue that asks for 16 kHz mono, instead of AVAudioEngine. AirPods change their rate the moment their microphone opens (48 to 24 or 16 kHz); the engine then stopped itself or refused its tap ("Input HW format and tap format not matching", -10868). The queue converts from whatever the device gives, so the change no longer matters: tested by changing the input's rate mid-sentence, and the sentence came through whole. Other Mac dictation apps made the same move for the same reason.
