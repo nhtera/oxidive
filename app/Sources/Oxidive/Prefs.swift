@@ -72,12 +72,20 @@ enum Prefs {
     /// downloaded and the language is Vietnamese, else Apple's recognizer.
     static var voiceEngine: String {
         let e = chosenVoiceEngine
-        let vi = voiceLanguage.hasPrefix("vi")
-        if e == "zipformer" { return SpeechModel.command != nil ? e : "mac" }
+        if e == "local" || e == "zipformer" { return localModel?.command(language: voiceLanguage) != nil ? "local" : "mac" }
         guard e == "live" || e == "gemini" else { return e }
         let hasKey = Keychain.read("gemini") != nil || ProcessInfo.processInfo.environment["GEMINI_API_KEY"] != nil
         if hasKey { return e }
-        return vi && SpeechModel.command != nil ? "zipformer" : "mac"
+        // No key: a model on this Mac for this language, else Apple's.
+        let r = LocalModel.by(LocalModel.recommended(for: voiceLanguage))
+        return r?.command(language: voiceLanguage) != nil ? "local" : "mac"
+    }
+    /// The model on this Mac that listens when the engine is "local".
+    static var localModel: LocalModel? {
+        let e = chosenVoiceEngine
+        if e == "zipformer" { return LocalModel.by("zipformer-vi") }
+        if e != "local" { return LocalModel.by(LocalModel.recommended(for: voiceLanguage)) }
+        return LocalModel.by(UserDefaults.standard.string(forKey: "localModel") ?? "") ?? LocalModel.by(LocalModel.recommended(for: voiceLanguage))
     }
     static var voiceLanguage: String { UserDefaults.standard.string(forKey: "voiceLanguage") ?? "vi-VN" }
     static var replyVoice: String { UserDefaults.standard.string(forKey: "replyVoice") ?? "gemini" }

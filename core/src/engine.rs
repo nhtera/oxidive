@@ -257,6 +257,7 @@ struct Run<'a> {
     /// Every text read_text returned this task: the evidence a result in
     /// "done" can be checked against.
     seen_text: String,
+    quotes_checked: bool,
     numbers_checked: bool,
     /// A done with no action yet was sent back once.
     nothing_done_checked: bool,
@@ -1524,6 +1525,26 @@ impl Run<'_> {
                         )})));
                     }
                 }
+                // A name the summary quotes ("milk") that nothing on screen
+                // shows was not really done: the model once typed "milk",
+                // clicked Add while the field was empty, read an empty list
+                // and still reported it added. Ask once, with what shows.
+                if mode == Mode::Act && self.t.actions > 0 && !self.quotes_checked {
+                    let quoted = quoted_names(&summary);
+                    if !quoted.is_empty() {
+                        let shown: String = self.d.elements().iter().map(|e| e.name.as_str()).collect::<Vec<_>>().join(" ");
+                        let norm = |t: &str| t.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect::<String>();
+                        let hay = norm(&format!("{shown} {}", self.seen_text));
+                        let missing: Vec<&String> = quoted.iter().filter(|q| !hay.contains(&norm(q))).collect();
+                        if !missing.is_empty() {
+                            self.quotes_checked = true;
+                            return Ok(Next::Failed(json!({"ok": false, "error": format!(
+                                "not done: your summary names {}, but nothing on the screen shows it now (no control or text read has it). Look again: if it is not there, the step did not work (a button pressed with an empty field, a value typed into the wrong place); do it again and check it shows, then call done.",
+                                missing.iter().map(|m| format!("\"{m}\"")).collect::<Vec<_>>().join(", ")
+                            )})));
+                        }
+                    }
+                }
                 if let Some(why) = self.doubt_done(&summary, entry) {
                     return Ok(Next::Failed(json!({"ok": false, "error": why})));
                 }
@@ -2749,6 +2770,28 @@ fn clean_text(t: &str) -> String {
 /// Numbers (three digits or more) in `summary` that appear neither in the
 /// task nor in the text read on screen. Separators are ignored, so
 /// "69,104" and "69104" match.
+/// Names quoted in a summary ("milk", “Feed Regress”): 2 to 60 characters.
+pub(crate) fn quoted_names(summary: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for (open, close) in [('"', '"'), ('“', '”'), ('\'', '\''), ('‘', '’')] {
+        let mut rest = summary;
+        while let Some(i) = rest.find(open) {
+            let after = &rest[i + open.len_utf8()..];
+            let Some(j) = after.find(close) else { break };
+            let q = after[..j].trim();
+            // An apostrophe inside a word is not a quote.
+            let word_before = rest[..i].chars().last().is_some_and(|c| c.is_alphanumeric());
+            if !(open == '\'' && word_before) && (2..=60).contains(&q.chars().count()) && !q.contains('\n') {
+                out.push(q.to_string());
+            }
+            rest = &after[j + close.len_utf8()..];
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
 pub(crate) fn made_up_numbers(summary: &str, task: &str, seen: &str) -> Vec<String> {
     let nums = |t: &str| -> Vec<String> {
         let mut out = Vec::new();
@@ -2810,6 +2853,7 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         requirements_checked: false,
         read_since_change: false,
         seen_text: String::new(),
+        quotes_checked: false,
         numbers_checked: false,
         nothing_done_checked: false,
         work_app: None,

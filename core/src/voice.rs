@@ -76,7 +76,12 @@ pub fn run(url: &str, rx: Receiver<VoiceMsg>, emit: &dyn Fn(Event)) {
                 text.clear();
                 ending = None;
                 pcm.clear();
-                local_cmd = l.filter(|c| !c.trim().is_empty());
+                // Another model picked: the helper for the old one goes.
+                let new_cmd = l.filter(|c| !c.trim().is_empty());
+                if new_cmd != local_cmd {
+                    local = None;
+                }
+                local_cmd = new_cmd;
                 if let Some(cmd) = local_cmd.as_deref() {
                     if local.is_none() {
                         local = crate::pointer::Pointer::start(cmd).map_err(|e| emit(Event::Error { text: format!("on-device voice: {e:#}") })).ok();

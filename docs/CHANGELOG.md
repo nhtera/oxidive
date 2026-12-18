@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.12.2, 2026-12-18
+
+- Settings > Voice > Speech to text is now a list of speech models, like OxiMux's: Gemini Live (cloud, fastest), the Mac's own recognizer, and seven models that run on this Mac and download when picked, each with its size and what it is good at, and a Recommended mark for your language: Zipformer Vietnamese (57 MB, 10.2% of words wrong on real Vietnamese speech, fast), Whisper Turbo, Whisper Large v3, Whisper Small, Parakeet v2 (English), Parakeet v3 (25 European languages) and SenseVoice (Chinese, English, Japanese, Korean, Cantonese). A model on this Mac keeps your voice here and needs no key; it can be removed again. The on-device helper now runs Zipformer, Whisper, Parakeet and SenseVoice. Checked: a Vietnamese sentence through Zipformer came back word for word.
+- A "done" that names something in quotes ("milk") which nothing on screen shows goes back to the model once, to check the step really worked.
+
 ## 0.12.1, 2026-12-18
 
 - Opens what you named as soon as you pause: "Open Calculator … (a pause) … and compute 12 times 7" opens Calculator during the pause. Measured, 3 runs each: first action at 1.6 s from your first word instead of 4.6 to 5.2 s, 2.1 s before you finish speaking; the answer was right every time. Only opening an app or a page starts this way, so more words afterwards change nothing.

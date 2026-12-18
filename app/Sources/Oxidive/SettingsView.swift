@@ -191,21 +191,12 @@ struct SettingsView: View {
                     }
                 }
                 Section(L("Speech to text")) {
-                    Picker(L("Speech to text"), selection: $voiceEngine) {
-                        Text(L("Straight to Gemini Live (fastest)")).tag("live")
-                        Text(L("Mac built-in")).tag("mac")
-                        Text(L("Gemini")).tag("gemini")
-                        Text(L("Whisper on this Mac")).tag("whisper")
-                        Text(L("Vietnamese on this Mac (Zipformer)")).tag("zipformer")
-                    }
-                    if voiceLanguage.hasPrefix("vi") || voiceEngine == "zipformer" {
-                        SpeechModelRow()
-                    }
+                    SpeechModelPicker(engine: $voiceEngine, language: voiceLanguage)
                     if voiceEngine == "mac" {
                         Text(MacListener.onDevice(voiceLanguage) ? "Recognized on this Mac." : "This language goes through Apple's servers. Pick Whisper to keep it on this Mac.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
-                    if voiceEngine == "whisper" {
+                    if voiceEngine == "whisper" || !sttCmd.isEmpty {
                         TextField(L("On-device speech-to-text command"), text: $sttCmd)
                             .help(L("e.g. /path/.venv/bin/python /path/scripts/stt.py"))
                     }
@@ -506,35 +497,85 @@ struct MCPServersEditor: View {
 }
 
 /// Download the Vietnamese on-device speech model (about 57 MB).
-struct SpeechModelRow: View {
-    @State private var ready = SpeechModel.ready
-    @State private var busy = false
+/// Settings > Voice > Speech to text: Gemini Live in the cloud, Apple's
+/// recognizer, or a model on this Mac, each with its size and what it is
+/// good at; a model downloads when picked.
+struct SpeechModelPicker: View {
+    @Binding var engine: String
+    let language: String
+    @AppStorage("localModel") private var localModel = ""
+    @State private var busy = ""
     @State private var problem = ""
+    @State private var tick = 0
+
+    private var current: String {
+        if engine == "zipformer" { return "zipformer-vi" }
+        if engine == "local" { return localModel.isEmpty ? LocalModel.recommended(for: language) : localModel }
+        return engine
+    }
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(L("Vietnamese speech model on this Mac"))
-                Text(problem.isEmpty ? L("About 57 MB. Spoken tasks in Vietnamese are recognized on this Mac, with no Gemini key; used by itself when there is no key.") : problem)
-                    .font(.caption).foregroundStyle(problem.isEmpty ? Color.secondary : Color.orange)
-            }
-            Spacer()
-            if ready {
-                Label(L("Ready"), systemImage: "checkmark.circle.fill").foregroundStyle(.green).font(.caption)
-            } else if busy {
-                ProgressView().controlSize(.small)
-            } else {
-                Button(L("Download")) {
-                    busy = true
-                    problem = ""
-                    SpeechModel.download { p in
-                        busy = false
-                        problem = p ?? ""
-                        ready = SpeechModel.ready
+        VStack(alignment: .leading, spacing: 0) {
+            row(id: "live", title: L("Gemini Live (cloud)"), size: "", detail: L("Fastest, no download. Your voice goes with your request to Google."), ready: true) { engine = "live" }
+            Divider()
+            row(id: "mac", title: L("Mac built-in"), size: "", detail: MacListener.onDevice(language) ? L("Recognized on this Mac.") : L("For this language your voice goes to Apple's servers."), ready: true) { engine = "mac" }
+            ForEach(LocalModel.all) { m in
+                Divider()
+                let ready = m.ready
+                row(id: m.id, title: m.name, size: "\(m.sizeMB) MB", detail: m.note, ready: ready, recommended: m.id == LocalModel.recommended(for: language), model: m) {
+                    if ready {
+                        localModel = m.id
+                        engine = "local"
+                    } else {
+                        busy = m.id
+                        problem = ""
+                        m.download { p in
+                            busy = ""
+                            problem = p ?? ""
+                            tick += 1
+                            if p == nil {
+                                localModel = m.id
+                                engine = "local"
+                            }
+                        }
                     }
                 }
             }
+            if !problem.isEmpty {
+                Text(problem).font(.caption).foregroundStyle(.orange).padding(.top, 4)
+            }
+            Text(L("Models on this Mac keep your voice here and need no key. Nothing downloads until you pick one."))
+                .font(.caption).foregroundStyle(.secondary).padding(.top, 6)
         }
+        .id(tick)
+    }
+
+    private func row(id: String, title: String, size: String, detail: String, ready: Bool, recommended: Bool = false, model: LocalModel? = nil, pick: @escaping () -> Void) -> some View {
+        HStack(alignment: .center, spacing: 10) {
+            Image(systemName: current == id ? "checkmark.circle.fill" : "waveform")
+                .foregroundStyle(current == id ? Color.accentColor : Color.secondary).frame(width: 18)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(title)
+                    if !size.isEmpty { Text(size).font(.caption).foregroundStyle(.secondary) }
+                    if recommended { Text(L("Recommended")).font(.caption2).padding(.horizontal, 5).padding(.vertical, 1).background(Capsule().fill(Color.accentColor.opacity(0.2))) }
+                }
+                Text(detail).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 8)
+            if busy == id {
+                ProgressView().controlSize(.small)
+            } else if current == id {
+                Text(L("In use")).font(.caption).foregroundStyle(.green)
+            } else {
+                Button(ready ? L("Use") : L("Download")) { pick() }.disabled(!busy.isEmpty)
+            }
+            if let model, ready, current != id {
+                Button { model.remove(); tick += 1 } label: { Image(systemName: "trash") }
+                    .buttonStyle(.borderless).help(L("Remove this model from the Mac"))
+            }
+        }
+        .padding(.vertical, 6)
     }
 }
 

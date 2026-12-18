@@ -827,10 +827,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         var cmd: [String: Any] = ["cmd": "voice_start"]
         if Prefs.voiceEngine == "mac" {
             // The Mac recognizes the speech; the core is not involved.
-        } else if Prefs.voiceEngine == "zipformer", let local = SpeechModel.command {
-            // Vietnamese recognized on this Mac: no key, nothing sent.
+        } else if Prefs.voiceEngine == "local", let local = Prefs.localModel?.command(language: Prefs.voiceLanguage) {
+            // Recognized on this Mac: no key, nothing sent.
             cmd["local"] = local
-            cmd["language"] = "vi"
+            cmd["language"] = String(Prefs.voiceLanguage.prefix(2))
         } else if Prefs.voiceEngine == "whisper" && !Prefs.sttCmd.isEmpty {
             // The voice stays on this Mac: no key goes with it.
             cmd["local"] = Prefs.sttCmd

@@ -934,3 +934,13 @@ fn web_bench() {
     }
     println!("\nLook overhead with the link on: {}", overhead.join("; "));
 }
+
+#[test]
+fn quoted_names_are_found_in_a_summary() {
+    use super::quoted_names;
+    assert_eq!(quoted_names("Added the todo \"milk\" and marked it done."), vec!["milk".to_string()]);
+    assert_eq!(quoted_names("Đã thêm todo “milk” và đánh dấu."), vec!["milk".to_string()]);
+    assert!(quoted_names("I've opened the user's settings").is_empty(), "apostrophes are not quotes");
+    assert!(quoted_names("No quotes here").is_empty());
+}
+
