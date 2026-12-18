@@ -248,6 +248,90 @@ pub fn player_box(f: &Frame, pal: &Backdrop, m: (usize, usize, usize, usize)) ->
     (x0 != usize::MAX && x1 - x0 >= 4 && y1 - y0 >= 4).then(|| (x0, y0, x1 - x0 + 1, y1 - y0 + 1))
 }
 
+/// The game's own rectangle (x0, y0, x1, y1) inside a picture of a whole
+/// window or screen, around the patch `m` where the player moved: out from
+/// the player to the nearest long straight edges that stand still (the
+/// frame of the game, a toolbar's line). `first` is an earlier picture: a
+/// wall's edge has moved since, the game's frame has not. With no such
+/// edge on a side, that side stays the picture's own.
+pub fn field(first: &Frame, f: &Frame, m: (usize, usize, usize, usize)) -> (usize, usize, usize, usize) {
+    let (w, h) = (f.w, f.h);
+    if first.w != w || first.h != h || w < 40 || h < 40 {
+        return (0, 0, w.saturating_sub(1), h.saturating_sub(1));
+    }
+    let step = |g: &Frame, xa: usize, ya: usize, xb: usize, yb: usize| {
+        let (p, q) = (at(g, xa, ya), at(g, xb, yb));
+        (p[0] as i32 - q[0] as i32).abs() + (p[1] as i32 - q[1] as i32).abs() + (p[2] as i32 - q[2] as i32).abs() > 24
+    };
+    let (pw, ph) = (m.2 - m.0 + 1, m.3 - m.1 + 1);
+    let mid = (m.1 + m.3) / 2;
+    // How far an edge at column x runs up and down through the player's row.
+    let vrun = |x: usize| {
+        let on = |y: usize| step(f, x - 2, y, x + 2, y) && step(first, x - 2, y, x + 2, y);
+        let (mut top, mut miss, mut y) = (mid, 0, mid);
+        while y > 0 && miss <= 3 {
+            y -= 1;
+            if on(y) {
+                (top, miss) = (y, 0);
+            } else {
+                miss += 1;
+            }
+        }
+        let (mut bottom, mut miss, mut y) = (mid, 0, mid);
+        while y + 1 < h && miss <= 3 {
+            y += 1;
+            if on(y) {
+                (bottom, miss) = (y, 0);
+            } else {
+                miss += 1;
+            }
+        }
+        bottom - top
+    };
+    let need = (4 * ph).max(h / 6);
+    let (mut x0, mut x1) = (0, w - 1);
+    for x in (2..m.0.saturating_sub(pw)).rev() {
+        if vrun(x) >= need {
+            x0 = x + 3;
+            break;
+        }
+    }
+    for x in (m.2 + pw).min(w)..w.saturating_sub(2) {
+        if vrun(x) >= need {
+            x1 = x - 3;
+            break;
+        }
+    }
+    // A row is an edge when most of it, between those sides, is one.
+    let hrow = |y: usize| {
+        let n = (x0..=x1).step_by(2).filter(|&x| step(f, x, y - 2, x, y + 2) && step(first, x, y - 2, x, y + 2)).count();
+        n * 2 * 10 >= (x1 - x0 + 1) * 6
+    };
+    let (mut y0, mut y1) = (0, h - 1);
+    for y in (2..m.1.saturating_sub(ph)).rev() {
+        if hrow(y) {
+            y0 = y + 3;
+            break;
+        }
+    }
+    for y in (m.3 + ph).min(h)..h.saturating_sub(2) {
+        if hrow(y) {
+            y1 = y - 3;
+            break;
+        }
+    }
+    (x0, y0, x1, y1)
+}
+
+fn crop(f: &Frame, r: (usize, usize, usize, usize)) -> Frame {
+    let (w, h) = (r.2 - r.0 + 1, r.3 - r.1 + 1);
+    let mut data = Vec::with_capacity(w * h * 4);
+    for y in r.1..=r.3 {
+        data.extend_from_slice(&f.data[(y * f.w + r.0) * 4..(y * f.w + r.2 + 1) * 4]);
+    }
+    Frame { w, h, data, bgra: f.bgra }
+}
+
 /// The pure part: pictures of the field (from just behind the player to its
 /// right edge, full height) in, presses out.
 pub struct Pilot {
@@ -758,6 +842,7 @@ impl Pilot {
 /// keep it in the gaps until the game is over. `area` is in points.
 pub fn run(host: &mut dyn Host, cfg: &Config, area: Rect, cancel: &dyn Fn() -> bool) -> Result<Vec<GameStats>> {
     let begin = host.now();
+    let mut area = area;
     let mut games = Vec::new();
     let mut false_starts = 0;
     let mut n = 0;
@@ -775,6 +860,7 @@ pub fn run(host: &mut dyn Host, cfg: &Config, area: Rect, cancel: &dyn Fn() -> b
         // Every moving thing is followed: (its boxes, looks since last seen).
         let mut chains: Vec<(Vec<(usize, usize, usize, usize)>, usize)> = Vec::new();
         let mut tapped = 0.0;
+        let mut first: Option<Frame> = None;
         for i in 0..36 {
             // A press now and then keeps it in the air, with time between
             // them to see it fall.
@@ -809,13 +895,42 @@ pub fn run(host: &mut dyn Host, cfg: &Config, area: Rect, cancel: &dyn Fn() -> b
                 let steps: Vec<i64> = c.0.windows(2).map(|w| (w[1].1 + w[1].3) as i64 - (w[0].1 + w[0].3) as i64).collect();
                 steps.iter().any(|d| *d <= -6) && steps.iter().any(|d| *d >= 6)
             });
-            if let Some(c) = player {
-                let m = c.0[c.0.len() - 1];
-                let pal = Backdrop::learn(&b, (m.0.saturating_sub(6), m.2 + 6));
+            if let Some(mut m) = player.map(|c| c.0[c.0.len() - 1]) {
+                let mut b = b;
+                let mut cut = false;
+                // The backdrop is learnt from the first picture: by now a
+                // wall may already be in sight.
+                let mut early = first.take();
+                // On a whole window or screen, keep only the game's own
+                // rectangle: the rest (toolbars, the page, other windows)
+                // has every colour, and would hide the player and the walls.
+                if let Some(first) = &mut early {
+                    let r = field(first, &b, m);
+                    if r != (0, 0, b.w - 1, b.h - 1) {
+                        let k = b.w as f64 / area.2.max(1.0);
+                        area = (area.0 + r.0 as f64 / k, area.1 + r.1 as f64 / k, (r.2 - r.0 + 1) as f64 / k, (r.3 - r.1 + 1) as f64 / k);
+                        b = crop(&b, r);
+                        *first = crop(first, r);
+                        m = (m.0 - r.0, m.1 - r.1, m.2 - r.0, m.3 - r.1);
+                        cut = true;
+                        if std::env::var_os("OXIDIVE_RUNNER_TRACE").is_some() {
+                            eprintln!("field={r:?} area={area:?}");
+                        }
+                    }
+                }
+                let pal = Backdrop::learn(early.as_ref().unwrap_or(&b), (m.0.saturating_sub(6), m.2 + 6));
                 if let Some(p) = player_box(&b, &pal, m) {
                     found = Some((p, pal, b.w));
                     break;
                 }
+                if cut {
+                    // The pictures are another size from here on.
+                    chains.clear();
+                } else {
+                    first = early;
+                }
+            } else if first.is_none() {
+                first = Some(b);
             }
             host.sleep(0.06);
         }
@@ -979,6 +1094,29 @@ mod tests {
                 self.tick();
             }
         }
+    }
+
+    #[test]
+    fn finds_the_game_inside_a_window() {
+        // A 300x200 game at (100, 60) on a page of another colour, with a
+        // wall that has moved between the two pictures.
+        let page = |wall: usize| {
+            let (w, h) = (640, 400);
+            let mut data = vec![240u8; w * h * 4];
+            for y in 60..260 {
+                for x in 100..400 {
+                    let c: [u8; 3] = if (wall..wall + 30).contains(&x) && !(120..190).contains(&y) { [40, 120, 60] } else { [190, 227, 242] };
+                    data[(y * w + x) * 4..(y * w + x) * 4 + 3].copy_from_slice(&c);
+                }
+            }
+            Frame { w, h, data, bgra: false }
+        };
+        let (x0, y0, x1, y1) = field(&page(340), &page(300), (150, 140, 175, 165));
+        assert!((100..=106).contains(&x0) && (393..=399).contains(&x1), "{x0}..{x1}");
+        assert!((60..=66).contains(&y0) && (253..=259).contains(&y1), "{y0}..{y1}");
+        // A picture of the game alone stays whole.
+        let f = crop(&page(300), (100, 60, 399, 259));
+        assert_eq!(field(&crop(&page(340), (100, 60, 399, 259)), &f, (50, 80, 75, 105)), (0, 0, 299, 199));
     }
 
     #[test]
