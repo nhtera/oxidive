@@ -497,11 +497,14 @@ impl Session for CliSession {
     }
 
     fn send_text(&mut self, text: &str) -> Result<()> {
-        self.send_turn(text)
+        let (text, _) = crate::redact::text(text);
+        self.send_turn(&text)
     }
 
     fn send_results(&mut self, results: &[(FnCall, Value)], jpeg: Option<&[u8]>) -> Result<()> {
         for (c, r) in results {
+            let mut r = r.clone();
+            crate::redact::value(&mut r);
             self.pending.push(format!("Result of {}: {}", c.name, r));
         }
         match jpeg {

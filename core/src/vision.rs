@@ -190,6 +190,21 @@ pub fn mask_outside(f: &mut Frame, keep: &[(usize, usize, usize, usize)]) {
     }
 }
 
+/// Paint over these rectangles (a password manager's windows).
+pub fn mask_inside(f: &mut Frame, hide: &[(usize, usize, usize, usize)]) {
+    for &(x0, y0, w, h) in hide {
+        for y in y0.min(f.h)..(y0 + h).min(f.h) {
+            let row = y * f.w * 4;
+            for x in x0.min(f.w)..(x0 + w).min(f.w) {
+                let p = row + x * 4;
+                f.data[p] = 24;
+                f.data[p + 1] = 24;
+                f.data[p + 2] = 24;
+            }
+        }
+    }
+}
+
 /// Crop (x, y, w, h), shrink to at most `max_w` wide, encode as JPEG.
 pub fn encode_jpeg(f: &Frame, crop: Option<(usize, usize, usize, usize)>, max_w: usize, quality: u8) -> Result<Vec<u8>> {
     // A crop is kept inside the frame: one reaching past its edge (a zoom

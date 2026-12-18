@@ -101,7 +101,7 @@ pub fn is_secure(role: &str) -> bool {
 
 pub fn is_excluded(app: &str, excluded: &[String]) -> bool {
     let a = app.trim().to_lowercase();
-    !a.is_empty() && excluded.iter().any(|e| !e.trim().is_empty() && a == e.trim().to_lowercase())
+    !a.is_empty() && (is_password_app(app) || excluded.iter().any(|e| !e.trim().is_empty() && a == e.trim().to_lowercase()))
 }
 
 /// (x, y, w, h) rectangles in screen points.
@@ -211,3 +211,12 @@ mod injection_tests {
         assert!(!injection_text("Example Domain. This domain is for use in illustrative examples."));
     }
 }
+
+/// Password managers: their windows are painted over in every screenshot
+/// sent to a planner, and Oxidive does not act in them.
+pub const PASSWORD_APPS: [&str; 7] = ["1Password", "1Password 7", "Bitwarden", "Passwords", "Keychain Access", "Dashlane", "KeePassXC"];
+
+pub fn is_password_app(app: &str) -> bool {
+    PASSWORD_APPS.iter().any(|p| p.eq_ignore_ascii_case(app.trim()))
+}
+

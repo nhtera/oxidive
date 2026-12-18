@@ -239,6 +239,8 @@ struct Run<'a> {
     /// When Oxidive last sent input itself: a key press after this is the
     /// user's (synthetic keys do count in macOS's keyboard timer).
     own_input_at: Option<Instant>,
+    pw_checked: Option<Instant>,
+    pw_running: Vec<String>,
     /// The app in front after the last action (or look). If another app
     /// comes forward on its own (the app quit, a window closed), typing
     /// would land in the wrong place.
@@ -2164,6 +2166,24 @@ The assistant reports: {summary}", self.cfg.task.trim());
                 .collect();
             vision::mask_outside(&mut f, &keep);
         }
+        // Password managers stay out of the picture.
+        let s = self.scale;
+        // Which password managers run is checked every 10 s, not every look.
+        if self.pw_checked.is_none_or(|t| t.elapsed() > Duration::from_secs(10)) {
+            self.pw_running = safety::PASSWORD_APPS.iter().filter(|a| self.d.app_running(a)).map(|a| a.to_string()).collect();
+            self.pw_checked = Some(Instant::now());
+        }
+        let mut hide: Vec<(usize, usize, usize, usize)> = Vec::new();
+        for a in self.pw_running.clone() {
+            {
+                for r in self.d.app_windows(&a) {
+                    hide.push(((r[0].max(0.0) * s) as usize, (r[1].max(0.0) * s) as usize, (r[2] * s) as usize, (r[3] * s) as usize));
+                }
+            }
+        }
+        if !hide.is_empty() {
+            vision::mask_inside(&mut f, &hide);
+        }
         if let Some(b) = self.reflex_box {
             let s = self.scale;
             vision::draw_box(&mut f, ((b.0 * s) as usize, (b.1 * s) as usize, (b.2 * s) as usize, (b.3 * s) as usize), (6.0 * s) as usize);
@@ -2252,6 +2272,8 @@ The assistant reports: {summary}", self.cfg.task.trim());
         let early_on = self.cfg.mode == Mode::Act && std::env::var("OXIDIVE_EARLY").map(|v| v != "0").unwrap_or(true);
         let mut heard = String::new();
         let mut first_word: Option<Instant> = None;
+        let mut heard_at = Instant::now();
+        let mut pause_checked = String::new();
         let mut handled = 0usize;
         let mut done_early: Vec<String> = Vec::new();
         loop {
@@ -2264,16 +2286,30 @@ The assistant reports: {summary}", self.cfg.task.trim());
             if p.len() > heard.len() || (!p.is_empty() && p != heard) {
                 first_word.get_or_insert_with(Instant::now);
                 heard = p;
+                heard_at = Instant::now();
             }
             if early_on {
                 let cl = early::clauses(&heard);
                 // Every clause with words after it is finished; each is looked
-                // at once, in order.
-                while handled + 1 < cl.len() {
+                // at once, in order. The last one too after a 0.3 s pause, but
+                // only to open an app or a page: harmless if more words come.
+                let paused = !cl.is_empty() && heard_at.elapsed() > Duration::from_millis(300) && pause_checked != heard;
+                if paused {
+                    pause_checked = heard.clone();
+                }
+                while handled + 1 < cl.len() || (paused && handled + 1 == cl.len()) {
+                    let last = handled + 1 == cl.len();
                     let (clause, after) = &cl[handled];
                     handled += 1;
                     if early::corrected(after) {
                         continue;
+                    }
+                    // The last clause may still grow ("open" before "open
+                    // Calculator"): only an open is taken from it, and it
+                    // stays to be looked at again otherwise.
+                    if last && !early::action(clause, &[], self.points).is_some_and(|l| l.iter().all(|(n, _)| n == "open_app" || n == "open_url")) {
+                        handled -= 1;
+                        break;
                     }
                     let controls = self.d.elements();
                     let Some(list) = early::action(clause, &controls, self.points) else { continue };
@@ -2509,6 +2545,25 @@ The assistant reports: {summary}", self.cfg.task.trim());
                                     std::thread::sleep(Duration::from_millis(150));
                                 }
                                 self.t.user_pauses += 1;
+                            }
+                            // In background mode the pointer is the user's: an action
+                            // that needs the real pointer (drawing, dragging, a
+                            // hover) waits while they move it, and goes on 1.5 s
+                            // after they stop, rather than snatch it from them.
+                            let pointer_action = matches!(call.name.as_str(), "stroke" | "mouse" | "drag" | "hover");
+                            if self.cfg.mode == Mode::Act && self.cfg.background && pointer_action {
+                                let since_own = self.own_input_at.map_or(f64::MAX, |t| t.elapsed().as_secs_f64());
+                                if self.d.mouse_idle().is_some_and(|s| s < 1.0 && s + 0.3 < since_own) {
+                                    self.state(State::Paused, "Paused while you use the mouse");
+                                    let t = Instant::now();
+                                    while self.d.mouse_idle().is_some_and(|s| s < 1.5) && t.elapsed() < Duration::from_secs(120) {
+                                        if self.ctl.stopped() {
+                                            return Ok((Outcome::Stopped, "Stopped".into()));
+                                        }
+                                        std::thread::sleep(Duration::from_millis(150));
+                                    }
+                                    self.t.user_pauses += 1;
+                                }
                             }
                             if self.t.actions >= self.cfg.max_actions {
                                 return Ok((Outcome::NeedsYou, format!("Stopped at the limit of {} actions", self.cfg.max_actions)));
@@ -2747,6 +2802,8 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         cmd_to_act: None,
         batch_more: false,
         own_input_at: None,
+        pw_checked: None,
+        pw_running: Vec::new(),
         expect_app: None,
         last_front: None,
         done_doubted: false,

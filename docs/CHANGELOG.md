@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.12.1, 2026-12-18
+
+- Opens what you named as soon as you pause: "Open Calculator … (a pause) … and compute 12 times 7" opens Calculator during the pause. Measured, 3 runs each: first action at 1.6 s from your first word instead of 4.6 to 5.2 s, 2.1 s before you finish speaking; the answer was right every time. Only opening an app or a page starts this way, so more words afterwards change nothing.
+- Secrets stay on the Mac: API keys (by their prefixes), tokens, JWTs, private keys and card numbers (13 to 19 digits that pass the Luhn check) in anything read from the screen, a document or the clipboard are replaced with a placeholder before text goes to the planner, with every planner. Password managers (1Password, Bitwarden, Passwords, Keychain Access, Dashlane, KeePassXC) are painted out of screenshots and Oxidive never acts in them.
+- In background mode, drawing and dragging wait while you move the mouse, and go on 1.5 s after you stop, instead of taking the pointer from you.
+- Opening an address that a Chrome tab already shows goes to that tab instead of opening a copy (asked twice for the same page: one new tab, not two).
+
 ## 0.12.0, 2026-12-18
 
 - Chrome link (beta, off by default; Settings > Automation): with Chrome in front, Oxidive reads the tools a web page declares through WebMCP and calls them directly (`web_tool`), and clicks and fills page elements by name through the page (`web_click`, `web_fill`), with no aiming. Turn on remote debugging once at chrome://inspect/#remote-debugging. Chrome asks to allow each new DevTools connection, so one resident link holder keeps the only connection and every task shares it: Chrome asks once (30 separate processes made 1 connection in a test). Cloud bench, whole loop with a stand-in planner and headless Chromium 158: 25 task/path pairs x 3 runs, 75 of 75 passed; the link adds about 12 ms to each look in Chrome. Not yet measured with a real planner on a Mac (`scripts/web_ab.sh`).

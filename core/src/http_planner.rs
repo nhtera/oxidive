@@ -197,13 +197,16 @@ impl Session for HttpSession {
     }
 
     fn send_text(&mut self, text: &str) -> Result<()> {
-        self.user_turn(text);
+        let (text, _) = crate::redact::text(text);
+        self.user_turn(&text);
         self.request();
         Ok(())
     }
 
     fn send_results(&mut self, results: &[(FnCall, Value)], jpeg: Option<&[u8]>) -> Result<()> {
         for (c, r) in results {
+            let mut r = r.clone();
+            crate::redact::value(&mut r);
             self.messages.push(json!({"role": "tool", "tool_call_id": c.id, "content": r.to_string()}));
         }
         match jpeg {

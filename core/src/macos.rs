@@ -469,6 +469,15 @@ impl Desktop for MacDesktop {
         s.is_finite().then_some(s)
     }
 
+    fn mouse_idle(&mut self) -> Option<f64> {
+        unsafe extern "C" {
+            fn CGEventSourceSecondsSinceLastEventType(state: i32, event_type: u32) -> f64;
+        }
+        // kCGEventMouseMoved = 5, kCGEventLeftMouseDragged = 6.
+        let s = unsafe { CGEventSourceSecondsSinceLastEventType(1, 5).min(CGEventSourceSecondsSinceLastEventType(1, 6)) };
+        s.is_finite().then_some(s)
+    }
+
     fn focus_page(&mut self) -> bool {
         unsafe {
             let Ok(app) = front_app_element() else { return false };
@@ -699,6 +708,30 @@ impl Desktop for MacDesktop {
     }
 
     fn open_url(&mut self, url: &str) -> Result<()> {
+        // Chrome in front with a tab already showing this address: go to
+        // that tab instead of opening another (never navigates a tab away
+        // from what it shows).
+        if self.front_app().as_deref() == Some("Chrome") || self.front_app().as_deref() == Some("Google Chrome") {
+            let want = url.trim_end_matches('/').replace('"', "");
+            let script = format!(
+                "tell application \"Google Chrome\"\nrepeat with w in windows\nset i to 0\nrepeat with t in tabs of w\nset i to i + 1\nset u to URL of t\nif u is \"{want}\" or u is \"{want}/\" then\nset active tab index of w to i\nset index of w to 1\nreturn \"found\"\nend if\nend repeat\nend repeat\nreturn \"\"\nend tell"
+            );
+            let mut c = std::process::Command::new("osascript").arg("-e").arg(&script).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn()?;
+            let t = std::time::Instant::now();
+            while t.elapsed() < std::time::Duration::from_secs(2) {
+                if let Ok(Some(_)) = c.try_wait() {
+                    let mut out = String::new();
+                    use std::io::Read as _;
+                    let _ = c.stdout.take().map(|mut o| o.read_to_string(&mut out));
+                    if out.trim() == "found" {
+                        return Ok(());
+                    }
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(30));
+            }
+            let _ = c.kill();
+        }
         let ok = std::process::Command::new("open").arg(url).status()?.success();
         if !ok {
             bail!("could not open {url:?}");

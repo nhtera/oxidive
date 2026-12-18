@@ -339,6 +339,7 @@ impl Live {
     }
 
     pub fn send_text(&mut self, text: &str) -> Result<()> {
+        let (text, _) = crate::redact::text(text);
         self.send(&json!({"realtimeInput": {"text": text}}))
     }
 
@@ -356,6 +357,9 @@ impl Live {
     /// answer, where the model reads it together with the result.
     pub fn send_results(&mut self, results: &[(FnCall, Value)], jpeg: Option<&[u8]>) -> Result<()> {
         let mut rs: Vec<Value> = results.iter().map(|(c, r)| json!({"id": c.id, "name": c.name, "response": r})).collect();
+        for r in rs.iter_mut() {
+            crate::redact::value(&mut r["response"]);
+        }
         if let (Some(j), Some(first)) = (jpeg, rs.first_mut()) {
             let data = base64::engine::general_purpose::STANDARD.encode(j);
             first["parts"] = json!([{"inlineData": {"mimeType": "image/jpeg", "data": data}}]);

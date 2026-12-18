@@ -136,6 +136,11 @@ pub trait Desktop {
     fn user_key_idle(&mut self) -> Option<f64> {
         None
     }
+    /// Seconds since the mouse last moved (Oxidive's own moves count too:
+    /// compare with when it last moved it).
+    fn mouse_idle(&mut self) -> Option<f64> {
+        None
+    }
     /// Drag through a path of points with the button held (a freehand
     /// stroke). The default drags from the first point to the last.
     fn draw_path(&mut self, pts: &[(i32, i32)]) -> Result<()> {
