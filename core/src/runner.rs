@@ -670,7 +670,7 @@ pub fn run(host: &mut dyn Host, cfg: &Config, area: Rect, cancel: &dyn Fn() -> b
             host.sleep(0.06);
         }
         let Some((player, _)) = found else {
-            bail!("no player found: the game must be visible, with the player standing on its ground line");
+            bail!("no player found: the game must be visible, with the player standing on its ground line (if the game is in plain view: the page needs keyboard focus, and the app running this needs Screen Recording permission, System Settings > Privacy & Security)");
         };
         // The strip to watch: from just behind the player to the right edge,
         // from well above a jump's peak down to a little under the ground

@@ -820,7 +820,7 @@ pub fn run(host: &mut dyn Host, cfg: &Config, area: Rect, cancel: &dyn Fn() -> b
             host.sleep(0.06);
         }
         let Some(((px, py, pw, ph), pal, fw)) = found else {
-            bail!("no player found: after the start key, one small thing must move up and down in place, in colours the background does not have");
+            bail!("no player found: after the start key, one small thing must move up and down in place, in colours the background does not have (if the game is in plain view: the page needs keyboard focus, and the app running this needs Screen Recording permission, System Settings > Privacy & Security)");
         };
         let k = fw as f64 / area.2.max(1.0);
         // Watch from just behind the player to the area's right edge.
