@@ -793,9 +793,26 @@ fn models(args: &[String]) -> Result<()> {
 }
 
 /// The Chrome link by hand, to check it and to time it:
-/// `oxidive-core web [--app "Google Chrome"] status | tools | call NAME JSON | click TEXT | fill LABEL=VALUE... | eval JS`.
+/// `oxidive-core web [--app "Google Chrome"] [--url PREFIX] [--timeout S] status | tools | call NAME JSON | click TEXT | fill LABEL=VALUE... | eval JS`.
 /// Each line printed is JSON with the step's time in ms.
 fn web(args: &[String]) -> Result<()> {
+    // Never hang a script: the whole command has a deadline (default 20 s).
+    let secs = arg(args, "--timeout").and_then(|s| s.parse::<f64>().ok()).unwrap_or(20.0);
+    let owned: Vec<String> = args.to_vec();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(web_inner(&owned));
+    });
+    match rx.recv_timeout(std::time::Duration::from_secs_f64(secs)) {
+        Ok(r) => r,
+        Err(_) => {
+            println!("{}", serde_json::json!({"error": format!("no answer from Chrome in {secs} s"), "out": null}));
+            std::process::exit(2);
+        }
+    }
+}
+
+fn web_inner(args: &[String]) -> Result<()> {
     use oxidive_core::chrome;
     let app = arg(args, "--app").unwrap_or_else(|| "Google Chrome".into());
     let rest: Vec<&String> = {
@@ -806,7 +823,7 @@ fn web(args: &[String]) -> Result<()> {
                 skip = false;
                 continue;
             }
-            if a == "--app" || a == "--title" {
+            if a == "--app" || a == "--title" || a == "--url" || a == "--timeout" {
                 skip = true;
                 continue;
             }
@@ -817,7 +834,8 @@ fn web(args: &[String]) -> Result<()> {
     let title = arg(args, "--title").unwrap_or_default();
     let what = rest.first().map(|s| s.as_str()).unwrap_or("status");
     let t = std::time::Instant::now();
-    let page = chrome::with_link(&app, |c| c.front_page(&title))?;
+    let url = arg(args, "--url").unwrap_or_default();
+    let page = chrome::with_link(&app, |c| c.front_page_at(&title, &url))?;
     let link_ms = t.elapsed().as_secs_f64() * 1000.0;
     let t = std::time::Instant::now();
     let out: serde_json::Value = match what {

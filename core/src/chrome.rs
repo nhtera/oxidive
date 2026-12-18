@@ -118,6 +118,7 @@ pub struct Found {
 struct Page {
     session: String,
     webmcp: bool,
+    page_events: bool,
     tools: Vec<WebTool>,
     navigations: u64,
 }
@@ -336,37 +337,130 @@ impl Cdp {
         }
         let r = self.send("Target.attachToTarget", json!({"targetId": target, "flatten": true}), None, Duration::from_secs(5))?;
         let s = r["sessionId"].as_str().context("no session")?.to_string();
-        self.pages.insert(target.to_string(), Page { session: s.clone(), webmcp: false, tools: Vec::new(), navigations: 0 });
-        // Page events tell a tool call that submitted a form from one that hangs.
-        let _ = self.send("Page.enable", json!({}), Some(&s), Duration::from_secs(5));
+        self.pages.insert(target.to_string(), Page { session: s.clone(), webmcp: false, page_events: false, tools: Vec::new(), navigations: 0 });
         Ok(s)
     }
 
+    /// Send a command without waiting; its answer comes through `collect`.
+    fn post(&mut self, method: &str, params: Value, session: Option<&str>) -> Result<u64> {
+        self.next_id += 1;
+        let id = self.next_id;
+        let mut msg = json!({"id": id, "method": method, "params": params});
+        if let Some(s) = session {
+            msg["sessionId"] = json!(s);
+        }
+        match &mut self.conn {
+            Conn::Ws(ws) => ws.send(Message::Text(msg.to_string().into())).with_context(|| format!("send {method} to Chrome"))?,
+            #[cfg(unix)]
+            Conn::Holder(c) => c.send(&msg).with_context(|| format!("send {method} to Chrome"))?,
+        }
+        Ok(id)
+    }
+
+    /// The answers to posted commands that come before `deadline`. A tab
+    /// that never answers (frozen in the background) is simply left out.
+    fn collect(&mut self, ids: &[u64], deadline: Instant) -> Result<HashMap<u64, Value>> {
+        self.collect_until(ids, deadline, |_| false)
+    }
+
+    /// Like `collect`, but stops at the first answer `enough` accepts.
+    fn collect_until(&mut self, ids: &[u64], deadline: Instant, enough: impl Fn(&Value) -> bool) -> Result<HashMap<u64, Value>> {
+        let mut got = HashMap::new();
+        while got.len() < ids.len() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            self.set_timeout(left.min(POLL));
+            let v = self.read_one();
+            self.set_timeout(POLL);
+            let Some(v) = v? else { continue };
+            match v["id"].as_u64() {
+                Some(id) if ids.contains(&id) => {
+                    let stop = enough(&v);
+                    got.insert(id, v);
+                    if stop {
+                        break;
+                    }
+                }
+                _ => self.event(&v),
+            }
+        }
+        Ok(got)
+    }
+
+    /// Page events for one tab, asked for once (they tell a tool call that
+    /// submitted a form from one that hangs). Not waited for.
+    fn page_events(&mut self, target: &str) -> Result<()> {
+        let s = self.session(target)?;
+        if let Some(p) = self.pages.get_mut(target)
+            && !p.page_events
+        {
+            p.page_events = true;
+            self.post("Page.enable", json!({}), Some(&s))?;
+        }
+        Ok(())
+    }
+
     /// The tab the user is looking at: the page whose document has focus,
-    /// else a visible one whose title starts the front window's title.
+    /// else a visible one (the front window's title, when given, decides
+    /// between several). `url_prefix` keeps only tabs at that address.
+    /// Every tab is asked at once with one short deadline, so tabs Chrome
+    /// froze in the background cannot hold it up.
     pub fn front_page(&mut self, window_title: &str) -> Result<String> {
+        self.front_page_at(window_title, "")
+    }
+
+    pub fn front_page_at(&mut self, window_title: &str, url_prefix: &str) -> Result<String> {
         let r = self.send("Target.getTargets", json!({}), None, Duration::from_secs(5))?;
         let pages: Vec<(String, String)> = r["targetInfos"]
             .as_array()
             .into_iter()
             .flatten()
-            .filter(|t| t["type"] == "page" && !t["url"].as_str().unwrap_or("").starts_with("devtools://"))
+            .filter(|t| t["type"] == "page" && !t["url"].as_str().unwrap_or("").starts_with("devtools://") && t["url"].as_str().unwrap_or("").starts_with(url_prefix))
             .map(|t| (t["targetId"].as_str().unwrap_or("").to_string(), t["title"].as_str().unwrap_or("").to_string()))
             .collect();
         if pages.is_empty() {
-            bail!("Chrome has no open tab");
+            bail!("Chrome has no open tab{}", if url_prefix.is_empty() { String::new() } else { format!(" at {url_prefix}") });
         }
+        // Tabs closed since: forget their sessions.
+        self.pages.retain(|id, _| pages.iter().any(|(p, _)| p == id));
         let wt = window_title.trim();
-        let titled: Vec<&(String, String)> = pages.iter().filter(|(_, t)| !wt.is_empty() && !t.is_empty() && wt.starts_with(t.as_str())).collect();
+        let title_fits = |t: &str| !wt.is_empty() && !t.is_empty() && wt.starts_with(t);
+        let titled: Vec<&(String, String)> = pages.iter().filter(|(_, t)| title_fits(t)).collect();
         if titled.len() == 1 {
             return Ok(titled[0].0.clone());
         }
-        let mut visible = Vec::new();
+        if pages.len() == 1 {
+            return Ok(pages[0].0.clone());
+        }
+        // Attach the tabs not attached yet, all at once.
+        let mut asks: Vec<(u64, String)> = Vec::new();
+        let new: Vec<String> = pages.iter().filter(|(id, _)| !self.pages.contains_key(id)).map(|(id, _)| id.clone()).collect();
+        for id in &new {
+            asks.push((self.post("Target.attachToTarget", json!({"targetId": id, "flatten": true}), None)?, id.clone()));
+        }
+        let ids: Vec<u64> = asks.iter().map(|(n, _)| *n).collect();
+        let got = self.collect(&ids, Instant::now() + Duration::from_secs(2))?;
+        for (n, id) in &asks {
+            if let Some(s) = got.get(n).and_then(|v| v["result"]["sessionId"].as_str()) {
+                self.pages.insert(id.clone(), Page { session: s.to_string(), webmcp: false, page_events: false, tools: Vec::new(), navigations: 0 });
+            }
+        }
+        // Ask every tab whether it has focus, all at once.
+        let mut asks: Vec<(u64, String, String)> = Vec::new();
         for (id, title) in &pages {
-            let s = self.session(id)?;
-            let v = self.send("Runtime.evaluate", json!({"expression": "[document.hasFocus(), document.visibilityState]", "returnByValue": true}), Some(&s), Duration::from_secs(3));
-            let Ok(v) = v else { continue };
-            let val = &v["result"]["value"];
+            let Some(s) = self.pages.get(id).map(|p| p.session.clone()) else { continue };
+            let n = self.post("Runtime.evaluate", json!({"expression": "[document.hasFocus(), document.visibilityState]", "returnByValue": true}), Some(&s))?;
+            asks.push((n, id.clone(), title.clone()));
+        }
+        let ids: Vec<u64> = asks.iter().map(|(n, ..)| *n).collect();
+        // The focused tab ends the wait at once.
+        let got = self.collect_until(&ids, Instant::now() + Duration::from_millis(800), |v| v["result"]["result"]["value"][0] == true)?;
+        let mut visible: Vec<(String, String)> = Vec::new();
+        for (n, id, title) in &asks {
+            let Some(v) = got.get(n) else { continue };
+            let val = &v["result"]["result"]["value"];
             if val[0] == true {
                 return Ok(id.clone());
             }
@@ -374,7 +468,10 @@ impl Cdp {
                 visible.push((id.clone(), title.clone()));
             }
         }
-        visible.first().map(|(id, _)| id.clone()).or_else(|| pages.first().map(|(id, _)| id.clone())).context("no tab in front")
+        if let Some((id, _)) = visible.iter().find(|(_, t)| title_fits(t)) {
+            return Ok(id.clone());
+        }
+        visible.first().map(|(id, _)| id.clone()).or_else(|| titled.first().map(|(id, _)| id.clone())).context("no tab in front (is Chrome's window open?)")
     }
 
     /// The WebMCP tools of a page.
@@ -401,6 +498,8 @@ impl Cdp {
             let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
             bail!("the page has no tool {name:?} (it has: {})", if names.is_empty() { "none".into() } else { names.join(", ") });
         };
+        self.page_events(target)?;
+        self.pump(Duration::from_millis(5))?;
         let s = self.session(target)?;
         let navs = self.pages.get(target).map(|p| p.navigations).unwrap_or(0);
         let r = self.send("WebMCP.invokeTool", json!({"frameId": tool.frame_id, "toolName": name, "input": input}), Some(&s), Duration::from_secs(5))?;

@@ -19,7 +19,7 @@ U="http://127.0.0.1:$PORT"
 # link holder. Chrome asks to allow it once, here.
 open -a "Google Chrome" "$U/shop.html"; sleep 2
 echo "Answer Allow in Chrome if it asks (once)..."
-"$B" web status >/dev/null || { echo "Chrome link is off: open chrome://inspect/#remote-debugging and allow it"; exit 1; }
+"$B" web --timeout 40 status >/dev/null || { echo "Chrome link is off: open chrome://inspect/#remote-debugging and allow it"; exit 1; }
 # page|task|check (JavaScript that is true when the task was done)
 cat > /tmp/oxidive-web-ab.txt <<'TASKS'
 shop.html|In the Shoe Shop page in Chrome, search for running shoes and add 2 Road Racer 2 to the cart.|document.getElementById('total').textContent === '238'
@@ -44,13 +44,13 @@ while IFS='|' read -r page task check; do
         pass=0; times=""
         for i in $(seq "$RUNS"); do
             # Same tab every run (no pile of tabs), through the shared link.
-            open -a "Google Chrome"; "$B" web eval "location.href = '$U/$page'" >/dev/null; sleep 2
+            open -a "Google Chrome"; "$B" web --url "$U/" --timeout 10 eval "location.href = '$U/$page'" >/dev/null; sleep 2
             flag=""; [ "$link" = on ] && flag="--web-link"
             t0=$(python3 -c 'import time; print(time.time())')
             "$B" run --task "$task" --mode act --speed fast --yes-holds --max-actions 40 $flag >/dev/null 2>&1
             t1=$(python3 -c 'import time; print(time.time())')
             times="$times $(python3 -c "print(round($t1-$t0,1))")"
-            ok=$("$B" web eval "$check" 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["out"])' 2>/dev/null)
+            ok=$("$B" web --url "$U/" --timeout 10 eval "$check" 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["out"])' 2>/dev/null)
             [ "$ok" = True ] && pass=$((pass+1))
         done
         med=$(echo $times | tr ' ' '\n' | sort -n | awk '{a[NR]=$1} END {print a[int((NR+1)/2)]}')
