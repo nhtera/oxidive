@@ -229,7 +229,7 @@ pub fn run(host: &mut dyn Host, cfg: &Config, area: Rect, cancel: &dyn Fn() -> b
             prev_t = t;
         }
         let Some((b, t_on)) = found else {
-            bail!("pressing {key:?} lit nothing on screen: this reflex needs a game that shows each key press at its target");
+            bail!("pressing {key:?} lit nothing on screen: this reflex needs a game that shows each key press at its target (if the game is in plain view: the page needs keyboard focus, and the app running this needs Screen Recording permission, System Settings > Privacy & Security)");
         };
         lags.push(t_on - t0);
         // Wait for the light to go out, and note how long it stays.
