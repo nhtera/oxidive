@@ -1,0 +1,72 @@
+<!doctype html>
+<!-- An original test game for Oxidive's tapper reflex: notes fall down four
+     lanes (keys D F J K) to a row of rings; press a lane's key when its note
+     is on the ring. Space starts a 40 s chart that speeds up. Results are on
+     window.__game for test scripts. No sound: the timing is all on screen. -->
+<meta charset="utf-8">
+<title>Beat Drops</title>
+<style>
+  html, body { margin: 0; background: #14151c; font: 14px system-ui; color: #cfd3e6; }
+  canvas { display: block; margin: 16px auto 6px; background: #1c1e29; }
+  p { text-align: center; margin: 0; }
+</style>
+<canvas id="c" width="440" height="440"></canvas>
+<p>Space starts. D F J K hit the notes on the rings.</p>
+<script>
+const c = document.getElementById('c'), g = c.getContext('2d');
+const W = c.width, H = c.height, LANES = 4, LW = 80, X0 = (W - LANES * LW) / 2, HIT = 370, NH = 18;
+const KEYS = ['KeyD', 'KeyF', 'KeyJ', 'KeyK'], COL = ['#ff7a59', '#ffd166', '#5ad1c2', '#8f9bff'];
+const G = window.__game = { state: 'ready', score: 0, perfect: 0, good: 0, miss: 0, stray: 0, total: 0, t: 0, speed: 0, detail: null, errs: [] };
+let notes = [], t0 = 0, flash = [0, 0, 0, 0], seed = 4242, endAt = 0;
+const rand = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
+function chart() {
+  notes = []; let t = 3.2, beat = 0.5;
+  while (t < 40) {
+    const n = rand() < 0.18 ? 2 : 1, used = new Set();
+    for (let i = 0; i < n; i++) { let l; do { l = Math.floor(rand() * LANES); } while (used.has(l)); used.add(l); notes.push({ t, lane: l, state: 'live' }); }
+    beat = Math.max(0.26, 0.5 - t * 0.006);
+    t += rand() < 0.3 ? beat / 2 : beat;
+  }
+  G.total = notes.length;
+}
+const speedAt = t => 260 + t * 5;                       // px/s, grows through the chart
+const yOf = (n, t) => HIT - (n.t - t) * speedAt(n.t);     // each note keeps its own speed
+function start(now) { Object.assign(G, { state: 'play', score: 0, perfect: 0, good: 0, miss: 0, stray: 0, errs: [] }); chart(); t0 = now; }
+addEventListener('keydown', e => {
+  const now = performance.now();
+  if (e.code === 'Space' && !e.repeat && (G.state === 'ready' || (G.state === 'over' && now - endAt > 900))) { e.preventDefault(); start(now); return; }
+  const lane = KEYS.indexOf(e.code);
+  if (lane < 0 || e.repeat || G.state !== 'play') return;
+  flash[lane] = now;
+  const t = (now - t0) / 1000;
+  let best = null;
+  for (const n of notes) if (n.state === 'live' && n.lane === lane && Math.abs(n.t - t) < 0.14 && (!best || Math.abs(n.t - t) < Math.abs(best.t - t))) best = n;
+  if (!best) { G.stray++; return; }
+  const err = t - best.t; G.errs.push(Math.round(err * 1000));
+  if (Math.abs(err) < 0.05) { best.state = 'hit'; G.perfect++; G.score += 3; } else { best.state = 'hit'; G.good++; G.score += 1; }
+});
+function frame(now) {
+  requestAnimationFrame(frame);
+  const t = G.state === 'play' ? (now - t0) / 1000 : 0; G.t = t; G.speed = speedAt(t);
+  if (G.state === 'play') {
+    for (const n of notes) if (n.state === 'live' && t - n.t > 0.14) { n.state = 'missed'; G.miss++; }
+    if (t > 42) { G.state = 'over'; endAt = now; G.detail = { perfect: G.perfect, good: G.good, miss: G.miss, stray: G.stray, total: G.total }; }
+  }
+  g.clearRect(0, 0, W, H);
+  for (let l = 0; l < LANES; l++) {
+    const x = X0 + l * LW;
+    g.fillStyle = l % 2 ? '#20222f' : '#232635'; g.fillRect(x, 0, LW, H);
+    g.lineWidth = 3; g.strokeStyle = now - flash[l] < 90 ? '#ffffff' : '#5a5f7a';
+    g.strokeRect(x + 10, HIT - NH / 2 - 3, LW - 20, NH + 6);
+  }
+  if (G.state === 'play') for (const n of notes) {
+    if (n.state === 'hit') continue;
+    const y = yOf(n, t); if (y < -NH || y > H + NH) continue;
+    g.fillStyle = n.state === 'missed' ? '#4a4d5e' : COL[n.lane]; g.fillRect(X0 + n.lane * LW + 14, y - NH / 2, LW - 28, NH);
+  }
+  g.fillStyle = '#cfd3e6'; g.font = 'bold 16px system-ui';
+  g.fillText(`${G.score}`, 12, 24);
+  if (G.state !== 'play') { g.font = '15px system-ui'; g.fillText(G.state === 'over' ? `Done: ${G.perfect} perfect, ${G.good} good, ${G.miss} missed. Space to replay` : 'Press space to start', 70, 60); }
+}
+requestAnimationFrame(frame);
+</script>

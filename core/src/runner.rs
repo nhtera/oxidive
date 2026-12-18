@@ -244,6 +244,8 @@ pub struct Tracker {
     ready_at: f64,
     /// When to let go of the jump key.
     release_at: Option<f64>,
+    /// Until then the player may still look longer than it is (see `step`).
+    duck_until: f64,
     calibrated: bool,
     min_top: f64,
     /// How full the lower-body rows are when the player stands.
@@ -277,6 +279,7 @@ impl Tracker {
             player: Player::Ground,
             ready_at: 0.0,
             release_at: None,
+            duck_until: 0.0,
             calibrated: false,
             min_top: f64::MAX,
             low0: 0.0,
@@ -417,6 +420,11 @@ impl Tracker {
             if used[i] {
                 continue;
             }
+            // A player that falls fast lands ducking, and a ducking player
+            // is longer: its head is not an obstacle.
+            if t < self.duck_until && s.0 < self.px1 + 0.6 * self.w {
+                continue;
+            }
             // Not the tail of something already tracked.
             if self.obs.iter().any(|o| s.0 < o.front + o.width + 0.3 * self.w && s.1 > o.front - 0.3 * self.w) {
                 continue;
@@ -545,6 +553,7 @@ impl Tracker {
                         }
                         if dropped.is_some() {
                             out.push(Act::DropUp);
+                            self.duck_until = t + self.lag + 0.1;
                         }
                         // The lower body shows a little before the feet touch.
                         let lead = if dropped.is_some() { rise * 0.3 } else { rise };
@@ -554,6 +563,7 @@ impl Tracker {
                         // The obstacle is behind and another is in sight: fall now.
                         let cleared = !self.obs.iter().any(|o| o.jumped && o.front + o.width > self.px0 - 0.15 * self.w);
                         if cleared {
+                            self.duck_until = t + 0.6;
                             out.push(Act::DropDown);
                             self.stats.drops += 1;
                             self.player = Player::Air { press, off, dropped: Some(t), hidden: was_hidden };

@@ -1,0 +1,59 @@
+<!doctype html>
+<!-- An original test game for Oxidive's flyer reflex: a kite falls, space
+     lifts it, walls with a gap come from the right, faster and narrower over
+     time. Scores are on window.__game for test scripts. -->
+<meta charset="utf-8">
+<title>Kite Gates</title>
+<style>
+  html, body { margin: 0; background: #f4f1ea; font: 14px system-ui; color: #333; }
+  canvas { display: block; margin: 24px auto 8px; background: #bfe3f2; }
+  p { text-align: center; margin: 0; }
+</style>
+<canvas id="c" width="720" height="420"></canvas>
+<p>Space lifts the kite. Fly through the gaps.</p>
+<script>
+const c = document.getElementById('c'), g = c.getContext('2d');
+const W = c.width, H = c.height, KX = 150, KS = 26;
+const G = window.__game = { state: 'ready', score: 0, best: 0, t: 0, speed: 0 };
+let y, vy, walls, next, last, overAt = 0, seed = 12345;
+const rand = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
+function reset() { y = H / 2; vy = 0; walls = []; next = 1.6; G.score = 0; G.t = 0; }
+reset();
+function flap() {
+  const now = performance.now();
+  if (G.state === 'ready' || (G.state === 'over' && now - overAt > 900)) { reset(); G.state = 'play'; last = now; }
+  if (G.state === 'play') vy = -330;
+}
+addEventListener('keydown', e => { if (e.code === 'Space' && !e.repeat) { e.preventDefault(); flap(); } });
+function step(now) {
+  requestAnimationFrame(step);
+  if (G.state === 'play') {
+    const dt = Math.min(0.05, (now - last) / 1000); last = now; G.t += dt;
+    const speed = G.speed = Math.min(330, 170 + G.t * 2.2), gap = Math.max(118, 170 - G.t * 0.7);
+    vy += 1150 * dt; y += vy * dt;
+    next -= dt;
+    if (next <= 0) { walls.push({ x: W, w: 56, top: 40 + rand() * (H - 80 - gap), gap, done: false }); next = Math.max(1.05, 300 / speed); }
+    for (const w of walls) {
+      w.x -= speed * dt;
+      if (!w.done && w.x + w.w < KX) { w.done = true; G.score++; }
+      if (w.x < KX + KS && w.x + w.w > KX && (y < w.top || y + KS > w.top + w.gap)) end(now);
+    }
+    walls = walls.filter(w => w.x + w.w > -5);
+    if (y < 0 || y + KS > H) end(now);
+  }
+  draw();
+}
+function end(now) { if (G.state === 'play') { G.state = 'over'; overAt = now; G.best = Math.max(G.best, G.score); } }
+function draw() {
+  g.clearRect(0, 0, W, H);
+  g.fillStyle = '#d3ecf7';                       // faint clouds
+  for (let i = 0; i < 4; i++) { const x = (i * 230 - (G.t * 20) % 230 + 920) % 920 - 100; g.fillRect(x, 50 + i * 70, 90, 22); }
+  g.fillStyle = '#2f6b4f';
+  for (const w of walls) { g.fillRect(w.x, 0, w.w, w.top); g.fillRect(w.x, w.top + w.gap, w.w, H - w.top - w.gap); }
+  g.fillStyle = '#e8622c'; g.fillRect(KX, y, KS, KS);
+  g.fillStyle = '#7a2d10'; g.fillRect(KX + KS - 9, y + 6, 5, 5);
+  g.fillStyle = '#1d3b4a'; g.font = 'bold 20px system-ui'; g.fillText(String(G.score), W - 50, 30);
+  if (G.state !== 'play') { g.font = '16px system-ui'; g.fillText(G.state === 'over' ? 'Game over. Space to fly again' : 'Press space to fly', 250, H - 20); }
+}
+requestAnimationFrame(step);
+</script>

@@ -602,14 +602,7 @@ fn runner(args: &[String], fake: bool) -> Result<()> {
         runner::run(&mut PipeHost { t: 0.0 }, &cfg, (a[0], a[1], a[2], a[3]), &|| false)?
     } else {
         let mut d = open_desktop(fake)?;
-        let area = match area {
-            Some(a) if a.len() == 4 => (a[0], a[1], a[2], a[3]),
-            _ => {
-                let front = d.front_app().unwrap_or_default();
-                let w = d.app_windows(&front).first().copied().with_context(|| format!("no window of {front:?}: pass --area x,y,w,h"))?;
-                (w[0].max(0.0), w[1].max(0.0), w[2], w[3])
-            }
-        };
+        let area = game_area(args, &mut *d)?;
         let mut host = runner::DesktopHost { d: &mut *d, start: std::time::Instant::now() };
         let _ = host.now();
         runner::run(&mut host, &cfg, area, &|| false)?
@@ -622,6 +615,65 @@ fn runner(args: &[String], fake: bool) -> Result<()> {
                 "speed_first": (g.speed_first * 100.0).round() / 100.0, "speed_last": (g.speed_last * 100.0).round() / 100.0, "ended": g.ended})
         );
     }
+    Ok(())
+}
+
+/// The area to play in: `--area x,y,w,h` (points), else the front window.
+fn game_area(args: &[String], d: &mut dyn Desktop) -> Result<(f64, f64, f64, f64)> {
+    if let Some(a) = arg(args, "--area") {
+        let a: Vec<f64> = a.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+        anyhow::ensure!(a.len() == 4, "--area needs four numbers");
+        return Ok((a[0], a[1], a[2], a[3]));
+    }
+    let front = d.front_app().unwrap_or_default();
+    let (pw, ph) = d.points();
+    // No window found under the front app's name: the whole screen will do.
+    Ok(d.app_windows(&front).first().map_or((0.0, 0.0, pw, ph), |w| (w[0].max(0.0), w[1].max(0.0), w[2].min(pw), w[3].min(ph))))
+}
+
+/// Play a fly-through-the-gaps game with the flyer reflex alone:
+/// `oxidive-core flyer --key space --games 3`. `--pipe` as for `runner`.
+fn flyer(args: &[String], fake: bool) -> Result<()> {
+    use oxidive_core::flyer::{self, Config};
+    let num = |k: &str, d: f64| arg(args, k).and_then(|v| v.parse().ok()).unwrap_or(d);
+    let cfg = Config { key: arg(args, "--key").unwrap_or_else(|| "space".into()), start_key: arg(args, "--start-key"), games: num("--games", 1.0) as usize, max_secs: num("--secs", 300.0), lag_secs: num("--lag-ms", 50.0) / 1e3 };
+    let games = if args.iter().any(|a| a == "--pipe") {
+        let mut d = FakeDesktop::new();
+        flyer::run(&mut PipeHost { t: 0.0 }, &cfg, game_area(args, &mut d)?, &|| false)?
+    } else {
+        let mut d = open_desktop(fake)?;
+        let area = game_area(args, &mut *d)?;
+        let mut host = oxidive_core::runner::DesktopHost { d: &mut *d, start: std::time::Instant::now() };
+        flyer::run(&mut host, &cfg, area, &|| false)?
+    };
+    for g in &games {
+        println!("{}", json!({"secs": (g.secs * 10.0).round() / 10.0, "presses": g.presses, "gates": g.gates, "tick_ms": (g.tick_ms * 10.0).round() / 10.0, "lag_ms": g.lag_ms.round(), "gravity_heights": g.gravity.round(), "lift_heights": (g.lift * 100.0).round() / 100.0, "ended": g.ended}));
+    }
+    Ok(())
+}
+
+/// Play a tap-timing game with the tapper reflex alone:
+/// `oxidive-core tapper --keys d,f,j,k --start-key space`. `--pipe` as for `runner`.
+fn tapper(args: &[String], fake: bool) -> Result<()> {
+    use oxidive_core::tapper::{self, Config};
+    let num = |k: &str, d: f64| arg(args, k).and_then(|v| v.parse().ok()).unwrap_or(d);
+    let cfg = Config {
+        keys: arg(args, "--keys").context("pass --keys, one per lane, left to right: d,f,j,k")?.split(',').map(|k| k.trim().to_string()).filter(|k| !k.is_empty()).collect(),
+        start_key: arg(args, "--start-key"),
+        max_secs: num("--secs", 300.0),
+        quiet_secs: num("--quiet-secs", 5.0),
+        lag_secs: num("--lag-ms", 50.0) / 1e3,
+    };
+    let g = if args.iter().any(|a| a == "--pipe") {
+        let mut d = FakeDesktop::new();
+        tapper::run(&mut PipeHost { t: 0.0 }, &cfg, game_area(args, &mut d)?, &|| false)?
+    } else {
+        let mut d = open_desktop(fake)?;
+        let area = game_area(args, &mut *d)?;
+        let mut host = oxidive_core::runner::DesktopHost { d: &mut *d, start: std::time::Instant::now() };
+        tapper::run(&mut host, &cfg, area, &|| false)?
+    };
+    println!("{}", json!({"secs": (g.secs * 10.0).round() / 10.0, "presses": g.presses, "tick_ms": (g.tick_ms * 10.0).round() / 10.0, "lag_ms": g.lag_ms.round(), "speed_first": g.speed_first.round(), "speed_last": g.speed_last.round(), "ended": g.ended}));
     Ok(())
 }
 
@@ -752,6 +804,8 @@ fn main() -> Result<()> {
         Some("panic-test") => panic!("panic-test asked for a panic"),
         Some("reflex") => reflex(&args, fake),
         Some("runner") => runner(&args, fake),
+        Some("flyer") => flyer(&args, fake),
+        Some("tapper") => tapper(&args, fake),
         Some("mcp") => oxidive_core::mcp::serve(&|cfg| planner_for(cfg, fake).map(|(p, m)| {
             // Keep a stand-in planner alive for the whole call.
             std::mem::forget(m);
