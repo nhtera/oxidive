@@ -160,7 +160,7 @@ pub struct Cdp {
 
 const POLL: Duration = Duration::from_millis(50);
 /// How long to wait for the user to answer Chrome's Allow prompt.
-const HANDSHAKE: Duration = Duration::from_secs(30);
+const HANDSHAKE: Duration = Duration::from_secs(60);
 /// After a failed connection, how long before trying again (each try can
 /// wait for the Allow prompt).
 const RETRY_AFTER: Duration = Duration::from_secs(60);
@@ -171,11 +171,23 @@ pub(crate) fn open_ws(endpoint: &str) -> Result<WebSocket<MaybeTlsStream<TcpStre
     let hostport = endpoint.strip_prefix("ws://").and_then(|r| r.split('/').next()).context("Chrome's address must be ws://")?;
     let addr = std::net::ToSocketAddrs::to_socket_addrs(hostport)?.next().context("no address")?;
     let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).map_err(|e| anyhow!("Chrome's link is not open ({e}); allow remote debugging at chrome://inspect/#remote-debugging"))?;
-    // Chrome holds the handshake while it asks the user to allow it.
-    let _ = tcp.set_read_timeout(Some(HANDSHAKE));
+    // Chrome holds the handshake while it asks the user to allow it. A
+    // read that times out (WouldBlock) only pauses the handshake: it is
+    // resumed until the deadline, so the user has HANDSHAKE to answer. On
+    // the Mac one long read timeout once ended it in seconds instead.
+    let _ = tcp.set_read_timeout(Some(Duration::from_secs(1)));
     let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
     let _ = tcp.set_nodelay(true);
-    let (ws, _) = tungstenite::client(endpoint, MaybeTlsStream::Plain(tcp)).map_err(|e| anyhow!("Chrome did not allow the link (answer Allow in Chrome): {e}"))?;
+    let deadline = Instant::now() + HANDSHAKE;
+    let mut step = tungstenite::client(endpoint, MaybeTlsStream::Plain(tcp));
+    let ws = loop {
+        match step {
+            Ok((ws, _)) => break ws,
+            Err(tungstenite::HandshakeError::Interrupted(mid)) if Instant::now() < deadline => step = mid.handshake(),
+            Err(tungstenite::HandshakeError::Interrupted(_)) => bail!("Chrome did not allow the link within {} s (answer Allow in Chrome)", HANDSHAKE.as_secs()),
+            Err(tungstenite::HandshakeError::Failure(e)) => bail!("Chrome did not allow the link (answer Allow in Chrome): {e}"),
+        }
+    };
     if let MaybeTlsStream::Plain(t) = ws.get_ref() {
         let _ = t.set_read_timeout(Some(POLL));
     }
@@ -857,6 +869,24 @@ mod tests {
         assert!(!is_chromium("Safari"));
         assert_eq!(browser("Chrome").map(|b| b.0), Some("Google Chrome"));
         assert_eq!(browser("Chrome Beta").map(|b| b.0), Some("Google Chrome Beta"));
+    }
+
+    /// Chrome answers the handshake only once the user allows it: a wait
+    /// longer than one read timeout must not end it.
+    #[test]
+    fn handshake_waits_for_allow() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (s, _) = l.accept().unwrap();
+            std::thread::sleep(Duration::from_millis(2500));
+            let _ws = tungstenite::accept(s).unwrap();
+            std::thread::sleep(Duration::from_millis(500));
+        });
+        let t = Instant::now();
+        let ws = open_ws(&format!("ws://127.0.0.1:{port}/devtools/browser/x"));
+        assert!(ws.is_ok(), "{:?}", ws.err());
+        assert!(t.elapsed() >= Duration::from_secs(2));
     }
 
     #[test]

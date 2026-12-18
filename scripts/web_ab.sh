@@ -19,7 +19,7 @@ U="http://127.0.0.1:$PORT"
 # link holder. Chrome asks to allow it once, here.
 open -a "Google Chrome" "$U/shop.html"; sleep 2
 echo "Answer Allow in Chrome if it asks (once)..."
-"$B" web --timeout 40 status >/dev/null || { echo "Chrome link is off: open chrome://inspect/#remote-debugging and allow it"; exit 1; }
+"$B" web --timeout 75 status >/dev/null || { echo "Chrome link is off: open chrome://inspect/#remote-debugging and allow it"; exit 1; }
 # page|task|check (JavaScript that is true when the task was done)
 cat > /tmp/oxidive-web-ab.txt <<'TASKS'
 shop.html|In the Shoe Shop page in Chrome, search for running shoes and add 2 Road Racer 2 to the cart.|document.getElementById('total').textContent === '238'
