@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.10.3, 2026-12-18
+
+- AirPods microphone, second fix: starting a Bluetooth microphone makes macOS report a configuration change right after, and 0.10.1 rebuilt the microphone on each one, which caused the next change: a loop that ended in error -10868. Now Oxidive waits for the changes to stop and does nothing if sound is still arriving. If the input really stopped, it starts it again in place; if it still will not hold, it uses the Mac's own microphone for that request. A start that fails while Bluetooth is switching is tried once more half a second later.
+
 ## 0.10.2, 2026-12-18
 
 - The menu and Settings put what you use most first. Menu: Ask, Recent Tasks, Recipes; then Settings and Flight Recorder; then Set Up, Runs Folder, Diagnostics and Check for Updates just above Quit.

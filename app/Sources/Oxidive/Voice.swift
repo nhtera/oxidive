@@ -100,7 +100,18 @@ final class Voice {
         pending.removeAll()
         reopens = 0
         if let problem = openEngine() {
-            onProblem?(problem)
+            // A Bluetooth input may be switching right now: one more try
+            // once it has settled, then tell the user.
+            Log.app("microphone did not start, trying again: \(problem)")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                guard let self, self.down || self.openMic else { return }
+                if let problem = self.openEngine() {
+                    self.onProblem?(problem)
+                    return
+                }
+                self.active = true
+                if self.gate { self.onStart?() }
+            }
             return
         }
         active = true
@@ -112,34 +123,43 @@ final class Voice {
 
     /// Builds a fresh engine on the current input and starts it. Returns
     /// what went wrong, for the user, or nil.
-    private func openEngine() -> String? {
+    private func openEngine(device: AudioDeviceID? = nil) -> String? {
         if let o = configObserver { NotificationCenter.default.removeObserver(o) }
         engine = AVAudioEngine()
-        // A device change while listening (AirPods switching their
-        // microphone on changes its rate, 44.1 to 48 kHz or lower) stops
-        // the engine: build it again on the new format, once things settle.
+        // Starting a Bluetooth microphone (AirPods) switches its profile,
+        // and the engine reports a configuration change right after its own
+        // start. Most of these change nothing that matters: look again once
+        // they stop coming, and act only if no sound is arriving.
         configObserver = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
             Log.app("audio configuration changed while listening")
-            self?.reopenSoon()
+            self?.checkSoon()
         }
-        if !Microphones.apply(to: engine) {
+        if let device {
+            Microphones.use(device, on: engine)
+        } else if !Microphones.apply(to: engine) {
             Log.app("chosen microphone not connected; using the system default")
         }
+        return startTap()
+    }
+
+    /// Installs the tap in the device's current format, read right before
+    /// (a format read earlier can be stale while Bluetooth switches), and
+    /// starts.
+    private func startTap() -> String? {
         let input = engine.inputNode
-        let format = input.outputFormat(forBus: 0)
+        let format = input.inputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0 else {
             return "The microphone is not ready (no input format). Pick an input in System Settings > Sound."
         }
         // installTap and start raise Objective-C exceptions on a format or
         // device mismatch; caught here, they become a message, not a crash.
-        // The tap takes the input's own format (nil): a format read a
-        // moment earlier can be stale when Bluetooth switches profiles.
         var startError: Error?
         let failure = OXTry {
             input.removeTap(onBus: 0)
-            input.installTap(onBus: 0, bufferSize: 2048, format: nil) { [weak self] buf, _ in
+            input.installTap(onBus: 0, bufferSize: 2048, format: format) { [weak self] buf, _ in
                 self?.tapped(buf)
             }
+            self.engine.prepare()
             do { try self.engine.start() } catch { startError = error }
         }
         if let failure {
@@ -155,37 +175,60 @@ final class Voice {
     }
 
     private var reopens = 0
-    private var reopenWork: DispatchWorkItem?
+    private var checkWork: DispatchWorkItem?
+    private var lastSound = Date.distantPast
 
-    /// After a configuration change: wait for the burst of changes to end
-    /// (a Bluetooth profile switch sends several), then rebuild the engine.
-    private func reopenSoon() {
-        reopenWork?.cancel()
+    /// After configuration changes: wait until they stop (a Bluetooth
+    /// profile switch sends a burst), then, only if the engine stopped or
+    /// no sound arrives, start the same engine again. After a few tries,
+    /// fall back to the Mac's own microphone for the rest of this request.
+    private func checkSoon() {
+        checkWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.active else { return }
+            if self.engine.isRunning && Date().timeIntervalSince(self.lastSound) < 0.5 {
+                return
+            }
             self.reopens += 1
-            guard self.reopens <= 6 else { return }
+            if self.reopens <= 2 {
+                _ = OXTry {
+                    self.engine.inputNode.removeTap(onBus: 0)
+                    if self.engine.isRunning { self.engine.stop() }
+                    self.engine.reset()
+                }
+                self.resamplePos = 0
+                if let problem = self.startTap() {
+                    Log.app("microphone could not restart: \(problem)")
+                    self.checkSoon()
+                }
+                return
+            }
+            guard self.reopens == 3, let mac = Microphones.builtInID() else {
+                if self.reopens == 4 { self.onProblem?("The microphone keeps switching and stopped. Pick another input in Settings > Voice.") }
+                return
+            }
+            Log.app("microphone will not hold still; using the Mac's own microphone for this request")
             _ = OXTry {
                 self.engine.inputNode.removeTap(onBus: 0)
                 if self.engine.isRunning { self.engine.stop() }
             }
             self.resamplePos = 0
-            if let problem = self.openEngine() {
-                Log.app("microphone could not reopen: \(problem)")
-                // One more try a little later: the device may still be switching.
-                if self.reopens <= 5 { self.reopenSoon() } else { self.onProblem?(problem) }
+            if let problem = self.openEngine(device: mac) {
+                Log.app("Mac microphone could not start: \(problem)")
+                self.onProblem?(problem)
             }
         }
-        reopenWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
+        checkWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: work)
     }
 
     private func restartIfStopped() {
         guard active, !engine.isRunning else { return }
-        reopenSoon()
+        checkSoon()
     }
 
     private func tapped(_ buf: AVAudioPCMBuffer) {
+        DispatchQueue.main.async { [weak self] in self?.lastSound = Date() }
         if let ch = buf.floatChannelData?[0], let cb = onLevel {
             var peak: Float = 0
             for i in 0..<Int(buf.frameLength) { peak = max(peak, abs(ch[i])) }
