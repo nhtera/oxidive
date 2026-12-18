@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.11.1, 2026-12-18
+
+- Drawing apps on the web (Excalidraw and the like): a click aimed inside the drawing area went to the area's hidden caption elsewhere on the page ("Drawing canvas", at the top), so text meant for a shape landed outside it. When a label matches only a plain caption far away while the aim is on a large area, the click now stays where it was aimed. On excalidraw.com, Oxidive draws a rectangle, a circle and an arrow between them in about 20 s.
+
 ## 0.11.0, 2026-12-18
 
 - Game mode, three new local reflexes that play at the screen's speed (about 20 ms a look) with no model in the loop. They assume nothing about a game's numbers: each finds the player, measures speed, key lag and jump or lift from what it sees, and plays until game over.

@@ -85,6 +85,15 @@ pub fn resolve(label: &str, aim: (f64, f64), under: Option<&Element>, all: &[Ele
         .filter(|(s, _)| *s > 0)
         .min_by(|(sa, a), (sb, b)| sb.cmp(sa).then(dist(a).total_cmp(&dist(b))));
     if let Some((_, e)) = best {
+        // A name that matches only a plain text far away, while the aim is
+        // on a large area (a drawing canvas, a picture): the label described
+        // the area ("Drawing canvas"), whose hidden caption sits elsewhere.
+        // Clicking that caption would miss the spot entirely.
+        if dist(e) > SNAP && e.role == "AXStaticText" {
+            if let Some(u) = under.filter(|u| u.w * u.h >= 40_000.0) {
+                return Resolved::Click { x: aim.0, y: aim.1, what: u.describe(), how: "aim on the area (the name matched only a text elsewhere)", verified: true, el: Some(u.clone()) };
+            }
+        }
         let (x, y) = e.center();
         let how = if dist(e) <= SNAP { "snapped to the named control nearby" } else { "found by name elsewhere in the app" };
         return Resolved::Click { x, y, what: e.describe(), how, verified: true, el: Some(e.clone()) };
@@ -121,6 +130,19 @@ mod tests {
         assert_eq!(match_score("Save", "Cancel"), 0);
         assert_eq!(match_score("the button", "Save"), 0);
         assert_eq!(match_score("Save", ""), 0);
+    }
+
+    #[test]
+    fn a_caption_elsewhere_does_not_pull_a_click_off_a_canvas() {
+        let caption = Element { role: "AXStaticText".into(), name: "Drawing canvas".into(), x: 400.0, y: 70.0, w: 90.0, h: 14.0, ..Default::default() };
+        let canvas = Element { role: "AXGroup".into(), name: String::new(), x: 0.0, y: 100.0, w: 1500.0, h: 800.0, ..Default::default() };
+        let r = resolve("Drawing canvas", (275.0, 375.0), Some(&canvas), &[caption.clone(), canvas.clone()]);
+        assert!(matches!(r, Resolved::Click { x, y, .. } if x == 275.0 && y == 375.0), "{r:?}");
+        // A real control far away still wins over a small spot.
+        let save = el("Save", 900.0, 600.0);
+        let spot = Element { role: "AXGroup".into(), name: String::new(), x: 0.0, y: 0.0, w: 50.0, h: 50.0, ..Default::default() };
+        let r = resolve("Save", (20.0, 20.0), Some(&spot), &[save]);
+        assert!(matches!(r, Resolved::Click { x, .. } if x == 920.0), "{r:?}");
     }
 
     #[test]
