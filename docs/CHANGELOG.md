@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.10.0, 2026-12-18
+
+- Settings > Voice: a clear Mode choice instead of two switches, each with a line on what it does: Push to talk (hold Right Option to speak, let go to send), Hands free (just speak, a short pause sends it; best in quiet places) and Off.
+
 ## 0.9.9, 2026-12-18
 
 - Settings: the first tab no longer shows a blue focus ring all the time; only the selected tab is highlighted.

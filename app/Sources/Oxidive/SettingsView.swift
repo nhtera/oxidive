@@ -156,7 +156,7 @@ struct SettingsView: View {
                 }
                 case "voice":
                 Section(L("Voice")) {
-                    Toggle(L("Hold Right Option to talk"), isOn: $voice)
+                    VoiceModePicker(voice: $voice)
                     Picker(L("Speech to text"), selection: $voiceEngine) {
                         Text(L("Straight to Gemini Live (fastest)")).tag("live")
                         Text(L("Mac built-in")).tag("mac")
@@ -167,10 +167,6 @@ struct SettingsView: View {
                     if voiceLanguage.hasPrefix("vi") || voiceEngine == "zipformer" {
                         SpeechModelRow()
                     }
-                    Toggle(L("Hands-free: listen without holding a key (a pause ends what you say)"), isOn: Binding(
-                        get: { UserDefaults.standard.bool(forKey: "handsFree") },
-                        set: { UserDefaults.standard.set($0, forKey: "handsFree"); NotificationCenter.default.post(name: Notification.Name("handsFreeChanged"), object: nil) }
-                    ))
                     Picker(L("Microphone"), selection: $micUID) {
                         Text(L("System default")).tag("")
                         ForEach(mics) { Text($0.name).tag($0.uid) }
@@ -553,6 +549,49 @@ struct ScheduleEditor: View {
             }
         }
         .onAppear { draft = text }
+    }
+}
+
+/// Settings > Voice > Mode: push to talk, hands free, or off, each with a
+/// line on what it does, the chosen one ticked.
+struct VoiceModePicker: View {
+    @Binding var voice: Bool
+    @AppStorage("handsFree") private var handsFree = false
+
+    private var mode: String { !voice ? "off" : handsFree ? "hands" : "push" }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text(L("Mode")).font(.headline).padding(.bottom, 6)
+            row("push", L("Push to talk"), L("Hold Right Option to speak, let go to send."))
+            Divider().padding(.leading, 28)
+            row("hands", L("Hands free"), L("Just speak; a short pause sends it. Best in quiet places: in a noisy room, other voices can be taken for a request."))
+            Divider().padding(.leading, 28)
+            row("off", L("Off"), L("No voice input. Type in the bar instead."))
+        }
+    }
+
+    private func row(_ id: String, _ title: String, _ detail: String) -> some View {
+        Button {
+            voice = id != "off"
+            handsFree = id == "hands"
+            NotificationCenter.default.post(name: Notification.Name("handsFreeChanged"), object: nil)
+        } label: {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: "checkmark").font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Color.accentColor).opacity(mode == id ? 1 : 0).frame(width: 18).padding(.top, 2)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                    Text(detail).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.vertical, 7)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .focusEffectDisabled()
+        .accessibilityAddTraits(mode == id ? .isSelected : [])
     }
 }
 
