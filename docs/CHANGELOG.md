@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.10.4, 2026-12-18
+
+- AirPods microphone, third fix: "Input HW format and tap format not matching" at the start of listening. A Bluetooth input can change format between reading it and starting; Oxidive now retries at once with the input's own format, tries again half a second later, and if it still cannot start, listens with the Mac's own microphone for that request instead of showing an error.
+
 ## 0.10.3, 2026-12-18
 
 - AirPods microphone, second fix: starting a Bluetooth microphone makes macOS report a configuration change right after, and 0.10.1 rebuilt the microphone on each one, which caused the next change: a loop that ended in error -10868. Now Oxidive waits for the changes to stop and does nothing if sound is still arriving. If the input really stopped, it starts it again in place; if it still will not hold, it uses the Mac's own microphone for that request. A start that fails while Bluetooth is switching is tried once more half a second later.

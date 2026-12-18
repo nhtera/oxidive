@@ -106,8 +106,13 @@ final class Voice {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
                 guard let self, self.down || self.openMic else { return }
                 if let problem = self.openEngine() {
-                    self.onProblem?(problem)
-                    return
+                    // Still failing: listen with the Mac's own microphone
+                    // for this request rather than not at all.
+                    guard let mac = Microphones.builtInID(), self.openEngine(device: mac) == nil else {
+                        self.onProblem?(problem)
+                        return
+                    }
+                    Log.app("microphone would not start; using the Mac's own microphone for this request")
                 }
                 self.active = true
                 if self.gate { self.onStart?() }
@@ -153,23 +158,37 @@ final class Voice {
         }
         // installTap and start raise Objective-C exceptions on a format or
         // device mismatch; caught here, they become a message, not a crash.
-        var startError: Error?
-        let failure = OXTry {
-            input.removeTap(onBus: 0)
-            input.installTap(onBus: 0, bufferSize: 2048, format: format) { [weak self] buf, _ in
-                self?.tapped(buf)
+        // A Bluetooth input can change format between the read above and
+        // the start ("Input HW format and tap format not matching"): then
+        // try again with the input's own format (nil), read at install.
+        var problem: String?
+        for tapFormat in [format, nil] as [AVAudioFormat?] {
+            var startError: Error?
+            let failure = OXTry {
+                input.removeTap(onBus: 0)
+                input.installTap(onBus: 0, bufferSize: 2048, format: tapFormat) { [weak self] buf, _ in
+                    self?.tapped(buf)
+                }
+                self.engine.prepare()
+                do { try self.engine.start() } catch { startError = error }
             }
-            self.engine.prepare()
-            do { try self.engine.start() } catch { startError = error }
+            if let failure {
+                Log.app("audio exception at start: \(failure)")
+                problem = "The microphone could not start (\(failure)). Try another input in Settings > Voice."
+            } else if let startError {
+                Log.app("audio error at start: \(startError.localizedDescription)")
+                problem = "The microphone could not start: \(startError.localizedDescription)"
+            } else {
+                problem = nil
+                break
+            }
+            _ = OXTry {
+                input.removeTap(onBus: 0)
+                if self.engine.isRunning { self.engine.stop() }
+                self.engine.reset()
+            }
         }
-        if let failure {
-            Log.app("audio exception at start: \(failure)")
-            return "The microphone could not start (\(failure)). Try another input in Settings > Voice."
-        }
-        if let startError {
-            _ = OXTry { input.removeTap(onBus: 0) }
-            return "The microphone could not start: \(startError.localizedDescription)"
-        }
+        if let problem { return problem }
         Log.app("microphone started: \(format.sampleRate) Hz, \(format.channelCount) ch")
         return nil
     }
