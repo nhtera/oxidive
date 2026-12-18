@@ -1,8 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.12.0, 2026-12-18
 
 - Chrome link (beta, off by default; Settings > Automation): with Chrome in front, Oxidive reads the tools a web page declares through WebMCP and calls them directly (`web_tool`), and clicks and fills page elements by name through the page (`web_click`, `web_fill`), with no aiming. Turn on remote debugging once at chrome://inspect/#remote-debugging. Chrome asks to allow each new DevTools connection, so one resident link holder keeps the only connection and every task shares it: Chrome asks once (30 separate processes made 1 connection in a test). Cloud bench, whole loop with a stand-in planner and headless Chromium 158: 25 task/path pairs x 3 runs, 75 of 75 passed; the link adds about 12 ms to each look in Chrome. Not yet measured with a real planner on a Mac (`scripts/web_ab.sh`).
+- Measured on this Mac with the real planner, 15 web tasks × 3 runs each: with the Chrome link 41 of 45 passed against 26 of 45 without it, and the median task took 6.5 s against 16.9 s (62% less). Chrome 159 asks once to allow the connection; Oxidive keeps that one connection for later tasks.
 
 ## 0.11.3, 2026-12-18
 
