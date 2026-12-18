@@ -75,7 +75,12 @@ fn drawing_surface(label: &str) -> bool {
 
 pub fn resolve(label: &str, aim: (f64, f64), under: Option<&Element>, all: &[Element]) -> Resolved {
     if let Some(u) = under {
-        if match_score(label, &u.name) > 0 {
+        // A part of the name ("Docs" for "Search the docs") under the aim
+        // gives way to a control whose whole name is the label: the heading
+        // above a search box once took every click meant for the box.
+        let sc = match_score(label, &u.name);
+        let exact_elsewhere = sc == 1 && all.iter().any(|e| e.w > 0.0 && e.h > 0.0 && e.role != "AXStaticText" && match_score(label, &e.name) == 2);
+        if sc > 0 && !exact_elsewhere {
             return Resolved::Click { x: aim.0, y: aim.1, what: u.describe(), how: "on target", verified: true, el: Some(u.clone()) };
         }
     }
@@ -120,6 +125,17 @@ pub fn resolve(label: &str, aim: (f64, f64), under: Option<&Element>, all: &[Ele
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_whole_name_elsewhere_beats_a_part_of_it_under_the_aim() {
+        let el = |role: &str, name: &str, y: f64| Element { role: role.into(), name: name.into(), x: 0.0, y, w: 200.0, h: 30.0, ..Default::default() };
+        let heading = el("AXHeading", "Docs", 100.0);
+        let all = vec![heading.clone(), el("AXTextField", "Search the docs", 160.0)];
+        match resolve("Search the docs", (50.0, 110.0), Some(&heading), &all) {
+            Resolved::Click { what, .. } => assert_eq!(what, "AXTextField \"Search the docs\""),
+            r => panic!("{r:?}"),
+        }
+    }
 
     #[test]
     fn names_match_whole_words_only() {

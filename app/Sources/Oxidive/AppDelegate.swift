@@ -681,7 +681,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         store.selection = nil
         // Settings or the setup window in front would be what the model
         // sees and clicks: step back so the app the user was in is in front.
-        if NSApp.isActive, [settings, onboarding].contains(where: { $0?.isKeyWindow == true }) {
+        // So does Oxidive itself when a link or a click on the bar made it
+        // the active app: keys and background presses went to Oxidive.
+        if NSApp.isActive {
             NSApp.deactivate()
         }
         if !resuming {

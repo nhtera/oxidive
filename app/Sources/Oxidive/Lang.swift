@@ -71,7 +71,6 @@ enum Lang {
         "Interface language": "Ngôn ngữ giao diện",
         "System": "Theo hệ thống",
         "Local pointing model": "Model định vị trên máy",
-        "Mac built-in": "Có sẵn trên Mac",
         "Mac voice (offline)": "Giọng Mac (không cần mạng)",
         "Microphone allowed. Hold Right Option again and speak.": "Đã cho phép micro. Giữ Option phải lần nữa rồi nói.",
         "Microphone": "Micro",

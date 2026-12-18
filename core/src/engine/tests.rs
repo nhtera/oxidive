@@ -983,3 +983,13 @@ fn text_that_lands_in_the_address_bar_is_caught() {
     assert!(all.contains("never showed in a field"));
     assert!(d.keys.contains(&"escape".to_string()));
 }
+
+#[test]
+fn a_done_right_after_a_return_that_changed_nothing_goes_back_once() {
+    let mut d = FakeDesktop::new();
+    d.static_screen = true;
+    let script = vec![calls(&[("key", json!({"combo": "return"}))]), calls(&[("done", json!({"summary": "Searched"}))]), calls(&[("done", json!({"summary": "Searched"}))])];
+    let (r, _, got) = run(script, Mode::Act, &mut d, nothing);
+    assert_eq!(r.outcome, Outcome::Done);
+    assert!(got.iter().any(|v| v.to_string().contains("last Return changed nothing")));
+}

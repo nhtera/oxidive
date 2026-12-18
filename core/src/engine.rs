@@ -263,6 +263,9 @@ struct Run<'a> {
     typed_missing: Option<String>,
     /// The text field the last click went to: typing should land there.
     last_field: Option<String>,
+    /// The last key was Return and nothing on screen changed: a page that
+    /// searches only with its button. A done right after goes back once.
+    return_noop: bool,
     numbers_checked: bool,
     /// A done with no action yet was sent back once.
     nothing_done_checked: bool,
@@ -779,7 +782,11 @@ impl Run<'_> {
         if matches!(next, Next::Ok(_)) {
             match call.name.as_str() {
                 "read_text" => self.read_since_change = true,
-                "click" | "drag" | "type_text" | "key" | "set_value" | "open_app" | "open_url" | "scroll" | "mouse" | "clipboard" => self.read_since_change = false,
+                "click" | "drag" | "type_text" | "set_value" | "open_app" | "open_url" | "scroll" | "mouse" | "clipboard" => {
+                    self.read_since_change = false;
+                    self.return_noop = false;
+                }
+                "key" => self.read_since_change = false,
                 _ => {}
             }
         }
@@ -1244,6 +1251,10 @@ impl Run<'_> {
                         } else if safety::risky_key(&v) || v.contains("return") || v.contains("enter") {
                             self.t.undo_partial = true;
                         }
+                        if !typing {
+                            let k = v.trim().to_lowercase();
+                            self.return_noop = (k == "return" || k == "enter") && changed < 0.5;
+                        }
                         entry["settle_ms"] = json!(settle.round());
                         // Shortcuts keeps a new name only after Return.
                         if typing && replace && app == "Shortcuts" && focused.as_ref().is_some_and(|e| e.name.contains("Name")) {
@@ -1605,6 +1616,9 @@ impl Run<'_> {
                 }
                 // Text typed into nothing (the click missed the field) is
                 // not a search done, whatever was pressed after it.
+                if mode == Mode::Act && std::mem::take(&mut self.return_noop) {
+                    return Ok(Next::Failed(json!({"ok": false, "error": "not done: your last Return changed nothing on the screen, so the search or form may not have run. Look at the page: if no result shows, press its button (Search, Add, Go) and check the result shows, then call done."})));
+                }
                 if mode == Mode::Act {
                     if let Some(t) = self.typed_missing.take() {
                         return Ok(Next::Failed(json!({"ok": false, "error": format!(
@@ -2923,6 +2937,7 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         quotes_checked: false,
         typed_missing: None,
         last_field: None,
+        return_noop: false,
         numbers_checked: false,
         nothing_done_checked: false,
         work_app: None,

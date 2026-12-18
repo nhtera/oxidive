@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.12.4, 2026-12-19
+
+- A task started from the bar or a link no longer leaves Oxidive itself in front. Keys and background presses went to Oxidive instead of the page, so a search box stayed empty.
+- A click meant for "Search the docs" no longer lands on the "Docs" heading above the box: a control whose whole name is the label wins over a part of it under the aim.
+- A "done" right after a Return that changed nothing on screen goes back once, so a page that searches only with its button is not reported searched.
+- Checked through the app in background mode, on realistic pages: Docs search 5 of 5 right in about 5 s (before: 2 of 3 took 38 to 50 s), Todos "add milk and mark it done" 3 of 3 in 7 to 10 s.
+
 ## 0.12.3, 2026-12-19
 
 - Typing into a field on a web page works in the background mode again. Chrome took the Accessibility click on a search box but kept the focus elsewhere, so the text went nowhere or into the address bar, and Oxidive still reported the search done. Text fields in web pages now get the real pointer and keys. Checked through the app: 9 of 10 bench runs ended with the right page state (Todos 5 of 5, Docs search 4 of 5, the fifth still running at 45 s), against 0 of 10 before.
