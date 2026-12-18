@@ -41,7 +41,8 @@ pub struct Config {
     pub drop_key: Option<String>,
     /// Starts (and restarts) the game. None = the game is already running.
     pub start_key: Option<String>,
-    /// Wait this long after the start key before looking for the player.
+    /// The longest an opening scene may last after the start key; the player
+    /// is looked for as soon as it stands still.
     pub intro_secs: f64,
     /// Play this many games in a row.
     pub games: usize,
@@ -349,7 +350,7 @@ impl Tracker {
         // the picture's contrast is right now (the day/night fade takes it
         // to nothing and back), so clouds never pass for obstacles.
         let mut cref = 0;
-        for y in (((self.top + 0.75 * self.h) as usize).min(f.h)..f.h).step_by(q) {
+        for y in (((self.top + 0.75 * self.h) as usize).min(f.h)..((self.top + 1.13 * self.h) as usize + 1).min(f.h)).step_by(q) {
             let row = &f.data[y * f.w * 4..];
             for x in (ahead0..f.w).step_by(q) {
                 cref = cref.max((luma(&row[x * 4..]) - bg).abs());
@@ -492,7 +493,7 @@ impl Tracker {
             return out; // first looks: learn what standing looks like
         }
         low /= self.low0.max(0.05);
-        if self.trace && self.stats.ticks % 6 == 0 {
+        if self.trace && (self.stats.ticks % 6 == 0 || std::env::var_os("OXIDIVE_RUNNER_TRACE").is_some_and(|v| v == "all")) {
             eprintln!("t={t:.3} low={low:.2} cref={cref} thr={thr} obs={:?} {:?}", self.obs.iter().map(|o| (o.front as i32, o.width as i32, o.v as i32)).collect::<Vec<_>>(), self.player);
         }
         let hidden = self.obs.iter().any(|o| o.front < self.px1 + 0.15 * self.w && o.front + o.width > self.px0 - 0.15 * self.w);
@@ -638,35 +639,44 @@ pub fn run(host: &mut dyn Host, cfg: &Config, area: Rect, cancel: &dyn Fn() -> b
                 host.sleep(1.4); // Dino takes no key for 1.2 s after a game over
             }
             host.tap(k)?;
-            host.sleep(cfg.intro_secs);
         }
-        // The player must be found twice in the same place: standing still.
+        // The player must stand in one place for a third of a second. That
+        // also waits out an opening scene (Dino's first hop and slide into
+        // place) without making a game with no such scene wait for nothing;
+        // `intro_secs` is only the longest such a scene may last.
+        let need = if cfg.start_key.is_some() && cfg.intro_secs > 0.0 { 5 } else { 1 };
+        let give_up = host.now() + cfg.intro_secs.max(0.0) + 2.0;
         let mut found: Option<(Rect, f64)> = None;
-        let mut last: Option<(usize, usize, usize, usize)> = None;
-        for _ in 0..40 {
+        let mut anchor: Option<(usize, usize, usize, usize)> = None;
+        let mut same = 0;
+        while host.now() < give_up {
             let f = host.grab(area)?;
             let k = f.w as f64 / area.2.max(1.0);
             let p = locate(&f);
-            if let (Some(p), Some(l)) = (p, last)
-                && p.0.abs_diff(l.0) <= 2
-                && p.1.abs_diff(l.1) <= 2
-                && p.3.abs_diff(l.3) <= 2
-            {
+            match (p, anchor) {
+                (Some(p), Some(l)) if p.0.abs_diff(l.0) <= 2 && p.1.abs_diff(l.1) <= 2 && p.3.abs_diff(l.3) <= 2 => same += 1,
+                _ => {
+                    anchor = p;
+                    same = 0;
+                }
+            }
+            if let Some(p) = anchor.filter(|_| same >= need) {
                 found = Some(((area.0 + p.0 as f64 / k, area.1 + p.1 as f64 / k, p.2 as f64 / k, p.3 as f64 / k), k));
                 break;
             }
-            last = p;
-            host.sleep(0.05);
+            host.sleep(0.06);
         }
         let Some((player, _)) = found else {
             bail!("no player found: the game must be visible, with the player standing on its ground line");
         };
         // The strip to watch: from just behind the player to the right edge,
-        // from well above a jump's peak down to just past the ground line.
+        // from well above a jump's peak down to a little under the ground
+        // line: the ground's own texture often scrolls there, and it is what
+        // shows the game is still running while no obstacle is in sight.
         let (px, py, pw, ph) = player;
         let sx = (px - 0.25 * pw).max(area.0);
         let sy = (py - 2.7 * ph).max(area.1);
-        let strip = (sx, sy, area.0 + area.2 - sx, (py + 1.12 * ph - sy).min(area.1 + area.3 - sy));
+        let strip = (sx, sy, area.0 + area.2 - sx, (py + 1.7 * ph - sy).min(area.1 + area.3 - sy));
         let f = host.grab(strip)?;
         let k = f.w as f64 / strip.2.max(1.0);
         let mut tr = Tracker::new(((px - sx) * k, (py - sy) * k, pw * k, ph * k), cfg);
