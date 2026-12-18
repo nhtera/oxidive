@@ -22,6 +22,7 @@ struct SettingsView: View {
     @AppStorage("privateApp") private var privateApp = ""
     @AppStorage("holdCountdown") private var holdCountdown = -1
     @AppStorage("verifyDone") private var verifyDone = false
+    @AppStorage("checkRisky") private var checkRisky = true
     @AppStorage("gameMode") private var gameMode = false
     @AppStorage("maxActions") private var maxActions = 0
     @AppStorage("routeHard") private var routeHard = true
@@ -224,6 +225,7 @@ struct SettingsView: View {
                     Toggle(L("Strict mode: hold every click Accessibility cannot confirm"), isOn: $strict)
                     Toggle(L("Ask before every click and keystroke"), isOn: $confirmAll)
                     Toggle(L("Double-check “done” against the screen with Gemini Decision 2 (about +0.7 s, Gemini key)"), isOn: $verifyDone)
+                    Toggle(L("Second look at plain buttons (OK, Continue, Confirm): ask first if the text around them means send, pay or delete (about +0.3 s, Gemini key)"), isOn: $checkRisky)
                     Toggle(L("Game mode: react to real-time games on the Mac itself (holds keys, presses as things arrive)"), isOn: $gameMode)
                     Picker(L("When Oxidive asks before send, delete or pay"), selection: $holdCountdown) {
                         Text(L("Wait for me")).tag(0)

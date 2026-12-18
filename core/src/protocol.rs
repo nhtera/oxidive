@@ -154,6 +154,11 @@ pub struct TaskConfig {
     /// The user's MCP servers (`mcpServers` JSON), offered as extra tools.
     #[serde(default)]
     pub mcp_servers: serde_json::Value,
+    /// Before a click on a plain button ("OK", "Continue", "Confirm"), ask
+    /// Gemini Decision 2 whether, with the text around it, the click sends,
+    /// pays or deletes; if so it waits for the user like any risky click.
+    #[serde(default = "yes")]
+    pub check_risky: bool,
     #[serde(default)]
     pub decision_key: Option<String>,
     /// The Gemini API key. Comes over the pipe from the Keychain; never
@@ -172,6 +177,7 @@ impl std::fmt::Debug for TaskConfig {
             .field("model", &self.model)
             .field("key", &self.key.as_ref().map(|_| "<set>"))
             .field("verify_done", &self.verify_done)
+            .field("check_risky", &self.check_risky)
             .finish()
     }
 }

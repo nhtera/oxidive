@@ -96,72 +96,93 @@ final class Voice {
             onProblem?("No microphone found. Connect one, or pick an input in System Settings > Sound.")
             return
         }
-        if let o = configObserver { NotificationCenter.default.removeObserver(o) }
-        engine = AVAudioEngine()
-        // A device change mid-hold (AirPods connecting) stops the engine:
-        // start it again with the new format.
-        configObserver = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
-            Log.app("audio configuration changed while listening")
-            self?.restartIfStopped()
-        }
-        if !Microphones.apply(to: engine) {
-            onProblem?("The microphone chosen in Settings is not connected. Using the system default.")
-        }
-        let input = engine.inputNode
-        let format = input.inputFormat(forBus: 0)
-        guard format.sampleRate > 0, format.channelCount > 0 else {
-            onProblem?("The microphone is not ready (no input format). Pick an input in System Settings > Sound.")
-            return
-        }
         resamplePos = 0
         pending.removeAll()
+        reopens = 0
+        if let problem = openEngine() {
+            onProblem?(problem)
+            return
+        }
+        active = true
+        if gate { onStart?() }
+        // A chosen input that is not the system default can stop the
+        // engine right after it starts (its graph is reconfigured).
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in self?.restartIfStopped() }
+    }
+
+    /// Builds a fresh engine on the current input and starts it. Returns
+    /// what went wrong, for the user, or nil.
+    private func openEngine() -> String? {
+        if let o = configObserver { NotificationCenter.default.removeObserver(o) }
+        engine = AVAudioEngine()
+        // A device change while listening (AirPods switching their
+        // microphone on changes its rate, 44.1 to 48 kHz or lower) stops
+        // the engine: build it again on the new format, once things settle.
+        configObserver = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
+            Log.app("audio configuration changed while listening")
+            self?.reopenSoon()
+        }
+        if !Microphones.apply(to: engine) {
+            Log.app("chosen microphone not connected; using the system default")
+        }
+        let input = engine.inputNode
+        let format = input.outputFormat(forBus: 0)
+        guard format.sampleRate > 0, format.channelCount > 0 else {
+            return "The microphone is not ready (no input format). Pick an input in System Settings > Sound."
+        }
         // installTap and start raise Objective-C exceptions on a format or
         // device mismatch; caught here, they become a message, not a crash.
-        var started = false
+        // The tap takes the input's own format (nil): a format read a
+        // moment earlier can be stale when Bluetooth switches profiles.
         var startError: Error?
         let failure = OXTry {
             input.removeTap(onBus: 0)
-            input.installTap(onBus: 0, bufferSize: 2048, format: format) { [weak self] buf, _ in
+            input.installTap(onBus: 0, bufferSize: 2048, format: nil) { [weak self] buf, _ in
                 self?.tapped(buf)
             }
-            do { try self.engine.start(); started = true } catch { startError = error }
+            do { try self.engine.start() } catch { startError = error }
         }
         if let failure {
             Log.app("audio exception at start: \(failure)")
-            onProblem?("The microphone could not start (\(failure)). Try another input in Settings > Voice.")
-            return
+            return "The microphone could not start (\(failure)). Try another input in Settings > Voice."
         }
-        do {
-            if let startError { throw startError }
-            guard started else { return }
-            active = true
-            Log.app("microphone started: \(format.sampleRate) Hz, \(format.channelCount) ch")
-            if gate { onStart?() }
-            // A chosen input that is not the system default can stop the
-            // engine right after it starts (its graph is reconfigured): start
-            // it again once with the input's settled format.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in self?.restartIfStopped() }
-        } catch {
-            input.removeTap(onBus: 0)
-            onProblem?("The microphone could not start: \(error.localizedDescription)")
+        if let startError {
+            _ = OXTry { input.removeTap(onBus: 0) }
+            return "The microphone could not start: \(startError.localizedDescription)"
         }
+        Log.app("microphone started: \(format.sampleRate) Hz, \(format.channelCount) ch")
+        return nil
+    }
+
+    private var reopens = 0
+    private var reopenWork: DispatchWorkItem?
+
+    /// After a configuration change: wait for the burst of changes to end
+    /// (a Bluetooth profile switch sends several), then rebuild the engine.
+    private func reopenSoon() {
+        reopenWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.active else { return }
+            self.reopens += 1
+            guard self.reopens <= 6 else { return }
+            _ = OXTry {
+                self.engine.inputNode.removeTap(onBus: 0)
+                if self.engine.isRunning { self.engine.stop() }
+            }
+            self.resamplePos = 0
+            if let problem = self.openEngine() {
+                Log.app("microphone could not reopen: \(problem)")
+                // One more try a little later: the device may still be switching.
+                if self.reopens <= 5 { self.reopenSoon() } else { self.onProblem?(problem) }
+            }
+        }
+        reopenWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
     }
 
     private func restartIfStopped() {
         guard active, !engine.isRunning else { return }
-        let input = engine.inputNode
-        let format = input.inputFormat(forBus: 0)
-        guard format.sampleRate > 0 else { return }
-        resamplePos = 0
-        if let failure = OXTry({
-            input.removeTap(onBus: 0)
-            input.installTap(onBus: 0, bufferSize: 2048, format: format) { [weak self] buf, _ in
-                self?.tapped(buf)
-            }
-            try? self.engine.start()
-        }) {
-            Log.app("audio exception at restart: \(failure)")
-        }
+        reopenSoon()
     }
 
     private func tapped(_ buf: AVAudioPCMBuffer) {

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.10.1, 2026-12-18
+
+- AirPods and other Bluetooth microphones: when the microphone turns on, AirPods switch profile and their rate changes (44.1 to 48 kHz). Oxidive now taps the input in its real format and, after a change, waits for it to settle and opens the microphone again, instead of hearing nothing or failing with "Input HW format and tap format not matching".
+- No more core restarts while the Mac sleeps: the watchdog took the sleep for a hang and restarted the core every 15 to 18 minutes all night. A wake from sleep now resets it.
+- Second look at plain buttons (Gemini Decision 2, about 0.3 s, on by default when there is a Gemini key): before clicking OK, Continue, Confirm, Yes and the like, Oxidive asks whether the text around the button means it sends, pays, transfers or deletes; if so it asks you first, like any risky click. On 20 labelled clicks it judged all 20 right. Settings > Actions & Safety. Skipped when "never ask" is on.
+- The "done" double-check stays off by default: on the 35-task regression it sent back 7 correct "done"s (a drag or a held key leaves nothing to see) and caught no wrong one.
+
 ## 0.10.0, 2026-12-18
 
 - Settings > Voice: a clear Mode choice instead of two switches, each with a line on what it does: Push to talk (hold Right Option to speak, let go to send), Hands free (just speak, a short pause sends it; best in quiet places) and Off.

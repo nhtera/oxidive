@@ -702,6 +702,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // 0 means no limit; Stop, double Escape and "stop" still end a run.
             "max_actions": { let m = UserDefaults.standard.object(forKey: "maxActions") as? Int ?? 0; return m == 0 ? 100_000 : m }(),
             "verify_done": UserDefaults.standard.bool(forKey: "verifyDone"),
+            "check_risky": UserDefaults.standard.bool(forKey: "checkRisky"),
             "bypass": UserDefaults.standard.integer(forKey: "holdCountdown") == -1,
             // Multi-step tasks (judged by Gemini Decision 2) plan with a
             // stronger Gemini model; simple ones stay on Gemini Live.
@@ -712,7 +713,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         ]
         // The double-check runs on Gemini Decision 2 with the Gemini key,
         // whichever provider plans.
-        if UserDefaults.standard.bool(forKey: "verifyDone"), let g = Keychain.read("gemini") ?? ProcessInfo.processInfo.environment["GEMINI_API_KEY"] {
+        if UserDefaults.standard.bool(forKey: "verifyDone") || UserDefaults.standard.bool(forKey: "checkRisky"), let g = Keychain.read("gemini") ?? ProcessInfo.processInfo.environment["GEMINI_API_KEY"] {
             cmd["decision_key"] = g
         }
         if let key { cmd["key"] = key }

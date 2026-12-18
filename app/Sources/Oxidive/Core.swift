@@ -94,8 +94,22 @@ final class Core {
 
     private func startHeartbeat() {
         heartbeat?.invalidate()
+        var lastTick = Date()
         heartbeat = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
             guard let self, let p = self.process else { return }
+            // A tick that comes long after the one before means the Mac
+            // slept (or App Nap held the timer): the core was asleep too
+            // and could not answer. Start counting again rather than
+            // restart it (it was restarted every 15 to 18 min all night,
+            // at each dark wake).
+            let gap = Date().timeIntervalSince(lastTick)
+            lastTick = Date()
+            if gap > 15 {
+                self.lastHeard = Date()
+                self.lastTaskEvent = Date()
+                self.send(["cmd": "ping"])
+                return
+            }
             if Date().timeIntervalSince(self.lastHeard) > 20 {
                 Log.app("core did not answer for 20 s; restarting it")
                 p.terminate()

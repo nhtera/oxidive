@@ -50,6 +50,7 @@ def run(task, mode="act", limit=60, timeout=int(os.environ.get("REGRESS_TIMEOUT"
     t = time.time()
     args = [str(CORE), "run", "--task", task, "--mode", mode, "--speed", "fast", "--yes-holds", "--max-actions", str(limit)]
     args += ["--planner-url", os.environ["REGRESS_PLANNER"]] if os.environ.get("REGRESS_PLANNER") else [] if os.environ.get("REGRESS_NOROUTE") else ["--route"]
+    args += ["--verify-done"] if os.environ.get("REGRESS_VERIFY") else []
     p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
         out, err = p.communicate(timeout=timeout)
