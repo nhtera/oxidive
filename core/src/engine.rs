@@ -159,6 +159,8 @@ struct Totals {
     undo: Vec<UndoStep>,
     undo_partial: bool,
     reconnects: usize,
+    /// Times the run waited for the user to stop typing.
+    user_pauses: usize,
 }
 
 impl Totals {
@@ -172,6 +174,7 @@ impl Totals {
         self.refused += o.refused;
         self.held += o.held;
         self.unverified += o.unverified;
+        self.user_pauses += o.user_pauses;
         self.undo.extend(o.undo.iter().cloned());
         self.undo_partial |= o.undo_partial;
         self.reconnects += o.reconnects;
@@ -193,6 +196,16 @@ struct Run<'a> {
     /// The frontmost app's controls from the last look, reused to resolve
     /// clicks when the control is still where it was.
     cached: Vec<crate::target::Element>,
+    /// When the current call reached the engine, and how long until its
+    /// input went out (the "command to click" time).
+    call_started: Instant,
+    cmd_to_act: Option<f64>,
+    /// More input actions follow in the same reply (a drawing, a form):
+    /// wait only briefly for the screen between them.
+    batch_more: bool,
+    /// When Oxidive last sent input itself: a key press after this is the
+    /// user's (synthetic keys do count in macOS's keyboard timer).
+    own_input_at: Option<Instant>,
     /// The app in front after the last action (or look). If another app
     /// comes forward on its own (the app quit, a window closed), typing
     /// would land in the wrong place.
@@ -222,6 +235,12 @@ struct Run<'a> {
     repeats: u32,
     /// The same action, whatever the screen did, in a row.
     same_in_a_row: u32,
+    /// The last actions' signatures: a loop of a few actions repeated
+    /// (Insert Text, type, Insert Text, type...) goes nowhere too.
+    recent_sigs: std::collections::VecDeque<String>,
+    /// Actions that did not run (refused, failed) in this task: past a cap
+    /// the model is fixing its own mistakes in circles.
+    failed_tries: u32,
     /// The control list sent at the last look, and for which window, so the
     /// next look can send only what changed.
     sent_names: (String, Vec<String>),
@@ -324,8 +343,21 @@ impl Run<'_> {
         } else {
             None
         };
+        // Between actions of one reply that only draw or type (OXIDIVE_BATCH_WAIT=0
+        // turns this off, for comparison): a short wait, the last one waits
+        // in full before the next look.
+        let policy = if self.batch_more && std::env::var("OXIDIVE_BATCH_WAIT").map(|v| v == "1").unwrap_or(false) {
+            Policy { quiet: Duration::from_millis(40), react: Duration::from_millis(150), patience: Duration::ZERO, timeout: Duration::from_millis(400), ..policy }
+        } else {
+            policy
+        };
         let t0 = Instant::now();
-        f(&mut *self.d)?;
+        let r = f(&mut *self.d);
+        self.own_input_at = Some(Instant::now());
+        r?;
+        if self.cmd_to_act.is_none() {
+            self.cmd_to_act = Some(ms(self.call_started.elapsed()));
+        }
         self.state(State::Settling, "Waiting for the screen");
         let ctl = self.ctl;
         let s = wait_settled_masked(&mut *self.d, &before, t0, at, policy, ambient.as_deref(), &|| ctl.stopped())?;
@@ -521,6 +553,8 @@ impl Run<'_> {
         }
         let a = &call.args;
         let mut entry = json!({"action": call.name, "args": a, "think_ms": think_ms.round()});
+        self.call_started = Instant::now();
+        self.cmd_to_act = None;
         // Running something twice repeats what it does (a shortcut that
         // sends a message sends it again). A second run is questioned once:
         // the first one's result is usually already on screen.
@@ -557,6 +591,9 @@ impl Run<'_> {
             }
         }
         let next = self.execute_inner(call, a, &mut entry)?;
+        if let Some(c) = self.cmd_to_act.take() {
+            entry["cmd_to_act_ms"] = json!(c.round());
+        }
         if run && matches!(next, Next::Ok(_)) {
             // Asked once per task: a run cut short by a permission prompt
             // or a click that missed may truly need another one.
@@ -586,6 +623,9 @@ impl Run<'_> {
                 // "Nothing changed" is judged inside the app's own windows:
                 // another app animating (a video, a chat streaming) must not
                 // hide that this one is going nowhere.
+                // Only actions that barely changed the screen count: a game
+                // of 2048 repeats its four keys and moves every time.
+                let small = v["screen_changed_percent"].as_f64().is_none_or(|c| c < 3.0);
                 let still = v["screen_changed_percent"].as_f64().is_some_and(|c| c < 0.5) || self.window_unchanged();
                 if still && self.last_sig.as_deref() == Some(sig.as_str()) {
                     self.repeats += 1;
@@ -612,11 +652,34 @@ impl Run<'_> {
                     let what = a["label"].as_str().or(a["combo"].as_str()).unwrap_or(call.name.as_str()).to_string();
                     next = Next::End(Outcome::NeedsYou, format!("I repeated {} ten times without getting anywhere. Can you show me what to do?", safety::short(&what)));
                 }
+                // A loop: the same action 4 times among the last 12 (with
+                // others in between) is a warning; 6 times ends the task.
+                self.recent_sigs.push_back(if small { sig.clone() } else { String::new() });
+                if self.recent_sigs.len() > 12 {
+                    self.recent_sigs.pop_front();
+                }
+                let seen = if small { self.recent_sigs.iter().filter(|x| **x == sig).count() } else { 0 };
+                if seen == 4 && self.same_in_a_row < 3 {
+                    if let Next::Ok(v) = &mut next {
+                        v["warning"] = json!("you are going round in a loop: this same action is 4 of your last 12 and the task is not moving; stop repeating it and try a different way (another tool, menu or place), or call done saying what could not be done");
+                    }
+                } else if seen >= 6 {
+                    let what = a["label"].as_str().or(a["combo"].as_str()).or(a["text"].as_str()).unwrap_or(call.name.as_str()).to_string();
+                    next = Next::End(Outcome::NeedsYou, format!("I kept going round in a loop ({} again and again) without getting anywhere. Can you show me what to do?", safety::short(&what)));
+                }
                 self.last_sig = Some(sig);
                 if self.repeats >= 2 {
                     let what = a["label"].as_str().or(a["combo"].as_str()).unwrap_or(call.name.as_str()).to_string();
                     next = Next::End(Outcome::NeedsYou, format!("I tried {} three times and nothing changed. Can you show me what to do?", safety::short(&what)));
                 }
+            }
+        }
+        // Self-repair has a cap: past 10 actions that did not run, stop and
+        // hand over rather than keep correcting in circles.
+        if matches!(next, Next::Failed(_)) && self.cfg.mode == Mode::Act {
+            self.failed_tries += 1;
+            if self.failed_tries >= 10 {
+                next = Next::End(Outcome::NeedsYou, "Ten of my actions did not work, so I stopped here. Can you show me what to do?".into());
             }
         }
         // Remember the app the task works in after each action of ours.
@@ -1046,6 +1109,13 @@ impl Run<'_> {
                         focused = self.d.focused();
                         entry["raised_window"] = json!(focused.is_some());
                     }
+                }
+                // A one-letter shortcut (Excalidraw's "r") while a browser's
+                // address bar has the focus would be typed into the address:
+                // give the page the focus first.
+                if !typing && mode == Mode::Act && v.trim().chars().count() == 1 && focused.as_ref().is_some_and(|e| e.role == "AXTextField" && e.name.to_lowercase().contains("address")) && self.d.focus_page() {
+                    entry["focused_page"] = json!(true);
+                    focused = self.d.focused();
                 }
                 let mut verdict = if typing { safety::type_verdict(focused.as_ref().map_or("", |e| e.role.as_str()), &v) } else { safety::key_verdict(&v) };
                 if self.cfg.confirm_all && verdict == Verdict::Free {
@@ -1551,31 +1621,92 @@ impl Run<'_> {
                 }
             }
             "stroke" => {
-                // Draw inside a named area (a canvas, a signature box): points
-                // are in percent of the area, so the stroke lands inside it
-                // whatever the model's guess of its place on screen.
+                // Draw with the button held: from (from_x, from_y) to (to_x,
+                // to_y), or through points (a freehand curve), all on the
+                // 0-999 grid like every other tool. With label naming an area
+                // (a canvas), points are kept inside it.
                 let label = a["label"].as_str().unwrap_or("").to_string();
-                let aim = (a["x"].as_f64().unwrap_or(500.0) / 1000.0 * self.points.0, a["y"].as_f64().unwrap_or(500.0) / 1000.0 * self.points.1);
-                let (r, _) = self.locate(&label, aim, entry);
-                let Resolved::Click { el: Some(e), .. } = r else {
-                    return Ok(Next::Failed(json!({"ok": false, "error": format!("no area named {label:?}: name one from visible_controls (an unnamed canvas is listed as 'unnamed picture area')")})));
-                };
-                let pct = |k: &str, d: f64| a[k].as_f64().unwrap_or(d).clamp(2.0, 98.0) / 100.0;
-                let from = ((e.x + e.w * pct("from_x", 10.0)).round() as i32, (e.y + e.h * pct("from_y", 50.0)).round() as i32);
-                let to = ((e.x + e.w * pct("to_x", 90.0)).round() as i32, (e.y + e.h * pct("to_y", 50.0)).round() as i32);
-                if safety::inside(&self.ctl.own_rects(), from.0 as f64, from.1 as f64) || safety::inside(&self.ctl.own_rects(), to.0 as f64, to.1 as f64) {
-                    return Ok(Next::Failed(json!({"ok": false, "error": "not drawn: that area is under Oxidive's own window"})));
+                let (pw, ph) = self.points;
+                let g = |v: &Value| v.as_f64().map(|n| n.clamp(0.0, 999.0) / 1000.0);
+                let mut pts: Vec<(f64, f64)> = a["points"]
+                    .as_array()
+                    .map(|ps| ps.iter().filter_map(|p| Some((g(&p[0])? * pw, g(&p[1])? * ph))).collect())
+                    .unwrap_or_default();
+                if pts.len() < 2 {
+                    match (g(&a["from_x"]), g(&a["from_y"]), g(&a["to_x"]), g(&a["to_y"])) {
+                        (Some(fx), Some(fy), Some(tx), Some(ty)) => pts = vec![(fx * pw, fy * ph), (tx * pw, ty * ph)],
+                        _ => return Ok(Next::Failed(json!({"ok": false, "error": "give points (a list of [x, y] on the 0-999 grid, at least 2) or from_x, from_y, to_x, to_y"}))),
+                    }
                 }
-                let caption = format!("Draw in {}", safety::short(&label));
-                (self.emit)(Event::Aim { kind: "click".into(), caption: caption.clone(), x: e.x, y: e.y, w: e.w, h: e.h });
+                let mut area = None;
+                if !label.is_empty() {
+                    let aim = pts[0];
+                    let canvas = |e: &Element| e.w * e.h >= 10_000.0 && matches!(e.role.as_str(), "AXImage" | "AXCanvas");
+                    let (r, all) = self.locate(&label, aim, entry);
+                    // Only a real canvas element (an image or canvas the page
+                    // exposes): a panel or the whole page must not move the
+                    // stroke. When the label hit something else, the largest
+                    // canvas in view is the one meant.
+                    area = match r {
+                        Resolved::Click { el: Some(e), .. } if canvas(&e) => Some(e),
+                        _ => all.iter().filter(|e| canvas(e)).max_by(|a, b| (a.w * a.h).total_cmp(&(b.w * b.h))).cloned(),
+                    };
+                }
+                if let Some(e) = &area {
+                    // A stroke that leaves the area is moved and shrunk, as a
+                    // whole, to fit inside it: the model's idea of where the
+                    // canvas is can be off, and its shape is what matters.
+                    let (x0, x1) = pts.iter().fold((f64::MAX, f64::MIN), |m, p| (m.0.min(p.0), m.1.max(p.0)));
+                    let (y0, y1) = pts.iter().fold((f64::MAX, f64::MIN), |m, p| (m.0.min(p.1), m.1.max(p.1)));
+                    let (bw, bh) = (x1 - x0, y1 - y0);
+                    let inside = x0 >= e.x && x1 <= e.x + e.w && y0 >= e.y && y1 <= e.y + e.h;
+                    if !inside {
+                        let mut k: f64 = 1.0;
+                        if bw > 0.0 {
+                            k = k.min(e.w * 0.96 / bw);
+                        }
+                        if bh > 0.0 {
+                            k = k.min(e.h * 0.96 / bh);
+                        }
+                        let fit = |c: f64, half: f64, lo: f64, len: f64| c.clamp(lo + half + 2.0, (lo + len - half - 2.0).max(lo + half + 2.0));
+                        let (cx, cy) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
+                        let (tx, ty) = (fit(cx, bw * k / 2.0, e.x, e.w), fit(cy, bh * k / 2.0, e.y, e.h));
+                        for p in pts.iter_mut() {
+                            *p = (tx + (p.0 - cx) * k, ty + (p.1 - cy) * k);
+                        }
+                        entry["fitted_into_area"] = json!(true);
+                    }
+                }
+                let ipts: Vec<(i32, i32)> = pts.iter().map(|p| (p.0.round() as i32, p.1.round() as i32)).collect();
+                if ipts.iter().any(|p| safety::inside(&self.ctl.own_rects(), p.0 as f64, p.1 as f64)) {
+                    return Ok(Next::Failed(json!({"ok": false, "error": "not drawn: part of the stroke is on Oxidive's own window"})));
+                }
+                let (minx, maxx) = ipts.iter().fold((i32::MAX, i32::MIN), |m, p| (m.0.min(p.0), m.1.max(p.0)));
+                let (miny, maxy) = ipts.iter().fold((i32::MAX, i32::MIN), |m, p| (m.0.min(p.1), m.1.max(p.1)));
+                if maxx - minx < 3 && maxy - miny < 3 {
+                    return Ok(Next::Failed(json!({"ok": false, "error": "not drawn: the stroke has no length (all points at one spot); give points on the 0-999 screen grid"})));
+                }
+                let caption = format!("Draw{}", if label.is_empty() { String::new() } else { format!(" in {}", safety::short(&label)) });
+                (self.emit)(Event::Aim { kind: "click".into(), caption: caption.clone(), x: minx as f64, y: miny as f64, w: (maxx - minx) as f64, h: (maxy - miny) as f64 });
                 if mode != Mode::Act {
                     return Ok(Next::Ok(json!({"ok": true, "dry_run": mode == Mode::DryRun})));
                 }
                 self.state(State::Acting, caption);
-                let (changed, settle) = self.act(from, self.policy, |d| d.drag(from, to))?;
+                let (changed, settle) = self.act(ipts[0], self.policy, |d| d.draw_path(&ipts))?;
                 self.pointer = self.d.cursor();
                 entry["settle_ms"] = json!(settle.round());
-                Ok(Next::Ok(json!({"ok": true, "drew_from": [from.0, from.1], "to": [to.0, to.1], "in": e.describe(), "screen_changed_percent": round1(changed)})))
+                let mut r = json!({"ok": true, "points": ipts.len(), "screen_changed_percent": round1(changed)});
+                if let Some(e) = &area {
+                    r["in"] = json!(e.describe());
+                    // Where the canvas is, on the 0-999 grid, so the next
+                    // strokes can be placed inside it from the start.
+                    let g = |v: f64, n: f64| (v / n * 1000.0).round();
+                    r["canvas_on_grid"] = json!({"x": g(e.x, pw), "y": g(e.y, ph), "w": g(e.w, pw), "h": g(e.h, ph)});
+                }
+                if changed < 0.05 {
+                    r["warning"] = json!("nothing changed on screen: check that a drawing tool is chosen and the stroke is on the canvas");
+                }
+                Ok(Next::Ok(r))
             }
             "zoom" => {
                 let g = |k: &str, d: f64| a[k].as_f64().unwrap_or(d).clamp(0.0, 1000.0) / 1000.0;
@@ -1954,6 +2085,9 @@ The assistant reports: {summary}", self.cfg.task.trim());
         if let Some(n) = builtin_app_notes(&app) {
             notes.push(n.to_string());
         }
+        if let Some(n) = self.d.window_title().as_deref().and_then(builtin_site_notes) {
+            notes.push(n.to_string());
+        }
         if !notes.is_empty() {
             ctx["notes_for_this_app"] = json!(notes.join(" "));
         }
@@ -2286,11 +2420,32 @@ The assistant reports: {summary}", self.cfg.task.trim());
                                 results.extend(calls[i..].iter().map(|c| (c.clone(), skipped("the user spoke: these actions did not run; read user_adds and plan again"))));
                                 break;
                             }
+                            // The user is typing on the real keyboard (Oxidive's own
+                            // keys do not count): wait until they have stopped for
+                            // 2 s, so neither types into the other's text.
+                            let since_own = self.own_input_at.map_or(f64::MAX, |t| t.elapsed().as_secs_f64());
+                            let user_typed = |idle: Option<f64>| idle.is_some_and(|s| s < 1.0 && s + 0.3 < since_own);
+                            if self.cfg.mode == Mode::Act && user_typed(self.d.user_key_idle()) {
+                                self.state(State::Paused, "Paused while you type");
+                                let t = Instant::now();
+                                while self.d.user_key_idle().is_some_and(|s| s < 2.0) && t.elapsed() < Duration::from_secs(120) {
+                                    // (Oxidive sends nothing while waiting, so any key now is the user's.)
+                                    if self.ctl.stopped() {
+                                        return Ok((Outcome::Stopped, "Stopped".into()));
+                                    }
+                                    std::thread::sleep(Duration::from_millis(150));
+                                }
+                                self.t.user_pauses += 1;
+                            }
                             if self.t.actions >= self.cfg.max_actions {
                                 return Ok((Outcome::NeedsYou, format!("Stopped at the limit of {} actions", self.cfg.max_actions)));
                             }
                             self.t.actions += 1;
-                            match self.execute(call, think)? {
+                            let quick = |c: &FnCall| matches!(c.name.as_str(), "stroke" | "key" | "type_text" | "mouse") && c.args["expect"].as_str().is_none_or(|e| e.trim().is_empty());
+                            self.batch_more = quick(call) && calls.get(i + 1).is_some_and(quick);
+                            let next = self.execute(call, think);
+                            self.batch_more = false;
+                            match next? {
                                 // An action that says what should show after it is
                                 // checked through Accessibility: the rest of the
                                 // reply runs only if it did.
@@ -2515,6 +2670,10 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         pointer: None,
         refusals: Vec::new(),
         cached: Vec::new(),
+        call_started: Instant::now(),
+        cmd_to_act: None,
+        batch_more: false,
+        own_input_at: None,
         expect_app: None,
         last_front: None,
         done_doubted: false,
@@ -2528,6 +2687,8 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         reflex_box: None,
         repeats: 0,
         same_in_a_row: 0,
+        recent_sigs: std::collections::VecDeque::new(),
+        failed_tries: 0,
         sent_names: (String::new(), Vec::new()),
         ran_at: None,
         zoom_next: None,

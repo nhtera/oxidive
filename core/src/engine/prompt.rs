@@ -13,6 +13,8 @@ Results say what is in front now (in_front_now, front_changed_from) and what a f
 To report text the user asked for (a title, a result, a number), read it with read_text rather than from the screenshot. \
 When you can foresee the next few actions (a menu path, a form, a series of Settings panes), send them together in one reply and give each one an expect: a short text that should show after it (the window title or a control's name, such as 'Bluetooth'). Oxidive checks each expect itself and runs the next action only when it showed; if one did not, you get a fresh look. \
 In a turn-based game played with keys (2048, a puzzle, a board game), send several moves in one reply, up to 6 key calls, then look again: one move per look is too slow. \
+When the task names an app or a site to use (open Freeform, in Excalidraw, on jspaint.app), open and use exactly that one, even if another app that could do it is already on screen; never do the task somewhere else. \
+A drawing or painting is done only when every part asked for shows on the canvas: a scene takes dozens of strokes (background first, then large shapes, then details), several per reply; look at the canvas before calling done. \
 When the user asks you to keep going until something happens (the game is over, a download finishes, the list ends), keep acting and call done only once it has happened and you can see it; never stop after a few moves to say you are still playing. \
 What read_text returns (text, texts_nearby) is read from the app itself and is exact: when it differs from what you think the picture shows, the read text is right. \
 In a Save or Open dialog, choose the folder with cmd+shift+g, type its full path (~ is fine) and press return; then put the name in the name field with type_text and replace true, and press return. \
@@ -104,8 +106,8 @@ pub(super) fn base_declarations() -> Value {
         f("choose_file", "When an Open, Upload or Attach file dialog is showing, pick a file by its full path in one step (it goes to the path and opens it): path such as ~/Desktop/clip.mp4.", json!({"path": s}), &["path"]),
         f("fill_form", "Fill several text fields in one step: fields is a list of {label, value}, each label the field's visible name or placeholder; each field is clicked and its text replaced. Tick boxes and press buttons with click afterwards.", json!({"fields": {"type": "ARRAY", "items": {"type": "OBJECT", "properties": {"label": s, "value": s}, "required": ["label", "value"]}}}), &["fields"]),
         f("menu", "Choose an item from the front app's menu bar by its path, in one step: path such as 'File > New', 'View > Scientific', 'Format > Font > Bold'. Faster and surer than clicking menus open. If a name is wrong you get the names at that level.", json!({"path": s, "expect": s}), &["path"]),
-        f("stroke", "Draw one straight stroke inside a named area (a canvas, a drawing or signature box): label names the area (an unnamed canvas is listed as 'unnamed picture area'); from_x, from_y, to_x, to_y are positions inside it in percent (0-100, default from 10,50 to 90,50: a horizontal line across). Better than mouse down/up for drawing.",
-            json!({"label": s, "x": i, "y": i, "from_x": i, "from_y": i, "to_x": i, "to_y": i}), &["label"]),
+        f("stroke", "Draw with the mouse button held, in one step: a straight line (from_x, from_y to to_x, to_y) or a freehand curve through points (a list of [x, y], up to 200: swirls, circles, letters, outlines). All on the 0-999 screen grid like other tools. label may name the canvas to keep the stroke inside it (an unnamed canvas is 'unnamed picture area'). Pick the drawing tool and colour first. Draw many strokes per turn when painting a picture; better than mouse down/up.",
+            json!({"label": s, "points": {"type": "ARRAY", "items": {"type": "ARRAY", "items": i}}, "from_x": i, "from_y": i, "to_x": i, "to_y": i}), &[]),
         f("mouse", "Press (down) or release (up) the left mouse button at a point, for free-form dragging or drawing a stroke: down at the start, then up at the end (the pointer moves there pressed). x, y on the 0-999 grid.",
           json!({"action": {"type": "STRING", "enum": ["down", "up"]}, "x": i, "y": i}), &["action", "x", "y"]),
         f("hold_key", "Hold a key down for ms milliseconds (up to 5000): an arrow to seek in a video or move in a game, a key that repeats while held.", json!({"combo": s, "ms": i}), &["combo", "ms"]),
@@ -155,9 +157,22 @@ pub(super) fn builtin_app_notes(app: &str) -> Option<&'static str> {
         "iPhone Mirroring" => Some("This window mirrors the user's iPhone: its screen is a picture with no named controls, so click by aiming x, y at the icon or button you see (the label is just what you see). Home screen: cmd+1. App Switcher: cmd+2. Search on the iPhone (Spotlight): cmd+3, then type the app's name and press return; this is the surest way to open an app. Scroll by scroll with a label of what is under it. Type with type_text after tapping a field. If it asks to unlock the iPhone, call ask_user."),
         "Finder" => Some("In icon view, Shift-click adds one more item but does not select the items in between. To select a range, switch the window to list view first (cmd+2), click the first item, then Shift-click the last; or Cmd-click each item."),
         "TextEdit" => Some("When TextEdit starts it may show an Open window (a file browser): press escape to close it first, then press cmd+n for a new empty document with the cursor in it, ready for type_text (cmd+n while the Open window shows makes no document). Check what you typed with read_text on the document."),
+        "Freeform" => Some("To put text at a spot, double-click the empty board there (click with count 2): a text box opens there in editing mode; type it with type_text (no label, no other click first), press escape, then double-click the next spot. Insert > Text instead drops boxes in a cascade that you would have to drag. Shapes: the Insert Shape button (Circle, Square, Line); a new shape is small: drag its corner handle outwards to size it. For lines (a clock's hands) use Insert Shape > Line and drag its end points, or the drawing (pen) tool and stroke."),
         "QuickTime Player" => Some("Keep the video paused while looking for a moment; move through it with set_value on the timeline slider."),
         _ => None,
     }
+}
+
+/// Facts about well-known web apps, by the window title.
+pub(super) fn builtin_site_notes(title: &str) -> Option<&'static str> {
+    let t = title.to_lowercase();
+    if t.contains("excalidraw") {
+        return Some("Excalidraw is one big canvas. Its one-letter shortcuts: r rectangle, o ellipse (circle), a arrow, l line, t text, v select, h hand; e is the eraser, never use it to draw. Draw a shape with one stroke from one corner to the opposite corner. A shape stays selected right after it is drawn: press return, type its label, press escape; so one reply can be r, stroke, return, type_text, escape for each box. Colour: while a shape is selected the panel on the left shows Background swatches named by hex: #ffc9c9 red, #b2f2bb green, #a5d8ff blue, #ffec99 yellow (pink and others under the last swatch's more colours); click one to fill the selected shape. Connect two shapes with a (arrow) or l (line) and a stroke from the edge of one to the edge of the other. Plan the layout first: everything between x 250 and 980 and y 170 and 950 on the 0-999 grid (the toolbar is at the top and a panel opens on the left), in rows with even gaps, boxes about 150 by 60 and wide enough for their labels. Draw live, shape by shape, so the user sees it grow; do not open DevTools or paste generated JSON.");
+    }
+    if t.contains("paint") && (t.contains("jspaint") || t.contains("untitled - paint")) {
+        return Some("This is Paint (jspaint): pick a tool on the left (Brush, Fill With Color, Ellipse, Rectangle), a colour in the palette at the bottom (left click), then paint with stroke: use points for curves, swirls and outlines, and draw many strokes per reply. A filled area: Fill With Color, then click inside a closed shape. Do not call done until the picture shows on the canvas.");
+    }
+    None
 }
 
 /// An action that runs something: Run or Play, or cmd+r.

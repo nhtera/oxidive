@@ -517,10 +517,12 @@ fn doctor() -> Result<()> {
     if let Some(k) = key.as_deref() {
         let url = std::env::var("OXIDIVE_LIVE_URL").unwrap_or_else(|_| GOOGLE_WS.to_string());
         let t = std::time::Instant::now();
-        let planner = oxidive_core::live::Live::connect(&url, Some(k), &oxidive_core::live::setup_message("gemini-3.8-live", "ping", oxidive_core::engine::declarations(), None));
+        // OXIDIVE_MODEL checks another Live model with the same setup.
+        let model = std::env::var("OXIDIVE_MODEL").ok().filter(|m| !m.trim().is_empty()).unwrap_or_else(|| "gemini-3.8-live".into());
+        let planner = oxidive_core::live::Live::connect(&url, Some(k), &oxidive_core::live::setup_message(&model, "ping", oxidive_core::engine::declarations(), None));
         match planner {
             Ok(l) => {
-                println!("ok   planner gemini-3.8-live answers ({:.0} ms)", t.elapsed().as_secs_f64() * 1e3);
+                println!("ok   planner {model} answers ({:.0} ms)", t.elapsed().as_secs_f64() * 1e3);
                 l.close();
             }
             Err(e) => println!("FIX  planner: {e:#}"),

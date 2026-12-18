@@ -3,6 +3,19 @@
 ## Unreleased
 
 - Chrome link (beta, off by default; Settings > Automation): with Chrome in front, Oxidive reads the tools a web page declares through WebMCP and calls them directly (`web_tool`), and clicks and fills page elements by name through the page (`web_click`, `web_fill`), with no aiming. Turn on remote debugging once at chrome://inspect/#remote-debugging. Cloud bench, whole loop with a stand-in planner and headless Chromium 158: 25 task/path pairs x 3 runs, 75 of 75 passed; the link adds about 12 ms to each look in Chrome. Not yet measured with a real planner on a Mac (`scripts/web_ab.sh`).
+## 0.11.2, 2026-12-18
+
+Drawing, after a side-by-side with another agent's drawing demos (Excalidraw, jspaint, Freeform):
+- Strokes land where they are meant to. The stroke tool took positions in percent of the canvas while the model gave screen positions, so every stroke collapsed to one spot and jspaint stayed blank. Strokes now use the screen grid like every other tool, can follow a freehand path through many points (swirls, circles, letters), and are kept on the page's canvas when they start off it.
+- Excalidraw: a one-letter shortcut (r for rectangle) typed into the address bar when it still had the focus; the page now gets the focus first. Clicks on its drawing area are no longer refused. Shapes are drawn live, one by one, with their labels and colours: the diagram from the comparison took about 110 s, against 217 to 272 s before, when the model gave up and pasted generated JSON through DevTools.
+- Freeform: typed text never reached a new text box (it was set through Accessibility on the board, which reports success and shows nothing). Text now goes in as keystrokes: the clock's numbers appear.
+- The model now uses the app or site the task names, even when another drawing app is on screen, and is told that a picture is done only when every part shows.
+
+Staying out of loops and out of your way:
+- A loop of a few actions that changes nothing (6 of the last 12) ends the task with a question instead of running on; 4 gives the model a warning first. Games that repeat keys and move the screen are not affected.
+- Ten actions that did not run in one task end it, instead of correcting in circles.
+- While you type on the real keyboard, Oxidive waits, and goes on 2 s after you stop (key presses after Oxidive's own last input are taken as yours).
+- Run logs record, for every action, the time from the planner's command to the input going out (about 0.15 s for a click).
 
 ## 0.11.1, 2026-12-18
 

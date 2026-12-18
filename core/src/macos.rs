@@ -460,6 +460,49 @@ impl Desktop for MacDesktop {
         }
     }
 
+    fn user_key_idle(&mut self) -> Option<f64> {
+        unsafe extern "C" {
+            fn CGEventSourceSecondsSinceLastEventType(state: i32, event_type: u32) -> f64;
+        }
+        // kCGEventSourceStateHIDSystemState = 1, kCGEventKeyDown = 10.
+        let s = unsafe { CGEventSourceSecondsSinceLastEventType(1, 10) };
+        s.is_finite().then_some(s)
+    }
+
+    fn focus_page(&mut self) -> bool {
+        unsafe {
+            let Ok(app) = front_app_element() else { return false };
+            let appr = app.as_CFTypeRef() as AXUIElementRef;
+            AXUIElementSetMessagingTimeout(appr, 1.0);
+            let Some(win) = copy_attr(appr, "AXFocusedWindow") else { return false };
+            let mut all = Vec::new();
+            let mut budget = 400;
+            collect_raw(win.as_CFTypeRef() as AXUIElementRef, &mut all, &mut budget, std::time::Instant::now() + std::time::Duration::from_millis(600));
+            let Some(web) = all.iter().find(|e| string_attr(e.as_CFTypeRef() as AXUIElementRef, "AXRole") == "AXWebArea") else { return false };
+            let yes = core_foundation::boolean::CFBoolean::true_value();
+            AXUIElementSetAttributeValue(web.as_CFTypeRef() as AXUIElementRef, CFString::new("AXFocused").as_concrete_TypeRef(), yes.as_CFTypeRef()) == kAXErrorSuccess
+        }
+    }
+
+    fn draw_path(&mut self, pts: &[(i32, i32)]) -> Result<()> {
+        let Some(&(x0, y0)) = pts.first() else { return Ok(()) };
+        self.move_to(x0, y0)?;
+        self.enigo.button(Button::Left, Direction::Press).map_err(|e| anyhow!("{e}"))?;
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        // Each segment in small steps, so canvases see a smooth line.
+        let mut at = (x0, y0);
+        for &(x, y) in &pts[1..] {
+            let n = (((x - at.0).abs().max((y - at.1).abs())) / 6).clamp(1, 60);
+            for i in 1..=n {
+                let _ = self.enigo.move_mouse(at.0 + (x - at.0) * i / n, at.1 + (y - at.1) * i / n, Coordinate::Abs);
+                std::thread::sleep(std::time::Duration::from_millis(6));
+            }
+            at = (x, y);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        self.enigo.button(Button::Left, Direction::Release).map_err(|e| anyhow!("{e}"))
+    }
+
     fn choose_menu(&mut self, path: &[String]) -> Result<std::result::Result<(), Vec<String>>> {
         unsafe {
             let app = front_app_element()?;
@@ -537,7 +580,14 @@ impl Desktop for MacDesktop {
             let Ok(app) = front_app_element() else { return Ok(false) };
             let Some(f) = copy_attr(app.as_CFTypeRef() as AXUIElementRef, "AXFocusedUIElement") else { return Ok(false) };
             let f = f.as_CFTypeRef() as AXUIElementRef;
-            if string_attr(f, "AXRole") == "AXSecureTextField" {
+            let role = string_attr(f, "AXRole");
+            if role == "AXSecureTextField" {
+                return Ok(false);
+            }
+            // Only real text elements: setting text on a scroll area or a
+            // canvas (Freeform's board with a new text box) reports success
+            // and shows nothing. Keystrokes reach the box instead.
+            if !(role.contains("Text") || role == "AXComboBox") {
                 return Ok(false);
             }
             // A search field filters on key events: a value set through

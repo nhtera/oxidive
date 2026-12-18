@@ -48,9 +48,9 @@ pub fn risky(label: &str) -> bool {
 /// dismiss a notice or confirm a deletion. Clicks on these get a second
 /// look (Gemini Decision 2) before they go ahead.
 pub fn plain_commit(label: &str) -> bool {
-    const WORDS: [&str; 26] = [
+    const WORDS: [&str; 25] = [
         "ok", "okay", "continue", "confirm", "yes", "done", "next", "apply", "save", "agree", "accept", "proceed", "place", "checkout",
-        "complete", "finish", "share", "empty", "go", "approve", "sign", "reply", "forward", "upload", "transfer", "close",
+        "complete", "finish", "share", "empty", "approve", "sign", "reply", "forward", "upload", "transfer", "close",
     ];
     let l = label.to_lowercase();
     let words: Vec<&str> = l.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
