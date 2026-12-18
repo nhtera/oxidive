@@ -777,6 +777,9 @@ fn web_tools_are_declared_only_with_the_link_on() {
 fn web_bench() {
     let base = std::env::var("OXIDIVE_WEBBENCH").expect("OXIDIVE_WEBBENCH");
     let app = "Google Chrome";
+    // The link holder on a thread here: every run and check shares its one
+    // connection, as the app's tasks do.
+    crate::chrome_hold::serve_in_thread(crate::chrome_hold::socket_path()).unwrap();
     let go = |page: &str| {
         crate::chrome::with_link(app, |c| {
             let p = c.front_page("")?;

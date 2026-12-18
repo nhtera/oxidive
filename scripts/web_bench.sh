@@ -15,5 +15,5 @@ PROFILE=$(mktemp -d)
 trap 'kill $SERVER $BROWSER 2>/dev/null; rm -rf "$PROFILE"' EXIT
 sleep 3
 cd "$ROOT"
-OXIDIVE_CDP="http://127.0.0.1:$CDP" OXIDIVE_WEBBENCH="http://127.0.0.1:$PORT" \
+OXIDIVE_LINK_SOCK="$PROFILE/link.sock" OXIDIVE_CDP="http://127.0.0.1:$CDP" OXIDIVE_WEBBENCH="http://127.0.0.1:$PORT" \
     cargo test -p oxidive-core --release web_bench -- --ignored --nocapture 2>&1 | grep -E '^\||^Look overhead|^  |panicked'

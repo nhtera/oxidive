@@ -122,9 +122,18 @@ struct Page {
     navigations: u64,
 }
 
+/// How a client reaches Chrome: straight, or through the link holder.
+enum Conn {
+    Ws(Box<WebSocket<MaybeTlsStream<TcpStream>>>),
+    #[cfg(unix)]
+    Holder(crate::chrome_hold::LineConn),
+}
+
 /// One CDP connection to a browser.
 pub struct Cdp {
-    ws: WebSocket<MaybeTlsStream<TcpStream>>,
+    conn: Conn,
+    /// How long a read waits for a message.
+    wait: Duration,
     next_id: u64,
     /// Attached pages by target id.
     pages: HashMap<String, Page>,
@@ -141,20 +150,54 @@ const HANDSHAKE: Duration = Duration::from_secs(30);
 /// wait for the Allow prompt).
 const RETRY_AFTER: Duration = Duration::from_secs(60);
 
+/// Open a DevTools WebSocket to Chrome. Chrome holds the handshake while
+/// it asks the user to allow the connection.
+pub(crate) fn open_ws(endpoint: &str) -> Result<WebSocket<MaybeTlsStream<TcpStream>>> {
+    let hostport = endpoint.strip_prefix("ws://").and_then(|r| r.split('/').next()).context("Chrome's address must be ws://")?;
+    let addr = std::net::ToSocketAddrs::to_socket_addrs(hostport)?.next().context("no address")?;
+    let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).map_err(|e| anyhow!("Chrome's link is not open ({e}); allow remote debugging at chrome://inspect/#remote-debugging"))?;
+    // Chrome holds the handshake while it asks the user to allow it.
+    let _ = tcp.set_read_timeout(Some(HANDSHAKE));
+    let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
+    let _ = tcp.set_nodelay(true);
+    let (ws, _) = tungstenite::client(endpoint, MaybeTlsStream::Plain(tcp)).map_err(|e| anyhow!("Chrome did not allow the link (answer Allow in Chrome): {e}"))?;
+    if let MaybeTlsStream::Plain(t) = ws.get_ref() {
+        let _ = t.set_read_timeout(Some(POLL));
+    }
+    Ok(ws)
+}
+
 impl Cdp {
+    /// A connection of this process's own (each one makes Chrome ask the
+    /// user again; `with_link` goes through the holder instead).
     pub fn connect(endpoint: &str) -> Result<Self> {
-        let hostport = endpoint.strip_prefix("ws://").and_then(|r| r.split('/').next()).context("Chrome's address must be ws://")?;
-        let addr = std::net::ToSocketAddrs::to_socket_addrs(hostport)?.next().context("no address")?;
-        let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).map_err(|e| anyhow!("Chrome's link is not open ({e}); allow remote debugging at chrome://inspect/#remote-debugging"))?;
-        // Chrome holds the handshake while it asks the user to allow it.
-        let _ = tcp.set_read_timeout(Some(HANDSHAKE));
-        let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
-        let _ = tcp.set_nodelay(true);
-        let (ws, _) = tungstenite::client(endpoint, MaybeTlsStream::Plain(tcp)).map_err(|e| anyhow!("Chrome did not allow the link (answer Allow in Chrome): {e}"))?;
-        if let MaybeTlsStream::Plain(t) = ws.get_ref() {
-            let _ = t.set_read_timeout(Some(POLL));
+        Ok(Self::new(Conn::Ws(Box::new(open_ws(endpoint)?)), endpoint))
+    }
+
+    fn new(conn: Conn, endpoint: &str) -> Self {
+        Self { conn, wait: POLL, next_id: 0, pages: HashMap::new(), responded: HashMap::new(), endpoint: endpoint.to_string() }
+    }
+
+    /// Through the link holder at `sock`, which shares its one connection.
+    #[cfg(unix)]
+    pub fn via_holder(sock: &std::path::Path, endpoint: &str) -> Result<Self> {
+        let s = std::os::unix::net::UnixStream::connect(sock).with_context(|| format!("the Chrome link holder at {}", sock.display()))?;
+        let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
+        let mut c = crate::chrome_hold::LineConn::new(s);
+        c.send(&json!({"hello": {"endpoint": endpoint}}))?;
+        // The holder may be waiting for the user to answer Chrome's prompt.
+        let deadline = Instant::now() + HANDSHAKE + Duration::from_secs(5);
+        loop {
+            if let Some(v) = c.read(Duration::from_millis(200))? {
+                if v["hello"] == "ok" {
+                    return Ok(Self::new(Conn::Holder(c), endpoint));
+                }
+                bail!("{}", v["error"].as_str().unwrap_or("the Chrome link holder refused"));
+            }
+            if Instant::now() > deadline {
+                bail!("Chrome did not allow the link (answer Allow in Chrome)");
+            }
         }
-        Ok(Self { ws, next_id: 0, pages: HashMap::new(), responded: HashMap::new(), endpoint: endpoint.to_string() })
     }
 
     /// Send a command and wait for its reply. Events that arrive meanwhile
@@ -166,7 +209,11 @@ impl Cdp {
         if let Some(s) = session {
             msg["sessionId"] = json!(s);
         }
-        self.ws.send(Message::Text(msg.to_string().into())).with_context(|| format!("send {method} to Chrome"))?;
+        match &mut self.conn {
+            Conn::Ws(ws) => ws.send(Message::Text(msg.to_string().into())).with_context(|| format!("send {method} to Chrome"))?,
+            #[cfg(unix)]
+            Conn::Holder(c) => c.send(&msg).with_context(|| format!("send {method} to Chrome"))?,
+        }
         let deadline = Instant::now() + wait;
         loop {
             if let Some(v) = self.read_one()? {
@@ -202,14 +249,27 @@ impl Cdp {
         Ok(())
     }
 
-    fn set_timeout(&self, d: Duration) {
-        if let MaybeTlsStream::Plain(t) = self.ws.get_ref() {
-            let _ = t.set_read_timeout(Some(d.max(Duration::from_millis(1))));
+    fn set_timeout(&mut self, d: Duration) {
+        self.wait = d.max(Duration::from_millis(1));
+        if let Conn::Ws(ws) = &self.conn
+            && let MaybeTlsStream::Plain(t) = ws.get_ref()
+        {
+            let _ = t.set_read_timeout(Some(self.wait));
         }
     }
 
     fn read_one(&mut self) -> Result<Option<Value>> {
-        match self.ws.read() {
+        let ws = match &mut self.conn {
+            Conn::Ws(ws) => ws,
+            #[cfg(unix)]
+            Conn::Holder(c) => {
+                return match c.read(self.wait) {
+                    Ok(v) => Ok(v),
+                    Err(e) => Err(anyhow!("Chrome link: {e}")),
+                };
+            }
+        };
+        match ws.read() {
             Ok(Message::Text(t)) => Ok(serde_json::from_str(t.as_str()).ok()),
             Ok(Message::Close(_)) => bail!("Chrome closed the link"),
             Ok(_) => Ok(None),
@@ -584,6 +644,18 @@ pub fn connected() -> bool {
     LINK.lock().is_ok_and(|g| g.is_some())
 }
 
+/// One shared connection for every process: through the resident link
+/// holder, started if needed (`OXIDIVE_LINK=direct` connects straight).
+fn open_link(ep: &str) -> Result<Cdp> {
+    #[cfg(unix)]
+    if std::env::var("OXIDIVE_LINK").as_deref() != Ok("direct") {
+        let sock = crate::chrome_hold::socket_path();
+        crate::chrome_hold::ensure_running(&sock)?;
+        return Cdp::via_holder(&sock, ep);
+    }
+    Cdp::connect(ep)
+}
+
 /// Run `f` on the link to `app` (a Chromium browser), connecting the
 /// first time. A broken link is dropped and made again once.
 pub fn with_link<T>(app: &str, mut f: impl FnMut(&mut Cdp) -> Result<T>) -> Result<T> {
@@ -598,7 +670,7 @@ pub fn with_link<T>(app: &str, mut f: impl FnMut(&mut Cdp) -> Result<T>) -> Resu
             }
             // No DevToolsActivePort is cheap to find out: no wait for that.
             let ep = endpoint_for(app)?;
-            match Cdp::connect(&ep) {
+            match open_link(&ep) {
                 Ok(c) => *g = Some(c),
                 Err(e) => {
                     if let Ok(mut f) = FAILED_AT.lock() {

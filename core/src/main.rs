@@ -874,6 +874,15 @@ fn main() -> Result<()> {
         Some("flyer") => flyer(&args, fake),
         Some("tapper") => tapper(&args, fake),
         Some("web") => web(&args),
+        // The resident Chrome link holder (started by the first user of the link).
+        #[cfg(unix)]
+        Some("web-link") => {
+            let path = oxidive_core::chrome_hold::socket_path();
+            match oxidive_core::chrome_hold::bind(&path)? {
+                Some(l) => oxidive_core::chrome_hold::serve(l, &path, Some(oxidive_core::chrome_hold::idle())),
+                None => Ok(()),
+            }
+        }
         Some("mcp") => oxidive_core::mcp::serve(&|cfg| planner_for(cfg, fake).map(|(p, m)| {
             // Keep a stand-in planner alive for the whole call.
             std::mem::forget(m);

@@ -3,7 +3,7 @@
 # with the link off (today's screen path) and 3 times with it on, on the
 # pages in assets/webbench opened in your Chrome. Prints pass count and
 # median seconds per task and path.
-# Before: in Chrome open chrome://inspect/#remote-debugging and allow it;
+# Before: in Chrome open chrome://inspect/#remote-debugging and turn it on;
 # for the WebMCP pages Chrome must have WebMCP (149+ with the origin trial,
 # or chrome://flags/#enable-webmcp-testing). Needs GEMINI_API_KEY.
 # Moves the mouse and types: do not use the Mac while it runs.
@@ -15,6 +15,11 @@ PORT=${PORT:-8765}; RUNS=${RUNS:-3}
 trap 'kill $SERVER 2>/dev/null' EXIT
 sleep 1
 U="http://127.0.0.1:$PORT"
+# Every run and check below shares one connection to Chrome, kept by the
+# link holder. Chrome asks to allow it once, here.
+open -a "Google Chrome" "$U/shop.html"; sleep 2
+echo "Answer Allow in Chrome if it asks (once)..."
+"$B" web status >/dev/null || { echo "Chrome link is off: open chrome://inspect/#remote-debugging and allow it"; exit 1; }
 # page|task|check (JavaScript that is true when the task was done)
 cat > /tmp/oxidive-web-ab.txt <<'TASKS'
 shop.html|In the Shoe Shop page in Chrome, search for running shoes and add 2 Road Racer 2 to the cart.|document.getElementById('total').textContent === '238'
@@ -38,7 +43,8 @@ while IFS='|' read -r page task check; do
     for link in off on; do
         pass=0; times=""
         for i in $(seq "$RUNS"); do
-            open -a "Google Chrome" "$U/$page"; sleep 2
+            # Same tab every run (no pile of tabs), through the shared link.
+            open -a "Google Chrome"; "$B" web eval "location.href = '$U/$page'" >/dev/null; sleep 2
             flag=""; [ "$link" = on ] && flag="--web-link"
             t0=$(python3 -c 'import time; print(time.time())')
             "$B" run --task "$task" --mode act --speed fast --yes-holds --max-actions 40 $flag >/dev/null 2>&1
