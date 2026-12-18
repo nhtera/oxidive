@@ -39,10 +39,24 @@ const BROWSERS: [(&str, &str); 9] = [
     ("Arc", "Arc/User Data"),
 ];
 
+/// The browser an app name stands for. macOS does not always show the
+/// full name: Chrome 159's own Accessibility title is just "Chrome", so a
+/// name also matches the end of a full one ("Chrome" is "Google Chrome",
+/// "Edge" is "Microsoft Edge"), never the middle ("Chrome Remote Desktop").
+fn browser(app: &str) -> Option<&'static (&'static str, &'static str)> {
+    let a = app.trim();
+    if a.is_empty() {
+        return None;
+    }
+    BROWSERS.iter().find(|(name, _)| a.eq_ignore_ascii_case(name)).or_else(|| {
+        let tail = format!(" {}", a.to_lowercase());
+        BROWSERS.iter().find(|(name, _)| name.to_lowercase().ends_with(&tail))
+    })
+}
+
 /// Whether an app is a Chromium browser the link can reach.
 pub fn is_chromium(app: &str) -> bool {
-    let a = app.trim();
-    BROWSERS.iter().any(|(name, _)| a.eq_ignore_ascii_case(name))
+    browser(app).is_some()
 }
 
 /// A tool a page offers through WebMCP.
@@ -716,7 +730,10 @@ pub fn endpoint_for(app: &str) -> Result<String> {
     }
     let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
     let dirs: Vec<std::path::PathBuf> = if cfg!(target_os = "macos") {
-        BROWSERS.iter().filter(|(n, _)| app.is_empty() || app.eq_ignore_ascii_case(n)).map(|(_, d)| home.join("Library/Application Support").join(d)).collect()
+        // The named browser's folder first, then the others: an app name
+        // macOS shows differently must not hide a link that is on.
+        let first = browser(app);
+        first.into_iter().chain(BROWSERS.iter().filter(|b| Some(*b) != first)).map(|(_, d)| home.join("Library/Application Support").join(d)).collect()
     } else {
         ["google-chrome", "chromium", "BraveSoftware/Brave-Browser", "microsoft-edge"].iter().map(|d| home.join(".config").join(d)).collect()
     };
@@ -832,6 +849,14 @@ mod tests {
         assert!(is_chromium("Brave Browser"));
         assert!(!is_chromium("Safari"));
         assert!(!is_chromium("Chrome Remote Desktop"));
+        // What Chrome 159 on macOS calls itself to Accessibility.
+        assert!(is_chromium("Chrome"));
+        assert!(is_chromium("chrome"));
+        assert!(is_chromium("Edge"));
+        assert!(!is_chromium(""));
+        assert!(!is_chromium("Safari"));
+        assert_eq!(browser("Chrome").map(|b| b.0), Some("Google Chrome"));
+        assert_eq!(browser("Chrome Beta").map(|b| b.0), Some("Google Chrome Beta"));
     }
 
     #[test]

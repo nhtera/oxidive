@@ -748,15 +748,17 @@ fn web_tools_say_why_they_cannot_run() {
     let script = vec![calls(&[("web_click", json!({"text": "Search"}))]), calls(&[("done", json!({"summary": "ok"}))])];
     let (r, _, got) = run(script, Mode::Act, &mut d, nothing);
     assert_eq!(r.outcome, Outcome::Done, "{}", r.summary);
-    assert!(got.iter().any(|m| m.to_string().contains("the Chrome link is off in Settings")));
-    // Link on, but another app in front: nothing is sent to any browser.
+    assert!(got.iter().any(|m| m.to_string().contains("the Chrome link is off; use click and type_text")));
+    // Link on, but Chrome has no remote debugging here or another app is
+    // in front: nothing is sent to any browser, and the planner is told
+    // to go on with the ordinary tools.
     let mut d = FakeDesktop::new();
     let mut c = cfg(Mode::Act);
     c.web_link = true;
     let script = vec![calls(&[("web_tool", json!({"name": "x"}))]), calls(&[("done", json!({"summary": "ok"}))])];
     let (r, _, got) = run_cfg(script, c, &mut d, nothing);
     assert_eq!(r.outcome, Outcome::Done, "{}", r.summary);
-    assert!(got.iter().any(|m| m.to_string().contains("a Chrome tab must be in front")));
+    assert!(got.iter().any(|m| m.to_string().contains("use click and type_text")));
 }
 
 #[test]
@@ -765,6 +767,14 @@ fn web_tools_are_declared_only_with_the_link_on() {
     assert!(!names(&declarations()).contains(&"web_tool".to_string()));
     let w = names(&web_declarations());
     assert_eq!(w, vec!["web_tool", "web_click", "web_fill"]);
+    // Off in Settings: never offered, whatever Chrome allows.
+    assert!(!web_ready(false));
+    let (system, on) = tools_with(false, true);
+    assert!(names(&on).contains(&"web_fill".to_string()) && system.contains("CHROME LINK"));
+    let (system, off) = tools_with(false, false);
+    assert!(!names(&off).contains(&"web_fill".to_string()) && !system.contains("CHROME LINK"));
+    // Game mode keeps its own tools only.
+    assert!(!names(&tools_with(true, true).1).contains(&"web_fill".to_string()));
 }
 
 /// The Chrome link bench: the whole loop (stand-in planner, fake screen)
@@ -872,7 +882,8 @@ fn web_bench() {
             for _ in 0..3 {
                 go(page);
                 let mut d = FakeDesktop::new();
-                d.front = app.into();
+                // What Chrome 159 on macOS reports as its name (Tien's Mac A/B).
+                d.front = "Chrome".into();
                 let mut c = cfg(Mode::Act);
                 c.task = name.into();
                 c.web_link = true;

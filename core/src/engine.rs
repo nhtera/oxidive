@@ -103,30 +103,52 @@ pub struct Planner {
 /// A Gemini Live session opened ahead of time (when the command bar opens),
 /// so the next task skips the connection and setup. Used once, and only
 /// for the same address and model, within 30 s (an idle session may close).
-static PREWARMED: Mutex<Option<(Instant, String, String, Box<dyn Session>)>> = Mutex::new(None);
+/// The flag says whether it carries the Chrome link's tools.
+type Prewarmed = (Instant, String, String, bool, Box<dyn Session>);
+static PREWARMED: Mutex<Option<Prewarmed>> = Mutex::new(None);
 
-pub fn prewarm(planner: &Planner, model: &str) {
+/// Whether a task may offer the Chrome link's tools: the setting is on and
+/// Chrome has remote debugging allowed. When it has not, the planner never
+/// sees the tools, so it cannot spend turns on calls that must fail.
+pub fn web_ready(web_link: bool) -> bool {
+    web_link && (crate::chrome::connected() || crate::chrome::endpoint_for("").is_ok())
+}
+
+fn tools_with(game: bool, web: bool) -> (String, Value) {
+    let (mut system, mut decls) = (system_for(game), declarations_for(game));
+    if web && !game {
+        system.push_str(WEB);
+        if let Some(a) = decls.as_array_mut() {
+            a.extend(web_declarations().as_array().into_iter().flatten().cloned());
+        }
+    }
+    (system, decls)
+}
+
+pub fn prewarm(planner: &Planner, model: &str, web_link: bool) {
     if !planner.url.starts_with("ws") {
         return;
     }
+    let web = web_ready(web_link);
     if let Ok(g) = PREWARMED.lock() {
-        if g.as_ref().is_some_and(|(at, u, m, _)| at.elapsed() < Duration::from_secs(25) && *u == planner.url && m == model) {
+        if g.as_ref().is_some_and(|(at, u, m, w, _)| at.elapsed() < Duration::from_secs(25) && *u == planner.url && m == model && *w == web) {
             return;
         }
     }
-    let setup = live::setup_message(model, SYSTEM, declarations(), None);
+    let (system, decls) = tools_with(false, web);
+    let setup = live::setup_message(model, &system, decls, None);
     if let Ok(live) = Live::connect(&planner.url, planner.key.as_deref(), &setup) {
         if let Ok(mut g) = PREWARMED.lock() {
-            if let Some((_, _, _, old)) = g.replace((Instant::now(), planner.url.clone(), model.to_string(), Box::new(live))) {
+            if let Some((_, _, _, _, old)) = g.replace((Instant::now(), planner.url.clone(), model.to_string(), web, Box::new(live))) {
                 old.close();
             }
         }
     }
 }
 
-fn take_prewarmed(url: &str, model: &str) -> Option<Box<dyn Session>> {
-    let (at, u, m, s) = PREWARMED.lock().ok()?.take()?;
-    if at.elapsed() < Duration::from_secs(30) && u == url && m == model {
+fn take_prewarmed(url: &str, model: &str, web: bool) -> Option<Box<dyn Session>> {
+    let (at, u, m, w, s) = PREWARMED.lock().ok()?.take()?;
+    if at.elapsed() < Duration::from_secs(30) && u == url && m == model && w == web {
         Some(s)
     } else {
         s.close();
@@ -260,6 +282,8 @@ struct Run<'a> {
     /// reason the link was off (each said once).
     web_sent: String,
     web_error: String,
+    /// The Chrome link's tools are offered in this task (see web_ready).
+    web_on: bool,
     /// The screen after the last action and the one before, to tell
     /// whether the app's window changed.
     last_after: Option<crate::vision::Frame>,
@@ -2170,28 +2194,25 @@ The assistant reports: {summary}", self.cfg.task.trim());
 
     /// Oxidive's tools, then the tools of the user's MCP servers.
     fn declarations(&self) -> Value {
-        let mut v = declarations_for(self.cfg.game);
+        let mut v = tools_with(self.cfg.game, self.web_on).1;
         if let Some(a) = v.as_array_mut() {
-            if self.cfg.web_link && !self.cfg.game {
-                a.extend(web_declarations().as_array().into_iter().flatten().cloned());
-            }
             a.extend(self.mcp.declarations().iter().cloned());
         }
         v
     }
 
     fn system(&self) -> String {
-        let s = system_for(self.cfg.game);
-        if self.cfg.web_link && !self.cfg.game { format!("{s}{WEB}") } else { s }
+        tools_with(self.cfg.game, self.web_on).0
     }
 
     /// The planner session: Gemini Live for a ws:// address, an
     /// OpenAI-compatible chat API for an http(s):// one.
     fn connect(&self, handle: Option<&str>) -> Result<Box<dyn Session>> {
-        // A prewarmed session has the ordinary tools, not the game ones.
+        // A prewarmed session has the ordinary tools (with the Chrome
+        // link's when it was ready then), not the game ones.
         let decls = self.declarations();
-        if handle.is_none() && !self.cfg.game && !self.cfg.web_link && self.mcp.is_empty() {
-            if let Some(s) = take_prewarmed(&self.planner.url, &self.cfg.model) {
+        if handle.is_none() && !self.cfg.game && self.mcp.is_empty() {
+            if let Some(s) = take_prewarmed(&self.planner.url, &self.cfg.model, self.web_on) {
                 return Ok(s);
             }
         }
@@ -2697,6 +2718,7 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         mcp: crate::mcp_client::McpClients::default(),
         web_sent: String::new(),
         web_error: String::new(),
+        web_on: !cfg.game && web_ready(cfg.web_link),
         last_after: None,
         prev_after: None,
         t: Totals::default(),

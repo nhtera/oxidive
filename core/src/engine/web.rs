@@ -17,7 +17,7 @@ const MAX_TOOLS: usize = 24;
 impl Run<'_> {
     /// The browser in front, when the Chrome link may act there.
     fn web_app(&mut self) -> Option<String> {
-        if !self.cfg.web_link {
+        if !self.web_on {
             return None;
         }
         let app = self.d.front_app().unwrap_or_default();
@@ -78,7 +78,14 @@ impl Run<'_> {
     pub(super) fn web_action(&mut self, call: &FnCall, a: &Value, entry: &mut Value) -> Result<Next> {
         let mode = self.cfg.mode;
         let Some(app) = self.web_app() else {
-            let why = if self.cfg.web_link { "a Chrome tab must be in front (the Chrome link works there only)" } else { "the Chrome link is off in Settings" };
+            let front = self.d.front_app().unwrap_or_default();
+            let why = if !self.web_on {
+                "the Chrome link is off; use click and type_text".to_string()
+            } else if chrome::is_chromium(&front) {
+                format!("the Chrome link may not act in {front} (excluded or private mode); use click and type_text")
+            } else {
+                format!("{front} is in front, not a Chrome window: web_click, web_fill and web_tool act only on the web page in front; use click and type_text here")
+            };
             return Ok(Next::Failed(json!({"ok": false, "error": why})));
         };
         let title = self.d.window_title().unwrap_or_default();

@@ -291,7 +291,7 @@ fn serve(fake: bool) -> Result<()> {
                     std::thread::spawn(move || {
                         // Only a real planner: a stand-in lives with its task.
                         if let Ok((planner, None)) = planner_for(&cfg, fake) {
-                            oxidive_core::engine::prewarm(&planner, &cfg.model);
+                            oxidive_core::engine::prewarm(&planner, &cfg.model, cfg.web_link);
                         }
                     });
                 }
@@ -417,7 +417,7 @@ fn run(args: &[String], fake: bool) -> Result<()> {
     }
     // --prewarm: open the planner session first, as the command bar does.
     if args.iter().any(|a| a == "--prewarm") {
-        oxidive_core::engine::prewarm(&planner, &cfg.model);
+        oxidive_core::engine::prewarm(&planner, &cfg.model, cfg.web_link);
     }
     // Terminal runs are recorded too, so they can be replayed.
     let rec = if fake { None } else { recorder(&cfg.task) };
