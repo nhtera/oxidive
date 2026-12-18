@@ -99,10 +99,16 @@ fn background(f: &Frame, x0: usize, x1: usize, y0: usize, y1: usize, q: usize) -
 /// Find the player in a picture of the game: the largest solid thing standing
 /// on a long thin line (the ground). Returns its box in pixels.
 pub fn locate(f: &Frame) -> Option<(usize, usize, usize, usize)> {
+    standing(f).into_iter().next()
+}
+
+/// Everything that could be the player: blobs standing on a long line,
+/// biggest first. On a whole window that is also icons on a toolbar's edge.
+pub fn standing(f: &Frame) -> Vec<(usize, usize, usize, usize)> {
     let g = (f.w / 700).max(1);
     let (gw, gh) = (f.w / g, f.h / g);
     if gw < 40 || gh < 20 {
-        return None;
+        return Vec::new();
     }
     let bg = background(f, 0, f.w, 0, f.h, g);
     let mut m = vec![false; gw * gh];
@@ -134,7 +140,7 @@ pub fn locate(f: &Frame) -> Option<(usize, usize, usize, usize)> {
         }
     }
     let mut seen = vec![false; gw * gh];
-    let mut best: Option<(usize, (usize, usize, usize, usize))> = None;
+    let mut all: Vec<(usize, (usize, usize, usize, usize))> = Vec::new();
     for start in 0..gw * gh {
         if !m[start] || seen[start] {
             continue;
@@ -165,11 +171,14 @@ pub fn locate(f: &Frame) -> Option<(usize, usize, usize, usize)> {
         // (The line may break under the player, so look beside it too.)
         let (a, b) = (x0.saturating_sub(w), (x1 + w).min(gw - 1));
         let stands = (y0 + h / 2..(y1 + h / 2 + 2).min(gh)).any(|y| (a..=b).any(|x| line[y * gw + x]));
-        if stands && best.is_none_or(|b| n > b.0) {
-            best = Some((n, (x0, y0, x1, y1)));
+        if stands {
+            all.push((n, (x0, y0, x1, y1)));
         }
     }
-    let (_, (x0, y0, x1, mut y1)) = best?;
+    all.sort_by(|a, b| b.0.cmp(&a.0));
+    all.truncate(40);
+    all.into_iter().map(|(_, (x0, y0, x1, y1))| {
+    let mut y1 = y1;
     // The feet reach below the line: follow the player's columns down.
     let h = y1 - y0 + 1;
     let mut gap = 0;
@@ -186,7 +195,8 @@ pub fn locate(f: &Frame) -> Option<(usize, usize, usize, usize)> {
             }
         }
     }
-    Some((x0 * g, y0 * g, (x1 - x0 + 1) * g, (y1 - y0 + 1) * g))
+    (x0 * g, y0 * g, (x1 - x0 + 1) * g, (y1 - y0 + 1) * g)
+    }).collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -650,22 +660,32 @@ pub fn run(host: &mut dyn Host, cfg: &Config, area: Rect, cancel: &dyn Fn() -> b
         let tol = |p: (usize, usize, usize, usize)| (p.3 / 8).max(2);
         let give_up = host.now() + cfg.intro_secs.max(0.0) + 2.0;
         let mut found: Option<(Rect, f64)> = None;
-        let mut anchor: Option<(usize, usize, usize, usize)> = None;
-        let mut same = 0;
+        // Every look's standing things. A whole window also shows icons
+        // standing on a toolbar's edge; they never leave their place. The
+        // player does: it hops (or slides in) when a key is pressed.
+        let mut looks: Vec<Vec<(usize, usize, usize, usize)>> = Vec::new();
+        let near = |p: &(usize, usize, usize, usize), l: &(usize, usize, usize, usize)| p.0.abs_diff(l.0) <= 2 && p.1.abs_diff(l.1) <= tol(*p) && p.3.abs_diff(l.3) <= tol(*p);
+        let began = host.now();
+        let mut hopped = false;
         while host.now() < give_up {
             let f = host.grab(area)?;
             let k = f.w as f64 / area.2.max(1.0);
-            let p = locate(&f);
-            match (p, anchor) {
-                (Some(p), Some(l)) if p.0.abs_diff(l.0) <= 2 && p.1.abs_diff(l.1) <= tol(p) && p.3.abs_diff(l.3) <= tol(p) => same += 1,
-                _ => {
-                    anchor = p;
-                    same = 0;
-                }
-            }
-            if let Some(p) = anchor.filter(|_| same >= need) {
+            looks.push(standing(&f));
+            let n = looks.len();
+            let steady: Vec<(usize, usize, usize, usize)> = if n > need { looks[n - 1].iter().filter(|p| looks[n - 1 - need..n - 1].iter().all(|l| l.iter().any(|q| near(p, q)))).copied().collect() } else { Vec::new() };
+            let away = |p: &(usize, usize, usize, usize)| looks.iter().filter(|l| !l.iter().any(|q| near(p, q))).count() >= 2;
+            let alone = n > need && looks[n - 1 - need..].iter().all(|l| l.len() == 1);
+            // Alone on the screen, it needs no proof.
+            let pick = if alone { steady.first().copied() } else { steady.iter().find(|p| away(p)).copied() };
+            if let Some(p) = pick {
                 found = Some(((area.0 + p.0 as f64 / k, area.1 + p.1 as f64 / k, p.2 as f64 / k, p.3 as f64 / k), k));
                 break;
+            }
+            if !steady.is_empty() && !hopped && host.now() - began > 1.2 {
+                // Several things stand still and none has moved: a hop shows
+                // which of them the key moves.
+                host.tap(&cfg.jump_key)?;
+                hopped = true;
             }
             host.sleep(0.06);
         }
