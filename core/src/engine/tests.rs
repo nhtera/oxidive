@@ -359,6 +359,9 @@ fn set_value_scrubs_a_timeline_freely_and_holds_a_setting() {
     assert_eq!(r.held, 1);
 }
 
+/// Tests that point OXIDIVE_DECISION_URL at a stand-in take turns.
+static DECISION_ENV: Mutex<()> = Mutex::new(());
+
 /// A stand-in for the Decisions API that always answers `yes`.
 fn decision_stand_in(yes: f64) -> String {
     use std::io::{Read, Write};
@@ -392,6 +395,7 @@ fn decision_stand_in(yes: f64) -> String {
 
 #[test]
 fn a_doubtful_done_is_sent_back_once() {
+    let _turn = DECISION_ENV.lock().unwrap_or_else(|e| e.into_inner());
     let url = decision_stand_in(0.05);
     // SAFETY: tests that read this variable run in this process only.
     unsafe { std::env::set_var("OXIDIVE_DECISION_URL", &url) };
@@ -410,6 +414,44 @@ fn a_doubtful_done_is_sent_back_once() {
     let r = run_task(&c, &Planner { url: m.url.clone(), key: None }, &mut d, &ctl, fast(), &|_| {});
     unsafe { std::env::remove_var("OXIDIVE_DECISION_URL") };
     assert_eq!(r.summary, "second claim", "the first done was sent back, the second stands");
+}
+
+#[test]
+fn a_plain_ok_that_deletes_waits_for_the_user_and_a_harmless_one_does_not() {
+    let _turn = DECISION_ENV.lock().unwrap_or_else(|e| e.into_inner());
+    let ok_button = || {
+        let mut d = FakeDesktop::new();
+        d.elements.push(crate::target::Element { role: "AXStaticText".into(), name: "Delete this note? It will be removed from all your devices.".into(), x: 400.0, y: 200.0, w: 300.0, h: 20.0, ..Default::default() });
+        d.elements.push(crate::target::Element { role: "AXButton".into(), name: "OK".into(), x: 600.0, y: 240.0, w: 60.0, h: 24.0, ..Default::default() });
+        d
+    };
+    let script = || vec![calls(&[click("OK", at(630.0, 252.0))]), calls(&[("done", json!({"summary": "x"}))])];
+    let go = |yes: f64, d: &mut FakeDesktop| {
+        let url = decision_stand_in(yes);
+        // SAFETY: tests that read this variable take turns (DECISION_ENV).
+        unsafe { std::env::set_var("OXIDIVE_DECISION_URL", &url) };
+        let m = mock_server(script(), Duration::from_millis(1)).unwrap();
+        let mut c = cfg(Mode::Act);
+        c.decision_key = Some("test".into());
+        let ctl = Arc::new(Control::new(Arc::new(Mutex::new(Vec::new()))));
+        let ctl2 = ctl.clone();
+        let held = Arc::new(Mutex::new(0));
+        let h2 = held.clone();
+        let r = run_task(&c, &Planner { url: m.url.clone(), key: None }, d, &ctl, fast(), &move |e| {
+            if matches!(e, Event::Hold { .. }) {
+                *h2.lock().unwrap() += 1;
+                ctl2.answer_hold(false);
+            }
+        });
+        unsafe { std::env::remove_var("OXIDIVE_DECISION_URL") };
+        (r, *held.lock().unwrap())
+    };
+    let mut d = ok_button();
+    let (_, held) = go(0.99, &mut d);
+    assert_eq!((held, d.clicks.len()), (1, 0), "a deleting OK waits and the user said no");
+    let mut d = ok_button();
+    let (_, held) = go(0.02, &mut d);
+    assert_eq!((held, d.clicks.len()), (0, 1), "a harmless OK goes ahead");
 }
 
 #[test]

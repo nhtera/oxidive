@@ -16,6 +16,13 @@ enum Prefs {
             // No action limit: Stop, Esc twice or "stop" end a run.
             "maxActions": 0,
             "routeHard": true,
+            // Gemini Decision 2 (a fast yes/no model) gives plain buttons
+            // like OK or Continue a second look before they send, pay or
+            // delete. Its "done" check stays off: on the 35-task regression
+            // it sent back 7 of 22 "done"s that were right (a drag or a
+            // held key leaves nothing on screen to judge) and caught none.
+            "verifyDone": false,
+            "checkRisky": true,
             // Install new versions from GitHub Releases between tasks.
             "autoUpdate": true,
             "updateChannel": "stable",

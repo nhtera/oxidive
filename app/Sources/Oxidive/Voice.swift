@@ -14,10 +14,12 @@ final class Voice {
     var onProblem: ((String) -> Void)?
     /// The permission was just given: the next hold will listen.
     var onAllowed: (() -> Void)?
-    /// A new engine for each hold: one kept across a change of input device
-    /// (AirPods connecting, a USB mic) can hold a stale format, and a tap in
-    /// the wrong format raises and ends the app.
-    private var engine = AVAudioEngine()
+    /// The microphone (an Audio Queue; see MicCapture for why not
+    /// AVAudioEngine).
+    private lazy var mic = MicCapture { [weak self] buf in self?.tapped(buf) }
+    private var watchdog: Timer?
+    private var startedAt = Date()
+    private var restarts = 0
     /// Where the next 16 kHz sample falls in the next microphone buffer.
     private var resamplePos = 0.0
     private var pending = Data()
@@ -35,7 +37,6 @@ final class Voice {
     private var preroll = Data()
     /// The peak level of each buffer, for hands-free turn taking.
     var onLevel: ((Float) -> Void)?
-    private var configObserver: NSObjectProtocol?
     private let target = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true)!
 
     init() {
@@ -96,72 +97,50 @@ final class Voice {
             onProblem?("No microphone found. Connect one, or pick an input in System Settings > Sound.")
             return
         }
-        if let o = configObserver { NotificationCenter.default.removeObserver(o) }
-        engine = AVAudioEngine()
-        // A device change mid-hold (AirPods connecting) stops the engine:
-        // start it again with the new format.
-        configObserver = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
-            Log.app("audio configuration changed while listening")
-            self?.restartIfStopped()
-        }
-        if !Microphones.apply(to: engine) {
-            onProblem?("The microphone chosen in Settings is not connected. Using the system default.")
-        }
-        let input = engine.inputNode
-        let format = input.inputFormat(forBus: 0)
-        guard format.sampleRate > 0, format.channelCount > 0 else {
-            onProblem?("The microphone is not ready (no input format). Pick an input in System Settings > Sound.")
-            return
-        }
         resamplePos = 0
         pending.removeAll()
-        // installTap and start raise Objective-C exceptions on a format or
-        // device mismatch; caught here, they become a message, not a crash.
-        var started = false
-        var startError: Error?
-        let failure = OXTry {
-            input.removeTap(onBus: 0)
-            input.installTap(onBus: 0, bufferSize: 2048, format: format) { [weak self] buf, _ in
-                self?.tapped(buf)
+        restarts = 0
+        if let problem = openMic(uid: Microphones.chosenID() != nil ? Microphones.chosen : nil) {
+            // Let the Mac's own microphone take this request rather than
+            // not listening at all.
+            guard let mac = Microphones.builtInUID(), openMic(uid: mac) == nil else {
+                onProblem?(problem)
+                return
             }
-            do { try self.engine.start(); started = true } catch { startError = error }
+            Log.app("microphone would not start (\(problem)); using the Mac's own microphone")
         }
-        if let failure {
-            Log.app("audio exception at start: \(failure)")
-            onProblem?("The microphone could not start (\(failure)). Try another input in Settings > Voice.")
-            return
-        }
-        do {
-            if let startError { throw startError }
-            guard started else { return }
-            active = true
-            Log.app("microphone started: \(format.sampleRate) Hz, \(format.channelCount) ch")
-            if gate { onStart?() }
-            // A chosen input that is not the system default can stop the
-            // engine right after it starts (its graph is reconfigured): start
-            // it again once with the input's settled format.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in self?.restartIfStopped() }
-        } catch {
-            input.removeTap(onBus: 0)
-            onProblem?("The microphone could not start: \(error.localizedDescription)")
-        }
+        active = true
+        if gate { onStart?() }
+        watchdog?.invalidate()
+        watchdog = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.checkFlow() }
     }
 
-    private func restartIfStopped() {
-        guard active, !engine.isRunning else { return }
-        let input = engine.inputNode
-        let format = input.inputFormat(forBus: 0)
-        guard format.sampleRate > 0 else { return }
+    private func openMic(uid: String?) -> String? {
         resamplePos = 0
-        if let failure = OXTry({
-            input.removeTap(onBus: 0)
-            input.installTap(onBus: 0, bufferSize: 2048, format: format) { [weak self] buf, _ in
-                self?.tapped(buf)
-            }
-            try? self.engine.start()
-        }) {
-            Log.app("audio exception at restart: \(failure)")
+        startedAt = Date()
+        if let problem = mic.start(deviceUID: uid) { return problem }
+        Log.app("microphone started (audio queue, 16 kHz) on \(mic.deviceName.isEmpty ? "the system input" : mic.deviceName)")
+        return nil
+    }
+
+    /// No audio for a while: restart the queue. A Bluetooth headset can
+    /// take 2 to 3 s to bring its microphone up the first time, so the
+    /// first wait is longer. After two restarts, the Mac's own microphone.
+    private func checkFlow() {
+        guard active, mic.running else { return }
+        let quiet = Date().timeIntervalSince(mic.lastAudio)
+        let limit = Date().timeIntervalSince(startedAt) < 5 ? 4.0 : 1.5
+        guard quiet > limit else { return }
+        restarts += 1
+        Log.app("no audio for \(String(format: "%.1f", quiet)) s; restarting the microphone (\(restarts))")
+        let mac = Microphones.builtInUID()
+        let uid = restarts <= 2 ? (Microphones.chosenID() != nil ? Microphones.chosen : nil) : mac
+        if restarts > 4 {
+            watchdog?.invalidate()
+            onProblem?("The microphone gives no sound. Pick another input in Settings > Voice.")
+            return
         }
+        if let problem = openMic(uid: uid) { Log.app("microphone restart failed: \(problem)") }
     }
 
     private func tapped(_ buf: AVAudioPCMBuffer) {
@@ -257,10 +236,8 @@ final class Voice {
     private func stop() {
         guard active else { return }
         active = false
-        _ = OXTry {
-            self.engine.inputNode.removeTap(onBus: 0)
-            if self.engine.isRunning { self.engine.stop() }
-        }
+        watchdog?.invalidate()
+        mic.stop()
         if !pending.isEmpty {
             onChunk?(pending.base64EncodedString())
             pending.removeAll()

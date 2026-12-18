@@ -44,6 +44,19 @@ pub fn risky(label: &str) -> bool {
     })
 }
 
+/// Plain buttons whose meaning depends on the text around them: "OK" can
+/// dismiss a notice or confirm a deletion. Clicks on these get a second
+/// look (Gemini Decision 2) before they go ahead.
+pub fn plain_commit(label: &str) -> bool {
+    const WORDS: [&str; 26] = [
+        "ok", "okay", "continue", "confirm", "yes", "done", "next", "apply", "save", "agree", "accept", "proceed", "place", "checkout",
+        "complete", "finish", "share", "empty", "go", "approve", "sign", "reply", "forward", "upload", "transfer", "close",
+    ];
+    let l = label.to_lowercase();
+    let words: Vec<&str> = l.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    !words.is_empty() && words.len() <= 5 && words.iter().any(|w| WORDS.contains(w))
+}
+
 /// Chords that destroy or quit without asking.
 pub fn risky_key(combo: &str) -> bool {
     let parts: Vec<String> = combo.split('+').map(|p| p.trim().to_lowercase()).collect();
@@ -69,6 +82,16 @@ mod allow_tests {
         assert!(!super::risky("Don’t Allow"));
         assert!(!super::risky("Don't Allow"));
         assert!(!super::risky("Allowance report"));
+    }
+
+    #[test]
+    fn plain_buttons_get_a_second_look() {
+        assert!(super::plain_commit("OK"));
+        assert!(super::plain_commit("Continue"));
+        assert!(super::plain_commit("Place your order"));
+        assert!(!super::plain_commit("Equals"));
+        assert!(!super::plain_commit("Search flights"));
+        assert!(!super::plain_commit("Okay so this is a very long link title about nothing"));
     }
 }
 

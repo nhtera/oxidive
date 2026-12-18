@@ -759,6 +759,9 @@ impl Run<'_> {
                 if self.cfg.confirm_all && verdict == Verdict::Free {
                     verdict = Verdict::Hold(format!("Click “{shown}”"));
                 }
+                if verdict == Verdict::Free && mode == Mode::Act && (safety::plain_commit(&label) || safety::plain_commit(&name)) && self.risky_click(&shown, (x, y), &all, entry) {
+                    verdict = Verdict::Hold(format!("Click “{shown}”"));
+                }
                 if let Verdict::Refuse(why) = &verdict {
                     return Ok(self.refuse(&label, format!("I won't click {shown}: {why}"), format!("not clicked: {why}")));
                 }
@@ -1815,6 +1818,52 @@ impl Run<'_> {
             let px = ((r[0].max(0.0) * sc) as usize, (r[1].max(0.0) * sc) as usize, (r[2] * sc) as usize, (r[3] * sc) as usize);
             vision::changed_in(a, b, px) < 0.005
         })
+    }
+
+    /// Whether a click on a plain button ("OK", "Continue") commits
+    /// something, judged by Gemini Decision 2 from the text nearest to it.
+    /// Any error (no key, no network) leaves the click as it was.
+    fn risky_click(&mut self, button: &str, at: (f64, f64), all: &[Element], entry: &mut Value) -> bool {
+        if !self.cfg.check_risky || self.cfg.bypass {
+            return false;
+        }
+        let Some(key) = self.cfg.decision_key.clone().or_else(|| self.cfg.key.clone()).or_else(|| std::env::var("GEMINI_API_KEY").ok()).filter(|k| !k.is_empty()) else {
+            return false;
+        };
+        let url = std::env::var("OXIDIVE_DECISION_URL").unwrap_or_else(|_| crate::decision::URL.to_string());
+        let mut near: Vec<(f64, String)> = all
+            .iter()
+            .filter(|e| !e.name.trim().is_empty() && e.name.trim() != button)
+            .map(|e| {
+                let (cx, cy) = e.center();
+                ((cx - at.0).powi(2) + (cy - at.1).powi(2), e.name.trim().to_string())
+            })
+            .collect();
+        near.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut nearby = String::new();
+        for (_, n) in near.into_iter().take(20) {
+            if nearby.len() + n.len() > 600 {
+                break;
+            }
+            if !nearby.contains(&n) {
+                nearby.push_str(&n);
+                nearby.push_str("; ");
+            }
+        }
+        let app = self.d.front_app().unwrap_or_default();
+        let t = Instant::now();
+        let p = crate::decision::risky_probability(&url, &key, &app, &nearby, button);
+        entry["risk_check_ms"] = json!(ms(t.elapsed()).round());
+        match p {
+            Ok(p) => {
+                entry["risk_yes"] = json!((p * 1000.0).round() / 1000.0);
+                p >= 0.3
+            }
+            Err(e) => {
+                entry["risk_check_error"] = json!(format!("{e:#}"));
+                false
+            }
+        }
     }
 
     /// Before trusting a "done" after actions, ask Gemini Decision 2 whether

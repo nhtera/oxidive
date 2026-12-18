@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.10.5, 2026-12-18
+
+- AirPods microphone, rebuilt: the microphone is now captured with an Audio Queue that asks for 16 kHz mono, instead of AVAudioEngine. AirPods change their rate the moment their microphone opens (48 to 24 or 16 kHz); the engine then stopped itself or refused its tap ("Input HW format and tap format not matching", -10868). The queue converts from whatever the device gives, so the change no longer matters: tested by changing the input's rate mid-sentence, and the sentence came through whole. Other Mac dictation apps made the same move for the same reason.
+- If no sound arrives (a Bluetooth microphone can take 2 to 3 s to come up the first time), Oxidive restarts the microphone, and after two tries uses the Mac's own microphone for that request.
+
+## 0.10.4, 2026-12-18
+
+- AirPods microphone, third fix: "Input HW format and tap format not matching" at the start of listening. A Bluetooth input can change format between reading it and starting; Oxidive now retries at once with the input's own format, tries again half a second later, and if it still cannot start, listens with the Mac's own microphone for that request instead of showing an error.
+
+## 0.10.3, 2026-12-18
+
+- AirPods microphone, second fix: starting a Bluetooth microphone makes macOS report a configuration change right after, and 0.10.1 rebuilt the microphone on each one, which caused the next change: a loop that ended in error -10868. Now Oxidive waits for the changes to stop and does nothing if sound is still arriving. If the input really stopped, it starts it again in place; if it still will not hold, it uses the Mac's own microphone for that request. A start that fails while Bluetooth is switching is tried once more half a second later.
+
+## 0.10.2, 2026-12-18
+
+- The menu and Settings put what you use most first. Menu: Ask, Recent Tasks, Recipes; then Settings and Flight Recorder; then Set Up, Runs Folder, Diagnostics and Check for Updates just above Quit.
+- Settings > General: Shortcuts, Interface language, Permissions, and Updates last. Planner: provider, key and model first, then multi-step tasks. Voice: mode, language, microphone, test and reply voice first; the speech-to-text engine in its own section below. Actions & Safety: speed, limits and your instructions first; in Safety, the ask-before choice first and the rarely changed switches last.
+
+## 0.10.1, 2026-12-18
+
+- AirPods and other Bluetooth microphones: when the microphone turns on, AirPods switch profile and their rate changes (44.1 to 48 kHz). Oxidive now taps the input in its real format and, after a change, waits for it to settle and opens the microphone again, instead of hearing nothing or failing with "Input HW format and tap format not matching".
+- No more core restarts while the Mac sleeps: the watchdog took the sleep for a hang and restarted the core every 15 to 18 minutes all night. A wake from sleep now resets it.
+- Second look at plain buttons (Gemini Decision 2, about 0.3 s, on by default when there is a Gemini key): before clicking OK, Continue, Confirm, Yes and the like, Oxidive asks whether the text around the button means it sends, pays, transfers or deletes; if so it asks you first, like any risky click. On 20 labelled clicks it judged all 20 right. Settings > Actions & Safety. Skipped when "never ask" is on.
+- The "done" double-check stays off by default: on the 35-task regression it sent back 7 correct "done"s (a drag or a held key leaves nothing to see) and caught no wrong one.
+
+## 0.10.0, 2026-12-18
+
+- Settings > Voice: a clear Mode choice instead of two switches, each with a line on what it does: Push to talk (hold Right Option to speak, let go to send), Hands free (just speak, a short pause sends it; best in quiet places) and Off.
+
 ## 0.9.9, 2026-12-18
 
 - Settings: the first tab no longer shows a blue focus ring all the time; only the selected tab is highlighted.
