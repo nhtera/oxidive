@@ -23,6 +23,7 @@ struct SettingsView: View {
     @AppStorage("holdCountdown") private var holdCountdown = -1
     @AppStorage("verifyDone") private var verifyDone = false
     @AppStorage("checkRisky") private var checkRisky = true
+    @AppStorage("actWhileSpeaking") private var actWhileSpeaking = true
     @AppStorage("gameMode") private var gameMode = false
     @AppStorage("webLink") private var webLink = false
     @AppStorage("maxActions") private var maxActions = 0
@@ -177,6 +178,7 @@ struct SettingsView: View {
                         Button(L("Test voice (speak for 5 s)"), action: testVoice)
                         Text(store.voiceTest).font(.caption).foregroundStyle(.secondary).lineLimit(2)
                     }
+                    Toggle(L("Start while I'm still talking (a finished part such as “open Calculator, then…”; needs speech recognition on this Mac)"), isOn: $actWhileSpeaking)
                     Picker(L("Read replies aloud"), selection: $replyVoice) {
                         Text(L("Gemini voice (natural)")).tag("gemini")
                         Text(L("Mac voice (offline)")).tag("mac")

@@ -33,6 +33,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// The phase before the talk key went down, to return to.
     private var phaseBeforeTalk: Store.Phase = .idle
     private var subs = Set<AnyCancellable>()
+    /// A spoken task is also heard by the Mac's own recognizer (on this Mac
+    /// only), so the core can start on a finished part before the key is up.
+    private var earlyListen = false
 
     func applicationDidFinishLaunching(_ note: Notification) {
         Prefs.register()
@@ -130,11 +133,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 for i in 0..<Int(buf.frameLength) { m = max(m, abs(ch[0][i])) }
                 DispatchQueue.main.async { if let self, m > self.testPeak { self.testPeak = m } }
             }
-            guard Prefs.voiceEngine == "mac" else { return }
+            guard Prefs.voiceEngine == "mac" || self?.earlyListen == true else { return }
             self?.listener.append(buf)
         }
         voice.onEnd = { [weak self] in
             guard let self else { return }
+            if self.earlyListen {
+                self.earlyListen = false
+                self.listener.end { _ in }
+            }
             if Prefs.voiceEngine == "mac" {
                 self.listener.end { text in
                     self.store.heard = text
@@ -802,6 +809,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // and controls are ready while you speak; no speech-to-text step.
         if Prefs.voiceEngine == "live" && !store.phase.working && !voiceTesting && Provider.current.id == "gemini" {
             submit("(spoken task)", spoken: true)
+            // Words as they are spoken, from the Mac's recognizer, only where
+            // it runs on this Mac: a finished part ("open Calculator, then")
+            // can start before the key comes up.
+            if UserDefaults.standard.bool(forKey: "actWhileSpeaking") && MacListener.onDevice(Prefs.voiceLanguage) {
+                earlyListen = true
+                listener.start(locale: Prefs.voiceLanguage) { [weak self] partial in
+                    guard let self, self.earlyListen else { return }
+                    self.core.send(["cmd": "voice_partial", "text": partial])
+                }
+            }
             return
         }
         if Prefs.voiceEngine == "mac" {

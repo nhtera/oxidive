@@ -157,6 +157,11 @@ pub trait Session: Send {
         Ok(())
     }
     fn next_events(&mut self, limit: Duration, cancel: &dyn Fn() -> bool) -> Result<Vec<Event>>;
+    /// Whatever the model sent in the next moment (at most one read, about
+    /// 0.1 s), without waiting for more: the user's words as they are heard.
+    fn poll_events(&mut self) -> Result<Vec<Event>> {
+        Ok(Vec::new())
+    }
     /// A token to resume the conversation on a new connection, if any.
     fn handle(&self) -> Option<String>;
     fn close(self: Box<Self>);
@@ -180,6 +185,17 @@ impl Session for Live {
     }
     fn next_events(&mut self, limit: Duration, cancel: &dyn Fn() -> bool) -> Result<Vec<Event>> {
         Live::next_events(self, limit, cancel)
+    }
+    fn poll_events(&mut self) -> Result<Vec<Event>> {
+        match self.read_json()? {
+            Some(v) if v.get("__closed").is_none() => {
+                if let Some(h) = parse_handle(&v) {
+                    self.handle = Some(h);
+                }
+                Ok(parse_server(&v))
+            }
+            _ => Ok(Vec::new()),
+        }
     }
     fn handle(&self) -> Option<String> {
         self.handle.clone()

@@ -16,6 +16,7 @@ use crate::settle::{Policy, ms, wait_settled_masked};
 use crate::target::{Element, Resolved, match_score, resolve};
 use crate::vision;
 
+mod early;
 mod names;
 mod prompt;
 mod web;
@@ -32,12 +33,14 @@ pub struct Control {
     said: Mutex<Vec<String>>,
     /// A spoken task's audio, base64 chunks, and whether the talk key is up.
     audio: Mutex<(Vec<String>, bool)>,
+    /// The words of a spoken task heard so far, from the Mac's recognizer.
+    partial: Mutex<String>,
     pub own_rects: Arc<Mutex<Vec<[f64; 4]>>>,
 }
 
 impl Control {
     pub fn new(own_rects: Arc<Mutex<Vec<[f64; 4]>>>) -> Self {
-        Self { stop: AtomicBool::new(false), pause: AtomicBool::new(false), hold: Mutex::new(None), said: Mutex::new(Vec::new()), audio: Mutex::new((Vec::new(), false)), own_rects }
+        Self { stop: AtomicBool::new(false), pause: AtomicBool::new(false), hold: Mutex::new(None), said: Mutex::new(Vec::new()), audio: Mutex::new((Vec::new(), false)), partial: Mutex::new(String::new()), own_rects }
     }
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
@@ -47,6 +50,14 @@ impl Control {
         if let Ok(mut a) = self.audio.lock() {
             a.0.push(chunk);
         }
+    }
+    pub fn set_partial(&self, text: &str) {
+        if let Ok(mut p) = self.partial.lock() {
+            *p = text.to_string();
+        }
+    }
+    fn partial(&self) -> String {
+        self.partial.lock().map(|p| p.clone()).unwrap_or_default()
     }
     /// The talk key came up: the spoken task is complete.
     pub fn end_audio(&self) {
@@ -2237,9 +2248,47 @@ The assistant reports: {summary}", self.cfg.task.trim());
         let start = Instant::now();
         let mut sent = 0usize;
         let mut loud_windows = 0usize;
+        // Act while speaking (OXIDIVE_EARLY=0 turns it off, to compare).
+        let early_on = self.cfg.mode == Mode::Act && std::env::var("OXIDIVE_EARLY").map(|v| v != "0").unwrap_or(true);
+        let mut heard = String::new();
+        let mut first_word: Option<Instant> = None;
+        let mut handled = 0usize;
+        let mut done_early: Vec<String> = Vec::new();
         loop {
             if self.ctl.stopped() {
                 return Ok(true);
+            }
+            // The words heard so far, from the Mac's recognizer (Gemini's
+            // own transcript only arrives once the talk key is up).
+            let p = self.ctl.partial();
+            if p.len() > heard.len() || (!p.is_empty() && p != heard) {
+                first_word.get_or_insert_with(Instant::now);
+                heard = p;
+            }
+            if early_on {
+                let cl = early::clauses(&heard);
+                // Every clause with words after it is finished; each is looked
+                // at once, in order.
+                while handled + 1 < cl.len() {
+                    let (clause, after) = &cl[handled];
+                    handled += 1;
+                    if early::corrected(after) {
+                        continue;
+                    }
+                    let controls = self.d.elements();
+                    let Some(list) = early::action(clause, &controls, self.points) else { continue };
+                    for (i, (name, args)) in list.into_iter().enumerate() {
+                        let call = FnCall { id: format!("early-{handled}-{i}"), name, args };
+                        self.t.actions += 1;
+                        let t = Instant::now();
+                        let r = self.execute(&call, 0.0)?;
+                        let ok = matches!(r, Next::Ok(_));
+                        (self.emit)(Event::Step { entry: json!({"action": "early", "args": {"clause": clause}, "result": {"ok": ok, "ms_after_first_word": first_word.map(|f| ms(f.elapsed()).round()), "act_ms": ms(t.elapsed()).round(), "speaking": true}}) });
+                        if ok {
+                            done_early.push(format!("{} ({})", clause, call.name));
+                        }
+                    }
+                }
             }
             let (chunks, done) = self.ctl.take_audio();
             for c in &chunks {
@@ -2265,6 +2314,9 @@ The assistant reports: {summary}", self.cfg.task.trim());
             }
             sent += chunks.len();
             if done || start.elapsed() > Duration::from_secs(30) {
+                if !done_early.is_empty() {
+                    live.send_text(&format!("While the user was still speaking, these parts of the request were already done; do not do them again, go on with the rest: {}", done_early.join("; ")))?;
+                }
                 live.end_audio()?;
                 (self.emit)(Event::Step { entry: json!({"action": "listen", "args": {}, "result": {"ok": sent > 0, "audio_chunks": sent, "ms": ms(start.elapsed()).round()}}) });
                 self.state(State::Thinking, "Looking at the screen");

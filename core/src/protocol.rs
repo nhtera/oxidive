@@ -228,6 +228,9 @@ pub enum Command {
     VoiceAudio { data: String },
     /// The talk key came up.
     VoiceEnd,
+    /// What the Mac's own recognizer has heard so far of a spoken task, as
+    /// the user speaks (the whole text so far, not only the new words).
+    VoicePartial { text: String },
     Quit,
     /// The app's heartbeat; answered with a pong.
     Ping,
