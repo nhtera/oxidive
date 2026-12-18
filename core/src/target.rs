@@ -67,6 +67,12 @@ pub fn match_score(label: &str, name: &str) -> u8 {
     }
 }
 
+/// A label that names a drawing surface rather than a control.
+fn drawing_surface(label: &str) -> bool {
+    let l = label.to_lowercase();
+    ["canvas", "drawing", "whiteboard", "board", "picture area", "paper"].iter().any(|w| l.contains(w))
+}
+
 pub fn resolve(label: &str, aim: (f64, f64), under: Option<&Element>, all: &[Element]) -> Resolved {
     if let Some(u) = under {
         if match_score(label, &u.name) > 0 {
@@ -89,7 +95,7 @@ pub fn resolve(label: &str, aim: (f64, f64), under: Option<&Element>, all: &[Ele
         // on a large area (a drawing canvas, a picture): the label described
         // the area ("Drawing canvas"), whose hidden caption sits elsewhere.
         // Clicking that caption would miss the spot entirely.
-        if dist(e) > SNAP && e.role == "AXStaticText" {
+        if dist(e) > SNAP && e.role == "AXStaticText" && drawing_surface(label) {
             if let Some(u) = under.filter(|u| u.w * u.h >= 40_000.0) {
                 return Resolved::Click { x: aim.0, y: aim.1, what: u.describe(), how: "aim on the area (the name matched only a text elsewhere)", verified: true, el: Some(u.clone()) };
             }
@@ -97,6 +103,14 @@ pub fn resolve(label: &str, aim: (f64, f64), under: Option<&Element>, all: &[Ele
         let (x, y) = e.center();
         let how = if dist(e) <= SNAP { "snapped to the named control nearby" } else { "found by name elsewhere in the app" };
         return Resolved::Click { x, y, what: e.describe(), how, verified: true, el: Some(e.clone()) };
+    }
+    // A label for a drawing surface ("Drawing canvas", "board", "unnamed
+    // picture area") on a large area whose own name differs (a web page
+    // named after the site): the aim is the spot to use.
+    if let Some(u) = under.filter(|u| u.w * u.h >= 40_000.0) {
+        if drawing_surface(label) {
+            return Resolved::Click { x: aim.0, y: aim.1, what: u.describe(), how: "aim on the area (a drawing surface)", verified: true, el: Some(u.clone()) };
+        }
     }
     match under {
         Some(u) if !norm(&u.name).is_empty() && !norm(label).is_empty() => Resolved::Refuse { there: u.describe() },

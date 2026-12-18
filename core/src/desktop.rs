@@ -125,6 +125,25 @@ pub trait Desktop {
     fn raise_front_window(&mut self) -> bool {
         false
     }
+    /// In a browser whose address bar has the focus: give the focus to the
+    /// page (its web area), so a single-letter shortcut reaches the page.
+    fn focus_page(&mut self) -> bool {
+        false
+    }
+    /// Seconds since the user last pressed a key on a real keyboard.
+    /// Oxidive's own keystrokes are synthetic and do not count. None when
+    /// unknown.
+    fn user_key_idle(&mut self) -> Option<f64> {
+        None
+    }
+    /// Drag through a path of points with the button held (a freehand
+    /// stroke). The default drags from the first point to the last.
+    fn draw_path(&mut self, pts: &[(i32, i32)]) -> Result<()> {
+        match (pts.first(), pts.last()) {
+            (Some(&a), Some(&b)) => self.drag(a, b),
+            _ => Ok(()),
+        }
+    }
     fn ax_press(&mut self, _x: f64, _y: f64) -> Result<bool> {
         Ok(false)
     }
