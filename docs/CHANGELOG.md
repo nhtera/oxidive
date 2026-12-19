@@ -2,10 +2,9 @@
 
 ## 0.12.10, 2026-12-19
 
-- OpenAI planners with no reasoning effort chosen think only when it helps: no thinking on ordinary steps, a little after an action fails. Full regression with Terra, 3 runs each: 92 of 105 passed in 438 s a run on average, against 91 of 105 in 556 s at the model's default thinking (a reply took 1.6 to 1.95 s at the default, 0.7 to 0.8 s without thinking).
-- Key-played games on a grid (2048): the free lane is on. Each reply can carry up to 6 keys, pressed as each line streams in, with the screen and the board as text, the last 20 turns as history, and "plan as many keys ahead as you can". Live on the seeded 2048 page with Terra: 256 in 6 of 6 games; bench 26 of 30 at a median of 42.7 s.
-- A task started from a link or the bar no longer types into Oxidive's own bar, and the app it is for comes back in front (a race once waited 9 s for its first key). A link that launches Oxidive no longer crashes it.
-- Tried and not shipped: running each action the moment it is complete in a reply. Terra sends one action per reply for ordinary tasks and finishes it 0.02 s before the reply ends, so there is nothing to gain outside games.
+- Faster replies with OpenAI planners: when no reasoning effort is chosen, the model thinks only when it helps, with no thinking on ordinary steps and a little after an action fails. Full regression with Terra, 3 runs each: 92 of 105 passed in 438 s a run on average, against 91 of 105 in 556 s before.
+- Faster key-driven work on screens laid out as a grid: several keys go in one reply and are pressed as they arrive, with the grid read as text.
+- More reliable start: a task started from a link or the bar no longer types into Oxidive's own bar, the app it is for comes back in front at once, and a link that launches Oxidive no longer crashes it.
 - Full regression of this build with Terra: 32 of 35 in 423 s.
 
 ## 0.12.9, 2026-12-19
