@@ -25,6 +25,12 @@ pub trait Desktop {
     fn snapshot(&mut self) -> (Vec<Element>, Option<Element>, bool) {
         (self.elements(), None, false)
     }
+    /// Whether a click at (x, y) would reach `el` (Jarhead trick B): the
+    /// element a hit test finds there is `el`, lies inside its frame or has
+    /// its name, and belongs to the frontmost app. None when it cannot tell.
+    fn hit_ok(&mut self, _x: f64, _y: f64, _el: &Element) -> Option<bool> {
+        None
+    }
     fn elements_near(&mut self, _x: f64, _y: f64) -> Vec<Element> {
         self.elements()
     }

@@ -8,7 +8,7 @@ pub(super) fn visible_names(all: &[crate::target::Element], screen: (f64, f64), 
         let (cx, cy) = e.center();
         let on = cx >= 0.0 && cy >= 0.0 && cx <= screen.0 && cy <= screen.1 && e.w >= 4.0 && e.h >= 4.0;
         let name = e.name.trim();
-        if on && !name.is_empty() && name.len() <= 40 && !names.iter().any(|x| x == name || x.starts_with(&format!("{name} ="))) {
+        if on && !name.is_empty() && name.chars().count() <= 40 && !names.iter().any(|x| x == name || x.starts_with(&format!("{name} ="))) {
             let v = e.value.trim();
             names.push(if v.is_empty() || v.len() > 30 { name.to_string() } else { format!("{name} = {v}") });
         }
@@ -30,7 +30,7 @@ pub(super) fn visible_rows(all: &[crate::target::Element], screen: (f64, f64), n
         let (cx, cy) = e.center();
         let on = cx >= 0.0 && cy >= 0.0 && cx <= screen.0 && cy <= screen.1 && e.w >= 4.0 && e.h >= 4.0;
         let name = e.name.trim();
-        if on && !name.is_empty() && name.len() <= 40 && !rows.iter().any(|r| r.name == e.name && r.x == e.x && r.y == e.y) {
+        if on && !name.is_empty() && name.chars().count() <= 40 && !rows.iter().any(|r| r.name == e.name && r.x == e.x && r.y == e.y) {
             let v = e.value.trim();
             let n = rows.len() + 1;
             text.push(if v.is_empty() || v.len() > 30 { format!("[{n}] {name}") } else { format!("[{n}] {name} = {v}") });

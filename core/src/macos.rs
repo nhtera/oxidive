@@ -40,6 +40,12 @@ impl MacDesktop {
     /// Move the pointer and wait until it has arrived: a click goes where
     /// the pointer is at that moment, and the move lands asynchronously.
     fn move_to(&mut self, x: i32, y: i32) -> Result<()> {
+        let (x, y) = if corner_guard_on() {
+            let (w, h) = self.points();
+            off_corner(x, y, (w as i32, h as i32))
+        } else {
+            (x, y)
+        };
         self.enigo.move_mouse(x, y, Coordinate::Abs).map_err(|e| anyhow!("{e}"))?;
         // The move lands asynchronously, and a click goes where the pointer
         // is at that moment: wait until the pointer has arrived.
@@ -74,7 +80,14 @@ impl Desktop for MacDesktop {
             let app = CFType::wrap_under_create_rule(AXUIElementCreateApplication(pid) as CFTypeRef);
             full_tree(pid, app.as_CFTypeRef() as AXUIElementRef);
         }
-        let s = ax_snapshot(pid);
+        let mut s = ax_snapshot(pid);
+        // A Chromium or Electron app builds its tree only after being asked
+        // (full_tree): the first read can come back nearly empty. Read once
+        // more after a short wait (Jarhead trick A, with the fast walk only).
+        if walk_mode() != Walk::Old && s.elements.len() < 10 && web_engine(pid) {
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            s = ax_snapshot(pid);
+        }
         (s.elements, s.window, s.truncated)
     }
 
@@ -122,6 +135,29 @@ impl Desktop for MacDesktop {
                 return None;
             }
             Some(describe(el.as_CFTypeRef() as AXUIElementRef))
+        }
+    }
+
+    fn hit_ok(&mut self, x: f64, y: f64, el: &Element) -> Option<bool> {
+        unsafe {
+            if !AXIsProcessTrusted() {
+                return None;
+            }
+            let sys = CFType::wrap_under_create_rule(AXUIElementCreateSystemWide() as CFTypeRef);
+            let mut hit: AXUIElementRef = std::ptr::null_mut();
+            if AXUIElementCopyElementAtPosition(sys.as_CFTypeRef() as AXUIElementRef, x as f32, y as f32, &mut hit) != kAXErrorSuccess || hit.is_null() {
+                return None;
+            }
+            let h = CFType::wrap_under_create_rule(hit as CFTypeRef);
+            if is_own(h.as_CFTypeRef() as AXUIElementRef) {
+                return None;
+            }
+            let mut pid = 0;
+            AXUIElementGetPid(h.as_CFTypeRef() as AXUIElementRef, &mut pid);
+            if front_pid().is_ok_and(|f| f != pid) {
+                return Some(false);
+            }
+            Some(crate::target::hit_matches(&describe(h.as_CFTypeRef() as AXUIElementRef), el))
         }
     }
 
@@ -889,6 +925,13 @@ impl MacDesktop {
                 "f3" => Key::F3,
                 "f4" => Key::F4,
                 "f5" => Key::F5,
+                "f6" => Key::F6,
+                "f7" => Key::F7,
+                "f8" => Key::F8,
+                "f9" => Key::F9,
+                "f10" => Key::F10,
+                "f11" => Key::F11,
+                "f12" => Key::F12,
                 "slash" => Key::Unicode('/'),
                 "backslash" => Key::Unicode('\\'),
                 "comma" => Key::Unicode(','),
@@ -949,6 +992,18 @@ unsafe fn copy_attr(el: AXUIElementRef, name: &str) -> Option<CFType> {
 
 /// Pid of the frontmost app, from `lsappinfo` (part of macOS).
 fn front_pid() -> Result<i32> {
+    // Accessibility's focused application: about 0.1 ms, where lsappinfo
+    // (two child processes) took about 10 ms and ran some 13 times a click.
+    // Same answer in the review's measurements; lsappinfo stays the fallback.
+    unsafe {
+        let sys = CFType::wrap_under_create_rule(AXUIElementCreateSystemWide() as CFTypeRef);
+        if let Some(app) = copy_attr(sys.as_CFTypeRef() as AXUIElementRef, "AXFocusedApplication") {
+            let mut pid = 0;
+            if AXUIElementGetPid(app.as_CFTypeRef() as AXUIElementRef, &mut pid) == kAXErrorSuccess && pid > 0 && std::env::var("OXIDIVE_LSAPPINFO").is_err() {
+                return Ok(pid);
+            }
+        }
+    }
     let run = |args: &[&str]| -> Result<String> {
         let out = std::process::Command::new("lsappinfo").args(args).output()?;
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
@@ -1016,10 +1071,7 @@ unsafe fn full_tree(pid: i32, app: AXUIElementRef) {
         return;
     }
     done.push(pid);
-    let path = std::process::Command::new("ps").args(["-p", &pid.to_string(), "-o", "comm="]).output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
-    let bundle = path.find(".app/").map(|i| &path[..i + 4]).unwrap_or("");
-    let chromium = ["Google Chrome", "Chromium", "Brave Browser", "Microsoft Edge", "Arc.app", "Vivaldi", "Opera"].iter().any(|n| path.contains(n));
-    let electron = !bundle.is_empty() && std::path::Path::new(bundle).join("Contents/Frameworks/Electron Framework.framework").exists();
+    let (chromium, electron) = engine_of(pid);
     let yes = core_foundation::boolean::CFBoolean::true_value();
     unsafe {
         if chromium {
@@ -1029,6 +1081,27 @@ unsafe fn full_tree(pid: i32, app: AXUIElementRef) {
             AXUIElementSetAttributeValue(app, CFString::new("AXManualAccessibility").as_concrete_TypeRef(), yes.as_CFTypeRef());
         }
     }
+}
+
+/// Whether a process is a Chromium browser, and whether it is an Electron app.
+fn engine_of(pid: i32) -> (bool, bool) {
+    let path = std::process::Command::new("ps").args(["-p", &pid.to_string(), "-o", "comm="]).output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+    let bundle = path.find(".app/").map(|i| &path[..i + 4]).unwrap_or("");
+    let chromium = ["Google Chrome", "Chromium", "Brave Browser", "Microsoft Edge", "Arc.app", "Vivaldi", "Opera"].iter().any(|n| path.contains(n));
+    let electron = !bundle.is_empty() && std::path::Path::new(bundle).join("Contents/Frameworks/Electron Framework.framework").exists();
+    (chromium, electron)
+}
+
+/// Chromium or Electron, remembered per process.
+fn web_engine(pid: i32) -> bool {
+    static SEEN: std::sync::Mutex<Vec<(i32, bool)>> = std::sync::Mutex::new(Vec::new());
+    let Ok(mut seen) = SEEN.lock() else { return false };
+    if let Some((_, w)) = seen.iter().find(|(p, _)| *p == pid) {
+        return *w;
+    }
+    let (c, e) = engine_of(pid);
+    seen.push((pid, c || e));
+    c || e
 }
 
 unsafe fn string_attr(el: AXUIElementRef, name: &str) -> String {
@@ -1115,15 +1188,16 @@ unsafe fn walk_app(app: AXUIElementRef, out: &mut Vec<Element>) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(350);
         let mut budget = 3000usize;
         let window = copy_attr(app, "AXFocusedWindow").or_else(|| copy_attr(app, "AXMainWindow"));
+        let mode = walk_mode();
         match &window {
-            Some(w) => collect(w.as_CFTypeRef() as AXUIElementRef, out, &mut budget, deadline),
-            None => collect(app, out, &mut budget, deadline),
+            Some(w) => walk_into(w.as_CFTypeRef() as AXUIElementRef, out, &mut budget, deadline, mode),
+            None => walk_into(app, out, &mut budget, deadline, mode),
         }
         if window.is_some() {
             if let Some(menu) = copy_attr(app, "AXMenuBar") {
                 let mut menu_budget = 400usize;
                 let menu_deadline = std::time::Instant::now() + std::time::Duration::from_millis(80);
-                collect(menu.as_CFTypeRef() as AXUIElementRef, out, &mut menu_budget, menu_deadline);
+                walk_into(menu.as_CFTypeRef() as AXUIElementRef, out, &mut menu_budget, menu_deadline, mode);
             }
         }
     }
@@ -1140,6 +1214,19 @@ pub struct AxSnap {
 }
 
 pub fn ax_snapshot(pid: i32) -> AxSnap {
+    ax_snapshot_with(pid, walk_mode()).0
+}
+
+/// `ax_snapshot` with a chosen walk, and how many elements it visited.
+pub fn ax_snapshot_with(pid: i32, mode: Walk) -> (AxSnap, usize) {
+    ax_snapshot_limits(pid, mode, 1)
+}
+
+/// `ax_snapshot_with` with the time and node limits multiplied by `slack`
+/// (a bench reads the whole tree with a large one, to compare walks).
+pub fn ax_snapshot_limits(pid: i32, mode: Walk, slack: u32) -> (AxSnap, usize) {
+    let slack = slack.max(1);
+    let mut visited = 0usize;
     let t = std::time::Instant::now();
     let mut out = Vec::new();
     let mut truncated = false;
@@ -1149,27 +1236,30 @@ pub fn ax_snapshot(pid: i32) -> AxSnap {
             let app = CFType::wrap_under_create_rule(AXUIElementCreateApplication(pid) as CFTypeRef);
             let a = app.as_CFTypeRef() as AXUIElementRef;
             AXUIElementSetMessagingTimeout(a, 0.25);
-            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(350);
-            let mut budget = 3000usize;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(350 * slack as u64);
+            let full = 3000 * slack as usize;
+            let mut budget = full;
             let window = copy_attr(a, "AXFocusedWindow").or_else(|| copy_attr(a, "AXMainWindow"));
             match &window {
                 Some(w) => {
                     window_el = Some(describe(w.as_CFTypeRef() as AXUIElementRef));
-                    collect(w.as_CFTypeRef() as AXUIElementRef, &mut out, &mut budget, deadline)
+                    walk_into(w.as_CFTypeRef() as AXUIElementRef, &mut out, &mut budget, deadline, mode)
                 }
-                None => collect(a, &mut out, &mut budget, deadline),
+                None => walk_into(a, &mut out, &mut budget, deadline, mode),
             }
             truncated = budget == 0 || std::time::Instant::now() > deadline;
+            visited += full - budget;
             if window.is_some() {
                 if let Some(menu) = copy_attr(a, "AXMenuBar") {
-                    let mut menu_budget = 400usize;
-                    let menu_deadline = std::time::Instant::now() + std::time::Duration::from_millis(80);
-                    collect(menu.as_CFTypeRef() as AXUIElementRef, &mut out, &mut menu_budget, menu_deadline);
+                    let mut menu_budget = 400 * slack as usize;
+                    let menu_deadline = std::time::Instant::now() + std::time::Duration::from_millis(80 * slack as u64);
+                    walk_into(menu.as_CFTypeRef() as AXUIElementRef, &mut out, &mut menu_budget, menu_deadline, mode);
+                    visited += 400 * slack as usize - menu_budget;
                 }
             }
         }
     }
-    AxSnap { elements: out, truncated, ms: t.elapsed().as_secs_f64() * 1000.0, window: window_el }
+    (AxSnap { elements: out, truncated, ms: t.elapsed().as_secs_f64() * 1000.0, window: window_el }, visited)
 }
 
 /// Every element under `el` (menus included, which load on request).
@@ -1250,7 +1340,7 @@ unsafe fn collect(el: AXUIElementRef, out: &mut Vec<Element>, budget: &mut usize
         if e.name.is_empty() && e.w >= 80.0 && e.h >= 40.0 && matches!(e.role.as_str(), "AXImage" | "AXCanvas") {
             e.name = format!("unnamed {} area", if e.role == "AXImage" { "picture" } else { "canvas" });
         }
-        if !e.name.is_empty() && e.w > 0.0 && e.h > 0.0 && e.name.len() <= 80 {
+        if !e.name.is_empty() && e.w > 0.0 && e.h > 0.0 && e.name.chars().count() <= 80 {
             out.push(e);
         }
         let Some(children) = copy_attr(el, "AXChildren") else { return };
@@ -1261,5 +1351,335 @@ unsafe fn collect(el: AXUIElementRef, out: &mut Vec<Element>, budget: &mut usize
         for child in arr.iter() {
             collect(child.as_CFTypeRef() as AXUIElementRef, out, budget, deadline);
         }
+    }
+}
+
+/// How the tree is walked. `Old`: one Accessibility call per attribute,
+/// depth first. The others read the attributes of an element in one call
+/// (Jarhead trick A), depth or breadth first.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Walk {
+    Old,
+    MultiDfs,
+    MultiBfs,
+    /// MultiBfs that walks only the rows a long table, outline or list
+    /// shows now (idea E, from spacedive).
+    MultiBfsVisible,
+}
+
+/// OXIDIVE_AX_MULTI=1 (or "bfs"): one call per element, breadth first;
+/// "dfs" (the default): one call per element, depth first; "0" the old walk.
+pub fn walk_mode() -> Walk {
+    match std::env::var("OXIDIVE_AX_MULTI").as_deref() {
+        Ok("1") | Ok("bfs") => Walk::MultiBfs,
+        Ok("dfs") => Walk::MultiDfs,
+        Ok("visible") => Walk::MultiBfsVisible,
+        Ok("0") | Ok("old") => Walk::Old,
+        // Default: one call per element in the old (depth-first) order, so
+        // the numbered rows and the 150-control cap see the same order.
+        _ => Walk::MultiDfs,
+    }
+}
+
+unsafe fn walk_into(el: AXUIElementRef, out: &mut Vec<Element>, budget: &mut usize, deadline: std::time::Instant, mode: Walk) {
+    unsafe {
+        match mode {
+            Walk::Old => collect(el, out, budget, deadline),
+            Walk::MultiDfs => collect_multi(el, out, budget, deadline, false),
+            Walk::MultiBfs => collect_multi(el, out, budget, deadline, true),
+            Walk::MultiBfsVisible => collect_multi_v(el, out, budget, deadline, true, true),
+        }
+    }
+}
+
+const MULTI: [&str; 7] = ["AXRole", "AXTitle", "AXDescription", "AXValue", "AXPosition", "AXSize", "AXChildren"];
+
+thread_local! {
+    static MULTI_KEYS: CFArray<CFString> = CFArray::from_CFTypes(&MULTI.map(CFString::new));
+}
+
+/// The attributes in MULTI of one element in one Accessibility call; a
+/// slot is None when the element has no such attribute.
+unsafe fn read_multi(el: AXUIElementRef) -> Option<Vec<Option<CFType>>> {
+    unsafe {
+        let mut out: CFArrayRef = std::ptr::null();
+        let err = MULTI_KEYS.with(|k| accessibility_sys::AXUIElementCopyMultipleAttributeValues(el, k.as_concrete_TypeRef(), 0, &mut out));
+        if err != kAXErrorSuccess || out.is_null() {
+            return None;
+        }
+        let arr: CFArray<CFType> = CFArray::wrap_under_create_rule(out);
+        if arr.len() as usize != MULTI.len() {
+            return None;
+        }
+        let ax_value = accessibility_sys::AXValueGetTypeID();
+        Some(
+            arr.iter()
+                .map(|v| {
+                    let v = v.clone();
+                    let error = v.type_of() == ax_value && accessibility_sys::AXValueGetType(v.as_CFTypeRef() as AXValueRef) == accessibility_sys::kAXValueTypeAXError;
+                    (!error).then_some(v)
+                })
+                .collect(),
+        )
+    }
+}
+
+fn text_of(v: &Option<CFType>) -> String {
+    v.as_ref().filter(|t| t.instance_of::<CFString>()).map(|t| unsafe { CFString::wrap_under_get_rule(t.as_CFTypeRef() as CFStringRef) }.to_string()).unwrap_or_default()
+}
+
+fn pair_of(v: &Option<CFType>, kind: u32) -> Pair {
+    let mut p = Pair::default();
+    if let Some(v) = v {
+        if v.type_of() == unsafe { accessibility_sys::AXValueGetTypeID() } {
+            unsafe { AXValueGetValue(v.as_CFTypeRef() as AXValueRef, kind, &mut p as *mut Pair as *mut std::ffi::c_void) };
+        }
+    }
+    p
+}
+
+/// `describe` from attributes already read. Editable fields, whose name
+/// needs more reads, go through `describe` itself, so the result is the same.
+unsafe fn describe_from(el: AXUIElementRef, v: &[Option<CFType>]) -> Element {
+    let role = text_of(&v[0]);
+    if matches!(role.as_str(), "AXTextField" | "AXSecureTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField") {
+        return unsafe { describe(el) };
+    }
+    let mut name = text_of(&v[1]);
+    if name.is_empty() {
+        name = text_of(&v[2]);
+    }
+    if name.is_empty() {
+        name = text_of(&v[3]);
+    }
+    let pos = pair_of(&v[4], kAXValueTypeCGPoint);
+    let size = pair_of(&v[5], kAXValueTypeCGSize);
+    let stateful = matches!(role.as_str(), "AXSlider" | "AXCheckBox" | "AXPopUpButton" | "AXRadioButton" | "AXValueIndicator" | "AXIncrementor" | "AXSwitch");
+    let value = match (&v[3], stateful) {
+        (Some(t), true) if t.instance_of::<CFString>() => text_of(&v[3]),
+        (Some(t), true) if t.instance_of::<core_foundation::number::CFNumber>() => {
+            let n: core_foundation::number::CFNumber = unsafe { core_foundation::number::CFNumber::wrap_under_get_rule(t.as_CFTypeRef() as core_foundation::number::CFNumberRef) };
+            n.to_f64().map(|f| if f.fract() == 0.0 { format!("{}", f as i64) } else { format!("{f:.2}") }).unwrap_or_default()
+        }
+        _ => String::new(),
+    };
+    Element { role, name, value, x: pos.a, y: pos.b, w: size.a, h: size.b }
+}
+
+/// `collect` with one Accessibility call per element, depth first (the
+/// same order as `collect`) or breadth first (what is near the top of the
+/// window first, when the budget runs out).
+unsafe fn collect_multi(root: AXUIElementRef, out: &mut Vec<Element>, budget: &mut usize, deadline: std::time::Instant, bfs: bool) {
+    unsafe { collect_multi_v(root, out, budget, deadline, bfs, false) }
+}
+
+/// The children worth walking of a table, outline or list: its rows that
+/// show now instead of all rows (a list of thousands of files has a few
+/// dozen on screen), plus every child that is not a row (headers, columns,
+/// scroll bars). None when the element does not say which rows show.
+unsafe fn visible_kids(el: AXUIElementRef, role: &str, kids: &[CFType]) -> Option<Vec<CFType>> {
+    unsafe {
+        let (all, shown) = match role {
+            "AXTable" | "AXOutline" => ("AXRows", "AXVisibleRows"),
+            "AXList" => ("AXChildren", "AXVisibleChildren"),
+            _ => return None,
+        };
+        if kids.len() < 30 {
+            return None;
+        }
+        let read = |name: &str| copy_attr(el, name).filter(|a| a.instance_of::<CFArray>()).map(|a| CFArray::<CFType>::wrap_under_get_rule(a.as_CFTypeRef() as CFArrayRef).iter().map(|c| c.clone()).collect::<Vec<CFType>>());
+        let shown = read(shown)?;
+        let rows = if all == "AXChildren" { kids.to_vec() } else { read(all)? };
+        let mut out: Vec<CFType> = kids.iter().filter(|k| !rows.iter().any(|r| r == *k)).cloned().collect();
+        out.extend(shown);
+        Some(out)
+    }
+}
+
+unsafe fn collect_multi_v(root: AXUIElementRef, out: &mut Vec<Element>, budget: &mut usize, deadline: std::time::Instant, bfs: bool, visible: bool) {
+    unsafe {
+        let mut todo: std::collections::VecDeque<CFType> = std::collections::VecDeque::new();
+        todo.push_back(CFType::wrap_under_get_rule(root as CFTypeRef));
+        while let Some(node) = if bfs { todo.pop_front() } else { todo.pop_back() } {
+            if *budget == 0 || std::time::Instant::now() > deadline {
+                return;
+            }
+            *budget -= 1;
+            let el = node.as_CFTypeRef() as AXUIElementRef;
+            let (mut e, children) = match read_multi(el) {
+                Some(v) => (describe_from(el, &v), v[6].clone()),
+                None => (describe(el), copy_attr(el, "AXChildren")),
+            };
+            if e.name.is_empty() && e.w >= 80.0 && e.h >= 40.0 && matches!(e.role.as_str(), "AXImage" | "AXCanvas") {
+                e.name = format!("unnamed {} area", if e.role == "AXImage" { "picture" } else { "canvas" });
+            }
+            let e_role = e.role.clone();
+            if !e.name.is_empty() && e.w > 0.0 && e.h > 0.0 && e.name.chars().count() <= 80 {
+                out.push(e);
+            }
+            let Some(children) = children.filter(|c| c.instance_of::<CFArray>()) else { continue };
+            let arr: CFArray<CFType> = CFArray::wrap_under_get_rule(children.as_CFTypeRef() as CFArrayRef);
+            let mut kids: Vec<CFType> = arr.iter().map(|c| c.clone()).collect();
+            if visible {
+                if let Some(v) = visible_kids(el, &e_role, &kids) {
+                    kids = v;
+                }
+            }
+            if bfs {
+                todo.extend(kids);
+            } else {
+                todo.extend(kids.into_iter().rev());
+            }
+        }
+    }
+}
+
+/// Jarhead trick B, measured without input: for each named control of an
+/// app's focused window whose centre is on screen, what an Accessibility
+/// hit test at that centre finds. Returns (counts by kind, examples of a
+/// different control on top, hit-test times in ms).
+pub fn hit_survey(pid: i32) -> (std::collections::BTreeMap<String, usize>, Vec<String>, Vec<f64>) {
+    let mut counts = std::collections::BTreeMap::new();
+    let mut examples = Vec::new();
+    let mut times = Vec::new();
+    unsafe {
+        if !AXIsProcessTrusted() {
+            return (counts, examples, times);
+        }
+        let app = CFType::wrap_under_create_rule(AXUIElementCreateApplication(pid) as CFTypeRef);
+        let a = app.as_CFTypeRef() as AXUIElementRef;
+        AXUIElementSetMessagingTimeout(a, 0.5);
+        let sys = CFType::wrap_under_create_rule(AXUIElementCreateSystemWide() as CFTypeRef);
+        let Some(w) = copy_attr(a, "AXFocusedWindow").or_else(|| copy_attr(a, "AXMainWindow")) else { return (counts, examples, times) };
+        let win = describe(w.as_CFTypeRef() as AXUIElementRef);
+        let mut raw = Vec::new();
+        let mut budget = 3000usize;
+        collect_raw(w.as_CFTypeRef() as AXUIElementRef, &mut raw, &mut budget, std::time::Instant::now() + std::time::Duration::from_secs(3));
+        let (sw, sh) = screen_points();
+        const ACT: [&str; 16] = ["AXButton", "AXLink", "AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXMenuButton", "AXTextField", "AXTextArea", "AXSearchField", "AXComboBox", "AXSlider", "AXSwitch", "AXDisclosureTriangle", "AXTab", "AXIncrementor", "AXRow"];
+        let up = |from: &CFType, to: &CFType| -> bool {
+            let mut cur = from.clone();
+            for _ in 0..10 {
+                if &cur == to {
+                    return true;
+                }
+                match copy_attr(cur.as_CFTypeRef() as AXUIElementRef, "AXParent") {
+                    Some(p) => cur = p,
+                    None => return false,
+                }
+            }
+            false
+        };
+        for r in &raw {
+            let e = describe(r.as_CFTypeRef() as AXUIElementRef);
+            if e.name.is_empty() || e.w <= 0.0 || e.h <= 0.0 || !ACT.contains(&e.role.as_str()) {
+                continue;
+            }
+            let (cx, cy) = e.center();
+            let kind = if cx < 0.0 || cy < 0.0 || cx > sw || cy > sh {
+                "off_screen".to_string()
+            } else if cx < win.x || cy < win.y || cx > win.x + win.w || cy > win.y + win.h {
+                "outside_window".to_string()
+            } else {
+                let t = std::time::Instant::now();
+                // The system-wide hit test: what a click there would reach. (Asked
+                // of the app element, the test returns the menu bar for an app
+                // that is not in front.)
+                let mut hit: AXUIElementRef = std::ptr::null_mut();
+                let ok = AXUIElementCopyElementAtPosition(sys.as_CFTypeRef() as AXUIElementRef, cx as f32, cy as f32, &mut hit) == kAXErrorSuccess && !hit.is_null();
+                let mut hit_pid = 0;
+                if ok {
+                    AXUIElementGetPid(hit, &mut hit_pid);
+                }
+                let kind = if !ok {
+                    "no_hit".to_string()
+                } else if hit_pid != pid {
+                    let _ = CFType::wrap_under_create_rule(hit as CFTypeRef);
+                    "other_app_on_top".to_string()
+                } else {
+                    let h = CFType::wrap_under_create_rule(hit as CFTypeRef);
+                    if !crate::target::hit_matches(&describe(h.as_CFTypeRef() as AXUIElementRef), &e) {
+                        *counts.entry("guard_would_refuse".to_string()).or_insert(0) += 1;
+                    }
+                    if &h == r {
+                        "same".into()
+                    } else if up(&h, r) {
+                        "inside".into()
+                    } else if up(r, &h) {
+                        let he = describe(h.as_CFTypeRef() as AXUIElementRef);
+                        format!("container:{}", he.role)
+                    } else {
+                        let he = describe(h.as_CFTypeRef() as AXUIElementRef);
+                        let in_frame = he.x >= e.x - 1.0 && he.y >= e.y - 1.0 && he.x + he.w <= e.x + e.w + 1.0 && he.y + he.h <= e.y + e.h + 1.0;
+                        if in_frame {
+                            "inside_frame".into()
+                        } else {
+                            if examples.len() < 12 {
+                                examples.push(format!("{} {:?} at ({:.0},{:.0}) -> {} {:?} [{:.0},{:.0} {:.0}x{:.0}]", e.role, e.name, cx, cy, he.role, he.name, he.x, he.y, he.w, he.h));
+                            }
+                            "different".into()
+                        }
+                    }
+                };
+                times.push(t.elapsed().as_secs_f64() * 1000.0);
+                kind
+            };
+            *counts.entry(kind).or_insert(0) += 1;
+        }
+    }
+    (counts, examples, times)
+}
+
+/// Pid of the app with keyboard focus, through Accessibility (no process spawn).
+pub fn focused_app_pid() -> Option<i32> {
+    unsafe {
+        let sys = CFType::wrap_under_create_rule(AXUIElementCreateSystemWide() as CFTypeRef);
+        let app = copy_attr(sys.as_CFTypeRef() as AXUIElementRef, "AXFocusedApplication")?;
+        let mut pid = 0;
+        AXUIElementGetPid(app.as_CFTypeRef() as AXUIElementRef, &mut pid);
+        (pid > 0).then_some(pid)
+    }
+}
+
+/// Main display size in points.
+pub fn screen_points() -> (f64, f64) {
+    unsafe {
+        let d = CGMainDisplayID();
+        (CGDisplayPixelsWide(d) as f64, CGDisplayPixelsHigh(d) as f64)
+    }
+}
+
+/// OXIDIVE_CORNER_GUARD=1: the pointer never stops in a screen corner,
+/// where a hot corner (Quick Note, Mission Control, a screen saver) fires.
+fn corner_guard_on() -> bool {
+    std::env::var("OXIDIVE_CORNER_GUARD").is_ok_and(|v| v == "1")
+}
+
+/// A point moved out of the 4 corners: within 4 points of two edges at
+/// once, it steps 4 points in along both. Points along one edge stay.
+pub fn off_corner(x: i32, y: i32, screen: (i32, i32)) -> (i32, i32) {
+    const M: i32 = 4;
+    let (w, h) = screen;
+    let near_x = x < M || x > w - 1 - M;
+    let near_y = y < M || y > h - 1 - M;
+    if !(near_x && near_y) {
+        return (x, y);
+    }
+    (x.clamp(M, w - 1 - M), y.clamp(M, h - 1 - M))
+}
+
+#[cfg(test)]
+mod corner_tests {
+    use super::off_corner;
+
+    #[test]
+    fn corners_are_avoided_edges_are_not() {
+        let s = (1512, 982);
+        assert_eq!(off_corner(1511, 981, s), (1507, 977));
+        assert_eq!(off_corner(0, 0, s), (4, 4));
+        assert_eq!(off_corner(1511, 0, s), (1507, 4));
+        assert_eq!(off_corner(0, 500, s), (0, 500));
+        assert_eq!(off_corner(700, 981, s), (700, 981));
+        assert_eq!(off_corner(700, 400, s), (700, 400));
     }
 }

@@ -131,8 +131,32 @@ pub fn resolve(label: &str, aim: (f64, f64), under: Option<&Element>, all: &[Ele
     }
 }
 
+/// Whether the element a hit test found stands for `el`: the same control,
+/// a part of it (text inside a button), a control with its name, or a
+/// container (a scroll area, a group: the hit test often stops there).
+/// Only another control on top (a "Don't Save" over "Save", a sheet's
+/// button) does not.
+pub fn hit_matches(hit: &Element, el: &Element) -> bool {
+    const CONTROLS: [&str; 16] = ["AXButton", "AXLink", "AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXMenuButton", "AXTextField", "AXTextArea", "AXSearchField", "AXComboBox", "AXSlider", "AXSwitch", "AXDisclosureTriangle", "AXTab", "AXIncrementor", "AXMenuItem"];
+    let inside = hit.x >= el.x - 1.0 && hit.y >= el.y - 1.0 && hit.x + hit.w <= el.x + el.w + 1.0 && hit.y + hit.h <= el.y + el.h + 1.0;
+    inside || (!el.name.is_empty() && match_score(&el.name, &hit.name) == 2) || !(CONTROLS.contains(&hit.role.as_str()) || hit.role == "AXSheet")
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_hit_on_a_part_or_twin_counts_a_cover_does_not() {
+        let el = |role: &str, name: &str, x: f64, y: f64, w: f64, h: f64| Element { role: role.into(), name: name.into(), x, y, w, h, ..Default::default() };
+        let save = el("AXButton", "Save", 100.0, 100.0, 80.0, 30.0);
+        assert!(hit_matches(&save, &save));
+        assert!(hit_matches(&el("AXStaticText", "Save", 110.0, 105.0, 40.0, 20.0), &save));
+        assert!(!hit_matches(&el("AXButton", "Don't Save", 60.0, 90.0, 200.0, 50.0), &save));
+        assert!(hit_matches(&el("AXScrollArea", "", 0.0, 0.0, 600.0, 400.0), &save));
+        assert!(!hit_matches(&el("AXButton", "Cancel", 90.0, 95.0, 100.0, 40.0), &save));
+        assert!(!hit_matches(&el("AXSheet", "", 0.0, 0.0, 600.0, 400.0), &save));
+    }
+
 
     #[test]
     fn a_part_of_the_name_far_away_does_not_pull_a_click_off_a_large_area() {

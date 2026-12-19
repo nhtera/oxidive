@@ -228,6 +228,8 @@ struct Run<'a> {
     ctl: &'a Control,
     emit: &'a dyn Fn(Event),
     policy: Policy,
+    /// From the last action to the first change on screen (for idea I's "too early" rate).
+    last_reaction: Option<f64>,
     points: (f64, f64),
     scale: f64,
     /// Where we last put the pointer; if it is elsewhere, the user took over.
@@ -277,10 +279,15 @@ struct Run<'a> {
     /// Text typed this task that no field showed afterwards (the click
     /// before it missed the field): a done is sent back once while it is set.
     typed_missing: Option<String>,
+    /// An open_app or open_url is running: its settle watches the whole screen.
+    opening: bool,
     /// The controls of the last look, by their row number minus one.
     rows: Vec<Element>,
     /// The text field the last click went to: typing should land there.
     last_field: Option<String>,
+    /// The label of the last click (idea H: it is no evidence of done).
+    last_click: String,
+    weak_done_asked: bool,
     /// The last key was Return and nothing on screen changed: a page that
     /// searches only with its button. A done right after goes back once.
     return_noop: bool,
@@ -452,7 +459,7 @@ impl Run<'_> {
         let ambient = if self.cfg.game {
             std::thread::sleep(Duration::from_millis(30));
             Some(vision::changed_tiles(&before, &self.d.grab()?))
-        } else if std::env::var("OXIDIVE_SETTLE_REGION").map_or(true, |v| v != "0") {
+        } else if !self.opening && std::env::var("OXIDIVE_SETTLE_REGION").map_or(true, |v| v != "0") {
             // After cua-driver's armed damage region: only the front app's
             // windows (and the menu bar strip) can answer the action; another
             // app animating elsewhere (a video, a game, a clock) no longer
@@ -469,7 +476,8 @@ impl Run<'_> {
                 Some((0..ty).flat_map(|y| (0..tx).map(move |x| (x, y))).map(|(x, y)| {
                     let (x0, y0) = (x as f64 * t / sc, y as f64 * t / sc);
                     let (x1, y1) = (x0 + t / sc, y0 + t / sc);
-                    let inside = y0 < 40.0 || wins.iter().any(|w| x0 < w[0] + w[2] + 20.0 && w[0] - 20.0 < x1 && y0 < w[1] + w[3] + 20.0 && w[1] - 20.0 < y1);
+                    // Idea I: the menu bar's clock and status items are no answer.
+                    let inside = (y0 < 40.0 && !settle3_on()) || wins.iter().any(|w| x0 < w[0] + w[2] + 20.0 && w[0] - 20.0 < x1 && y0 < w[1] + w[3] + 20.0 && w[1] - 20.0 < y1);
                     !inside
                 }).collect::<Vec<bool>>())
             }
@@ -484,6 +492,13 @@ impl Run<'_> {
         } else {
             policy
         };
+        // Idea I (MuseDive, OXIDIVE_SETTLE3=1): up to 0.6 s for the first
+        // change, 0.25 s of quiet is settled, 2.5 s at most.
+        let policy = if settle3_on() && !self.cfg.game {
+            Policy { react: Duration::from_millis(600), quiet: Duration::from_millis(250), timeout: Duration::from_millis(2500), patience: policy.patience.min(Duration::from_millis(600)), ..policy }
+        } else {
+            policy
+        };
         let t0 = Instant::now();
         let r = f(&mut *self.d);
         self.own_input_at = Some(Instant::now());
@@ -495,6 +510,7 @@ impl Run<'_> {
         let ctl = self.ctl;
         let s = wait_settled_masked(&mut *self.d, &before, t0, at, policy, ambient.as_deref(), &|| ctl.stopped())?;
         let settle = ms(s.total);
+        self.last_reaction = s.reaction.map(ms);
         self.t.settle += settle;
         let changed = s.diff.fraction() * 100.0;
         self.prev_after = std::mem::replace(&mut self.last_after, Some(s.after));
@@ -822,6 +838,7 @@ impl Run<'_> {
     }
 
     fn execute(&mut self, call: &FnCall, think_ms: f64) -> Result<Next> {
+        self.opening = false;
         // type_text with a label: click that field first, then type. One
         // call instead of two for every field of a form.
         if call.name == "type_text" && a_label(&call.args).is_some() {
@@ -1176,6 +1193,17 @@ impl Run<'_> {
                     Some(e) if label.trim().is_empty() => e.name.clone(),
                     _ => label,
                 };
+                // The row is from the last look: if something else is at its
+                // point now (the page scrolled or grew after an earlier action
+                // of this reply), find the control again by its name.
+                let row = row.filter(|e| {
+                    let (x, y) = e.center();
+                    let still = self.d.element_at(x, y).is_none_or(|h| match_score(&e.name, &h.name) > 0 || match_score(&h.name, &e.name) > 0 || h.name.trim().is_empty());
+                    if !still {
+                        entry["row_moved"] = json!(true);
+                    }
+                    still
+                });
                 let (r, all) = match row {
                     Some(e) => {
                         let (x, y) = e.center();
@@ -1198,6 +1226,33 @@ impl Run<'_> {
                         ));
                     }
                     Resolved::Click { x, y, what, how, verified, el } => (x, y, what, how, verified, el),
+                };
+                // Jarhead trick B: before a click on a control found by name,
+                // check that the control is what a click there would reach (a
+                // sheet, a popover or another app may cover it). If not, look
+                // again once; still covered, do not click.
+                let (x, y, what, how, verified, el) = match &el {
+                    Some(e) if click_check_on() && mode == Mode::Act && how != "on target" && self.d.hit_ok(x, y, e) == Some(false) => {
+                        entry["hit_check"] = json!("covered");
+                        let mut fresh = self.d.elements_near(x, y);
+                        let (sw, sh) = self.points;
+                        fresh.retain(|f| {
+                            let (cx, cy) = f.center();
+                            cx >= 0.0 && cy >= 0.0 && cx <= sw && cy <= sh
+                        });
+                        let under = self.d.element_at(x, y);
+                        match resolve(&label, (x, y), under.as_ref(), &fresh) {
+                            Resolved::Click { x: x2, y: y2, what, how, verified: true, el: Some(e2) } if self.d.hit_ok(x2, y2, &e2) != Some(false) => {
+                                entry["hit_check"] = json!("re-resolved");
+                                (x2, y2, what, how, true, Some(e2))
+                            }
+                            _ => {
+                                let there = under.map(|u| u.describe()).unwrap_or_else(|| "something else".into());
+                                return Ok(self.refuse(&label, format!("{label} is covered"), format!("not clicked: {label} was found, but a click at its place would reach {there} (a sheet, menu or another window covers it). Close what covers it, or look again.")));
+                            }
+                        }
+                    }
+                    _ => (x, y, what, how, verified, el),
                 };
                 if safety::inside(&self.ctl.own_rects(), x, y) {
                     return Ok(self.refuse(&label, "That is Oxidive's own control".into(), "not clicked: that is Oxidive's own control, which only the user can press".into()));
@@ -1284,6 +1339,7 @@ impl Run<'_> {
                         // focused, and the search text went into the address.
                         let field = matches!(role.as_str(), "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField");
                         self.last_field = if field { Some(name.clone()) } else { None };
+                        self.last_click = if name.is_empty() { label.clone() } else { name.clone() };
                         if field && plain {
                             let inside = |e: &Element| e.name == name || (e.x <= x && x <= e.x + e.w && e.y <= y && y <= e.y + e.h);
                             if !self.d.focused().as_ref().is_some_and(inside) {
@@ -1303,6 +1359,7 @@ impl Run<'_> {
                         self.pointer = if by_ax { self.d.cursor() } else { Some((px, py)) };
                         entry["pointer_after"] = json!(self.d.cursor());
                         entry["settle_ms"] = json!(settle.round());
+                        entry["reaction_ms"] = json!(self.last_reaction.map(|r| r.round()));
                         Ok(Next::Ok(json!({"ok": true, "clicked": what, "how": how, "verified": verified, "screen_changed_percent": round1(changed)})))
                     }
                 }
@@ -1381,6 +1438,7 @@ impl Run<'_> {
                         }
                         self.pointer = Some(a1);
                         entry["settle_ms"] = json!(settle.round());
+                        entry["reaction_ms"] = json!(self.last_reaction.map(|r| r.round()));
                         Ok(Next::Ok(json!({"ok": true, "dragged": caption, "verified": v1 && v2, "screen_changed_percent": round1(changed)})))
                     }
                 }
@@ -1481,6 +1539,7 @@ impl Run<'_> {
                             Ok(())
                         })?;
                         entry["settle_ms"] = json!(settle.round());
+                        entry["reaction_ms"] = json!(self.last_reaction.map(|r| r.round()));
                         if !playhead && changed > 0.0 {
                             self.t.undo_partial = true;
                         }
@@ -1608,6 +1667,7 @@ impl Run<'_> {
                             self.return_noop = (k == "return" || k == "enter") && changed < 0.5;
                         }
                         entry["settle_ms"] = json!(settle.round());
+                        entry["reaction_ms"] = json!(self.last_reaction.map(|r| r.round()));
                         // Shortcuts keeps a new name only after Return.
                         if typing && replace && app == "Shortcuts" && focused.as_ref().is_some_and(|e| e.name.contains("Name")) {
                             let _ = self.d.key("return");
@@ -1718,6 +1778,7 @@ impl Run<'_> {
                 // the user moving the mouse.
                 self.pointer = self.d.cursor();
                 entry["settle_ms"] = json!(settle.round());
+                        entry["reaction_ms"] = json!(self.last_reaction.map(|r| r.round()));
                 let mut r = json!({"ok": true, "screen_changed_percent": round1(changed)});
                 if let Some(on) = entry.get("scrolled_on") {
                     r["scrolled_the_area_holding"] = on.clone();
@@ -1728,6 +1789,10 @@ impl Run<'_> {
                 Ok(Next::Ok(r))
             }
             "open_app" | "open_url" => {
+                // The app being opened has no window in front yet: watching
+                // only the old front app's windows waited the full cap on 78%
+                // of opens (the review of 0.12.7). Watch the whole screen.
+                self.opening = true;
                 let app = call.name == "open_app";
                 let v = a[if app { "name" } else { "url" }].as_str().unwrap_or("").trim().to_string();
                 if app && safety::is_excluded(&v, &self.cfg.excluded_apps) {
@@ -1759,6 +1824,7 @@ impl Run<'_> {
                 match r {
                     Ok((changed, settle)) => {
                         entry["settle_ms"] = json!(settle.round());
+                        entry["reaction_ms"] = json!(self.last_reaction.map(|r| r.round()));
                         Ok(Next::Ok(json!({"ok": true, "screen_changed_percent": round1(changed)})))
                     }
                     Err(e) => Ok(Next::Failed(json!({"ok": false, "error": format!("{e:#}")}))),
@@ -1882,6 +1948,7 @@ impl Run<'_> {
                 }
                 let (changed, settle) = self.act((-9999, -9999), self.policy, |_| Ok(()))?;
                 entry["settle_ms"] = json!(settle.round());
+                        entry["reaction_ms"] = json!(self.last_reaction.map(|r| r.round()));
                 Ok(Next::Ok(json!({"ok": true, "screen_changed_percent": round1(changed)})))
             }
             "done" => {
@@ -1901,12 +1968,27 @@ impl Run<'_> {
                         };
                         let shown = format!("{} {} {}", read["text"].as_str().unwrap_or(""), read["texts_nearby"], read["longer_texts_in_window"]);
                         let norm = |t: &str| t.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect::<String>();
-                        if norm(&shown).contains(&norm(expect)) {
+                        // Idea H: the control just clicked reading its own name
+                        // shows only that it is there, not that the task is done.
+                        let weak = strict_done_on() && !self.last_click.is_empty() && (norm(where_) == norm(&self.last_click) || norm(expect) == norm(&self.last_click));
+                        if weak {
+                            entry["weak_evidence"] = json!(format!("{where_} is the control just clicked"));
+                        }
+                        if !weak && norm(&shown).contains(&norm(expect)) {
                             entry["checked"] = json!(format!("{where_} reads {expect}"));
                             // The checked text is the answer: make sure the user sees it.
                             if !norm(&summary).contains(&norm(expect)) && norm(expect) != norm(where_) {
                                 return Ok(Next::Done(format!("{} {}", summary.trim_end(), format!("It reads: \"{}\".", expect.trim()))));
                             }
+                            return Ok(Next::Done(summary));
+                        }
+                        if weak && !std::mem::replace(&mut self.weak_done_asked, true) {
+                            return Ok(Next::Failed(json!({"ok": false, "error": format!(
+                                "not confirmed: {where_:?} is the control you just clicked, so it reading its own name shows nothing new. Check the result itself: a setting's new value, the page or pane that opened, the text that changed (read_text it), then call done with that as check_label and expect."
+                            )})));
+                        }
+                        if weak {
+                            entry["unconfirmed"] = json!(true);
                             return Ok(Next::Done(summary));
                         }
                         return Ok(Next::Failed(json!({"ok": false, "error": format!(
@@ -2015,6 +2097,7 @@ impl Run<'_> {
                 let (changed, settle) = self.act((px, py), self.policy, |d| d.hover(px, py))?;
                 self.pointer = self.d.cursor();
                 entry["settle_ms"] = json!(settle.round());
+                        entry["reaction_ms"] = json!(self.last_reaction.map(|r| r.round()));
                 Ok(Next::Ok(json!({"ok": true, "screen_changed_percent": round1(changed), "with_real_pointer": true})))
             }
             "mouse" => {
@@ -2033,6 +2116,7 @@ impl Run<'_> {
                 let (changed, settle) = self.act((px, py), self.policy, |d| d.mouse_button(px, py, down))?;
                 self.pointer = self.d.cursor();
                 entry["settle_ms"] = json!(settle.round());
+                        entry["reaction_ms"] = json!(self.last_reaction.map(|r| r.round()));
                 Ok(Next::Ok(json!({"ok": true, "screen_changed_percent": round1(changed), "with_real_pointer": true})))
             }
             "choose_file" => {
@@ -2118,6 +2202,7 @@ impl Run<'_> {
                     Ok(())
                 })?;
                 entry["settle_ms"] = json!(settle.round());
+                        entry["reaction_ms"] = json!(self.last_reaction.map(|r| r.round()));
                 match found {
                     Ok(()) => {
                         self.t.undo_partial = true;
@@ -2201,6 +2286,7 @@ impl Run<'_> {
                 let (changed, settle) = self.act(ipts[0], self.policy, |d| d.draw_path(&ipts))?;
                 self.pointer = self.d.cursor();
                 entry["settle_ms"] = json!(settle.round());
+                        entry["reaction_ms"] = json!(self.last_reaction.map(|r| r.round()));
                 let mut r = json!({"ok": true, "points": ipts.len(), "screen_changed_percent": round1(changed)});
                 if let Some(e) = &area {
                     r["in"] = json!(e.describe());
@@ -2237,6 +2323,7 @@ impl Run<'_> {
                     Err(e) => return Ok(Next::Failed(json!({"ok": false, "error": format!("{e:#}")}))),
                 };
                 entry["settle_ms"] = json!(settle.round());
+                        entry["reaction_ms"] = json!(self.last_reaction.map(|r| r.round()));
                 Ok(Next::Ok(json!({"ok": true, "screen_changed_percent": round1(changed)})))
             }
             "runner" if self.cfg.game => {
@@ -3422,6 +3509,7 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         d,
         ctl,
         emit,
+        last_reaction: None,
         policy: if cfg.game { Policy::game() } else { Policy { near: (150.0 * scale) as i32, first_change: cfg.settle_first, ..policy } },
         points,
         scale,
@@ -3446,7 +3534,10 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         quotes_checked: false,
         typed_missing: None,
         last_field: None,
+        last_click: String::new(),
+        weak_done_asked: false,
         rows: Vec::new(),
+        opening: false,
         return_noop: false,
         goal_checks: 0,
         goal_base: None,
@@ -3506,6 +3597,23 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
 /// OXIDIVE_INSTANT_CLICK=1 turns on the strict instant click (rival idea 1).
 fn instant_click_on() -> bool {
     std::env::var("OXIDIVE_INSTANT_CLICK").is_ok_and(|v| v == "1")
+}
+
+/// OXIDIVE_CLICK_CHECK=1: hit-test a control found by name before clicking
+/// it (Jarhead trick B).
+fn click_check_on() -> bool {
+    std::env::var("OXIDIVE_CLICK_CHECK").map_or(true, |v| v != "0")
+}
+
+/// OXIDIVE_STRICT_DONE=1: the control just clicked is no evidence that a
+/// task is done (idea H, from MuseDive).
+fn strict_done_on() -> bool {
+    std::env::var("OXIDIVE_STRICT_DONE").is_ok_and(|v| v == "1")
+}
+
+/// OXIDIVE_SETTLE3=1: the three-phase settle of idea I.
+fn settle3_on() -> bool {
+    std::env::var("OXIDIVE_SETTLE3").is_ok_and(|v| v == "1")
 }
 
 /// OXIDIVE_HANDBACK=1: a recent real mouse move pauses the run in the

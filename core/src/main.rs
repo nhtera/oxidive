@@ -897,6 +897,120 @@ fn web_inner(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// Jarhead trick A, measured without input: for each app (by pid), the
+/// old walk against one-call-per-element walks (depth and breadth first),
+/// interleaved, `--runs` times each; and whether they find the same controls.
+#[cfg(target_os = "macos")]
+fn ax_multi_bench(args: &[String]) -> Result<()> {
+    use oxidive_core::macos::{Walk, ax_snapshot_with};
+    let pids: Vec<i32> = arg(args, "--pids").unwrap_or_default().split(',').filter_map(|p| p.trim().parse().ok()).collect();
+    let runs: usize = arg(args, "--runs").and_then(|r| r.parse().ok()).unwrap_or(20);
+    let key = |e: &oxidive_core::target::Element| format!("{}|{}|{}|{},{},{},{}", e.role, e.name, e.value, e.x.round(), e.y.round(), e.w.round(), e.h.round());
+    let stats = |mut v: Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        let at = |q: f64| v[((v.len() as f64 - 1.0) * q).round() as usize];
+        (at(0.5), at(0.95))
+    };
+    for pid in pids {
+        let modes = [Walk::Old, Walk::MultiDfs, Walk::MultiBfs, Walk::MultiBfsVisible];
+        let nm = modes.len();
+        let mut times: Vec<Vec<f64>> = vec![Vec::new(); nm];
+        let mut counts: Vec<Vec<f64>> = vec![Vec::new(); nm];
+        let mut visited: Vec<Vec<f64>> = vec![Vec::new(); nm];
+        let mut cut = [0usize; 4];
+        let mut last: Vec<Vec<String>> = vec![Vec::new(); nm];
+        let mut same_as_old = [0usize; 4];
+        // Warm the app's Accessibility once, not counted.
+        let _ = ax_snapshot_with(pid, Walk::Old);
+        for r in 0..runs {
+            let mut sets: Vec<Vec<String>> = Vec::new();
+            // Rotate the order each run so drift does not favour one walk.
+            for k in 0..nm {
+                let i = (k + r) % nm;
+                let (s, n) = ax_snapshot_with(pid, modes[i]);
+                times[i].push(s.ms);
+                counts[i].push(s.elements.len() as f64);
+                visited[i].push(n as f64);
+                cut[i] += s.truncated as usize;
+                let mut keys: Vec<String> = s.elements.iter().map(key).collect();
+                keys.sort();
+                last[i] = keys.clone();
+                sets.push(keys);
+                let _ = i;
+            }
+            // sets are in run order; map back to mode order.
+            let mut by_mode = vec![Vec::new(); nm];
+            for k in 0..nm {
+                by_mode[(k + r) % nm] = sets[k].clone();
+            }
+            for i in 0..nm {
+                same_as_old[i] += (by_mode[i] == by_mode[0]) as usize;
+            }
+        }
+        // With no limits (50x), the walks must find exactly the same controls.
+        let full: Vec<Vec<String>> = modes
+            .iter()
+            .map(|m| {
+                let mut k: Vec<String> = oxidive_core::macos::ax_snapshot_limits(pid, *m, 50).0.elements.iter().map(key).collect();
+                k.sort();
+                k
+            })
+            .collect();
+        let missing = |i: usize| last[0].iter().filter(|k| !last[i].contains(k)).take(3).cloned().collect::<Vec<_>>();
+        let extra = |i: usize| last[i].iter().filter(|k| !last[0].contains(k)).take(3).cloned().collect::<Vec<_>>();
+        let mut row = serde_json::Map::new();
+        row.insert("pid".into(), serde_json::json!(pid));
+        row.insert("unlimited_elements".into(), serde_json::json!(full.iter().map(|f| f.len()).collect::<Vec<_>>()));
+        row.insert("unlimited_same".into(), serde_json::json!([full[1] == full[0], full[2] == full[0], full[3] == full[0]]));
+        let diff = |i: usize| full[0].iter().filter(|k| !full[i].contains(k)).chain(full[i].iter().filter(|k| !full[0].contains(k))).take(4).cloned().collect::<Vec<_>>();
+        row.insert("unlimited_diff".into(), serde_json::json!([diff(1), diff(2), diff(3)]));
+        for (i, name) in ["old", "multi_dfs", "multi_bfs", "visible_rows"].iter().enumerate() {
+            let (m, p95) = stats(times[i].clone());
+            let (cm, _) = stats(counts[i].clone());
+            let (vm, _) = stats(visited[i].clone());
+            row.insert(name.to_string(), serde_json::json!({"median_ms": (m * 10.0).round() / 10.0, "p95_ms": (p95 * 10.0).round() / 10.0, "elements": cm, "visited": vm, "truncated_runs": cut[i], "same_set_as_old_runs": same_as_old[i], "last_missing_vs_old": missing(i), "last_extra_vs_old": extra(i)}));
+        }
+        // Idea E must not lose a control that shows: everything the old walk
+        // finds with no limits, inside the window and on screen, must be in
+        // the visible-rows walk.
+        let (sw, sh) = (oxidive_core::macos::screen_points().0, oxidive_core::macos::screen_points().1);
+        let win = oxidive_core::macos::ax_snapshot_with(pid, Walk::Old).0.window;
+        let shows = |k: &String| {
+            let p: Vec<f64> = k.rsplit('|').next().unwrap_or("").split(',').filter_map(|v| v.parse().ok()).collect();
+            if p.len() != 4 { return false; }
+            let (cx, cy) = (p[0] + p[2] / 2.0, p[1] + p[3] / 2.0);
+            let in_win = win.as_ref().is_none_or(|w| cx >= w.x && cx <= w.x + w.w && cy >= w.y && cy <= w.y + w.h);
+            cx >= 0.0 && cy >= 0.0 && cx <= sw && cy <= sh && (in_win || k.starts_with("AXMenuBarItem"))
+        };
+        let lost: Vec<String> = full[0].iter().filter(|k| shows(k) && !full[3].contains(k)).cloned().collect();
+        row.insert("visible_rows_lost_shown".into(), serde_json::json!({"count": lost.len(), "of": full[0].iter().filter(|k| shows(k)).count(), "examples": lost.iter().take(4).collect::<Vec<_>>()}));
+        println!("{}", serde_json::Value::Object(row));
+    }
+    Ok(())
+}
+
+/// Jarhead trick B, measured without input: how often the control found by
+/// name is not what a hit test finds at its centre, and what the check costs.
+#[cfg(target_os = "macos")]
+fn hit_bench(args: &[String]) -> Result<()> {
+    let pids: Vec<i32> = arg(args, "--pids").unwrap_or_default().split(',').filter_map(|p| p.trim().parse().ok()).collect();
+    let mut front = Vec::new();
+    for _ in 0..30 {
+        let t = std::time::Instant::now();
+        let _ = oxidive_core::macos::focused_app_pid();
+        front.push(t.elapsed().as_secs_f64() * 1000.0);
+    }
+    front.sort_by(f64::total_cmp);
+    println!("{}", serde_json::json!({"front_check_ms_median": (front[15] * 100.0).round() / 100.0, "front_check_ms_p95": (front[28] * 100.0).round() / 100.0}));
+    for pid in pids {
+        let (counts, examples, mut times) = oxidive_core::macos::hit_survey(pid);
+        times.sort_by(f64::total_cmp);
+        let q = |f: f64| if times.is_empty() { 0.0 } else { (times[((times.len() - 1) as f64 * f).round() as usize] * 100.0).round() / 100.0 };
+        println!("{}", serde_json::json!({"pid": pid, "counts": counts, "hit_ms_median": q(0.5), "hit_ms_p95": q(0.95), "different_examples": examples}));
+    }
+    Ok(())
+}
+
 /// Rival idea 1, measured without input: for each app (by pid), how long a
 /// read of its controls takes, and what "click <name>" would do for every
 /// name in it, by today's early rule and by the strict one.
@@ -1037,6 +1151,10 @@ fn main() -> Result<()> {
         Some("tapper") => tapper(&args, fake),
         Some("web") => web(&args),
         Some("ax-bench") => ax_bench(&args),
+        #[cfg(target_os = "macos")]
+        Some("ax-multi-bench") => ax_multi_bench(&args),
+        #[cfg(target_os = "macos")]
+        Some("hit-bench") => hit_bench(&args),
         Some("stale-bench") => stale_bench(&args),
         // The resident Chrome link holder (started by the first user of the link).
         #[cfg(unix)]

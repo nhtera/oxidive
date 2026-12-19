@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.12.9, 2026-12-19
+
+Faster, from an independent review of 0.12.7 and a trial of a rival's tricks. Full regression with Terra, new against old behaviour on the same build: 29 of 35 against 28 of 35, and 442 s against 577 s in all (23% less); for example Calculator 6.7 s against 15.5 s, a new folder and save 53 s against 102 s.
+- Which app is in front is asked through Accessibility (about 0.1 ms) instead of running lsappinfo twice (about 10 ms), which happened some 13 times per click.
+- Opening an app or a link watches the whole screen again while it settles: since 0.12.6 it watched only the old front app's windows, and 78% of opens waited the full 1.5 s.
+- Controls are read with one Accessibility call each instead of seven (Chrome 76 ms to 34 ms, Claude 145 ms to 54 ms, the same controls).
+- Before a click by name, the control under the point is checked: another control or a sheet on top refuses the click (it stopped a wrong "New Folder" click; no false refusals in 12 runs).
+- A click by row number is checked under its point first; if the page moved, the control is found again by name.
+- Control names are limited by characters, not bytes: long Vietnamese labels were left out of the list.
+- Behind switches, off: reading only visible rows (OXIDIVE_AX_MULTI=visible), a stricter done check (OXIDIVE_STRICT_DONE=1), a hot-corner guard (OXIDIVE_CORNER_GUARD=1).
+
 ## 0.12.8, 2026-12-19
 
 - Text of a few words goes straight into a native app's text field through Accessibility, instead of key by key (cua-driver sets fields directly; web pages still get real keys, and the field is read back after). Measured on the typing scenarios with Terra, 2 runs each: 8 of 8 passed either way; typing in TextEdit 14 s to 9 s, a save dialog 65 s to 35 s, a new folder plus save 78 s to 49 s. OXIDIVE_AX_TYPE=0 turns it off.
