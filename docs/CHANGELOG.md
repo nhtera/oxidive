@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.12.11, 2026-12-20
+
+- Faster key-driven work on screens laid out as a grid: the task can start straight in the fast keyboard lane (the model hands the task to the planner when it is not done with keys), a slow reply is asked again after 1.2 s instead of 2 s, and each reply carries up to 3 keys chosen from the board (OXIDIVE_LEAN_KEYS sets 1 to 6). In tests, 3 keys a reply finished more often than 6.
+- Checked that ordinary tasks on grid-like screens are not taken by the fast lane: a Finder list, a Calendar month and a Numbers sheet were all done by the planner, correctly.
+- Full regression with Terra: 31 of 35 (the known flaky clipboard, screenshot and Shortcuts scenarios, and one dropped connection that passed 2 of 2 on a rerun).
+
 ## 0.12.10, 2026-12-19
 
 - Faster replies with OpenAI planners: when no reasoning effort is chosen, the model thinks only when it helps, with no thinking on ordinary steps and a little after an action fails. Full regression with Terra, 3 runs each: 92 of 105 passed in 438 s a run on average, against 91 of 105 in 556 s before.

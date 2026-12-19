@@ -80,14 +80,44 @@ pub const FREE_SHOT_WIDTH: usize = 1280;
 pub const FREE_SHOT_QUALITY: u8 = 85;
 pub const SCREEN_INTRO: &str = "You press keys for the user to do a task in an app. Each message shows the app's screen and the grid it shows as text: rows top to bottom, cells left to right, '.' is an empty cell. ";
 pub const FREE_MAX: usize = 6;
-/// The free batch's reply rule. "Plan as many keys ahead as you can" with 20
-/// earlier turns made Terra send 5.45 keys a reply instead of 2.18 (bench
-/// r6, 30 seeds: 26/30 wins, median 42.7 s, against 24/30 and 88.8 s with
-/// "stop earlier when the next key depends on seeing the result" and 4
-/// turns). A model repeats the length of its own earlier replies, as Open
-/// Voice Cursor's chained history showed live (6 keys a reply for 20
-/// replies once its first reply had 6).
-pub const REPLY_FREE: &str = "Reply only with keys to press, one per line, from up, down, left, right: up to 6 lines. Each key is pressed as soon as its line is complete, without looking in between; then you get the new state. Plan as many keys ahead as you can. No other text.";
+/// The free batch's reply rule, for `n` keys. A model repeats the length of
+/// its own earlier replies (live 0.12.10: a first reply of 3-4 keys held at
+/// 3-4 for the whole game, 4.2 keys a reply; a replay of those turns with
+/// the same history gave 4.27). "n lines, or fewer only when the grid is
+/// nearly full" sets the length from the board instead. Bench r9 (60 seeds,
+/// varied first board, measured clock), n = 6: 46/60 wins, median 35.3 s,
+/// 5.69 keys a reply, against 45/60, 50.8 s and 4.54 with "plan as many keys
+/// ahead as you can" (an Open Voice Cursor replica: 49/60, 116.8 s). Careful
+/// turns of 1-2 keys when 2 or fewer cells are empty did not win more
+/// (45/60, 39.4 s).
+pub fn reply_free_for(n: usize) -> String {
+    format!("Reply only with keys to press, one per line, from up, down, left, right: {n} lines, or fewer only when the grid is nearly full. Each key is pressed as soon as its line is complete, without looking in between; then you get the new state. No other text.")
+}
+
+/// Keys a free-batch reply may hold, and the number its rule asks for.
+/// Bench r14 (seeds 40-59, same request otherwise): 3 keys won 18/20 at a
+/// median of 61.1 s with 57 requests a game; 6 keys 14/20 at 38.8 s with 34;
+/// 4 keys 14/20 at 50.8 s; 6 while 6 or more cells are empty, else 3, 15/20
+/// at 39.5 s; an Open Voice Cursor replica 13/20 at 122.2 s.
+pub const FREE_KEYS: usize = 3;
+
+/// OXIDIVE_LEAN_KEYS=N (1 to FREE_MAX) overrides FREE_KEYS; 6 is the faster
+/// lane of 0.12.10-lane2.
+pub fn free_keys() -> usize {
+    std::env::var("OXIDIVE_LEAN_KEYS").ok().and_then(|v| v.trim().parse().ok()).filter(|n| (1..=FREE_MAX).contains(n)).unwrap_or(FREE_KEYS)
+}
+
+/// The reply rule for the current setting.
+pub fn reply_free() -> String {
+    reply_free_for(free_keys())
+}
+
+/// Added to the reply rule of a task's first turn when the free lane takes
+/// it (before any planner turn): the model itself says whether the task is
+/// played with these keys. Headless gate test (imgbench/gate.mjs, 18 tasks
+/// x 3): keys for 2048 and a sliding puzzle, "no" for every Finder,
+/// spreadsheet and calendar task, 54 of 54.
+pub const START_GATE: &str = " If the task is not done by pressing only these four keys in this app, reply with the single word no instead.";
 
 /// Earlier turns a free-batch request carries (bench r6: 26/30 with the
 /// last 20, 20/30 with the last 4 and the same wording).
@@ -226,7 +256,9 @@ type Pick = fn(&Value) -> (Option<String>, bool);
 /// sent a second time (OXIDIVE_LEAN_HEDGE_MS; 0 sends it once). Replayed
 /// live turns: the first line comes after 0.85 s (median, p90 1.05 s), but
 /// 4% of requests wait 3-10 s for it, and a second copy rarely does.
-const HEDGE_MS: u64 = 2000;
+/// Live 0.12.10 hedged 3-9 turns a game at 2 s (each about 2.9 s to the first
+/// line); 1.2 s is above the p90 of an ordinary first line.
+const HEDGE_MS: u64 = 1200;
 
 fn hedge_ms() -> u64 {
     std::env::var("OXIDIVE_LEAN_HEDGE_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(HEDGE_MS)
@@ -383,6 +415,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_start_gate_answer_is_no_key() {
+        assert!(START_GATE.contains("single word no"));
+        assert_eq!(key_line("no"), None);
+        assert_eq!(key_line("No."), None);
+    }
+
+    #[test]
     fn replies_are_keys_look_or_nothing() {
         assert_eq!(parse("left, down, left", 3), Some(Answer::Keys(vec!["left".into(), "down".into(), "left".into()])));
         assert_eq!(parse("Up,down,left,right", 3), Some(Answer::Keys(vec!["up".into(), "down".into(), "left".into()])));
@@ -415,7 +454,7 @@ mod tests {
             let _ = write!(c, "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\n\r\n{body}", body.len());
         });
         let mut got = Vec::new();
-        let r = ask_lines(&format!("http://127.0.0.1:{port}/v1"), "k", "m", "none", REPLY_FREE, &[("Grid:\n2 .".into(), "left".into())], "Task: x", 60, &mut |line| got.push(line.to_string())).unwrap();
+        let r = ask_lines(&format!("http://127.0.0.1:{port}/v1"), "k", "m", "none", &reply_free(), &[("Grid:\n2 .".into(), "left".into())], "Task: x", 60, &mut |line| got.push(line.to_string())).unwrap();
         assert_eq!(got, vec!["left", "down", "up"]);
         assert_eq!(r.text, "left\ndown\nup");
     }
@@ -444,7 +483,7 @@ mod tests {
         // SAFETY of the test: only this test reads the variable.
         unsafe { std::env::set_var("OXIDIVE_LEAN_HEDGE_MS", "300") };
         let mut got = Vec::new();
-        let r = ask_lines(&format!("http://127.0.0.1:{port}/v1"), "k", "m", "none", REPLY_FREE, &[], "Task: x", 60, &mut |line| got.push(line.to_string())).unwrap();
+        let r = ask_lines(&format!("http://127.0.0.1:{port}/v1"), "k", "m", "none", &reply_free(), &[], "Task: x", 60, &mut |line| got.push(line.to_string())).unwrap();
         unsafe { std::env::remove_var("OXIDIVE_LEAN_HEDGE_MS") };
         assert_eq!(got, vec!["down", "up"]);
         assert!(r.hedged && r.total_ms < 1400.0, "{} ms", r.total_ms);
@@ -453,7 +492,7 @@ mod tests {
     #[test]
     fn free_turns_carry_the_earlier_turns_in_order() {
         let earlier = vec![("Grid:\na".to_string(), "left".to_string()), ("Grid:\nb".to_string(), "up\nup".to_string())];
-        let b = chat_body("http://localhost:1/v1", "m", "none", REPLY_FREE, &earlier, &free_message("Reach 256", "c", true), 60);
+        let b = chat_body("http://localhost:1/v1", "m", "none", &reply_free(), &earlier, &free_message("Reach 256", "c", true), 60);
         let roles: Vec<&str> = b["messages"].as_array().unwrap().iter().map(|m| m["role"].as_str().unwrap()).collect();
         assert_eq!(roles, ["system", "user", "assistant", "user", "assistant", "user"]);
         assert_eq!(b["messages"][4]["content"], "up\nup");
@@ -462,10 +501,17 @@ mod tests {
 
     #[test]
     fn a_screen_turn_sends_the_grid_then_the_picture() {
-        let b = chat_body_full("http://localhost:1/v1", "m", "none", SCREEN_INTRO, REPLY_FREE, &[], "Task: x\nGrid:\n2 .", Some("data:image/jpeg;base64,AA"), 60);
+        let b = chat_body_full("http://localhost:1/v1", "m", "none", SCREEN_INTRO, &reply_free(), &[], "Task: x\nGrid:\n2 .", Some("data:image/jpeg;base64,AA"), 60);
         assert!(b["messages"][0]["content"].as_str().unwrap().starts_with(SCREEN_INTRO));
         let parts = b["messages"][1]["content"].as_array().unwrap();
         assert_eq!((parts[0]["text"].as_str(), parts[1]["text"].as_str(), parts[2]["image_url"]["url"].as_str()), (Some("Task: x\nGrid:\n2 ."), Some("Current screen:"), Some("data:image/jpeg;base64,AA")));
+    }
+
+    #[test]
+    fn the_reply_rule_asks_for_the_set_number_of_keys() {
+        assert!(reply_free_for(FREE_KEYS).contains(": 3 lines, or fewer only when the grid is nearly full."));
+        assert!(reply_free_for(6).contains(": 6 lines, or fewer"));
+        assert!((1..=FREE_MAX).contains(&free_keys()));
     }
 
     #[test]

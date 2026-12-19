@@ -690,9 +690,10 @@ impl Run<'_> {
     /// The free lane may take the first turn: on, acting, typed task, an
     /// OpenAI-compatible planner with a key.
     fn free_start_ok(&self) -> bool {
-        // Off unless OXIDIVE_FREE_START=1: on Finder's list (a grid of short
-        // texts) it took ordinary tasks, and the planner then asked what to do.
-        std::env::var("OXIDIVE_FREE_START").is_ok_and(|v| v == "1") && self.text_lane && crate::lean::free_batch().is_some() && !self.cfg.spoken && self.cfg.mode == Mode::Act && self.planner.url.starts_with("http") && self.planner.key.is_some()
+        // On by default; OXIDIVE_FREE_START=0 turns it off. On Finder's list
+        // (a grid of short texts) it once took ordinary tasks: its first turn
+        // now carries START_GATE, and a "no" hands the task to the planner.
+        std::env::var("OXIDIVE_FREE_START").map_or(true, |v| v.trim() != "0") && self.text_lane && crate::lean::free_batch().is_some() && !self.cfg.spoken && self.cfg.mode == Mode::Act && self.planner.url.starts_with("http") && self.planner.key.is_some()
     }
 
     /// The text lane: the grid in the front window now, read from that
@@ -779,7 +780,7 @@ impl Run<'_> {
     /// The text lane's lean turns: fresh streamed requests with the grid as
     /// text, keys pressed as they come, until something needs a full look.
     /// Ok(one line for the task's conversation), or Err(how the run ends).
-    fn lean_lane(&mut self, mut grid: String) -> Result<std::result::Result<String, (Outcome, String)>> {
+    fn lean_lane(&mut self, mut grid: String, start: bool) -> Result<std::result::Result<String, (Outcome, String)>> {
         let key = self.planner.key.clone().unwrap_or_default();
         let base = self.planner.url.clone();
         let effort = Some(self.cfg.reasoning.clone()).filter(|r| !r.is_empty()).or_else(|| std::env::var("OXIDIVE_REASONING").ok()).unwrap_or_default();
@@ -825,11 +826,12 @@ impl Run<'_> {
                 let intro = if shot.is_some() { crate::lean::SCREEN_INTRO } else { crate::lean::INSTRUCTIONS };
                 self.state(State::Thinking, "Thinking");
                 let (mut sent, mut last_key, mut failed) = (Vec::<String>::new(), None::<Instant>, None::<String>);
+                let max_keys = crate::lean::free_keys();
                 let model = self.cfg.model.clone();
                 let r = {
                     let mut on_line = |line: &str| {
                         let Some(k) = crate::lean::key_line(line) else { return };
-                        if sent.len() >= crate::lean::FREE_MAX || failed.is_some() || self.ctl.stopped() {
+                        if sent.len() >= max_keys || failed.is_some() || self.ctl.stopped() {
                             return;
                         }
                         if sent.is_empty() {
@@ -846,7 +848,10 @@ impl Run<'_> {
                             Err(e) => failed = Some(format!("{e:#}")),
                         }
                     };
-                    crate::lean::ask_full(&base, &key, &model, &effort, intro, crate::lean::REPLY_FREE, earlier.make_contiguous(), &input, shot.as_deref(), 60, &mut on_line)
+                    // The task's first turn, taken before any planner turn: the model may say "no".
+                    let rule = crate::lean::reply_free_for(max_keys);
+                    let rule = if start && turns == 0 { format!("{rule}{}", crate::lean::START_GATE) } else { rule };
+                    crate::lean::ask_full(&base, &key, &model, &effort, intro, &rule, earlier.make_contiguous(), &input, shot.as_deref(), 60, &mut on_line)
                 };
                 let r = match r {
                     Ok(r) => r,
@@ -863,7 +868,11 @@ impl Run<'_> {
                     break "a key could not be pressed";
                 }
                 if sent.is_empty() {
-                    turn_trace(&json!({"lean": true, "free": true, "think_ms": r.total_ms.round(), "first_ms": r.first_ms.round(), "reply": r.text, "grid": grid, "moves_before": moves_before}));
+                    turn_trace(&json!({"lean": true, "free": true, "start": start && turns == 1, "think_ms": r.total_ms.round(), "first_ms": r.first_ms.round(), "reply": r.text, "grid": grid, "moves_before": moves_before}));
+                    if start && turns == 1 {
+                        // The start gate said this task is not played with these keys: the planner takes it, with nothing to report.
+                        return Ok(Ok(String::new()));
+                    }
                     break "a reply that was not keys";
                 }
                 let t0 = last_key.unwrap_or_else(Instant::now);
@@ -3170,7 +3179,7 @@ The assistant reports: {summary}", self.cfg.task.trim());
         if self.free_start_ok() {
             self.context();
             if let Some(g) = self.grid_now.clone() {
-                match self.lean_lane(g)? {
+                match self.lean_lane(g, true)? {
                     Ok(line) => lean_first = Some(line),
                     Err((o, s)) => return Ok((o, s)),
                 }
@@ -3445,7 +3454,7 @@ The assistant reports: {summary}", self.cfg.task.trim());
                         let look_started = Instant::now();
                         let lean_ok = self.text_lane && keys_only && self.grid_now.is_some() && !paused && more.is_empty() && !renew && self.cfg.mode == Mode::Act && self.planner.url.starts_with("http") && self.planner.key.is_some();
                         if let Some(g) = if lean_ok { self.read_grid().filter(|_| self.lattice.stable()) } else { None } {
-                            match self.lean_lane(g)? {
+                            match self.lean_lane(g, false)? {
                                 Ok(line) => {
                                     if let Some(first) = results.first_mut() {
                                         first.1["fast_lane"] = json!(line);
