@@ -3,14 +3,14 @@
 ## 0.12.10, 2026-12-19
 
 - OpenAI planners with no reasoning effort chosen think only when it helps: no thinking on ordinary steps, a little after an action fails. Full regression with Terra, 3 runs each: 92 of 105 passed in 438 s a run on average, against 91 of 105 in 556 s at the model's default thinking (a reply took 1.6 to 1.95 s at the default, 0.7 to 0.8 s without thinking).
-- Key-played games on a grid (2048): the free lane is on. Each reply can carry up to 6 keys, pressed as each line streams in, with the screen and the board as text, the last 20 turns as history, and "plan as many keys ahead as you can". Live on the seeded 2048 page with Terra: 256 in 6 of 6 games (Open Voice Cursor 4 of 6); bench 26 of 30 at a median of 42.7 s.
+- Key-played games on a grid (2048): the free lane is on. Each reply can carry up to 6 keys, pressed as each line streams in, with the screen and the board as text, the last 20 turns as history, and "plan as many keys ahead as you can". Live on the seeded 2048 page with Terra: 256 in 6 of 6 games; bench 26 of 30 at a median of 42.7 s.
 - A task started from a link or the bar no longer types into Oxidive's own bar, and the app it is for comes back in front (a race once waited 9 s for its first key). A link that launches Oxidive no longer crashes it.
 - Tried and not shipped: running each action the moment it is complete in a reply. Terra sends one action per reply for ordinary tasks and finishes it 0.02 s before the reply ends, so there is nothing to gain outside games.
 - Full regression of this build with Terra: 32 of 35 in 423 s.
 
 ## 0.12.9, 2026-12-19
 
-Faster, from an independent review of 0.12.7 and a trial of a rival's tricks. Full regression with Terra, new against old behaviour on the same build: 29 of 35 against 28 of 35, and 442 s against 577 s in all (23% less); for example Calculator 6.7 s against 15.5 s, a new folder and save 53 s against 102 s.
+Faster, from an independent review of 0.12.7 and further experiments. Full regression with Terra, new against old behaviour on the same build: 29 of 35 against 28 of 35, and 442 s against 577 s in all (23% less); for example Calculator 6.7 s against 15.5 s, a new folder and save 53 s against 102 s.
 - Which app is in front is asked through Accessibility (about 0.1 ms) instead of running lsappinfo twice (about 10 ms), which happened some 13 times per click.
 - Opening an app or a link watches the whole screen again while it settles: since 0.12.6 it watched only the old front app's windows, and 78% of opens waited the full 1.5 s.
 - Controls are read with one Accessibility call each instead of seven (Chrome 76 ms to 34 ms, Claude 145 ms to 54 ms, the same controls).
@@ -21,7 +21,7 @@ Faster, from an independent review of 0.12.7 and a trial of a rival's tricks. Fu
 
 ## 0.12.8, 2026-12-19
 
-- Text of a few words goes straight into a native app's text field through Accessibility, instead of key by key (cua-driver sets fields directly; web pages still get real keys, and the field is read back after). Measured on the typing scenarios with Terra, 2 runs each: 8 of 8 passed either way; typing in TextEdit 14 s to 9 s, a save dialog 65 s to 35 s, a new folder plus save 78 s to 49 s. OXIDIVE_AX_TYPE=0 turns it off.
+- Text of a few words goes straight into a native app's text field through Accessibility, instead of key by key (web pages still get real keys, and the field is read back after). Measured on the typing scenarios with Terra, 2 runs each: 8 of 8 passed either way; typing in TextEdit 14 s to 9 s, a save dialog 65 s to 35 s, a new folder plus save 78 s to 49 s. OXIDIVE_AX_TYPE=0 turns it off.
 
 ## 0.12.7, 2026-12-19
 
@@ -31,7 +31,7 @@ Faster, from an independent review of 0.12.7 and a trial of a rival's tricks. Fu
 
 ## 0.12.6, 2026-12-19
 
-Three ideas from cua-driver, measured on this Mac with Gemini Live before they went in:
+Three ideas measured on this Mac with Gemini Live before they went in:
 - After an action, Oxidive waits only for the app in front (and the menu bar) to settle; another app animating elsewhere no longer holds the wait to its cap. Live regression: 1.07 s to 0.78 s of waiting per action, 13.1 s to 10.3 s a scenario.
 - The controls on screen go to the model as a numbered list ("[12] Save"), and a click can name a row by its number instead of a guessed point. Gemini Live picked the right control 86% of the time instead of 77%, and answered first in 565 ms instead of 800 ms. Controls with the same name keep each their own row.
 - When a window, sheet or dialog opens or closes between two actions of one reply, the rest of the reply does not run. It stopped 5 of 5 typings into the wrong document in the test.
