@@ -236,7 +236,8 @@ fn replace_never_wipes_a_document() {
     let script = vec![calls(&[("type_text", json!({"text": "second line", "replace": true}))]), calls(&[("done", json!({"summary": "ok"}))])];
     let (_, _, _) = run(script, Mode::Act, &mut d, nothing);
     assert!(d.keys.is_empty(), "no select-all in a document");
-    assert_eq!(d.typed, vec!["second line".to_string()]);
+    // Typed key by key, or inserted through Accessibility.
+    assert_eq!([d.typed.clone(), d.ax_inserted.clone()].concat(), vec!["second line".to_string()]);
 }
 
 #[test]

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.12.8, 2026-12-19
+
+- Text of a few words goes straight into a native app's text field through Accessibility, instead of key by key (cua-driver sets fields directly; web pages still get real keys, and the field is read back after). Measured on the typing scenarios with Terra, 2 runs each: 8 of 8 passed either way; typing in TextEdit 14 s to 9 s, a save dialog 65 s to 35 s, a new folder plus save 78 s to 49 s. OXIDIVE_AX_TYPE=0 turns it off.
+
 ## 0.12.7, 2026-12-19
 
 - A click on a button whose Vietnamese label sends, pays or deletes ("Gửi", "Thanh toán", "Xoá vĩnh viễn", "Đặt hàng") is held for a check like its English twin: 8 of 8 caught, 0 of 8 before.
