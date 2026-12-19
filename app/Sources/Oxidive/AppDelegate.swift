@@ -12,6 +12,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var recentItem: NSMenuItem!
     private var recipesItem: NSMenuItem!
     private var bar: BarPanel!
+    private var lastOtherApp: NSRunningApplication?
     private var overlay: NSWindow!
     private var settings: NSWindow?
     private var recorderWindow: NSWindow?
@@ -39,6 +40,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationDidFinishLaunching(_ note: Notification) {
         Prefs.register()
+        // The last app other than Oxidive that was in front: where a task goes back to.
+        lastOtherApp = NSWorkspace.shared.frontmostApplication.flatMap { $0.processIdentifier == getpid() ? nil : $0 }
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] n in
+            if let a = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication, a.processIdentifier != getpid() {
+                self?.lastOtherApp = a
+            }
+        }
         installEditMenu()
         // Hands-free voice, from Settings > Voice.
         let applyHandsFree = { [weak self] in
@@ -220,6 +228,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             store.mode = mode
         }
         store.draft = task
+        // A link that launches Oxidive arrives before the bar exists: the
+        // draft is kept and the bar shows it once launching is done.
+        guard bar != nil else { return }
         showBar(focus: true)
         notify(L("A link put this task in the bar. Press Return to run it."))
     }
@@ -498,6 +509,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         store.selectionApp = front.localizedName ?? "the front app"
     }
 
+    /// Give the keyboard back to the app in front without activating Oxidive:
+    /// a non-activating panel stops being key when it is ordered out, and
+    /// comes back on screen without taking the keyboard again.
+    private func yieldKeyboard() {
+        guard bar.isKeyWindow else { return }
+        bar.orderOut(nil)
+        bar.orderFrontRegardless()
+        sendOwnRects()
+    }
+
     /// Esc in the empty bar, or Option+Space: put it away.
     private func hideBar() {
         guard !store.phase.working else { return }
@@ -684,8 +705,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // So does Oxidive itself when a link or a click on the bar made it
         // the active app: keys and background presses went to Oxidive.
         if NSApp.isActive {
+            // An oxidive:// link activates Oxidive; deactivating alone left it
+            // in front for a moment, and the task's first turn read Oxidive as
+            // the front app (live race: first key 9 s after Start). The app
+            // the user was in is brought back by name.
+            if let other = lastOtherApp, !other.isTerminated {
+                other.activate()
+            }
             NSApp.deactivate()
         }
+        // The bar is a non-activating panel: typing into it makes it the key
+        // window without making Oxidive the active app, so the check above
+        // misses it and the keyboard stays in the bar. The first keys of the
+        // task then went into the bar (0.12.7 race: the page saw its first
+        // key 8.5 s after Start). Hand the keyboard back to the app the user
+        // was in, the bar staying on screen.
+        yieldKeyboard()
         if !resuming {
             lastTask = (spoken || replay != nil) ? nil : text
             resumedOnce = false

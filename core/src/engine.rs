@@ -310,6 +310,8 @@ struct Run<'a> {
     /// Game mode: the last reflex box (points), drawn on the next looks so
     /// the planner sees where it really was.
     reflex_box: Option<(f64, f64, f64, f64)>,
+    /// Width and JPEG quality of the next look, when not the usual ones.
+    look_override: Option<(usize, u8)>,
     repeats: u32,
     /// The same action, whatever the screen did, in a row.
     same_in_a_row: u32,
@@ -685,6 +687,14 @@ impl Run<'_> {
         }
     }
 
+    /// The free lane may take the first turn: on, acting, typed task, an
+    /// OpenAI-compatible planner with a key.
+    fn free_start_ok(&self) -> bool {
+        // Off unless OXIDIVE_FREE_START=1: on Finder's list (a grid of short
+        // texts) it took ordinary tasks, and the planner then asked what to do.
+        std::env::var("OXIDIVE_FREE_START").is_ok_and(|v| v == "1") && self.text_lane && crate::lean::free_batch().is_some() && !self.cfg.spoken && self.cfg.mode == Mode::Act && self.planner.url.starts_with("http") && self.planner.key.is_some()
+    }
+
     /// The text lane: the grid in the front window now, read from that
     /// window's own elements (7-30 ms), while it is the window of the last
     /// full look. None when it changed or shows no grid.
@@ -712,6 +722,23 @@ impl Run<'_> {
             self.cmd_to_act = Some(ms(self.call_started.elapsed()));
         }
         self.state(State::Settling, "Waiting for the screen");
+        let now = self.settle_grid(&before, t0);
+        let settle = ms(t0.elapsed());
+        self.t.settle += settle;
+        // A grid that can no longer be read counts as a change (the next turn is a full look).
+        let changed = match now {
+            None => 100.0,
+            Some(g) => {
+                let (a, b): (Vec<&str>, Vec<&str>) = (before.split_whitespace().collect(), g.split_whitespace().collect());
+                let diff = a.iter().zip(&b).filter(|(x, y)| x != y).count() + a.len().abs_diff(b.len());
+                100.0 * diff as f64 / a.len().max(b.len()).max(1) as f64
+            }
+        };
+        Ok((changed, settle))
+    }
+
+    /// Waits for the grid to settle after keys pressed up to `t0`, from `before`.
+    fn settle_grid(&mut self, before: &str, t0: Instant) -> Option<String> {
         // Settled: a grid that differs from before, with no cell holding two
         // texts, read the same twice at least 40 ms apart. Unchanged: the old
         // grid for 250 ms. Neither within 400 ms: unsettled (a full look next).
@@ -722,7 +749,7 @@ impl Run<'_> {
             std::thread::sleep(Duration::from_millis(10));
             let Some(g) = self.read_grid() else { break None };
             let clean = self.lattice.collisions == 0;
-            if clean && g == before {
+            if clean && g == *before {
                 since = None;
                 // 120 ms caught real moves late (16 of 25 'moved nothing' in the
                 // first round-3 game were real); changes show by 250 ms.
@@ -746,18 +773,7 @@ impl Run<'_> {
                 break None;
             }
         };
-        let settle = ms(t0.elapsed());
-        self.t.settle += settle;
-        // A grid that can no longer be read counts as a change (the next turn is a full look).
-        let changed = match now {
-            None => 100.0,
-            Some(g) => {
-                let (a, b): (Vec<&str>, Vec<&str>) = (before.split_whitespace().collect(), g.split_whitespace().collect());
-                let diff = a.iter().zip(&b).filter(|(x, y)| x != y).count() + a.len().abs_diff(b.len());
-                100.0 * diff as f64 / a.len().max(b.len()).max(1) as f64
-            }
-        };
-        Ok((changed, settle))
+        now
     }
 
     /// The text lane's lean turns: fresh streamed requests with the grid as
@@ -769,6 +785,7 @@ impl Run<'_> {
         let effort = Some(self.cfg.reasoning.clone()).filter(|r| !r.is_empty()).or_else(|| std::env::var("OXIDIVE_REASONING").ok()).unwrap_or_default();
         let goal = goal_number(&self.cfg.task);
         let (mut pressed, mut turns, mut last_noop) = (Vec::<String>::new(), 0usize, false);
+        let mut earlier: std::collections::VecDeque<(String, String)> = std::collections::VecDeque::new();
         let reason = loop {
             if self.ctl.stopped() {
                 return Ok(Err((Outcome::Stopped, "Stopped".into())));
@@ -776,14 +793,104 @@ impl Run<'_> {
             if self.ctl.has_said() || (!self.cfg.background && self.user_took_over()) {
                 break "the user stepped in";
             }
-            if turns >= 20 {
+            // The free lane sends the screen every turn, so it needs no full look every 20 turns.
+            if turns >= 20 && crate::lean::free_batch() != Some(crate::lean::FreeView::Screen) {
                 break "20 lean turns in a row";
             }
             if goal.as_ref().is_some_and(|n| grid.split_whitespace().any(|w| w == n)) {
                 break "the number the task asks for shows on the grid";
             }
+            if let Some(view) = crate::lean::free_batch() {
+                // Free batch: keys go out as their lines arrive, one settle after the reply.
+                if self.d.front_app().as_deref() == Some("Oxidive") {
+                    break "the keyboard is on Oxidive's own bar";
+                }
+                let input = crate::lean::free_message(&self.cfg.task, &grid, last_noop);
+                let moves_before = self.moves_sent;
+                // The screen as Open Voice Cursor sends it: 1280 px wide, sharp enough to read.
+                let shot = if view == crate::lean::FreeView::Screen {
+                    self.look_override = Some((crate::lean::FREE_SHOT_WIDTH, crate::lean::FREE_SHOT_QUALITY));
+                    let j = self.look();
+                    self.look_override = None;
+                    match j {
+                        Ok(j) => Some(j),
+                        Err(e) => {
+                            eprintln!("{e:#}");
+                            break "the screen could not be captured";
+                        }
+                    }
+                } else {
+                    None
+                };
+                let intro = if shot.is_some() { crate::lean::SCREEN_INTRO } else { crate::lean::INSTRUCTIONS };
+                self.state(State::Thinking, "Thinking");
+                let (mut sent, mut last_key, mut failed) = (Vec::<String>::new(), None::<Instant>, None::<String>);
+                let model = self.cfg.model.clone();
+                let r = {
+                    let mut on_line = |line: &str| {
+                        let Some(k) = crate::lean::key_line(line) else { return };
+                        if sent.len() >= crate::lean::FREE_MAX || failed.is_some() || self.ctl.stopped() {
+                            return;
+                        }
+                        if sent.is_empty() {
+                            self.t.actions += 1;
+                            self.state(State::Acting, format!("Press {k}"));
+                        }
+                        match self.d.key(&k) {
+                            Ok(()) => {
+                                self.own_input_at = Some(Instant::now());
+                                last_key = Some(Instant::now());
+                                self.moves_sent += 1;
+                                sent.push(k);
+                            }
+                            Err(e) => failed = Some(format!("{e:#}")),
+                        }
+                    };
+                    crate::lean::ask_full(&base, &key, &model, &effort, intro, crate::lean::REPLY_FREE, earlier.make_contiguous(), &input, shot.as_deref(), 60, &mut on_line)
+                };
+                let r = match r {
+                    Ok(r) => r,
+                    Err(e) => {
+                        eprintln!("{e:#}");
+                        break "a lean request failed";
+                    }
+                };
+                self.t.looks += 1;
+                self.t.think += r.total_ms;
+                turns += 1;
+                if let Some(e) = failed {
+                    eprintln!("{e}");
+                    break "a key could not be pressed";
+                }
+                if sent.is_empty() {
+                    turn_trace(&json!({"lean": true, "free": true, "think_ms": r.total_ms.round(), "first_ms": r.first_ms.round(), "reply": r.text, "grid": grid, "moves_before": moves_before}));
+                    break "a reply that was not keys";
+                }
+                let t0 = last_key.unwrap_or_else(Instant::now);
+                self.state(State::Settling, "Waiting for the screen");
+                let now = self.settle_grid(&grid, t0);
+                let settle = ms(t0.elapsed());
+                self.t.settle += settle;
+                turn_trace(&json!({"lean": true, "free": true, "think_ms": r.total_ms.round(), "first_ms": r.first_ms.round(), "hedged": r.hedged, "keys": sent.len(), "settle_ms": settle.round(), "grid": grid, "reply": r.text, "moves_before": moves_before}));
+                earlier.push_back((format!("Grid:\n{grid}"), sent.join("\n")));
+                while earlier.len() > crate::lean::FREE_EARLIER {
+                    earlier.pop_front();
+                }
+                match now {
+                    Some(g) if self.lattice.collisions == 0 => {
+                        // Only the whole reply can be judged: one settle, no look between keys.
+                        last_noop = g == grid;
+                        if !last_noop {
+                            pressed.extend(sent);
+                        }
+                        grid = g;
+                    }
+                    _ => break "the grid could not be read settled",
+                }
+                continue;
+            }
             // Adaptive: a careful single key when the grid is nearly full or the last batch hit a key that moved nothing.
-            let low = crate::lean::low_empty().is_some_and(|e| crate::lean::empty_cells(&grid) <= e || last_noop);
+            let low =crate::lean::low_empty().is_some_and(|e| crate::lean::empty_cells(&grid) <= e || last_noop);
             let n_keys = if low { crate::lean::low_keys() } else { crate::lean::BATCH };
             let dead: Vec<String> = self.dead_moves.iter().cloned().collect();
             let input = crate::lean::message(&self.cfg.task, &grid, &pressed, &dead);
@@ -919,6 +1026,19 @@ impl Run<'_> {
                 std::thread::sleep(Duration::from_millis(50));
             }
             self.goal_base = Some(goal_number(&self.cfg.task).map_or(0, |n| self.goal_count(&n)));
+        }
+        // Keys or text while Oxidive's own bar holds the keyboard go into the
+        // bar, not the app (0.12.7 race: the first 3 keys of every game went
+        // there and the page saw its first key 7 s late). Wait a moment for
+        // the keyboard to come back, then refuse rather than waste the input.
+        if self.cfg.mode == Mode::Act && matches!(call.name.as_str(), "key" | "type_text") && self.d.front_app().as_deref() == Some("Oxidive") {
+            let t = Instant::now();
+            while self.d.front_app().as_deref() == Some("Oxidive") && t.elapsed() < Duration::from_millis(300) {
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            if self.d.front_app().as_deref() == Some("Oxidive") {
+                return Ok(Next::Failed(json!({"ok": false, "error": "not pressed: the keyboard is on Oxidive's own bar, not on an app. Click the app's window (or use open_app) first, then send the keys again."})));
+            }
         }
         let a = &call.args;
         let mut entry = json!({"action": call.name, "args": a, "think_ms": think_ms.round()});
@@ -2758,7 +2878,8 @@ The assistant reports: {summary}", self.cfg.task.trim());
             let s = self.scale;
             vision::draw_box(&mut f, ((b.0 * s) as usize, (b.1 * s) as usize, (b.2 * s) as usize, (b.3 * s) as usize), (6.0 * s) as usize);
         }
-        let jpeg = vision::encode_jpeg(&f, None, self.cfg.width, 60)?;
+        let (width, quality) = self.look_override.unwrap_or((self.cfg.width, 60));
+        let jpeg = vision::encode_jpeg(&f, None, width, quality)?;
         // For debugging what the planner sees: OXIDIVE_DUMP_FRAMES=<dir>.
         if let Some(dir) = std::env::var_os("OXIDIVE_DUMP_FRAMES") {
             let _ = std::fs::write(std::path::Path::new(&dir).join(format!("look-{:03}.jpg", self.t.looks)), &jpeg);
@@ -3034,6 +3155,27 @@ The assistant reports: {summary}", self.cfg.task.trim());
         let mut live = self.connect(None)?;
         (self.emit)(Event::Sharing { on: true });
         self.state(State::Thinking, "Looking at the screen");
+        // The free lane starts at once when the front window shows a grid:
+        // its first turn has the screen and the task, and a reply that is not
+        // keys hands the task to the planner as usual. The planner's first
+        // turn took 2.8 s before the first key; this one about 1 s.
+        // A link or a click on the bar can leave Oxidive in front for a
+        // moment after Start: the first look and the first key wait for the
+        // app the task is for (1 s at most).
+        let t = Instant::now();
+        while self.cfg.mode == Mode::Act && self.d.front_app().as_deref() == Some("Oxidive") && t.elapsed() < Duration::from_secs(1) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let mut lean_first = None;
+        if self.free_start_ok() {
+            self.context();
+            if let Some(g) = self.grid_now.clone() {
+                match self.lean_lane(g)? {
+                    Ok(line) => lean_first = Some(line),
+                    Err((o, s)) => return Ok((o, s)),
+                }
+            }
+        }
         let jpeg = self.look()?;
         live.send_frame(&jpeg)?;
         let ctx = self.context();
@@ -3045,6 +3187,9 @@ The assistant reports: {summary}", self.cfg.task.trim());
             ctx["notes_for_this_app"].as_str().map(|n| format!("\nThe user's notes for this app: {n}")).unwrap_or_default(),
             ctx["grid_text"].as_str().map(|g| format!("\nA grid of texts in the front window, read exactly (grid_text: rows top to bottom, cells left to right, '.' empty):\n{g}")).unwrap_or_default()
         ))?;
+        if let Some(line) = lean_first.filter(|l| !l.is_empty()) {
+            live.send_text(&format!("Already done for this task before this look: {line}"))?;
+        }
         if self.cfg.spoken && !self.stream_spoken_task(&mut live)? {
             let msg = if self.cfg.language.starts_with("vi") {
                 "Mình chưa nghe thấy yêu cầu. Giữ phím Option bên phải, nói việc cần làm rồi thả ra."
@@ -3547,6 +3692,7 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         work_app: None,
         last_sig: None,
         reflex_box: None,
+        look_override: None,
         repeats: 0,
         same_in_a_row: 0,
         recent_sigs: std::collections::VecDeque::new(),

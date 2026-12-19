@@ -490,6 +490,22 @@ fn the_same_action_three_times_with_nothing_changing_ends_the_run() {
 }
 
 #[test]
+fn keys_are_not_sent_into_oxidives_own_bar() {
+    // 0.12.7 race: the bar kept the keyboard after Start, so the first keys went into it.
+    let mut d = FakeDesktop::new();
+    d.front = "Oxidive".into();
+    let script = vec![calls(&[("key", json!({"combo": "left"})), ("type_text", json!({"text": "hi"}))]), calls(&[("done", json!({"summary": "ok"}))])];
+    let (_, _, got) = run(script, Mode::Act, &mut d, nothing);
+    assert!(d.keys.is_empty() && d.typed.is_empty(), "nothing was sent to the bar: {:?} {:?}", d.keys, d.typed);
+    assert!(got.iter().any(|m| m.to_string().contains("the keyboard is on Oxidive's own bar")), "the model is told why");
+    // Once the app has the keyboard, keys go out as before.
+    let mut d = FakeDesktop::new();
+    let script = vec![calls(&[("key", json!({"combo": "left"}))]), calls(&[("done", json!({"summary": "ok"}))])];
+    run(script, Mode::Act, &mut d, nothing);
+    assert_eq!(d.keys, vec!["left".to_string()]);
+}
+
+#[test]
 fn stop_ends_the_run_while_the_model_thinks() {
     let mut d = FakeDesktop::new();
     let m = mock_server(vec![calls(&[("done", json!({"summary": "late"}))])], Duration::from_secs(3)).unwrap();

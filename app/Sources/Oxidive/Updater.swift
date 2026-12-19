@@ -32,6 +32,9 @@ final class Updater {
     static var current: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0" }
 
     func start() {
+        // A dev build run beside the installed app (a bench, a recorded race)
+        // must stay the build it is: an update would replace it mid-run.
+        if ProcessInfo.processInfo.environment["OXIDIVE_NO_UPDATE"] == "1" { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 60) { [weak self] in self?.check() }
         timer = Timer.scheduledTimer(withTimeInterval: 6 * 3600, repeats: true) { [weak self] _ in self?.check() }
     }

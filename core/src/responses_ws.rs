@@ -30,6 +30,9 @@ pub struct WsResponses {
     instructions: String,
     tools: Value,
     reasoning: Option<String>,
+    /// The last results had an action that did not run: think a little
+    /// before the next reply (adaptive effort).
+    stumbled: bool,
     ws: Option<Ws>,
     /// The reply the next request goes on from.
     prev: Option<String>,
@@ -69,6 +72,7 @@ impl WsResponses {
             instructions: system.to_string(),
             tools,
             reasoning,
+            stumbled: false,
             ws: None,
             prev: None,
             pictures: 0,
@@ -145,7 +149,15 @@ impl WsResponses {
         if let Some(p) = &self.prev {
             body["previous_response_id"] = json!(p);
         }
-        let effort = self.reasoning.clone().or_else(|| std::env::var("OXIDIVE_REASONING").ok());
+        // On unless OXIDIVE_ADAPTIVE_EFFORT=0, when no effort is chosen. Full
+        // regression, 3 runs each with Terra: 92/105 in 438 s a run on average,
+        // against 91/105 in 556 s at the model's default thinking.
+        let adaptive = std::env::var("OXIDIVE_ADAPTIVE_EFFORT").map_or(true, |v| v != "0");
+        let effort = self.reasoning.clone().or_else(|| std::env::var("OXIDIVE_REASONING").ok()).or_else(|| {
+            // Easy steps without thinking (about 0.75 s a reply against 1.7 s
+            // at the model's default); after a stumble, a little thinking.
+            adaptive.then(|| if std::mem::take(&mut self.stumbled) { "low" } else { "none" }.to_string())
+        });
         if let Some(e) = effort.filter(|e| !e.is_empty()) {
             body["reasoning"] = json!({"effort": e});
         }
@@ -225,6 +237,7 @@ impl Session for WsResponses {
     }
 
     fn send_results(&mut self, results: &[(FnCall, Value)], jpeg: Option<&[u8]>) -> Result<()> {
+        self.stumbled = results.iter().any(|(_, r)| r["ok"] == json!(false));
         for (c, r) in results {
             let mut r = r.clone();
             crate::redact::value(&mut r);

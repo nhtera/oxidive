@@ -54,6 +54,61 @@ pub fn reply_rule(n: usize) -> String {
 pub const REPLY_BATCH: &str = "Reply with exactly 3 keys to press, comma separated (such as: left, down, left), from up, down, left, right. They are pressed in order without looking in between; the rest are skipped after one that changes nothing. Reply with the single word look instead when you need to see the screen (the task is done, nothing can move, or something unexpected). No other text.";
 pub const REPLY_ONE: &str = "Reply with exactly one key to press: up, down, left or right. Reply with the single word look instead when you need to see the screen (the task is done, nothing can move, or something unexpected). No other text.";
 
+/// OXIDIVE_LEAN_FREE=1: the free batch (Open Voice Cursor's rule, applied to
+/// keys): up to 6 keys, one per line, each pressed as soon as its line is
+/// complete, with one settle after the reply instead of one per key; the
+/// model stops early when the next key depends on seeing the result.
+/// OXIDIVE_LEAN_FREE=1 sends the screen (1280 px wide) with the grid text;
+/// OXIDIVE_LEAN_FREE=text the grid text only. Bench, 60 seeds: screen + grid
+/// 47/60 at 83 s a win, text only 36/60 at 32 s, the 0.12.7 lane 37/60 at
+/// 111 s, an Open Voice Cursor replica 45/60 at 105 s.
+pub fn free_batch() -> Option<FreeView> {
+    // On by default (live race: 6 of 6 games to 256); "0" turns it off.
+    match std::env::var("OXIDIVE_LEAN_FREE").as_deref().map(str::trim) {
+        Err(_) | Ok("1") | Ok("screen") => Some(FreeView::Screen),
+        Ok("text") => Some(FreeView::Text),
+        _ => None,
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FreeView {
+    Text,
+    Screen,
+}
+/// The screen of a free turn: the long edge and JPEG quality of the bench.
+pub const FREE_SHOT_WIDTH: usize = 1280;
+pub const FREE_SHOT_QUALITY: u8 = 85;
+pub const SCREEN_INTRO: &str = "You press keys for the user to do a task in an app. Each message shows the app's screen and the grid it shows as text: rows top to bottom, cells left to right, '.' is an empty cell. ";
+pub const FREE_MAX: usize = 6;
+/// The free batch's reply rule. "Plan as many keys ahead as you can" with 20
+/// earlier turns made Terra send 5.45 keys a reply instead of 2.18 (bench
+/// r6, 30 seeds: 26/30 wins, median 42.7 s, against 24/30 and 88.8 s with
+/// "stop earlier when the next key depends on seeing the result" and 4
+/// turns). A model repeats the length of its own earlier replies, as Open
+/// Voice Cursor's chained history showed live (6 keys a reply for 20
+/// replies once its first reply had 6).
+pub const REPLY_FREE: &str = "Reply only with keys to press, one per line, from up, down, left, right: up to 6 lines. Each key is pressed as soon as its line is complete, without looking in between; then you get the new state. Plan as many keys ahead as you can. No other text.";
+
+/// Earlier turns a free-batch request carries (bench r6: 26/30 with the
+/// last 20, 20/30 with the last 4 and the same wording).
+pub const FREE_EARLIER: usize = 20;
+
+/// The user message of one free-batch turn.
+pub fn free_message(task: &str, grid: &str, moved_nothing: bool) -> String {
+    let mut m = format!("Task: {}\nGrid:\n{grid}", task.trim());
+    if moved_nothing {
+        m.push_str("\nYour last keys changed nothing.");
+    }
+    m
+}
+
+/// One line of a free-batch reply as a key, or None for anything else.
+pub fn key_line(line: &str) -> Option<String> {
+    let t = line.trim().trim_start_matches(['-', '*', '•']).trim().trim_end_matches(['.', ',', ';']).to_lowercase();
+    let t = t.strip_prefix("key ").unwrap_or(&t).trim().to_string();
+    matches!(t.as_str(), "up" | "down" | "left" | "right").then_some(t)
+}
+
 /// The model's answer: keys to press, or a request for a full look.
 #[derive(Debug, PartialEq)]
 pub enum Answer {
@@ -92,21 +147,52 @@ pub struct Reply {
     /// Time to the first text, and to the end of the reply (ms).
     pub first_ms: f64,
     pub total_ms: f64,
+    /// The request was sent a second time (no line after `hedge_ms`).
+    pub hedged: bool,
 }
 
 /// One streamed request: the Responses API at api.openai.com, Chat
 /// Completions anywhere else (DeepSeek: thinking off for effort none).
 pub fn ask(base: &str, key: &str, model: &str, effort: &str, reply_rule: &str, input: &str, max_out: u32) -> Result<Reply> {
-    if base.contains("api.openai.com") { ask_responses(base, key, model, effort, reply_rule, input, max_out) } else { ask_chat(base, key, model, effort, reply_rule, input, max_out) }
+    ask_lines(base, key, model, effort, reply_rule, &[], input, max_out, &mut |_| {})
+}
+
+/// `ask`, handing over each line of the reply as soon as it is complete.
+/// `earlier`: the last turns as (what the model was shown, what it replied), oldest first.
+#[allow(clippy::too_many_arguments)]
+pub fn ask_lines(base: &str, key: &str, model: &str, effort: &str, reply_rule: &str, earlier: &[(String, String)], input: &str, max_out: u32, on_line: &mut dyn FnMut(&str)) -> Result<Reply> {
+    ask_full(base, key, model, effort, intro(), reply_rule, earlier, input, None, max_out, on_line)
+}
+
+/// `ask_lines` with its own intro and, after the input, the screen (a JPEG).
+#[allow(clippy::too_many_arguments)]
+pub fn ask_full(base: &str, key: &str, model: &str, effort: &str, intro: &str, reply_rule: &str, earlier: &[(String, String)], input: &str, jpeg: Option<&[u8]>, max_out: u32, on_line: &mut dyn FnMut(&str)) -> Result<Reply> {
+    use base64::Engine as _;
+    let url = jpeg.map(|j| format!("data:image/jpeg;base64,{}", base64::engine::general_purpose::STANDARD.encode(j)));
+    if base.contains("api.openai.com") { ask_responses(base, key, model, effort, intro, reply_rule, earlier, input, url.as_deref(), max_out, on_line) } else { ask_chat(base, key, model, effort, intro, reply_rule, earlier, input, url.as_deref(), max_out, on_line) }
 }
 
 /// The body of a Chat Completions lean turn.
-pub fn chat_body(base: &str, model: &str, effort: &str, reply_rule: &str, input: &str, max_out: u32) -> Value {
+pub fn chat_body(base: &str, model: &str, effort: &str, reply_rule: &str, earlier: &[(String, String)], input: &str, max_out: u32) -> Value {
+    chat_body_full(base, model, effort, intro(), reply_rule, earlier, input, None, max_out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn chat_body_full(base: &str, model: &str, effort: &str, intro: &str, reply_rule: &str, earlier: &[(String, String)], input: &str, image: Option<&str>, max_out: u32) -> Value {
+    let mut messages = vec![json!({"role": "system", "content": format!("{intro}{reply_rule}")})];
+    for (shown, said) in earlier {
+        messages.push(json!({"role": "user", "content": shown}));
+        messages.push(json!({"role": "assistant", "content": said}));
+    }
+    match image {
+        Some(url) => messages.push(json!({"role": "user", "content": [{"type": "text", "text": input}, {"type": "text", "text": "Current screen:"}, {"type": "image_url", "image_url": {"url": url}}]})),
+        None => messages.push(json!({"role": "user", "content": input})),
+    }
     let mut body = json!({
         "model": model,
         "stream": true,
         "max_tokens": max_out,
-        "messages": [{"role": "system", "content": format!("{}{reply_rule}", intro())}, {"role": "user", "content": input}],
+        "messages": messages,
     });
     let thinking_off = effort.is_empty() || effort == "none";
     if base.contains("deepseek") {
@@ -124,18 +210,90 @@ pub fn chat_body(base: &str, model: &str, effort: &str, reply_rule: &str, input:
     body
 }
 
-fn ask_chat(base: &str, key: &str, model: &str, effort: &str, reply_rule: &str, input: &str, max_out: u32) -> Result<Reply> {
-    let body = chat_body(base, model, effort, reply_rule, input, max_out);
+#[allow(clippy::too_many_arguments)]
+fn ask_chat(base: &str, key: &str, model: &str, effort: &str, intro: &str, reply_rule: &str, earlier: &[(String, String)], input: &str, image: Option<&str>, max_out: u32, on_line: &mut dyn FnMut(&str)) -> Result<Reply> {
+    let body = chat_body_full(base, model, effort, intro, reply_rule, earlier, input, image, max_out);
     let url = format!("{}/chat/completions", base.trim_end_matches('/'));
-    stream(&url, key, &body, |ev| {
+    hedged(&url, key, &body, |ev| {
         let d = &ev["choices"][0]["delta"]["content"];
         (d.as_str().map(str::to_string), ev["choices"][0]["finish_reason"].is_string())
-    })
+    }, on_line)
+}
+
+type Pick = fn(&Value) -> (Option<String>, bool);
+
+/// Wait for the first line of a reply this long before the same request is
+/// sent a second time (OXIDIVE_LEAN_HEDGE_MS; 0 sends it once). Replayed
+/// live turns: the first line comes after 0.85 s (median, p90 1.05 s), but
+/// 4% of requests wait 3-10 s for it, and a second copy rarely does.
+const HEDGE_MS: u64 = 2000;
+
+fn hedge_ms() -> u64 {
+    std::env::var("OXIDIVE_LEAN_HEDGE_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(HEDGE_MS)
+}
+
+/// `stream`, sent again when no line has come after `hedge_ms`: the copy
+/// that gives a line first is the reply, and only its lines are handed over.
+fn hedged(url: &str, key: &str, body: &Value, pick: Pick, on_line: &mut dyn FnMut(&str)) -> Result<Reply> {
+    let hedge = hedge_ms();
+    if hedge == 0 {
+        return stream(url, key, body, pick, on_line);
+    }
+    enum Msg {
+        Line(usize, String),
+        Done(usize, Result<Reply>),
+    }
+    let (tx, rx) = std::sync::mpsc::channel::<Msg>();
+    let spawn = |i: usize| {
+        let (tx, url, key, body) = (tx.clone(), url.to_string(), key.to_string(), body.clone());
+        std::thread::spawn(move || {
+            let lines = tx.clone();
+            let r = stream(&url, &key, &body, pick, &mut |l: &str| {
+                let _ = lines.send(Msg::Line(i, l.to_string()));
+            });
+            let _ = tx.send(Msg::Done(i, r));
+        });
+    };
+    let t = Instant::now();
+    spawn(0);
+    let (mut started, mut chosen, mut first, mut ended) = (1usize, None::<usize>, None::<Duration>, 0usize);
+    loop {
+        let wait = if started == 1 && chosen.is_none() { Duration::from_millis(hedge).saturating_sub(t.elapsed()) } else { Duration::from_secs(90) };
+        match rx.recv_timeout(wait) {
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) if started == 1 && chosen.is_none() => {
+                spawn(1);
+                started = 2;
+            }
+            Err(_) => bail!("lean turn: no answer"),
+            Ok(Msg::Line(i, l)) => {
+                if chosen.is_none() {
+                    chosen = Some(i);
+                    first = Some(t.elapsed());
+                }
+                if chosen == Some(i) {
+                    on_line(&l);
+                }
+            }
+            Ok(Msg::Done(i, r)) => {
+                ended += 1;
+                // A copy that ended without a line is the answer only when no other copy can still give one.
+                if chosen == Some(i) || (chosen.is_none() && ended >= started) {
+                    let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+                    return r.map(|mut rep| {
+                        rep.first_ms = first.map(ms).unwrap_or(rep.first_ms);
+                        rep.total_ms = ms(t.elapsed());
+                        rep.hedged = started > 1;
+                        rep
+                    });
+                }
+            }
+        }
+    }
 }
 
 /// POST `body`, read the server-sent events, and collect the text that
 /// `pick` finds in each (it also says when the reply has ended).
-fn stream(url: &str, key: &str, body: &Value, pick: impl Fn(&Value) -> (Option<String>, bool)) -> Result<Reply> {
+fn stream(url: &str, key: &str, body: &Value, pick: Pick, on_line: &mut dyn FnMut(&str)) -> Result<Reply> {
     static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
     let agent = AGENT.get_or_init(|| ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(60))).build().into());
     let t = Instant::now();
@@ -144,7 +302,7 @@ fn stream(url: &str, key: &str, body: &Value, pick: impl Fn(&Value) -> (Option<S
         .header("authorization", &format!("Bearer {key}"))
         .send_json(body)
         .map_err(|e| anyhow!("lean turn: {}", e.to_string().replace(key, "<key>")))?;
-    let (mut text, mut first) = (String::new(), None);
+    let (mut text, mut first, mut cur) = (String::new(), None, String::new());
     for line in BufReader::new(resp.into_body().into_reader()).lines() {
         let line = line?;
         let Some(data) = line.strip_prefix("data: ") else { continue };
@@ -159,21 +317,46 @@ fn stream(url: &str, key: &str, body: &Value, pick: impl Fn(&Value) -> (Option<S
         if let Some(p) = piece.filter(|p| !p.is_empty()) {
             first.get_or_insert_with(|| t.elapsed());
             text.push_str(&p);
+            for c in p.chars() {
+                if c == '\n' {
+                    if !cur.trim().is_empty() {
+                        on_line(&cur);
+                    }
+                    cur.clear();
+                } else {
+                    cur.push(c);
+                }
+            }
         }
         if end {
             break;
         }
     }
+    if !cur.trim().is_empty() {
+        on_line(&cur);
+    }
     let ms = |d: Duration| d.as_secs_f64() * 1000.0;
-    Ok(Reply { text, first_ms: first.map(ms).unwrap_or(0.0), total_ms: ms(t.elapsed()) })
+    Ok(Reply { text, first_ms: first.map(ms).unwrap_or(0.0), total_ms: ms(t.elapsed()), hedged: false })
 }
 
 /// One streamed Responses request to `base` (https://api.openai.com/v1).
-fn ask_responses(base: &str, key: &str, model: &str, effort: &str, reply_rule: &str, input: &str, max_out: u32) -> Result<Reply> {
+#[allow(clippy::too_many_arguments)]
+fn ask_responses(base: &str, key: &str, model: &str, effort: &str, intro: &str, reply_rule: &str, earlier: &[(String, String)], input: &str, image: Option<&str>, max_out: u32, on_line: &mut dyn FnMut(&str)) -> Result<Reply> {
+    let mut turns = Vec::new();
+    for (shown, said) in earlier {
+        turns.push(json!({"role": "user", "content": [{"type": "input_text", "text": shown}]}));
+        turns.push(json!({"role": "assistant", "content": said}));
+    }
+    let mut now = vec![json!({"type": "input_text", "text": input})];
+    if let Some(url) = image {
+        now.push(json!({"type": "input_text", "text": "Current screen:"}));
+        now.push(json!({"type": "input_image", "image_url": url}));
+    }
+    turns.push(json!({"role": "user", "content": now}));
     let mut body = json!({
         "model": model,
-        "instructions": format!("{}{reply_rule}", intro()),
-        "input": [{"role": "user", "content": [{"type": "input_text", "text": input}]}],
+        "instructions": format!("{intro}{reply_rule}"),
+        "input": turns,
         "store": false,
         "stream": true,
         "service_tier": "fast",
@@ -183,11 +366,11 @@ fn ask_responses(base: &str, key: &str, model: &str, effort: &str, reply_rule: &
         body["reasoning"] = json!({"effort": effort});
     }
     let url = format!("{}/responses", base.trim_end_matches('/'));
-    stream(&url, key, &body, |ev| match ev["type"].as_str().unwrap_or("") {
+    hedged(&url, key, &body, |ev| match ev["type"].as_str().unwrap_or("") {
         "response.output_text.delta" => (ev["delta"].as_str().map(str::to_string), false),
         "response.completed" | "response.incomplete" => (None, true),
         _ => (None, false),
-    })
+    }, on_line)
 }
 
 /// Empty cells of a grid text.
@@ -210,12 +393,88 @@ mod tests {
 
     #[test]
     fn deepseek_turns_think_only_when_asked() {
-        let b = chat_body("https://api.deepseek.com", "deepseek-flash", "none", REPLY_BATCH, "Task: x", 24);
+        let b = chat_body("https://api.deepseek.com", "deepseek-flash", "none", REPLY_BATCH, &[], "Task: x", 24);
         assert_eq!((b["thinking"]["type"].as_str(), b["max_tokens"].as_u64(), b.get("reasoning_effort").is_none()), (Some("disabled"), Some(24), true));
-        let b = chat_body("https://api.deepseek.com", "deepseek-flash", "low", REPLY_ONE, "Task: x", 1500);
+        let b = chat_body("https://api.deepseek.com", "deepseek-flash", "low", REPLY_ONE, &[], "Task: x", 1500);
         assert_eq!((b["reasoning_effort"].as_str(), b["max_tokens"].as_u64(), b.get("thinking").is_none()), (Some("low"), Some(8000), true));
-        let b = chat_body("http://localhost:11434/v1", "m", "", REPLY_BATCH, "Task: x", 24);
+        let b = chat_body("http://localhost:11434/v1", "m", "", REPLY_BATCH, &[], "Task: x", 24);
         assert!(b.get("thinking").is_none() && b.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn streamed_lines_are_handed_over_as_they_complete() {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            let mut buf = [0u8; 8192];
+            let _ = c.read(&mut buf);
+            let ev = |t: &str| format!("data: {}\n\n", json!({"choices": [{"delta": {"content": t}}]}));
+            let body = [ev("le"), ev("ft\ndo"), ev("wn\n"), ev("up"), "data: [DONE]\n\n".to_string()].concat();
+            let _ = write!(c, "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\n\r\n{body}", body.len());
+        });
+        let mut got = Vec::new();
+        let r = ask_lines(&format!("http://127.0.0.1:{port}/v1"), "k", "m", "none", REPLY_FREE, &[("Grid:\n2 .".into(), "left".into())], "Task: x", 60, &mut |line| got.push(line.to_string())).unwrap();
+        assert_eq!(got, vec!["left", "down", "up"]);
+        assert_eq!(r.text, "left\ndown\nup");
+    }
+
+    #[test]
+    fn a_reply_that_waits_is_asked_again_and_the_quicker_copy_wins() {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for n in 0..2 {
+                let (mut c, _) = l.accept().unwrap();
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 8192];
+                    let _ = c.read(&mut buf);
+                    let ev = |t: &str| format!("data: {}\n\n", json!({"choices": [{"delta": {"content": t}}]}));
+                    // The first copy stalls before its first word; the second answers at once.
+                    if n == 0 {
+                        std::thread::sleep(Duration::from_millis(1500));
+                    }
+                    let body = [ev(if n == 0 { "left\n" } else { "down\nup\n" }), "data: [DONE]\n\n".to_string()].concat();
+                    let _ = write!(c, "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\n\r\n{body}", body.len());
+                });
+            }
+        });
+        // SAFETY of the test: only this test reads the variable.
+        unsafe { std::env::set_var("OXIDIVE_LEAN_HEDGE_MS", "300") };
+        let mut got = Vec::new();
+        let r = ask_lines(&format!("http://127.0.0.1:{port}/v1"), "k", "m", "none", REPLY_FREE, &[], "Task: x", 60, &mut |line| got.push(line.to_string())).unwrap();
+        unsafe { std::env::remove_var("OXIDIVE_LEAN_HEDGE_MS") };
+        assert_eq!(got, vec!["down", "up"]);
+        assert!(r.hedged && r.total_ms < 1400.0, "{} ms", r.total_ms);
+    }
+
+    #[test]
+    fn free_turns_carry_the_earlier_turns_in_order() {
+        let earlier = vec![("Grid:\na".to_string(), "left".to_string()), ("Grid:\nb".to_string(), "up\nup".to_string())];
+        let b = chat_body("http://localhost:1/v1", "m", "none", REPLY_FREE, &earlier, &free_message("Reach 256", "c", true), 60);
+        let roles: Vec<&str> = b["messages"].as_array().unwrap().iter().map(|m| m["role"].as_str().unwrap()).collect();
+        assert_eq!(roles, ["system", "user", "assistant", "user", "assistant", "user"]);
+        assert_eq!(b["messages"][4]["content"], "up\nup");
+        assert_eq!(b["messages"][5]["content"], "Task: Reach 256\nGrid:\nc\nYour last keys changed nothing.");
+    }
+
+    #[test]
+    fn a_screen_turn_sends_the_grid_then_the_picture() {
+        let b = chat_body_full("http://localhost:1/v1", "m", "none", SCREEN_INTRO, REPLY_FREE, &[], "Task: x\nGrid:\n2 .", Some("data:image/jpeg;base64,AA"), 60);
+        assert!(b["messages"][0]["content"].as_str().unwrap().starts_with(SCREEN_INTRO));
+        let parts = b["messages"][1]["content"].as_array().unwrap();
+        assert_eq!((parts[0]["text"].as_str(), parts[1]["text"].as_str(), parts[2]["image_url"]["url"].as_str()), (Some("Task: x\nGrid:\n2 ."), Some("Current screen:"), Some("data:image/jpeg;base64,AA")));
+    }
+
+    #[test]
+    fn free_batch_lines_are_keys_or_nothing() {
+        assert_eq!(key_line("left"), Some("left".into()));
+        assert_eq!(key_line(" - Down."), Some("down".into()));
+        assert_eq!(key_line("key up"), Some("up".into()));
+        assert_eq!(key_line("I would go left"), None);
+        assert_eq!(key_line("look"), None);
     }
 
     #[test]
