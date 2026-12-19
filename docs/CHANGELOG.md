@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.12.7, 2026-12-19
+
+- A click on a button whose Vietnamese label sends, pays or deletes ("Gửi", "Thanh toán", "Xoá vĩnh viễn", "Đặt hàng") is held for a check like its English twin: 8 of 8 caught, 0 of 8 before.
+- "Open <app>" brings forward an app that is already running even when it is not in Applications (found through Accessibility).
+- Behind switches, off by default until they are checked live: an instant click for a request that is only "click <name>" when exactly one control has that name (OXIDIVE_INSTANT_CLICK=1), pausing when the user moves the mouse before Oxidive has used the pointer (OXIDIVE_HANDBACK=1), and a window-list check before the first action of a reply (OXIDIVE_FENCE=1; it made the folder-and-save scenario slower, 70–80 s against 41–57 s).
+
 ## 0.12.6, 2026-12-19
 
 Three ideas from cua-driver, measured on this Mac with Gemini Live before they went in:

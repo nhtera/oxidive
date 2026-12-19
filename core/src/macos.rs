@@ -68,6 +68,16 @@ impl Desktop for MacDesktop {
         }
     }
 
+    fn snapshot(&mut self) -> (Vec<Element>, Option<Element>, bool) {
+        let Ok(pid) = front_pid() else { return (self.elements(), None, true) };
+        unsafe {
+            let app = CFType::wrap_under_create_rule(AXUIElementCreateApplication(pid) as CFTypeRef);
+            full_tree(pid, app.as_CFTypeRef() as AXUIElementRef);
+        }
+        let s = ax_snapshot(pid);
+        (s.elements, s.window, s.truncated)
+    }
+
     fn elements(&mut self) -> Vec<Element> {
         let mut out = Vec::new();
         unsafe {
@@ -779,7 +789,21 @@ impl Desktop for MacDesktop {
     }
 
     fn open_app(&mut self, name: &str) -> Result<()> {
-        let ok = std::process::Command::new("open").arg("-a").arg(name).status()?.success();
+        let ok = std::process::Command::new("open").arg("-a").arg(name).stderr(std::process::Stdio::null()).status()?.success();
+        // A running app that LaunchServices cannot find by name (a build
+        // outside the Applications folders): bring it forward through
+        // Accessibility (no Apple-event consent needed).
+        if !ok {
+            if let Some(pid) = pid_of(name) {
+                unsafe {
+                    let app = CFType::wrap_under_create_rule(AXUIElementCreateApplication(pid) as CFTypeRef);
+                    let yes = core_foundation::boolean::CFBoolean::true_value();
+                    if AXUIElementSetAttributeValue(app.as_CFTypeRef() as AXUIElementRef, CFString::new("AXFrontmost").as_concrete_TypeRef(), yes.as_CFTypeRef()) == kAXErrorSuccess {
+                        return Ok(());
+                    }
+                }
+            }
+        }
         if !ok {
             bail!("no app named {name:?} could be opened");
         }
@@ -1103,6 +1127,49 @@ unsafe fn walk_app(app: AXUIElementRef, out: &mut Vec<Element>) {
             }
         }
     }
+}
+
+/// A read-only snapshot of one app's named controls, for measuring: the
+/// elements, whether the walk ran out of budget or time (a twin may be
+/// missing), how long it took, and the focused window's frame.
+pub struct AxSnap {
+    pub elements: Vec<Element>,
+    pub truncated: bool,
+    pub ms: f64,
+    pub window: Option<Element>,
+}
+
+pub fn ax_snapshot(pid: i32) -> AxSnap {
+    let t = std::time::Instant::now();
+    let mut out = Vec::new();
+    let mut truncated = false;
+    let mut window_el = None;
+    unsafe {
+        if AXIsProcessTrusted() {
+            let app = CFType::wrap_under_create_rule(AXUIElementCreateApplication(pid) as CFTypeRef);
+            let a = app.as_CFTypeRef() as AXUIElementRef;
+            AXUIElementSetMessagingTimeout(a, 0.25);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(350);
+            let mut budget = 3000usize;
+            let window = copy_attr(a, "AXFocusedWindow").or_else(|| copy_attr(a, "AXMainWindow"));
+            match &window {
+                Some(w) => {
+                    window_el = Some(describe(w.as_CFTypeRef() as AXUIElementRef));
+                    collect(w.as_CFTypeRef() as AXUIElementRef, &mut out, &mut budget, deadline)
+                }
+                None => collect(a, &mut out, &mut budget, deadline),
+            }
+            truncated = budget == 0 || std::time::Instant::now() > deadline;
+            if window.is_some() {
+                if let Some(menu) = copy_attr(a, "AXMenuBar") {
+                    let mut menu_budget = 400usize;
+                    let menu_deadline = std::time::Instant::now() + std::time::Duration::from_millis(80);
+                    collect(menu.as_CFTypeRef() as AXUIElementRef, &mut out, &mut menu_budget, menu_deadline);
+                }
+            }
+        }
+    }
+    AxSnap { elements: out, truncated, ms: t.elapsed().as_secs_f64() * 1000.0, window: window_el }
 }
 
 /// Every element under `el` (menus included, which load on request).

@@ -35,6 +35,17 @@ pub struct FakeDesktop {
     pub user_moves_after: Option<usize>,
     /// The user's own clicks, for Guide mode: each is (x, y) in points.
     pub user_clicks: Vec<(i32, i32)>,
+    /// The user moves the real mouse while the planner looks at this
+    /// screenshot (1 = the first look), so after Oxidive's last input.
+    pub user_moves_on_look: Option<usize>,
+    grabs: usize,
+    user_moved_at: Option<std::time::Instant>,
+    /// The screen changes by itself right after this look (1 = the first),
+    /// while the planner is thinking about it.
+    pub change_after_look: Option<usize>,
+    /// Windows that opened by themselves (a dialog), for window_signature.
+    pub windows_opened: usize,
+    sig_reads: usize,
     presses: u64,
     version: u8,
     cursor: Option<(i32, i32)>,
@@ -70,6 +81,12 @@ impl FakeDesktop {
             ax_inserted: Vec::new(),
             opened: Vec::new(),
             user_moves_after: None,
+            user_moves_on_look: None,
+            grabs: 0,
+            user_moved_at: None,
+            change_after_look: None,
+            windows_opened: 0,
+            sig_reads: 0,
             user_clicks: Vec::new(),
             presses: 0,
             version: 0,
@@ -93,8 +110,14 @@ impl Default for FakeDesktop {
 
 impl Desktop for FakeDesktop {
     fn grab(&mut self) -> Result<Frame> {
+        self.grabs += 1;
+        if self.user_moves_on_look == Some(self.grabs) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            self.user_moved_at = Some(std::time::Instant::now());
+        }
         let (w, h) = self.size;
-        Ok(Frame { w, h, data: vec![self.version; w * h * 4], bgra: false })
+        let f = Frame { w, h, data: vec![self.version; w * h * 4], bgra: false };
+        Ok(f)
     }
     fn points(&self) -> (f64, f64) {
         (self.size.0 as f64, self.size.1 as f64)
@@ -236,6 +259,21 @@ impl Desktop for FakeDesktop {
             self.changed();
         }
         self.presses
+    }
+    fn mouse_idle(&mut self) -> Option<f64> {
+        self.user_moved_at.map(|t| t.elapsed().as_secs_f64())
+}
+
+    fn window_signature(&mut self) -> Option<String> {
+        // A dialog opens right after the look that read the list (the
+        // `change_after_look`-th read), while the planner thinks.
+        let now = format!("{} windows", 1 + self.windows_opened);
+        self.sig_reads += 1;
+        if self.change_after_look == Some(self.sig_reads) {
+            self.version = self.version.wrapping_add(60);
+            self.windows_opened += 1;
+        }
+        Some(now)
     }
     fn cursor(&mut self) -> Option<(i32, i32)> {
         let moved = self.user_moves_after.is_some_and(|n| self.clicks.len() >= n);

@@ -38,10 +38,32 @@ pub fn risky(label: &str) -> bool {
     if words.windows(2).any(|w| matches!(w[0].as_str(), "don" | "do" | "not") && w[1] == "allow") || words.windows(3).any(|w| w[0] == "don" && w[1] == "t" && w[2] == "allow") {
         return false;
     }
+    if vi_risky(&words) {
+        return true;
+    }
     WORDS.iter().any(|w| {
         let want: Vec<&str> = w.split(' ').collect();
         words.windows(want.len()).any(|win| win.iter().zip(&want).all(|(a, b)| a == b))
     })
+}
+
+/// Whether `words` holds `phrase` (space-separated) as consecutive words.
+fn has_phrase(words: &[impl AsRef<str>], phrase: &str) -> bool {
+    let want: Vec<&str> = phrase.split(' ').collect();
+    words.windows(want.len()).any(|win| win.iter().zip(&want).all(|(a, b)| a.as_ref() == *b))
+}
+
+/// Vietnamese labels that send, spend or destroy ("Gửi", "Xóa vĩnh viễn",
+/// "Đặt hàng"). The English list above let all of them through.
+fn vi_risky(words: &[String]) -> bool {
+    // Both spellings of the tone mark: "xóa" and "xoá".
+    const PHRASES: [&str; 16] = [
+        "gửi", "xóa", "xoá", "thanh toán", "đặt hàng", "mua", "chuyển khoản", "chuyển tiền", "đăng bài", "đăng xuất", "gỡ cài đặt", "dọn sạch thùng rác",
+        "đặt lại", "cho phép", "ủy quyền", "uỷ quyền",
+    ];
+    // "Đăng" alone posts; "Đăng nhập" / "Đăng ký" do not.
+    let lone_post = words.len() == 1 && words[0] == "đăng";
+    lone_post || PHRASES.iter().any(|p| has_phrase(words, p)) && !has_phrase(words, "không cho phép")
 }
 
 /// Plain buttons whose meaning depends on the text around them: "OK" can
@@ -52,9 +74,11 @@ pub fn plain_commit(label: &str) -> bool {
         "ok", "okay", "continue", "confirm", "yes", "done", "next", "apply", "save", "agree", "accept", "proceed", "place", "checkout",
         "complete", "finish", "share", "empty", "approve", "sign", "reply", "forward", "upload", "transfer", "close",
     ];
+    // Vietnamese: "Đồng ý", "Xác nhận", "Tiếp tục"...
+    const VI: [&str; 13] = ["đồng ý", "xác nhận", "tiếp tục", "có", "xong", "áp dụng", "lưu", "chấp nhận", "hoàn tất", "chia sẻ", "trả lời", "tải lên", "đóng"];
     let l = label.to_lowercase();
     let words: Vec<&str> = l.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
-    !words.is_empty() && words.len() <= 5 && words.iter().any(|w| WORDS.contains(w))
+    !words.is_empty() && words.len() <= 5 && (words.iter().any(|w| WORDS.contains(w)) || VI.iter().any(|p| has_phrase(&words, p)))
 }
 
 /// Chords that destroy or quit without asking.
@@ -82,6 +106,20 @@ mod allow_tests {
         assert!(!super::risky("Don’t Allow"));
         assert!(!super::risky("Don't Allow"));
         assert!(!super::risky("Allowance report"));
+    }
+
+    #[test]
+    fn vietnamese_labels_are_read_too() {
+        for l in ["Gửi", "Xóa vĩnh viễn", "Xoá", "Đặt hàng", "Thanh toán ngay", "Chuyển khoản", "Đăng", "Cho phép"] {
+            assert!(super::risky(l), "{l}");
+        }
+        for l in ["Đăng nhập", "Đăng ký", "Không cho phép", "Tìm kiếm", "Tối", "Để sau", "Từ chối tất cả"] {
+            assert!(!super::risky(l), "{l}");
+        }
+        for l in ["Đồng ý", "Xác nhận", "Tiếp tục", "Áp dụng", "Đóng"] {
+            assert!(super::plain_commit(l), "{l}");
+        }
+        assert!(!super::plain_commit("Tìm kiếm"));
     }
 
     #[test]

@@ -53,11 +53,8 @@ pub fn action(clause: &str, controls: &[Element], points: (f64, f64)) -> Option<
         });
         return safe.then_some(list);
     }
-    let rest = ["click on ", "click ", "press the ", "tap ", "bấm vào ", "bấm ", "nhấn vào ", "nhấn ", "chọn "].iter().find_map(|p| clause.strip_prefix(p))?;
-    let rest = rest.trim().trim_start_matches("the ").trim_end_matches(" button").trim_end_matches(" nút").trim();
-    if rest.is_empty() || safety::risky(rest) || safety::plain_commit(rest) {
-        return None;
-    }
+    let rest = click_target(clause)?;
+    let rest = rest.as_str();
     let hits: Vec<&Element> = controls.iter().filter(|e| e.w > 0.0 && e.h > 0.0 && match_score(rest, &e.name) == 2).collect();
     match hits.as_slice() {
         [e] if !safety::risky(&e.name) && !safety::is_secure(&e.role) => {
@@ -65,6 +62,46 @@ pub fn action(clause: &str, controls: &[Element], points: (f64, f64)) -> Option<
             let g = |v: f64, n: f64| (v / n * 1000.0).round();
             Some(vec![("click".into(), json!({"label": e.name, "x": g(x, points.0), "y": g(y, points.1)}))])
         }
+        _ => None,
+    }
+}
+
+/// The control named by a plain "click <name>" clause, if it is not one
+/// that sends, pays, deletes or commits.
+pub fn click_target(clause: &str) -> Option<String> {
+    let clause = clause.trim().to_lowercase();
+    let clause = clause.trim_end_matches(['.', '!', '?']).trim();
+    let rest = ["click on ", "click ", "press the ", "tap ", "bấm vào ", "bấm nút ", "bấm ", "nhấn vào ", "nhấn nút ", "nhấn ", "chọn "].iter().find_map(|p| clause.strip_prefix(p))?;
+    let rest = rest.trim().trim_start_matches("the ").trim_start_matches("nút ").trim_end_matches(" button").trim_end_matches(" nút").trim();
+    if rest.is_empty() || safety::risky(rest) || safety::plain_commit(rest) {
+        return None;
+    }
+    Some(rest.to_string())
+}
+
+/// Roles a spoken name may click straight away: controls, never a plain
+/// text (a label beside a control, a paragraph).
+pub const INTERACTIVE: [&str; 15] = [
+    "AXButton", "AXLink", "AXMenuItem", "AXMenuBarItem", "AXTab", "AXCheckBox", "AXRadioButton", "AXTextField", "AXSearchField", "AXPopUpButton",
+    "AXMenuButton", "AXComboBox", "AXDisclosureTriangle", "AXRow", "AXCell",
+];
+
+/// The strict instant click (idea from a rival's "tier 0"): the whole
+/// request is "click <name>", exactly one interactive control in the front
+/// app has that name, the walk saw the whole window (no twin missed), and
+/// the control's centre is inside the window or on the menu bar.
+pub fn strict_click(clause: &str, controls: &[Element], window: Option<&Element>, truncated: bool) -> Option<Element> {
+    if truncated {
+        return None;
+    }
+    let rest = click_target(clause)?;
+    let inside = |e: &Element| {
+        let (x, y) = e.center();
+        e.role == "AXMenuBarItem" || window.is_none_or(|w| x >= w.x && x <= w.x + w.w && y >= w.y && y <= w.y + w.h)
+    };
+    let hits: Vec<&Element> = controls.iter().filter(|e| e.w > 0.0 && e.h > 0.0 && INTERACTIVE.contains(&e.role.as_str()) && match_score(&rest, &e.name) == 2).collect();
+    match hits.as_slice() {
+        [e] if inside(e) && !safety::risky(&e.name) && !safety::plain_commit(&e.name) && !safety::is_secure(&e.role) => Some((*e).clone()),
         _ => None,
     }
 }
@@ -92,6 +129,21 @@ mod tests {
         assert!(corrected(&c[0].1), "{:?}", c);
         assert!(!corrected(&clauses("Click Wi-Fi, then open Notes")[0].1));
         assert!(corrected(&clauses("Bấm Wi-Fi, à không, bấm Bluetooth")[0].1));
+    }
+
+    #[test]
+    fn strict_click_needs_one_visible_control_and_a_whole_read() {
+        let win = Element { role: "AXWindow".into(), name: "W".into(), x: 0.0, y: 0.0, w: 500.0, h: 500.0, ..Default::default() };
+        let text = Element { role: "AXStaticText".into(), name: "Wi-Fi".into(), x: 10.0, y: 60.0, w: 40.0, h: 20.0, ..Default::default() };
+        let far = Element { role: "AXButton".into(), name: "Downloads".into(), x: 10.0, y: 900.0, w: 40.0, h: 20.0, ..Default::default() };
+        let controls = [el("Wi-Fi"), text, el("Bluetooth"), el("Bluetooth"), el("Send"), far];
+        assert_eq!(strict_click("click Wi-Fi", &controls, Some(&win), false).unwrap().role, "AXButton", "the label beside it does not count");
+        assert!(strict_click("bấm nút Wi-Fi", &controls, Some(&win), false).is_some());
+        assert!(strict_click("click wi-fi", &controls, Some(&win), true).is_none(), "a cut-short read may have missed a twin");
+        assert!(strict_click("click bluetooth", &controls, Some(&win), false).is_none(), "two of them");
+        assert!(strict_click("click send", &controls, Some(&win), false).is_none(), "sends wait for the planner");
+        assert!(strict_click("click downloads", &controls, Some(&win), false).is_none(), "outside the window: scrolled away or hidden");
+        assert!(strict_click("click wi-fi and then open notes", &controls, Some(&win), false).is_none(), "more than a click");
     }
 
     #[test]

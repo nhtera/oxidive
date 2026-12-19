@@ -20,6 +20,11 @@ pub trait Desktop {
     /// Named controls of the app that owns the point, which may not be the
     /// frontmost app (a sheet, a panel, Spotlight still closing). Defaults to
     /// the frontmost app.
+    /// The front app's controls with its focused window's frame and whether
+    /// the read ran out of time or budget (so a twin may be missing).
+    fn snapshot(&mut self) -> (Vec<Element>, Option<Element>, bool) {
+        (self.elements(), None, false)
+    }
     fn elements_near(&mut self, _x: f64, _y: f64) -> Vec<Element> {
         self.elements()
     }

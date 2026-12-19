@@ -1026,3 +1026,57 @@ fn a_row_number_clicks_that_control_and_the_list_is_numbered() {
     assert_eq!(d.clicks, vec![(100, 155)]);
     assert!(got.iter().any(|v| v.to_string().contains("[2] Wi-Fi")));
 }
+
+/// Rival idea 2, measured: does a real mouse move by the user hand control
+/// back before Oxidive's next pointer action? Run with
+/// `cargo test --lib handback_matrix -- --ignored --nocapture --test-threads=1`.
+#[test]
+#[ignore]
+fn handback_matrix() {
+    let scenarios: Vec<(&str, Option<usize>, Vec<Turn>)> = vec![
+        ("moves during the first look, then 2 clicks", Some(1), vec![calls(&[click("Appearance", at(50.0, 110.0)), click("Wi-Fi", at(50.0, 150.0))]), calls(&[("done", json!({"summary": "ok"}))])]),
+        ("a key, moves during the 2nd look, then a click", Some(2), vec![calls(&[("key", json!({"combo": "cmd+f"}))]), calls(&[click("Wi-Fi", at(50.0, 150.0))]), calls(&[("done", json!({"summary": "ok"}))])]),
+        ("open app, moves during the 2nd look, then a click", Some(2), vec![calls(&[("open_app", json!({"name": "Safari"}))]), calls(&[click("Wi-Fi", at(50.0, 150.0))]), calls(&[("done", json!({"summary": "ok"}))])]),
+        ("no move (control), 2 clicks", None, vec![calls(&[click("Appearance", at(50.0, 110.0)), click("Wi-Fi", at(50.0, 150.0))]), calls(&[("done", json!({"summary": "ok"}))])]),
+    ];
+    for flag in ["0", "1"] {
+        // SAFETY: single-threaded run (see the doc comment).
+        unsafe { std::env::set_var("OXIDIVE_HANDBACK", flag) };
+        for (name, look, script) in &scenarios {
+            let mut d = FakeDesktop::new();
+            d.user_moves_on_look = *look;
+            let (r, ev, _) = run(script.clone(), Mode::Act, &mut d, |e, c| if matches!(e, Event::State { state: State::Paused, .. }) { c.resume() });
+            let paused = ev.iter().any(|e| matches!(e, Event::State { state: State::Paused, .. }));
+            if std::env::var("HB_DEBUG").is_ok() {
+                for e in &ev {
+                    if let Event::Step { entry } = e { println!("   step {}", entry); }
+                    if let Event::State { state, text, .. } = e { println!("   state {state:?} {text}"); }
+                }
+            }
+            println!("HANDBACK={flag} | {name}: clicks run after the move = {}, paused = {paused}, outcome {:?}", d.clicks.len(), r.outcome);
+        }
+    }
+    unsafe { std::env::remove_var("OXIDIVE_HANDBACK") };
+}
+
+/// Rival idea 3, measured: a reply planned on a screen that changed while
+/// the planner thought. Run with
+/// `cargo test --lib fence_matrix -- --ignored --nocapture --test-threads=1`.
+#[test]
+#[ignore]
+fn fence_matrix() {
+    let two = || vec![calls(&[click("Appearance", at(50.0, 110.0)), click("Wi-Fi", at(50.0, 150.0))]), calls(&[("done", json!({"summary": "ok"}))])];
+    for flag in ["0", "1"] {
+        // SAFETY: single-threaded run (see the doc comment).
+        unsafe { std::env::set_var("OXIDIVE_FENCE", flag) };
+        for (name, after) in [("a dialog opens during the first think", Some(1)), ("no change (control)", None)] {
+            let mut d = FakeDesktop::new();
+            d.change_after_look = after;
+            let (r, ev, got) = run(two(), Mode::Act, &mut d, nothing);
+            let fenced = ev.iter().any(|e| matches!(e, Event::Step { entry } if entry["action"] == "fence"));
+            let sent = got.iter().map(|v| v.to_string()).collect::<String>();
+            println!("FENCE={flag} | {name}: clicks on the stale plan = {}, fenced = {fenced}, told the planner = {}, looks {}", if fenced { 0 } else { d.clicks.len() }, sent.contains("while you were planning"), r.looks);
+        }
+    }
+    unsafe { std::env::remove_var("OXIDIVE_FENCE") };
+}

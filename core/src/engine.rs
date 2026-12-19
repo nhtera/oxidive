@@ -16,7 +16,7 @@ use crate::settle::{Policy, ms, wait_settled_masked};
 use crate::target::{Element, Resolved, match_score, resolve};
 use crate::vision;
 
-mod early;
+pub mod early;
 mod grid;
 mod names;
 mod prompt;
@@ -197,6 +197,8 @@ struct Totals {
     user_pauses: usize,
     /// Replies cut short by the window guard.
     guard_stops: usize,
+    /// Replies dropped because the screen changed while the planner thought.
+    fence_drops: usize,
 }
 
 impl Totals {
@@ -212,6 +214,7 @@ impl Totals {
         self.unverified += o.unverified;
         self.user_pauses += o.user_pauses;
         self.guard_stops += o.guard_stops;
+        self.fence_drops += o.fence_drops;
         self.undo.extend(o.undo.iter().cloned());
         self.undo_partial |= o.undo_partial;
         self.reconnects += o.reconnects;
@@ -233,6 +236,9 @@ struct Run<'a> {
     /// The frontmost app's controls from the last look, reused to resolve
     /// clicks when the control is still where it was.
     cached: Vec<crate::target::Element>,
+    /// Controls read moments ago (by the instant click check), reused by
+    /// the first look so the check costs no second read.
+    fresh: Option<(Instant, Vec<crate::target::Element>)>,
     /// When the current call reached the engine, and how long until its
     /// input went out (the "command to click" time).
     call_started: Instant,
@@ -243,6 +249,12 @@ struct Run<'a> {
     /// When Oxidive last sent input itself: a key press after this is the
     /// user's (synthetic keys do count in macOS's keyboard timer).
     own_input_at: Option<Instant>,
+    /// When the run resumed after a pause: mouse moves before it were the
+    /// ones that paused it, and do not count again.
+    resumed_at: Option<Instant>,
+    /// Rival idea 3: the frame and window list the planner's last look was
+    /// made from, to tell whether the screen moved on while it thought.
+    look_sig: Option<String>,
     pw_checked: Option<Instant>,
     pw_running: Vec<String>,
     /// The app in front after the last action (or look). If another app
@@ -360,6 +372,29 @@ impl Run<'_> {
         }
     }
 
+    /// Rival idea 2: the user moved the real mouse in the last second, after
+    /// Oxidive's own last input. Catches a takeover that the pointer check
+    /// misses: before Oxidive has placed the pointer at all (the first
+    /// action of a task, after keys only, after a resume).
+    fn user_moved_mouse(&mut self) -> bool {
+        let since = |t: Option<Instant>| t.map_or(f64::MAX, |t| t.elapsed().as_secs_f64());
+        let since_own = since(self.own_input_at).min(since(self.resumed_at));
+        self.d.mouse_idle().is_some_and(|s| s < 1.0 && s + 0.3 < since_own)
+}
+
+    /// Why the planner's last look is out of date, if it is: a window,
+    /// sheet or dialog opened or closed while it thought. (A check of the
+    /// pixels around the aim was measured too and dropped: 4 extra catches
+    /// in 200 samples for a 38 ms grab per reply.)
+    fn stale_since_look(&mut self, call: &FnCall) -> Option<String> {
+        let sig = self.d.window_signature();
+        if self.look_sig.is_some() && sig.is_some() && sig != self.look_sig {
+            return Some("a window, sheet or dialog opened or closed while you were planning".into());
+        }
+        let _ = call;
+        None
+    }
+
     /// Wait while paused. False when the user stopped instead.
     fn wait_paused(&mut self) -> bool {
         // Paused by the app (Pause, or the talk key held to speak) or by the
@@ -371,6 +406,7 @@ impl Run<'_> {
             }
             if !self.ctl.paused() {
                 self.pointer = None;
+                self.resumed_at = Some(Instant::now());
                 return true;
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -2507,9 +2543,11 @@ The assistant reports: {summary}", self.cfg.task.trim());
             self.expect_app = Some(app.clone()).filter(|a| !a.is_empty());
         }
         let t = Instant::now();
-        self.cached = match private.as_deref() {
-            Some(p) => self.d.app_elements(p),
-            None => self.d.elements(),
+        let fresh = self.fresh.take().filter(|(at, _)| at.elapsed() < Duration::from_millis(1000)).map(|(_, e)| e);
+        self.cached = match (private.as_deref(), fresh) {
+            (Some(p), _) => self.d.app_elements(p),
+            (None, Some(e)) => e,
+            (None, None) => self.d.elements(),
         };
         let (names, rows) = visible_rows(&self.cached, self.points, 150);
         self.rows = rows;
@@ -2587,6 +2625,9 @@ The assistant reports: {summary}", self.cfg.task.trim());
 
     fn look_inner(&mut self) -> Result<Vec<u8>> {
         let mut f = self.d.grab()?;
+        if fence_on() {
+            self.look_sig = self.d.window_signature();
+        }
         // zoom: this one picture is a region at full resolution.
         if let Some((x, y, w, h)) = self.zoom_next.take() {
             let s = self.scale;
@@ -2722,6 +2763,10 @@ The assistant reports: {summary}", self.cfg.task.trim());
         let mut pause_checked = String::new();
         let mut handled = 0usize;
         let mut done_early: Vec<String> = Vec::new();
+        // Rival idea 1: while the last words are "click <name>", keep the
+        // front app's controls fresh, so the click can go at key-up.
+        let instant = instant_click_on() && self.cfg.mode == Mode::Act;
+        let mut pre: Option<(Instant, Vec<crate::target::Element>, Option<crate::target::Element>, bool)> = None;
         loop {
             if self.ctl.stopped() {
                 return Ok(true);
@@ -2757,8 +2802,13 @@ The assistant reports: {summary}", self.cfg.task.trim());
                         handled -= 1;
                         break;
                     }
-                    let controls = self.d.elements();
+                    let (controls, win, tr) = if instant { self.d.snapshot() } else { (self.d.elements(), None, false) };
                     let Some(list) = early::action(clause, &controls, self.points) else { continue };
+                    // With the strict rule on, an early click obeys it too: no
+                    // plain text, nothing outside the window, no cut-short read.
+                    if instant && list.iter().any(|(n, _)| n == "click") && early::strict_click(clause, &controls, win.as_ref(), tr).is_none() {
+                        continue;
+                    }
                     for (i, (name, args)) in list.into_iter().enumerate() {
                         let call = FnCall { id: format!("early-{handled}-{i}"), name, args };
                         self.t.actions += 1;
@@ -2770,6 +2820,14 @@ The assistant reports: {summary}", self.cfg.task.trim());
                             done_early.push(format!("{} ({})", clause, call.name));
                         }
                     }
+                }
+            }
+            if instant {
+                let cl = early::clauses(&heard);
+                let wants = cl.last().is_some_and(|(c, _)| early::click_target(c).is_some());
+                if wants && pre.as_ref().is_none_or(|p| p.0.elapsed() > Duration::from_millis(300)) {
+                    let (e, w, tr) = self.d.snapshot();
+                    pre = Some((Instant::now(), e, w, tr));
                 }
             }
             let (chunks, done) = self.ctl.take_audio();
@@ -2796,6 +2854,28 @@ The assistant reports: {summary}", self.cfg.task.trim());
             }
             sent += chunks.len();
             if done || start.elapsed() > Duration::from_secs(30) {
+                // The last clause is final now: a strict "click <name>" goes at once.
+                let cl = early::clauses(&heard);
+                if instant && handled + 1 == cl.len() {
+                    let t = Instant::now();
+                    let (els, win, tr) = match pre.take().filter(|p| p.0.elapsed() < Duration::from_millis(500)) {
+                        Some((_, e, w, tr)) => (e, w, tr),
+                        None => self.d.snapshot(),
+                    };
+                    let clause = cl[handled].0.clone();
+                    if let Some(e) = early::strict_click(&clause, &els, win.as_ref(), tr) {
+                        let (x, y) = e.center();
+                        let g = |v: f64, n: f64| (v / n * 1000.0).round();
+                        self.cached = els;
+                        let call = FnCall { id: "instant-click".into(), name: "click".into(), args: json!({"label": e.name, "x": g(x, self.points.0), "y": g(y, self.points.1)}) };
+                        self.t.actions += 1;
+                        let ok = matches!(self.execute(&call, 0.0)?, Next::Ok(_));
+                        (self.emit)(Event::Step { entry: json!({"action": "instant_click", "args": {"clause": clause}, "result": {"ok": ok, "ms_after_key_up": ms(t.elapsed()).round()}}) });
+                        if ok {
+                            done_early.push(format!("{clause} (click)"));
+                        }
+                    }
+                }
                 if !done_early.is_empty() {
                     live.send_text(&format!("While the user was still speaking, these parts of the request were already done; do not do them again, go on with the rest: {}", done_early.join("; ")))?;
                 }
@@ -2838,6 +2918,23 @@ The assistant reports: {summary}", self.cfg.task.trim());
             }
         }
         Ok((Outcome::Done, format!("Done: {}", self.cfg.task.trim())))
+    }
+
+    /// Rival idea 1: a whole request "click <name>" whose name belongs to
+    /// exactly one control of the front app is clicked without the planner.
+    /// None when the strict rule does not hold; the planner takes it then.
+    fn instant_click(&mut self, task: &str) -> Option<Result<(Outcome, String)>> {
+        let t = Instant::now();
+        let (els, window, truncated) = self.d.snapshot();
+        let read = ms(t.elapsed());
+        let e = early::strict_click(task, &els, window.as_ref(), truncated);
+        self.fresh = Some((Instant::now(), els.clone()));
+        (self.emit)(Event::Step { entry: json!({"action": "instant_click_check", "args": {"task": task}, "result": {"ok": e.is_some(), "read_ms": read.round(), "elements": els.len(), "truncated": truncated}}) });
+        let e = e?;
+        let (x, y) = e.center();
+        let g = |v: f64, n: f64| (v / n * 1000.0).round();
+        self.cached = els;
+        Some(self.run_instant(vec![("click".into(), json!({"label": e.name, "x": g(x, self.points.0), "y": g(y, self.points.1)}))]))
     }
 
     fn drive(&mut self) -> Result<(Outcome, String)> {
@@ -2969,6 +3066,16 @@ The assistant reports: {summary}", self.cfg.task.trim());
                             if self.ctl.stopped() {
                                 return Ok((Outcome::Stopped, "Stopped".into()));
                             }
+                            // Rival idea 3: the first action of a reply checks that
+                            // the screen did not move on while the planner thought.
+                            if i == 0 && fence_on() && self.cfg.mode == Mode::Act {
+                                if let Some(why) = self.stale_since_look(call) {
+                                    self.t.fence_drops += 1;
+                                    (self.emit)(Event::Step { entry: json!({"action": "fence", "args": {"call": call.name}, "result": {"ok": false, "why": why}}) });
+                                    results.extend(calls.iter().map(|c| (c.clone(), skipped(&format!("{why}, so these did not run: look at the new screen and plan again")))));
+                                    break;
+                                }
+                            }
                             if guard && i > 0 {
                                 let now = self.d.window_signature();
                                 if now != windows_then && !expected_change {
@@ -2980,7 +3087,7 @@ The assistant reports: {summary}", self.cfg.task.trim());
                                 expected_change = false;
                             }
                             // In background mode the pointer is the user's to use.
-                            let took_over = !self.cfg.background && self.user_took_over();
+                            let took_over = !self.cfg.background && (self.user_took_over() || (handback_on() && self.user_moved_mouse()));
                             if self.cfg.mode != Mode::Guide && (self.ctl.paused() || took_over) {
                                 self.ctl.pause();
                                 if !self.wait_paused() {
@@ -3315,10 +3422,13 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         pointer: None,
         refusals: Vec::new(),
         cached: Vec::new(),
+        fresh: None,
         call_started: Instant::now(),
         cmd_to_act: None,
         batch_more: false,
         own_input_at: None,
+        resumed_at: None,
+        look_sig: None,
         pw_checked: None,
         pw_running: Vec::new(),
         expect_app: None,
@@ -3377,10 +3487,31 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
     // Instant commands run without the planner: no network, no key.
     let result = match crate::instant::parse(&cfg.task) {
         Some(list) => run.run_instant(list),
+        None if instant_click_on() && !cfg.spoken && cfg.mode != Mode::Guide => match run.instant_click(&cfg.task) {
+            Some(Ok((o, s))) if o != Outcome::Failed => Ok((o, s)),
+            _ => run.drive(),
+        },
         None => run.drive(),
     };
     let (outcome, summary) = result.unwrap_or_else(|e| (Outcome::Failed, format!("{e:#}")));
     (outcome, summary, run.t)
+}
+
+/// OXIDIVE_INSTANT_CLICK=1 turns on the strict instant click (rival idea 1).
+fn instant_click_on() -> bool {
+    std::env::var("OXIDIVE_INSTANT_CLICK").is_ok_and(|v| v == "1")
+}
+
+/// OXIDIVE_HANDBACK=1: a recent real mouse move pauses the run in the
+/// foreground too, even before Oxidive has placed the pointer (rival idea 2).
+fn handback_on() -> bool {
+    std::env::var("OXIDIVE_HANDBACK").is_ok_and(|v| v == "1")
+}
+
+/// OXIDIVE_FENCE=1: the window guard also checks the first action of a
+/// reply against the window list of the look it was planned on (rival idea 3).
+fn fence_on() -> bool {
+    std::env::var("OXIDIVE_FENCE").is_ok_and(|v| v == "1")
 }
 
 /// Ask the stronger model whether the screen shows the task complete.

@@ -897,6 +897,127 @@ fn web_inner(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// Rival idea 1, measured without input: for each app (by pid), how long a
+/// read of its controls takes, and what "click <name>" would do for every
+/// name in it, by today's early rule and by the strict one.
+#[cfg(target_os = "macos")]
+fn ax_bench(args: &[String]) -> Result<()> {
+    use oxidive_core::engine::early;
+    let pids: Vec<i32> = arg(args, "--pids").unwrap_or_default().split(',').filter_map(|p| p.trim().parse().ok()).collect();
+    for pid in pids {
+        let mut times = Vec::new();
+        let mut snap = oxidive_core::macos::ax_snapshot(pid);
+        for _ in 0..4 {
+            let s = oxidive_core::macos::ax_snapshot(pid);
+            times.push(s.ms);
+            snap = s;
+        }
+        times.sort_by(f64::total_cmp);
+        let els = &snap.elements;
+        let mut names: Vec<String> = els.iter().map(|e| e.name.clone()).collect();
+        names.sort();
+        names.dedup();
+        let inside = |e: &oxidive_core::target::Element| {
+            let (x, y) = e.center();
+            e.role == "AXMenuBarItem" || snap.window.as_ref().is_none_or(|w| x >= w.x && x <= w.x + w.w && y >= w.y && y <= w.y + w.h)
+        };
+        let (mut cur, mut cur_text, mut cur_off, mut strict, mut strict_off_role, mut safe_names, mut dup) = (0, 0, 0, 0, 0, 0, 0);
+        let mut examples: Vec<String> = Vec::new();
+        for n in &names {
+            let clause = format!("click {}", n.to_lowercase());
+            if early::click_target(&clause).is_none() {
+                continue;
+            }
+            safe_names += 1;
+            let exact: Vec<_> = els.iter().filter(|e| e.w > 0.0 && e.h > 0.0 && oxidive_core::target::match_score(&clause[6..], &e.name) == 2).collect();
+            if exact.len() > 1 {
+                dup += 1;
+            }
+            if let Some(list) = early::action(&clause, els, (1.0, 1.0)) {
+                if list[0].0 == "click" {
+                    cur += 1;
+                    let e = exact[0];
+                    if !early::INTERACTIVE.contains(&e.role.as_str()) {
+                        cur_text += 1;
+                        if examples.len() < 6 {
+                            examples.push(format!("text:{}:{}", e.role, safety_short(&e.name)));
+                        }
+                    }
+                    if !inside(e) {
+                        cur_off += 1;
+                        if examples.len() < 12 {
+                            examples.push(format!("off:{}:{}", e.role, safety_short(&e.name)));
+                        }
+                    }
+                }
+            }
+            if early::strict_click(&clause, els, snap.window.as_ref(), snap.truncated).is_some() {
+                strict += 1;
+            } else if early::strict_click(&clause, els, snap.window.as_ref(), false).is_some() {
+                strict_off_role += 1; // only the truncation kept it back
+            }
+        }
+        println!(
+            "{}",
+            json!({"pid": pid, "elements": els.len(), "truncated": snap.truncated, "read_ms_median": times[times.len() / 2], "read_ms_max": times[times.len() - 1],
+                "safe_click_names": safe_names, "dup_names": dup, "current_fires": cur, "current_on_text": cur_text, "current_off_window": cur_off,
+                "strict_fires": strict, "strict_blocked_by_truncation": strict_off_role, "examples": examples})
+        );
+    }
+    Ok(())
+}
+
+/// Rival idea 3, measured without input: how often the screen changes in
+/// the time a planner thinks, as a whole, as a window list, and around the
+/// front app's controls (where a planned click would land).
+#[cfg(target_os = "macos")]
+fn stale_bench(args: &[String]) -> Result<()> {
+    use oxidive_core::vision;
+    const ROLES: [&str; 12] = ["AXButton", "AXLink", "AXMenuItem", "AXTab", "AXCheckBox", "AXRadioButton", "AXTextField", "AXSearchField", "AXPopUpButton", "AXRow", "AXCell", "AXComboBox"];
+    let n: usize = arg(args, "--pairs").and_then(|v| v.parse().ok()).unwrap_or(50);
+    let gap: u64 = arg(args, "--gap-ms").and_then(|v| v.parse().ok()).unwrap_or(800);
+    let mut d = open_desktop(false)?;
+    let (pw, _) = d.points();
+    for i in 0..n {
+        let a = d.grab()?;
+        let sig_a = d.window_signature();
+        let app_a = d.front_app().unwrap_or_default();
+        let els = d.elements();
+        std::thread::sleep(std::time::Duration::from_millis(gap));
+        let t = std::time::Instant::now();
+        let b = d.grab()?;
+        let grab_ms = t.elapsed().as_secs_f64() * 1000.0;
+        let sig_b = d.window_signature();
+        let app_b = d.front_app().unwrap_or_default();
+        let s = a.w as f64 / pw;
+        let whole = vision::tile_diff(&a, &b).fraction();
+        let ctrls: Vec<_> = els.iter().filter(|e| ROLES.contains(&e.role.as_str()) && e.w > 4.0 && e.h > 4.0).collect();
+        let step = (ctrls.len() / 8).max(1);
+        let mut regions = 0;
+        let mut changed = 0;
+        let mut changed_strong = 0;
+        for e in ctrls.iter().step_by(step).take(8) {
+            let (cx, cy) = e.center();
+            let r = (((cx - 60.0).max(0.0) * s) as usize, ((cy - 30.0).max(0.0) * s) as usize, (120.0 * s) as usize, (60.0 * s) as usize);
+            let c = vision::changed_in(&a, &b, r);
+            regions += 1;
+            if c > 0.02 {
+                changed += 1;
+            }
+            if c > 0.25 {
+                changed_strong += 1;
+            }
+        }
+        println!("{}", json!({"i": i, "app_a": app_a, "same_app": app_a == app_b, "windows_changed": sig_a != sig_b, "whole_changed": whole, "regions": regions, "regions_changed": changed, "regions_changed_25": changed_strong, "grab_ms": grab_ms}));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn safety_short(s: &str) -> String {
+    s.chars().take(30).collect()
+}
+
 fn main() -> Result<()> {
     install_panic_hook();
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -915,6 +1036,8 @@ fn main() -> Result<()> {
         Some("flyer") => flyer(&args, fake),
         Some("tapper") => tapper(&args, fake),
         Some("web") => web(&args),
+        Some("ax-bench") => ax_bench(&args),
+        Some("stale-bench") => stale_bench(&args),
         // The resident Chrome link holder (started by the first user of the link).
         #[cfg(unix)]
         Some("web-link") => {
