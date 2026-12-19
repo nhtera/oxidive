@@ -17,6 +17,7 @@ use crate::target::{Element, Resolved, match_score, resolve};
 use crate::vision;
 
 mod early;
+mod grid;
 mod names;
 mod prompt;
 mod web;
@@ -194,6 +195,8 @@ struct Totals {
     reconnects: usize,
     /// Times the run waited for the user to stop typing.
     user_pauses: usize,
+    /// Replies cut short by the window guard.
+    guard_stops: usize,
 }
 
 impl Totals {
@@ -208,6 +211,7 @@ impl Totals {
         self.held += o.held;
         self.unverified += o.unverified;
         self.user_pauses += o.user_pauses;
+        self.guard_stops += o.guard_stops;
         self.undo.extend(o.undo.iter().cloned());
         self.undo_partial |= o.undo_partial;
         self.reconnects += o.reconnects;
@@ -261,6 +265,8 @@ struct Run<'a> {
     /// Text typed this task that no field showed afterwards (the click
     /// before it missed the field): a done is sent back once while it is set.
     typed_missing: Option<String>,
+    /// The controls of the last look, by their row number minus one.
+    rows: Vec<Element>,
     /// The text field the last click went to: typing should land there.
     last_field: Option<String>,
     /// The last key was Return and nothing on screen changed: a page that
@@ -319,6 +325,21 @@ struct Run<'a> {
     /// whether the app's window changed.
     last_after: Option<crate::vision::Frame>,
     prev_after: Option<crate::vision::Frame>,
+    /// The text lane (OXIDIVE_TEXT_LANE=1): a grid of short texts in the
+    /// front window goes to the planner as text, and turns after key-only
+    /// replies go without a screenshot.
+    text_lane: bool,
+    lattice: grid::Lattice,
+    /// The grid as last read, and in which window ("app: title").
+    grid_now: Option<String>,
+    grid_window: String,
+    /// Text-only turns since the last full look.
+    fast_turns: u32,
+    /// The look of the turn now being planned (ms) and whether it was a fast one.
+    turn_look_ms: f64,
+    turn_fast: bool,
+    /// Move keys pressed so far (for the trace: replaying a seeded game checks every grid sent).
+    moves_sent: usize,
     t: Totals,
     start: Instant,
 }
@@ -395,6 +416,27 @@ impl Run<'_> {
         let ambient = if self.cfg.game {
             std::thread::sleep(Duration::from_millis(30));
             Some(vision::changed_tiles(&before, &self.d.grab()?))
+        } else if std::env::var("OXIDIVE_SETTLE_REGION").map_or(true, |v| v != "0") {
+            // After cua-driver's armed damage region: only the front app's
+            // windows (and the menu bar strip) can answer the action; another
+            // app animating elsewhere (a video, a game, a clock) no longer
+            // keeps the wait going to its cap. Measured in the live
+            // regression: 1.07 s to 0.78 s of waiting per action.
+            let app = self.d.front_app().unwrap_or_default();
+            let wins = if app.is_empty() { Vec::new() } else { self.d.app_windows(&app) };
+            if wins.is_empty() {
+                None
+            } else {
+                let sc = self.scale;
+                let (tx, ty) = (before.w.div_ceil(vision::TILE), before.h.div_ceil(vision::TILE));
+                let t = vision::TILE as f64;
+                Some((0..ty).flat_map(|y| (0..tx).map(move |x| (x, y))).map(|(x, y)| {
+                    let (x0, y0) = (x as f64 * t / sc, y as f64 * t / sc);
+                    let (x1, y1) = (x0 + t / sc, y0 + t / sc);
+                    let inside = y0 < 40.0 || wins.iter().any(|w| x0 < w[0] + w[2] + 20.0 && w[0] - 20.0 < x1 && y0 < w[1] + w[3] + 20.0 && w[1] - 20.0 < y1);
+                    !inside
+                }).collect::<Vec<bool>>())
+            }
         } else {
             None
         };
@@ -591,6 +633,152 @@ impl Run<'_> {
         }
     }
 
+    /// The text lane: the grid in the front window now, read from that
+    /// window's own elements (7-30 ms), while it is the window of the last
+    /// full look. None when it changed or shows no grid.
+    fn read_grid(&mut self) -> Option<String> {
+        let app = self.d.front_app().unwrap_or_default();
+        let window = format!("{app}: {}", self.d.window_title().unwrap_or_default());
+        if window != self.grid_window {
+            self.grid_now = None;
+            return None;
+        }
+        let els = self.d.window_elements();
+        self.grid_now = self.lattice.read(&els, &window);
+        self.grid_now.clone()
+    }
+
+    /// The text lane: press a move key and wait for the grid to settle,
+    /// instead of comparing screenshots.
+    /// Returns the share of cells that changed (%) and the wait (ms).
+    fn key_by_grid(&mut self, combo: &str) -> Result<(f64, f64)> {
+        let before = self.grid_now.clone().unwrap_or_default();
+        let t0 = Instant::now();
+        self.d.key(combo)?;
+        self.own_input_at = Some(Instant::now());
+        if self.cmd_to_act.is_none() {
+            self.cmd_to_act = Some(ms(self.call_started.elapsed()));
+        }
+        self.state(State::Settling, "Waiting for the screen");
+        // Settled: a grid that differs from before, with no cell holding two
+        // texts, read the same twice at least 40 ms apart. Unchanged: the old
+        // grid for 250 ms. Neither within 400 ms: unsettled (a full look next).
+        // (Round 2 took the first read that differed: a quarter of the boards
+        // sent were caught half drawn.)
+        let mut since: Option<(String, Instant)> = None;
+        let now = loop {
+            std::thread::sleep(Duration::from_millis(10));
+            let Some(g) = self.read_grid() else { break None };
+            let clean = self.lattice.collisions == 0;
+            if clean && g == before {
+                since = None;
+                // 120 ms caught real moves late (16 of 25 'moved nothing' in the
+                // first round-3 game were real); changes show by 250 ms.
+                if t0.elapsed() >= Duration::from_millis(250) {
+                    break Some(g);
+                }
+            } else if clean {
+                match &since {
+                    Some((s, at)) if *s == g => {
+                        if at.elapsed() >= Duration::from_millis(40) {
+                            break Some(g);
+                        }
+                    }
+                    _ => since = Some((g, Instant::now())),
+                }
+            } else {
+                since = None;
+            }
+            if t0.elapsed() > Duration::from_millis(400) {
+                self.grid_now = None;
+                break None;
+            }
+        };
+        let settle = ms(t0.elapsed());
+        self.t.settle += settle;
+        // A grid that can no longer be read counts as a change (the next turn is a full look).
+        let changed = match now {
+            None => 100.0,
+            Some(g) => {
+                let (a, b): (Vec<&str>, Vec<&str>) = (before.split_whitespace().collect(), g.split_whitespace().collect());
+                let diff = a.iter().zip(&b).filter(|(x, y)| x != y).count() + a.len().abs_diff(b.len());
+                100.0 * diff as f64 / a.len().max(b.len()).max(1) as f64
+            }
+        };
+        Ok((changed, settle))
+    }
+
+    /// The text lane's lean turns: fresh streamed requests with the grid as
+    /// text, keys pressed as they come, until something needs a full look.
+    /// Ok(one line for the task's conversation), or Err(how the run ends).
+    fn lean_lane(&mut self, mut grid: String) -> Result<std::result::Result<String, (Outcome, String)>> {
+        let key = self.planner.key.clone().unwrap_or_default();
+        let base = self.planner.url.clone();
+        let effort = Some(self.cfg.reasoning.clone()).filter(|r| !r.is_empty()).or_else(|| std::env::var("OXIDIVE_REASONING").ok()).unwrap_or_default();
+        let goal = goal_number(&self.cfg.task);
+        let (mut pressed, mut turns, mut last_noop) = (Vec::<String>::new(), 0usize, false);
+        let reason = loop {
+            if self.ctl.stopped() {
+                return Ok(Err((Outcome::Stopped, "Stopped".into())));
+            }
+            if self.ctl.has_said() || (!self.cfg.background && self.user_took_over()) {
+                break "the user stepped in";
+            }
+            if turns >= 20 {
+                break "20 lean turns in a row";
+            }
+            if goal.as_ref().is_some_and(|n| grid.split_whitespace().any(|w| w == n)) {
+                break "the number the task asks for shows on the grid";
+            }
+            // Adaptive: a careful single key when the grid is nearly full or the last batch hit a key that moved nothing.
+            let low = crate::lean::low_empty().is_some_and(|e| crate::lean::empty_cells(&grid) <= e || last_noop);
+            let n_keys = if low { crate::lean::low_keys() } else { crate::lean::BATCH };
+            let dead: Vec<String> = self.dead_moves.iter().cloned().collect();
+            let input = crate::lean::message(&self.cfg.task, &grid, &pressed, &dead);
+            let moves_before = self.moves_sent;
+            self.state(State::Thinking, "Thinking");
+            let (eff, max_out) = if low { ("low".to_string(), crate::lean::LOW_MAX_OUT) } else { (effort.clone(), 24) };
+            let r = match crate::lean::ask(&base, &key, &self.cfg.model, &eff, &crate::lean::reply_rule(n_keys), &input, max_out) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("{e:#}");
+                    break "a lean request failed";
+                }
+            };
+            self.t.looks += 1;
+            self.t.think += r.total_ms;
+            let answer = crate::lean::parse(&r.text, n_keys);
+            let Some(crate::lean::Answer::Keys(keys)) = answer else {
+                turn_trace(&json!({"lean": true, "think_ms": r.total_ms.round(), "first_ms": r.first_ms.round(), "reply": r.text, "grid": grid, "low": low, "moves_before": moves_before}));
+                break if answer == Some(crate::lean::Answer::Look) { "the model asked to look" } else { "a reply that was not keys" };
+            };
+            self.t.actions += 1;
+            let settle_before = self.t.settle;
+            let call = FnCall { id: String::new(), name: "key".into(), args: json!({"combo": keys.join(", ")}) };
+            let next = self.execute(&call, r.total_ms)?;
+            turn_trace(&json!({"lean": true, "think_ms": r.total_ms.round(), "first_ms": r.first_ms.round(), "keys": keys.len(), "settle_ms": (self.t.settle - settle_before).round(), "grid": grid, "low": low, "reply": r.text, "moves_before": moves_before}));
+            turns += 1;
+            match next {
+                Next::Ok(v) => {
+                    let went: Vec<String> = match v["pressed"].as_array() {
+                        Some(a) => a.iter().filter_map(|k| k.as_str().map(str::to_string)).collect(),
+                        None => keys.clone(),
+                    };
+                    last_noop = v["moved_nothing"].as_array().is_some_and(|a| !a.is_empty()) || v["screen_changed_percent"].as_f64().is_some_and(|c| c < 0.5);
+                    pressed.extend(went);
+                }
+                Next::Failed(_) => last_noop = true,
+                Next::End(o, s) => return Ok(Err((o, s))),
+                Next::Done(_) => {}
+            }
+            match self.grid_now.clone() {
+                Some(g) if self.lattice.collisions == 0 => grid = g,
+                _ => break "the grid could not be read settled",
+            }
+        };
+        Ok(Ok(format!("Fast lane: {turns} text turn(s) pressed {}; it ended because {reason}. The screen now follows.", if pressed.is_empty() { "nothing".to_string() } else { pressed.join(", ") })))
+    }
+
     /// How many controls and texts on screen show this number.
     fn goal_count(&mut self, n: &str) -> usize {
         let has = |t: &str| t.split(|c: char| !c.is_ascii_digit()).any(|w| w == n);
@@ -620,7 +808,14 @@ impl Run<'_> {
         if call.name == "key" && call.args["combo"].as_str().is_some_and(|c| c.contains(',')) {
             let combos: Vec<String> = call.args["combo"].as_str().unwrap_or("").split(',').map(|c| c.trim().to_string()).filter(|c| !c.is_empty()).take(12).collect();
             let (mut pressed, mut moved_nothing, mut skipped) = (Vec::new(), Vec::new(), Vec::new());
+            let mut after_no_move: Vec<String> = Vec::new();
             for c in combos {
+                // The text lane: the rest of a batch was planned for a board the
+                // key that moved nothing did not make, so it is not pressed.
+                if self.text_lane && !moved_nothing.is_empty() {
+                    after_no_move.push(c);
+                    continue;
+                }
                 if is_move_key(&c) && self.dead_moves.contains(&c.to_lowercase()) {
                     skipped.push(c);
                     continue;
@@ -645,6 +840,9 @@ impl Run<'_> {
             let mut r = json!({"ok": true, "pressed": pressed, "moved_nothing": moved_nothing});
             if !skipped.is_empty() {
                 r["not_pressed"] = json!(format!("{} moved nothing last time and nothing has moved since", skipped.join(", ")));
+            }
+            if !after_no_move.is_empty() {
+                r["not_pressed_after_a_move_that_moved_nothing"] = json!(after_no_move.join(", "));
             }
             if !self.dead_moves.is_empty() {
                 let left: Vec<&str> = ["up", "down", "left", "right"].into_iter().filter(|d| !self.dead_moves.contains(*d)).collect();
@@ -935,7 +1133,21 @@ impl Run<'_> {
                 let mods: Vec<String> = a["modifiers"].as_array().map(|v| v.iter().filter_map(|m| m.as_str().map(str::to_string)).collect()).unwrap_or_default();
                 let count = a["count"].as_u64().unwrap_or(1).clamp(1, 3) as u32;
                 let t = Instant::now();
-                let (r, all) = self.locate(&label, aim, entry);
+                // A row number from visible_controls names the control
+                // exactly: no guess at a point, no name to match.
+                let row = a["row"].as_u64().and_then(|n| self.rows.get((n as usize).checked_sub(1)?)).cloned();
+                let label = match &row {
+                    Some(e) if label.trim().is_empty() => e.name.clone(),
+                    _ => label,
+                };
+                let (r, all) = match row {
+                    Some(e) => {
+                        let (x, y) = e.center();
+                        entry["row"] = a["row"].clone();
+                        (Resolved::Click { x, y, what: e.describe(), how: "row", verified: true, el: Some(e) }, Vec::new())
+                    }
+                    None => self.locate(&label, aim, entry),
+                };
                 let find = ms(t.elapsed());
                 self.t.find += find;
                 entry["find_ms"] = json!((find * 10.0).round() / 10.0);
@@ -1317,7 +1529,14 @@ impl Run<'_> {
                         } else {
                             self.policy
                         };
-                        let (changed, settle) = match self.act((-9999, -9999), policy, |d| {
+                        let by_grid = self.text_lane && arrow && !typing && self.grid_now.is_some();
+                        if by_grid {
+                            entry["grid_settle"] = json!(true);
+                        }
+                        let pressed = if by_grid {
+                            self.key_by_grid(&v)
+                        } else {
+                            self.act((-9999, -9999), policy, |d| {
                             if replace {
                                 d.key("cmd+a")?;
                             }
@@ -1327,7 +1546,12 @@ impl Run<'_> {
                                 return Ok(());
                             }
                             if typing { d.type_text(&v) } else { d.key(&v) }
-                        }) {
+                            })
+                        };
+                        if arrow {
+                            self.moves_sent += 1;
+                        }
+                        let (changed, settle) = match pressed {
                             Ok(r) => r,
                             Err(e) => return Ok(Next::Failed(json!({"ok": false, "error": format!("{e:#}")}))),
                         };
@@ -1709,7 +1933,8 @@ impl Run<'_> {
                 let gave_up = ["cannot", "can't", "could not", "game over", "no moves", "không thể", "kết thúc", "hết nước", "không đạt", "chưa đạt"].iter().any(|w| summary.to_lowercase().contains(w));
                 if mode == Mode::Act && self.goal_checks < if gave_up { 1 } else { 6 } {
                     if let Some(n) = goal_number(&self.cfg.task) {
-                        let shown = self.goal_count(&n) > self.goal_base.unwrap_or(0);
+                        let in_grid = self.text_lane && self.read_grid().or(self.grid_now.clone()).is_some_and(|g| g.split_whitespace().any(|w| w == n));
+                        let shown = in_grid || self.goal_count(&n) > self.goal_base.unwrap_or(0);
                         if !shown {
                             self.goal_checks += 1;
                             return Ok(Next::Failed(json!({"ok": false, "error": format!("not done: the task is to reach {n}, and {n} does not show on the screen yet. Keep going (several moves per reply) until it shows; call done early only if it truly cannot be reached (the game is over), and say so.")})));
@@ -2286,7 +2511,8 @@ The assistant reports: {summary}", self.cfg.task.trim());
             Some(p) => self.d.app_elements(p),
             None => self.d.elements(),
         };
-        let names = visible_names(&self.cached, self.points, 150);
+        let (names, rows) = visible_rows(&self.cached, self.points, 150);
+        self.rows = rows;
         self.t.find += ms(t.elapsed());
         // Leaner looks: in the same window, only the controls that came and
         // went since the last look, when that is much shorter than the list.
@@ -2294,7 +2520,8 @@ The assistant reports: {summary}", self.cfg.task.trim());
         let list: Vec<String> = names.split(" | ").map(str::to_string).filter(|n| !n.is_empty()).collect();
         let mut ctx = json!({"frontmost_app": app});
         let (last_window, last) = &self.sent_names;
-        if *last_window == window && !last.is_empty() {
+        // The numbered list goes whole every look: its numbers are for this look only.
+        if false && *last_window == window && !last.is_empty() {
             let added: Vec<&String> = list.iter().filter(|n| !last.contains(n)).collect();
             let gone: Vec<&String> = last.iter().filter(|n| !list.contains(n)).collect();
             if added.len() + gone.len() < list.len() / 2 {
@@ -2306,6 +2533,13 @@ The assistant reports: {summary}", self.cfg.task.trim());
             }
         } else {
             ctx["visible_controls"] = json!(names);
+        }
+        if self.text_lane {
+            self.grid_now = self.lattice.read(&self.cached, &window);
+            if let Some(g) = &self.grid_now {
+                ctx["grid_text"] = json!(g);
+            }
+            self.grid_window = window.clone();
         }
         self.sent_names = (window, list);
         // Per-app notes, only for the app in front: the user's, then what
@@ -2614,11 +2848,12 @@ The assistant reports: {summary}", self.cfg.task.trim());
         live.send_frame(&jpeg)?;
         let ctx = self.context();
         live.send_text(&format!(
-            "{}\nThe frontmost app is {}; use what is already open instead of launching it again.\nIts visible controls, by name: {}{}",
+            "{}\nThe frontmost app is {}; use what is already open instead of launching it again.\nIts visible controls, by name: {}{}{}",
             opening(self.cfg),
             ctx["frontmost_app"].as_str().unwrap_or("unknown"),
             ctx["visible_controls"].as_str().unwrap_or(""),
-            ctx["notes_for_this_app"].as_str().map(|n| format!("\nThe user's notes for this app: {n}")).unwrap_or_default()
+            ctx["notes_for_this_app"].as_str().map(|n| format!("\nThe user's notes for this app: {n}")).unwrap_or_default(),
+            ctx["grid_text"].as_str().map(|g| format!("\nA grid of texts in the front window, read exactly (grid_text: rows top to bottom, cells left to right, '.' empty):\n{g}")).unwrap_or_default()
         ))?;
         if self.cfg.spoken && !self.stream_spoken_task(&mut live)? {
             let msg = if self.cfg.language.starts_with("vi") {
@@ -2716,12 +2951,33 @@ The assistant reports: {summary}", self.cfg.task.trim());
                         let think = ms(waiting_since.elapsed());
                         self.t.looks += 1;
                         self.t.think += think;
+                        let settle_before = self.t.settle;
+                        let keys_in_reply: usize = calls.iter().filter(|c| c.name == "key").map(|c| c.args["combo"].as_str().unwrap_or("").split(',').filter(|k| !k.trim().is_empty()).count()).sum();
+                        let keys_only = calls.iter().all(|c| c.name == "key");
                         let mut results: Vec<(FnCall, Value)> = Vec::new();
                         let mut finished = None;
                         let mut paused = false;
+                        // After cua-driver's run_plan: the window list at the
+                        // start of the reply. If a window, sheet or dialog opens
+                        // or closes between two of its actions, the rest do not
+                        // run: they were planned for a screen that is gone (it
+                        // stopped 5 of 5 typings into the wrong document).
+                        let guard = std::env::var("OXIDIVE_GUARD").map_or(true, |v| v != "0") && self.cfg.mode == Mode::Act;
+                        let mut windows_then = if guard { self.d.window_signature() } else { None };
+                        let mut expected_change = false;
                         for (i, call) in calls.iter().enumerate() {
                             if self.ctl.stopped() {
                                 return Ok((Outcome::Stopped, "Stopped".into()));
+                            }
+                            if guard && i > 0 {
+                                let now = self.d.window_signature();
+                                if now != windows_then && !expected_change {
+                                    self.t.guard_stops += 1;
+                                    results.extend(calls[i..].iter().map(|c| (c.clone(), skipped("a window, sheet or dialog opened or closed after the previous action, so these did not run: look at the new screen and plan again"))));
+                                    break;
+                                }
+                                windows_then = now;
+                                expected_change = false;
                             }
                             // In background mode the pointer is the user's to use.
                             let took_over = !self.cfg.background && self.user_took_over();
@@ -2793,6 +3049,7 @@ The assistant reports: {summary}", self.cfg.task.trim());
                                     let want = call.args["expect"].as_str().unwrap_or("").to_string();
                                     let seen = self.expect_seen(&want);
                                     v["expect_met"] = json!(seen);
+                                    expected_change = seen;
                                     results.push((call.clone(), v));
                                     if !seen && i + 1 < calls.len() {
                                         results.extend(calls[i + 1..].iter().map(|c| (c.clone(), skipped("the previous action's expect did not show, so these did not run"))));
@@ -2829,8 +3086,30 @@ The assistant reports: {summary}", self.cfg.task.trim());
                             live.close();
                             return Ok((Outcome::Done, format!("Dry run: the first look planned {} action(s). Nothing was clicked.", calls.len())));
                         }
+                        if self.text_lane {
+                            turn_trace(&json!({"think_ms": think.round(), "look_ms": self.turn_look_ms.round(), "fast": self.turn_fast, "keys": keys_in_reply, "calls": calls.len(), "settle_ms": (self.t.settle - settle_before).round()}));
+                        }
                         self.state(State::Thinking, "Looking at the screen");
                         let more = self.ctl.take_said();
+                        // The text lane: after a reply of keys only, with the grid
+                        // known and its lattice settled, the next keys come from
+                        // lean, stateless text turns (lean.rs) until the model asks
+                        // to look, the goal number shows or anything else happens;
+                        // then this conversation gets one line of what was pressed
+                        // and a full look.
+                        let look_started = Instant::now();
+                        let lean_ok = self.text_lane && keys_only && self.grid_now.is_some() && !paused && more.is_empty() && !renew && self.cfg.mode == Mode::Act && self.planner.url.starts_with("http") && self.planner.key.is_some();
+                        if let Some(g) = if lean_ok { self.read_grid().filter(|_| self.lattice.stable()) } else { None } {
+                            match self.lean_lane(g)? {
+                                Ok(line) => {
+                                    if let Some(first) = results.first_mut() {
+                                        first.1["fast_lane"] = json!(line);
+                                    }
+                                }
+                                Err((o, s)) => return Ok((o, s)),
+                            }
+                        }
+                        self.fast_turns = 0;
                         // Slow phases are written to the log: a task once sat here
                         // for minutes and the cause was not visible.
                         let phase = Instant::now();
@@ -2848,6 +3127,9 @@ The assistant reports: {summary}", self.cfg.task.trim());
                             }
                             if let Some(n) = ctx.get("notes_for_this_app") {
                                 first.1["notes_for_this_app"] = n.clone();
+                            }
+                            if let Some(g) = ctx.get("grid_text") {
+                                first.1["grid_text"] = g.clone();
                             }
                             if !more.is_empty() {
                                 first.1["user_adds"] = json!(more.join(" "));
@@ -2888,6 +3170,7 @@ The assistant reports: {summary}", self.cfg.task.trim());
                                 eprintln!("slow: sending to the planner took {:.1} s", phase.elapsed().as_secs_f64());
                             }
                         }
+                        (self.turn_look_ms, self.turn_fast) = (ms(look_started.elapsed()), false);
                         waiting_since = Instant::now();
                     }
                 }
@@ -3047,6 +3330,7 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         quotes_checked: false,
         typed_missing: None,
         last_field: None,
+        rows: Vec::new(),
         return_noop: false,
         goal_checks: 0,
         goal_base: None,
@@ -3071,6 +3355,14 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         web_on: !cfg.game && web_ready(cfg.web_link),
         last_after: None,
         prev_after: None,
+        text_lane: text_lane(),
+        lattice: Default::default(),
+        grid_now: None,
+        grid_window: String::new(),
+        fast_turns: 0,
+        turn_look_ms: 0.0,
+        turn_fast: false,
+        moves_sent: 0,
         t: Totals::default(),
         start: Instant::now(),
     };
@@ -3220,6 +3512,20 @@ mod tests;
 pub(crate) fn is_browser(app: &str) -> bool {
     let a = app.to_lowercase();
     ["chrome", "safari", "firefox", "arc", "brave", "edge", "chromium", "vivaldi", "opera", "orion", "zen"].iter().any(|b| a.contains(b))
+}
+
+/// The text lane (grid read as text, lean key-only turns), on unless OXIDIVE_TEXT_LANE=0.
+pub(crate) fn text_lane() -> bool {
+    std::env::var("OXIDIVE_TEXT_LANE").map_or(true, |v| v.trim() != "0")
+}
+
+/// One line per planner turn in ~/Library/Logs/Oxidive/turn-trace.log (only
+/// when that file exists): model time, settle, look, fast or full, keys.
+fn turn_trace(v: &Value) {
+    let file = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Library/Logs/Oxidive/turn-trace.log");
+    if file.exists() {
+        let _ = std::fs::OpenOptions::new().append(true).open(&file).and_then(|mut f| std::io::Write::write_all(&mut f, format!("{v}\n").as_bytes()));
+    }
 }
 
 /// An arrow key or WASD: how key-played games (2048) are moved.

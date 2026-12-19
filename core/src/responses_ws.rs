@@ -21,6 +21,7 @@ type Ws = WebSocket<MaybeTlsStream<TcpStream>>;
 /// Pictures one chain may hold on the server; past it the context starts
 /// over with only the task and the newest screen.
 const MAX_PICTURES: usize = 6;
+const TEXT_TURNS_PER_PICTURE: usize = 5;
 
 pub struct WsResponses {
     url: String,
@@ -33,6 +34,8 @@ pub struct WsResponses {
     /// The reply the next request goes on from.
     prev: Option<String>,
     pictures: usize,
+    /// Turns sent with text only (the text lane) since the context started over.
+    text_turns: usize,
     /// What the next request adds.
     pending: Vec<Value>,
     /// The task's first words, kept to start the context over.
@@ -69,6 +72,7 @@ impl WsResponses {
             ws: None,
             prev: None,
             pictures: 0,
+            text_turns: 0,
             pending: Vec::new(),
             task: None,
             frame: None,
@@ -100,8 +104,10 @@ impl WsResponses {
     fn request(&mut self) {
         // Too many pictures on the server: start over with the task and
         // what is new (results as text, the newest screen).
-        if self.prev.is_some() && self.pictures > MAX_PICTURES {
+        // Text-only turns are small: five of them weigh like one picture.
+        if self.prev.is_some() && self.pictures + self.text_turns / TEXT_TURNS_PER_PICTURE > MAX_PICTURES {
             self.prev = None;
+            self.text_turns = 0;
             let mut text = format!("{}\n\n(Earlier steps of this task were done and are left out here.)", self.task.clone().unwrap_or_default());
             let mut image = None;
             for item in self.pending.drain(..) {
@@ -232,6 +238,25 @@ impl Session for WsResponses {
             }
             None => self.waiting_frame = true,
         }
+        Ok(())
+    }
+
+    fn text_turns(&self) -> bool {
+        true
+    }
+
+    fn send_results_text(&mut self, results: &[(FnCall, Value)], text: &str) -> Result<()> {
+        for (c, r) in results {
+            let mut r = r.clone();
+            crate::redact::value(&mut r);
+            self.pending.push(json!({"type": "function_call_output", "call_id": c.id, "output": r.to_string()}));
+        }
+        self.waiting_frame = false;
+        self.frame = None;
+        self.text_turns += 1;
+        let (text, _) = crate::redact::text(text);
+        self.user_turn(&text);
+        self.request();
         Ok(())
     }
 

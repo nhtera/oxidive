@@ -19,6 +19,30 @@ pub(super) fn visible_names(all: &[crate::target::Element], screen: (f64, f64), 
     names.join(" | ")
 }
 
+/// The controls on screen as a numbered list, "[1] Save | [2] Wi-Fi = 1",
+/// and the elements behind the numbers: the planner can click a row by its
+/// number (cua-driver's rows). Names that repeat keep each their own row,
+/// which is where a number helps most (two "Open" buttons).
+pub(super) fn visible_rows(all: &[crate::target::Element], screen: (f64, f64), n: usize) -> (String, Vec<crate::target::Element>) {
+    let mut rows: Vec<crate::target::Element> = Vec::new();
+    let mut text: Vec<String> = Vec::new();
+    for e in all {
+        let (cx, cy) = e.center();
+        let on = cx >= 0.0 && cy >= 0.0 && cx <= screen.0 && cy <= screen.1 && e.w >= 4.0 && e.h >= 4.0;
+        let name = e.name.trim();
+        if on && !name.is_empty() && name.len() <= 40 && !rows.iter().any(|r| r.name == e.name && r.x == e.x && r.y == e.y) {
+            let v = e.value.trim();
+            let n = rows.len() + 1;
+            text.push(if v.is_empty() || v.len() > 30 { format!("[{n}] {name}") } else { format!("[{n}] {name} = {v}") });
+            rows.push(e.clone());
+        }
+        if rows.len() >= n {
+            break;
+        }
+    }
+    (text.join(" | "), rows)
+}
+
 /// The names of the controls closest to a point, nearest first, without repeats.
 pub(super) fn nearby_names(all: &[crate::target::Element], aim: (f64, f64), n: usize) -> String {
     let mut v: Vec<&crate::target::Element> = all.iter().filter(|e| !e.name.trim().is_empty()).collect();

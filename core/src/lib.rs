@@ -13,6 +13,7 @@ pub mod flyer;
 pub mod http_planner;
 pub mod responses_ws;
 pub mod instant;
+pub mod lean;
 pub mod live;
 pub mod mcp;
 pub mod mcp_client;

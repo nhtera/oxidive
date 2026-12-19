@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.12.6, 2026-12-19
+
+Three ideas from cua-driver, measured on this Mac with Gemini Live before they went in:
+- After an action, Oxidive waits only for the app in front (and the menu bar) to settle; another app animating elsewhere no longer holds the wait to its cap. Live regression: 1.07 s to 0.78 s of waiting per action, 13.1 s to 10.3 s a scenario.
+- The controls on screen go to the model as a numbered list ("[12] Save"), and a click can name a row by its number instead of a guessed point. Gemini Live picked the right control 86% of the time instead of 77%, and answered first in 565 ms instead of 800 ms. Controls with the same name keep each their own row.
+- When a window, sheet or dialog opens or closes between two actions of one reply, the rest of the reply does not run. It stopped 5 of 5 typings into the wrong document in the test.
+
+Key-played games on a grid of text (2048 in a web page):
+- The board is read as text from Accessibility each turn (every board right in 635 checks), moves settle on the board itself, and turns that only press keys skip the screenshot and use a short streamed request (about 0.7 s of model time instead of 1.0 s), 3 moves a reply, with a careful low-effort turn when the board is nearly full. On the seeded 2048 test page with gpt-6.1-terra: 256 reached in 3 to 4 games of 10 at 67 to 141 s, where 0.12.5 reached it in 0 of 3.
+
+Regression with Terra: 32 of 35 with everything on (the middle-click scenario passed 3 of 3 on a rerun; clipboard read and Shortcuts feed failed as before).
+
 ## 0.12.5, 2026-12-19
 
 - OpenAI planners talk to OpenAI over one open connection (the Responses API on a WebSocket, fast tier), sending only what is new each turn. With gpt-6.1-terra a turn takes about 1.05 s instead of 1.6 s. Chat Completions stays for other servers, and OpenAI's newer models get max_completion_tokens instead of max_tokens, which they refused.

@@ -80,6 +80,22 @@ impl Desktop for MacDesktop {
         out
     }
 
+    fn window_elements(&mut self) -> Vec<Element> {
+        let mut out = Vec::new();
+        unsafe {
+            if !AXIsProcessTrusted() {
+                return out;
+            }
+            let Ok(app) = front_app_element() else { return out };
+            let app = app.as_CFTypeRef() as AXUIElementRef;
+            AXUIElementSetMessagingTimeout(app, 0.25);
+            let Some(w) = copy_attr(app, "AXFocusedWindow").or_else(|| copy_attr(app, "AXMainWindow")) else { return out };
+            let mut budget = 1500usize;
+            collect(w.as_CFTypeRef() as AXUIElementRef, &mut out, &mut budget, std::time::Instant::now() + std::time::Duration::from_millis(200));
+        }
+        out
+    }
+
     fn element_at(&mut self, x: f64, y: f64) -> Option<Element> {
         unsafe {
             if !AXIsProcessTrusted() {
@@ -667,6 +683,41 @@ impl Desktop for MacDesktop {
             walk_app(a.as_CFTypeRef() as AXUIElementRef, &mut out);
         }
         out
+    }
+
+    fn window_signature(&mut self) -> Option<String> {
+        use core_foundation::dictionary::CFDictionary;
+        use core_foundation::number::CFNumber;
+        unsafe extern "C" {
+            fn CGWindowListCopyWindowInfo(option: u32, relative_to: u32) -> CFArrayRef;
+        }
+        unsafe {
+            let app = front_app_element().ok()?;
+            let mut pid = 0;
+            AXUIElementGetPid(app.as_CFTypeRef() as AXUIElementRef, &mut pid);
+            // kCGWindowListOptionOnScreenOnly | ExcludeDesktopElements
+            let raw = CGWindowListCopyWindowInfo(1 | 16, 0);
+            if raw.is_null() {
+                return None;
+            }
+            let list: CFArray<CFDictionary<CFString, CFType>> = CFArray::wrap_under_create_rule(raw);
+            let num = |d: &CFDictionary<CFString, CFType>, k: &str| d.find(CFString::new(k)).and_then(|v| v.downcast::<CFNumber>()).and_then(|n| n.to_f64());
+            let mut wins: Vec<String> = Vec::new();
+            for d in list.iter() {
+                if num(&d, "kCGWindowOwnerPID") != Some(pid as f64) || num(&d, "kCGWindowLayer") != Some(0.0) {
+                    continue;
+                }
+                let id = num(&d, "kCGWindowNumber").unwrap_or(0.0);
+                let b = d.find(CFString::new("kCGWindowBounds")).and_then(|v| v.downcast::<CFDictionary>());
+                let frame = b.map(|b| {
+                    let b: CFDictionary<CFString, CFType> = CFDictionary::wrap_under_get_rule(b.as_concrete_TypeRef());
+                    ["X", "Y", "Width", "Height"].map(|k| num(&b, k).unwrap_or(0.0) as i64)
+                });
+                wins.push(format!("{id}:{frame:?}"));
+            }
+            wins.sort();
+            Some(format!("{pid}|{}", wins.join(",")))
+        }
     }
 
     fn window_title(&mut self) -> Option<String> {

@@ -148,6 +148,14 @@ pub trait Session: Send {
     fn send_frame(&mut self, jpeg: &[u8]) -> Result<()>;
     fn send_text(&mut self, text: &str) -> Result<()>;
     fn send_results(&mut self, results: &[(FnCall, Value)], jpeg: Option<&[u8]>) -> Result<()>;
+    /// Whether a turn can go with text only, no screenshot (the text lane).
+    fn text_turns(&self) -> bool {
+        false
+    }
+    /// The results and a text, without a screenshot, as the next turn.
+    fn send_results_text(&mut self, _results: &[(FnCall, Value)], _text: &str) -> Result<()> {
+        anyhow::bail!("this planner takes a screenshot every turn")
+    }
     /// The spoken task, streamed as it is said. Planners without audio
     /// input cannot take a spoken task.
     fn send_audio(&mut self, _data: &str) -> Result<()> {

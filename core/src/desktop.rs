@@ -23,6 +23,11 @@ pub trait Desktop {
     fn elements_near(&mut self, _x: f64, _y: f64) -> Vec<Element> {
         self.elements()
     }
+    /// Elements of the front window only, without the menu bar: quicker,
+    /// for reading a grid of texts between key presses. Defaults to elements().
+    fn window_elements(&mut self) -> Vec<Element> {
+        self.elements()
+    }
     /// The element that has keyboard focus.
     fn focused(&mut self) -> Option<Element>;
     /// The text in the focused field (never a password field).
@@ -178,6 +183,12 @@ pub trait Desktop {
     /// Private mode: named controls of one app, whether or not it is in front.
     fn app_elements(&mut self, _app: &str) -> Vec<Element> {
         self.elements()
+    }
+    /// The frontmost app and its on-screen windows (ids and frames), read
+    /// from the window server in about a millisecond. Two equal signatures
+    /// mean no window, sheet or dialog opened, closed or moved in between.
+    fn window_signature(&mut self) -> Option<String> {
+        None
     }
     /// Title of the frontmost app's focused window.
     fn window_title(&mut self) -> Option<String> {

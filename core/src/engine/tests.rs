@@ -1016,3 +1016,13 @@ fn a_done_before_the_goal_number_shows_goes_back_and_arrows_never_count_as_a_loo
     assert_ne!(r.summary.contains("loop"), true, "{}", r.summary);
     assert!(got.iter().any(|v| v.to_string().contains("the task is to reach 256")));
 }
+
+#[test]
+fn a_row_number_clicks_that_control_and_the_list_is_numbered() {
+    let mut d = FakeDesktop::new();
+    let script = vec![calls(&[("click", json!({"row": 2, "label": "Wi-Fi"}))]), calls(&[("done", json!({"summary": "ok"}))])];
+    let (r, _, got) = run(script, Mode::Act, &mut d, nothing);
+    assert_eq!(r.outcome, Outcome::Done, "{}", r.summary);
+    assert_eq!(d.clicks, vec![(100, 155)]);
+    assert!(got.iter().any(|v| v.to_string().contains("[2] Wi-Fi")));
+}

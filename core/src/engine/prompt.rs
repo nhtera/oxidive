@@ -26,7 +26,7 @@ Never type passwords or one-time codes: when a step needs one, or a choice only 
 To start or switch to an app use open_app, not Spotlight. If what you need is not visible, scroll the list or page that should hold it, naming a visible control inside that list as the scroll label, by 5 to 20 steps (each step is about 5% of the list). \
 To read a setting, read its value from visible_controls; never click a slider, switch, checkbox or pop-up unless the user asked to change that setting. \
 In Guide mode, show each step with draw (circle, arrow or highlight, with a short note) and then click it the way the user would; the user does the clicking. \
-Each look comes with frontmost_app and visible_controls, the names Accessibility reports for what is on screen (with = value for the state of sliders, switches, checkboxes and pop-ups; 1 means on): for click, use one of those names as the label whenever one fits; the point only breaks ties. If a click is refused, pick another name from the list.";
+Each look comes with frontmost_app and visible_controls, the names Accessibility reports for what is on screen (with = value for the state of sliders, switches, checkboxes and pop-ups; 1 means on): each control has a row number in brackets ([12] Save). To click a control in that list, give its row number as row, with its name as label; leave x and y out. Use label with x and y only for a spot that is not in the list (a canvas, a picture). If a click is refused, pick another row from the list.";
 
 pub(super) const GAME: &str = " GAME MODE: the screen is a real-time game that never stops moving, and each of your looks takes about a second, too slow to react to it. \
 Do not try to time single key presses against moving obstacles. For anything that needs a reaction, call reflex with the player's colour (player_color) so the Mac finds the player itself and watches the space just ahead of it, and the key to press. With player_color it runs until the game stops moving (game over), up to 5 minutes, so leave seconds out. Pass start_key (the key that starts the game) so the game starts and is watched in the same step. \
@@ -71,7 +71,29 @@ pub fn declarations_for(game: bool) -> Value {
 }
 
 pub(super) fn system_for(game: bool) -> String {
-    if game { format!("{SYSTEM}{GAME}") } else { SYSTEM.to_string() }
+    let system = if super::text_lane() { text_lane_system() } else { SYSTEM.to_string() };
+    if game { format!("{system}{GAME}") } else { system }
+}
+
+/// The text lane's advice for key-played turn-based games: no corner
+/// strategy (the worst of the variants measured on 2048) and no "one move
+/// per reply", but the batch rule that was fastest at the same win rate.
+const ONE_MOVE_ADVICE: &str = "choose each move from the board you see (one that merges equal tiles next to each other, or keeps the largest tile in its corner) and send one move per reply; add a second (comma separated: down, left) only when you are sure what the board will be after the first. Replies come back fast, so looking after every move costs little and plays far better. ";
+const CORNER_ADVICE: &str = "In a sliding-tile merge game (2048 and its kind), keep the largest tile in one corner: mostly alternate two directions toward that corner (such as down and left), use a third (right) only when neither of those moves anything, and the direction away from the corner (up) only as a last resort; keep playing without stopping to read the score. ";
+pub(super) const BATCH_ADVICE: &str = "choose the moves from the board (grid_text, when a result has it, is the board read exactly: rows top to bottom, '.' empty) and send exactly 3 moves in each reply, in one key call, comma separated (such as: left, down, left); they are pressed in order without a look in between, and the rest are skipped after one that changes nothing. ";
+
+fn text_lane_system() -> String {
+    SYSTEM.replacen(ONE_MOVE_ADVICE, BATCH_ADVICE, 1).replacen(CORNER_ADVICE, "Keep playing without stopping to read the score. ", 1)
+}
+
+#[cfg(test)]
+mod text_lane_tests {
+    #[test]
+    fn the_text_lane_prompt_swaps_the_game_advice() {
+        let s = super::text_lane_system();
+        assert!(super::SYSTEM.contains(super::ONE_MOVE_ADVICE) && super::SYSTEM.contains(super::CORNER_ADVICE));
+        assert!(s.contains(super::BATCH_ADVICE) && !s.contains("largest tile in one corner") && !s.contains("one move per reply"));
+    }
 }
 
 /// Added to the system prompt when the Chrome link is on.
@@ -101,7 +123,7 @@ pub(super) fn base_declarations() -> Value {
     let (i, s) = (json!({"type": "INTEGER"}), json!({"type": "STRING"}));
     json!([
         f("click", "Click a control. count 2 double-clicks (open a file or folder in Finder, select a word); button right opens its context menu, middle opens a link in a new tab. modifiers holds keys during the click: cmd adds a file to a selection or opens a link in a background tab, shift selects a range, option and ctrl as apps define.",
-          json!({"label": s, "x": i, "y": i, "count": i, "button": {"type": "STRING", "enum": ["left", "right", "middle"]}, "modifiers": {"type": "ARRAY", "items": {"type": "STRING", "enum": ["cmd", "shift", "option", "ctrl"]}}}), &["label", "x", "y"]),
+          json!({"row": i, "label": s, "x": i, "y": i, "count": i, "button": {"type": "STRING", "enum": ["left", "right", "middle"]}, "modifiers": {"type": "ARRAY", "items": {"type": "STRING", "enum": ["cmd", "shift", "option", "ctrl"]}}}), &["label"]),
         f("hover", "Move the pointer over a control without clicking, for menus that open on hover, tooltips or controls that appear on hover, then look again.",
           json!({"label": s, "x": i, "y": i}), &["label", "x", "y"]),
         f("choose_file", "When an Open, Upload or Attach file dialog is showing, pick a file by its full path in one step (it goes to the path and opens it): path such as ~/Desktop/clip.mp4.", json!({"path": s}), &["path"]),

@@ -132,6 +132,12 @@ impl HttpSession {
             // answers sooner (a 4-pane Settings tour 30 s instead of 48 s).
             body["reasoning_effort"] = json!("low");
         }
+        // DeepSeek thinks by default and has no effort "none": its switch is
+        // thinking disabled.
+        if self.base.contains("deepseek") && body["reasoning_effort"].as_str().is_none_or(|e| e == "none") {
+            body.as_object_mut().map(|o| o.remove("reasoning_effort"));
+            body["thinking"] = json!({"type": "disabled"});
+        }
         let url = format!("{}/chat/completions", self.base);
         let key = self.key.clone();
         let (tx, rx) = channel();
