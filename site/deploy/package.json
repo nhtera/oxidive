@@ -6,7 +6,7 @@
     "cf": "1.2.0"
   },
   "engines": {
-    "node": ">=22.18"
+    "node": ">=22.19"
   },
   "overrides": {
     "sharp": "0.35.5"

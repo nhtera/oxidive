@@ -24,8 +24,8 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  # cf needs Node 22.18 or later.
-  NODE_VERSION: "22.18"
+  # cf needs Node 22.19 or later.
+  NODE_VERSION: "22.19"
   # No CLI telemetry from CI.
   DO_NOT_TRACK: "1"
   # Everything the site build reads. site/scripts/ci-paths.mjs checks

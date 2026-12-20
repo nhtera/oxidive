@@ -9,7 +9,7 @@ page.
 
 ## Run it
 
-Node 22.18 or later. The site is a standalone npm project in `site/`.
+Node 22.19 or later. The site is a standalone npm project in `site/`.
 
 ```sh
 npm --prefix site ci --ignore-scripts
