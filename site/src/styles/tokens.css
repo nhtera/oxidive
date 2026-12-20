@@ -1,0 +1,63 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/* Oxidive's palette, from the app (app/Sources/Oxidive/Theme.swift: teal and
+   amber on a near-black surface), the logo (assets/logo/oxidive.svg) and the
+   demo videos and cards posted on X. Dark only, like the app's bar and
+   cards. The site's CSS uses only these variables: no hex colours elsewhere
+   (src/styles/tokens.test.ts). */
+
+:root,
+[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #0E1013;
+  --surface: #15181C;
+  --surface2: #1B1F24;
+  --sunk: #0B0D10;
+  --ink: #ECEFF1;
+  --muted: #A3AAB1;
+  --faint: #7D858D;
+  --line: #23282E;
+  --line2: #323940;
+  --ctl: #5E666E;
+  /* Theme.teal: Color(red: 0.18, green: 0.80, blue: 0.74) */
+  --accent: #2ECCBD;
+  --accent-soft: #11302D;
+  --on-accent: #03201C;
+  /* Theme.amber: Color(red: 1.0, green: 0.72, blue: 0.24) */
+  --amber: #FFB83D;
+  --amber-soft: #33270F;
+  --on-amber: #241600;
+  --rec: #F0695C;
+  --rec-soft: #3A1D1A;
+  --rec-ink: #F0695C;
+  --warn: #FFB83D;
+  --warn-soft: #33270F;
+  --ai: #A7B0B8;
+  --on-s: #0E1013;
+  /* The demo videos' backdrop: a teal glow at the top left, amber at the bottom right. */
+  --glow-teal: rgba(46, 204, 189, 0.16);
+  --glow-amber: rgba(255, 184, 61, 0.10);
+  /* Code colours (src/lib/shiki.ts), AA on --surface2. */
+  --s1: #7AA7F0;
+  --s2: #FFB83D;
+  --s3: #5FDCCB;
+  --s4: #E382C4;
+  --s5: #A896F2;
+  --s7: #4FC3DC;
+  --scrim: rgba(0, 0, 0, .5);
+  --shadow: 0 1px 2px rgba(0, 0, 0, .5), 0 18px 44px rgba(0, 0, 0, .5);
+  --toast-bg: #ECEFF1;
+  --toast-fg: #0E1013;
+  --motion-fast: 150ms;
+  --motion-base: 200ms;
+  --motion-slow: 250ms;
+  --ease: cubic-bezier(0.2, 0, 0, 1);
+  --font-sans: 'Inter Variable', -apple-system, BlinkMacSystemFont, 'Segoe UI Variable', system-ui, sans-serif;
+  --font-serif: var(--font-sans);
+  --font-mono: 'Geist Mono Variable', ui-monospace, 'SF Mono', Menlo, monospace;
+  --radius-seg: 6px;
+  --radius-ctl: 10px;
+  --radius-row: 12px;
+  --radius-panel: 14px;
+  --radius-dialog: 18px;
+  --radius-pill: 999px;
+}
