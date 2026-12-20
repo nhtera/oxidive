@@ -445,6 +445,29 @@ impl Desktop for MacDesktop {
         self.enigo.location().ok()
     }
 
+    fn pointer(&mut self) -> Option<(f64, f64)> {
+        // The real pointer, in the same top-left points as Accessibility.
+        #[repr(C)]
+        struct Pt {
+            x: f64,
+            y: f64,
+        }
+        unsafe extern "C" {
+            fn CGEventCreate(source: *const std::ffi::c_void) -> *mut std::ffi::c_void;
+            fn CGEventGetLocation(event: *mut std::ffi::c_void) -> Pt;
+            fn CFRelease(cf: *const std::ffi::c_void);
+        }
+        unsafe {
+            let e = CGEventCreate(std::ptr::null());
+            if e.is_null() {
+                return None;
+            }
+            let p = CGEventGetLocation(e);
+            CFRelease(e);
+            Some((p.x, p.y))
+        }
+    }
+
     fn set_value(&mut self, x: f64, y: f64, value: f64) -> Result<Option<f64>> {
         unsafe {
             let sys = CFType::wrap_under_create_rule(AXUIElementCreateSystemWide() as CFTypeRef);

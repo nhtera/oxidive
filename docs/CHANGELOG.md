@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.12.12, 2026-12-21
+
+- Ask about what the mouse is on: point at something and ask "What does this do?" or "Cái này để làm gì?". Oxidive marks the control under the pointer and answers about that control, without clicking it. Checked in System Settings, Finder and Chrome, in English and Vietnamese: 6 of 6 answers were about the item under the pointer, against 0 of 6 before (it described the whole app or clicked around). It applies only to short requests that say "this", "that", "here", "cái này", "nút này", "đây" and the like; OXIDIVE_POINTER_ASK=0 turns it off.
+
 ## 0.12.11, 2026-12-20
 
 - Faster key-driven work on screens laid out as a grid: the task can start straight in the fast keyboard lane (the model hands the task to the planner when it is not done with keys), a slow reply is asked again after 1.2 s instead of 2 s, and each reply carries up to 3 keys chosen from the board (OXIDIVE_LEAN_KEYS sets 1 to 6). In tests, 3 keys a reply finished more often than 6.

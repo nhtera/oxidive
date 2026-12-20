@@ -121,6 +121,10 @@ pub trait Desktop {
         Ok(Frame { w: cw, h: ch, data, bgra: f.bgra })
     }
     fn cursor(&mut self) -> Option<(i32, i32)>;
+    /// Where the user's pointer is, in points from the top left.
+    fn pointer(&mut self) -> Option<(f64, f64)> {
+        self.cursor().map(|(x, y)| (x as f64, y as f64))
+    }
     /// Scroll at a point by whole wheel steps; positive `dy` scrolls down.
     fn scroll(&mut self, x: i32, y: i32, dy: i32) -> Result<()>;
     /// Launch or bring forward an app by name.

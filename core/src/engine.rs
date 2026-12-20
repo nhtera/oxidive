@@ -2838,6 +2838,135 @@ The assistant reports: {summary}", self.cfg.task.trim());
         safety::inside(&self.d.app_windows(&app), x, y)
     }
 
+    /// When the task points at something ("this", "cái này"), what the mouse
+    /// pointer is on, as a note for the planner.
+    fn pointer_note(&mut self) -> Option<String> {
+        if std::env::var("OXIDIVE_POINTER_ASK").is_ok_and(|v| v == "0") {
+            return None;
+        }
+        let t = format!(" {} ", self.cfg.task.to_lowercase().replace(['?', '.', ',', '!'], " "));
+        let deictic = [" this ", " that ", " here ", " cái này ", " cái đó ", " nút này ", " chỗ này ", " đây ", " này ", "under the mouse", "under the pointer", "under the cursor", "dưới chuột", "con trỏ"];
+        // Only a short request about a thing ("what does this do?"): a long
+        // task that says "type that heading" means something on the page.
+        if !deictic.iter().any(|w| t.contains(w)) || t.split_whitespace().count() > 10 {
+            return None;
+        }
+        let (x, y) = START_POINTER.lock().ok().and_then(|p| *p).or_else(|| self.d.pointer())?;
+        if std::env::var("OXIDIVE_DEBUG_POINTER").is_ok() { eprintln!("POINTER at {x},{y}"); }
+        let e = self.d.element_at(x, y)?;
+        let near = nearby_names(&self.cached, (x, y), 6);
+        (self.emit)(Event::Aim { kind: "guide".into(), caption: safety::short(if e.name.is_empty() { &e.role } else { &e.name }), x: e.x, y: e.y, w: e.w, h: e.h });
+        let value = if e.value.trim().is_empty() { String::new() } else { format!(" = {}", e.value.trim()) };
+        Some(format!(
+            "The user's mouse pointer is on this element, which is what \"this\" in the task means: {} \"{}\"{value}, at x {:.0}, y {:.0} (points). Controls near it: {near}. If the task asks what it is or does, answer from what you see and these names; do not click it unless the task asks you to.",
+            e.role.trim_start_matches("AX"), e.name.trim(), x, y
+        ))
+    }
+
+    /// The fast picker: up to 6 clicks, each chosen by Decision 2 alone.
+    fn fast_picks(&mut self) -> Vec<String> {
+        let mut done: Vec<String> = Vec::new();
+        let mode = std::env::var("OXIDIVE_FAST_PICK").unwrap_or_default();
+        if !(mode == "1" || mode == "2") || self.cfg.mode != Mode::Act || self.cfg.spoken || self.cfg.game {
+            return done;
+        }
+        let Some(key) = self.cfg.decision_key.clone().or_else(|| self.cfg.key.clone()).or_else(|| std::env::var("GEMINI_API_KEY").ok()).filter(|k| !k.is_empty()) else { return done };
+        let url = std::env::var("OXIDIVE_DECISION_URL").unwrap_or_else(|_| crate::decision::URL.to_string());
+        // Mode 2 (Hover's way): split the task into one-action steps first,
+        // then ask Decision 2 about one step at a time.
+        let mut steps: std::collections::VecDeque<String> = Default::default();
+        if mode == "2" {
+            self.context();
+            let (names, _) = visible_rows(&self.cached, self.points, 120);
+            let body = json!({
+                "model": "gemini-3.8-flash",
+                "reasoning_effort": "low",
+                "max_tokens": 300,
+                "messages": [
+                    {"role": "system", "content": "Split the user's Mac task into the smallest UI steps, one action each: a click on one named control, typing one text, one key or shortcut, or opening one app. Use the names of the controls on screen where they fit. Reply with one step per line, no numbers, at most 8 lines, nothing else."},
+                    {"role": "user", "content": format!("Task: {}\nControls on screen now: {names}", self.cfg.task)},
+                ],
+            });
+            let t = Instant::now();
+            if let Ok(v) = crate::http_planner::post_with_retries("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", Some(&key), &body, &[]) {
+                steps = v["choices"][0]["message"]["content"].as_str().unwrap_or("").lines().map(|l| l.trim().trim_start_matches(['-', '*', ' ']).to_string()).filter(|l| !l.is_empty()).take(8).collect();
+            }
+            (self.emit)(Event::Step { entry: json!({"action": "fast_plan", "steps": steps, "ms": ms(t.elapsed()).round()}) });
+            if steps.is_empty() {
+                return done;
+            }
+        }
+        for _ in 0..8 {
+            let requested = if mode == "2" {
+                match steps.front() {
+                    Some(s) => s.clone(),
+                    None => break,
+                }
+            } else {
+                self.cfg.task.clone()
+            };
+            // A step that opens an app runs as open_app, without a pick.
+            if mode == "2" {
+                let l = requested.to_lowercase();
+                if let Some(app) = l.strip_prefix("open ").map(|a| a.trim_end_matches('.').trim().to_string()).filter(|a| !a.is_empty() && a.split_whitespace().count() <= 3 && !["menu", "tab", "folder", "file", "window", "the "].iter().any(|w| a.contains(w))) {
+                    let name: String = requested[5..].trim().trim_end_matches('.').to_string();
+                    let _ = app;
+                    let call = FnCall { id: format!("fast{}", done.len()), name: "open_app".into(), args: json!({"name": name}) };
+                    self.t.actions += 1;
+                    match self.execute(&call, 0.0) {
+                        Ok(Next::Ok(_)) => {
+                            done.push(format!("opened {name}"));
+                            steps.pop_front();
+                            continue;
+                        }
+                        _ => break,
+                    }
+                }
+            }
+            let Ok(jpeg) = self.look() else { break };
+            self.context();
+            let clickable = |r: &str| matches!(r, "AXButton" | "AXLink" | "AXMenuItem" | "AXMenuBarItem" | "AXTab" | "AXRadioButton" | "AXCheckBox" | "AXRow" | "AXCell" | "AXPopUpButton" | "AXMenuButton" | "AXDisclosureTriangle" | "AXStaticText" | "AXImage");
+            let mut opts = serde_json::Map::new();
+            for (i, e) in self.rows.iter().enumerate() {
+                if clickable(&e.role) {
+                    let role = e.role.trim_start_matches("AX");
+                    opts.insert(format!("r{}", i + 1), json!(format!("{role} {}", e.name.chars().take(80).collect::<String>())));
+                }
+            }
+            if opts.is_empty() {
+                break;
+            }
+            opts.insert("step_complete".into(), json!("The task is already done on screen"));
+            opts.insert("escalate_planner".into(), json!("The next step is not one click on a listed control, or it is unclear"));
+            let t = Instant::now();
+            let prev = done.last().map(|l| format!("clicked {l}"));
+            let p = match crate::decision::pick(&url, &key, &jpeg, &requested, prev.as_deref(), &opts) {
+                Ok(p) => p,
+                Err(_) => break,
+            };
+            let ms_ = ms(t.elapsed());
+            (self.emit)(Event::Step { entry: json!({"action": "fast_pick", "choice": p.choice, "confidence": p.confidence, "risky": p.risky, "injection": p.injection, "previous_ok": p.previous_ok, "clarity": p.clarity, "ms": ms_.round()}) });
+            if mode == "2" && p.choice == "step_complete" && p.confidence >= 0.8 {
+                steps.pop_front();
+                continue;
+            }
+            let row = p.choice.strip_prefix('r').and_then(|n| n.parse::<usize>().ok());
+            let sure = p.confidence >= 0.8 && p.clarity >= 1.65 && p.risky < 0.3 && p.injection < 0.3 && p.previous_ok >= 0.5;
+            let (Some(n), true) = (row, sure) else { break };
+            let Some(e) = self.rows.get(n - 1).cloned() else { break };
+            let call = FnCall { id: format!("fast{}", done.len()), name: "click".into(), args: json!({"row": n, "label": e.name}) };
+            self.t.actions += 1;
+            match self.execute(&call, ms_) {
+                Ok(Next::Ok(_)) => {
+                    done.push(format!("“{}”", e.name.trim()));
+                    steps.pop_front();
+                }
+                _ => break,
+            }
+        }
+        done
+    }
+
     fn look(&mut self) -> Result<Vec<u8>> {
         let t = Instant::now();
         let r = self.look_inner();
@@ -3185,17 +3314,32 @@ The assistant reports: {summary}", self.cfg.task.trim());
                 }
             }
         }
+        // Before the planner sees anything, so its first look is after them.
+        let picked = if lean_first.is_none() { self.fast_picks() } else { Vec::new() };
+        // In the first message itself: a live model answers a question
+        // before a second message arrives.
+        let pointer = self.pointer_note().map(|n| format!("\n{n}")).unwrap_or_default();
         let jpeg = self.look()?;
         live.send_frame(&jpeg)?;
         let ctx = self.context();
-        live.send_text(&format!(
+        live.send_text(&(format!(
             "{}\nThe frontmost app is {}; use what is already open instead of launching it again.\nIts visible controls, by name: {}{}{}",
             opening(self.cfg),
             ctx["frontmost_app"].as_str().unwrap_or("unknown"),
             ctx["visible_controls"].as_str().unwrap_or(""),
             ctx["notes_for_this_app"].as_str().map(|n| format!("\nThe user's notes for this app: {n}")).unwrap_or_default(),
             ctx["grid_text"].as_str().map(|g| format!("\nA grid of texts in the front window, read exactly (grid_text: rows top to bottom, cells left to right, '.' empty):\n{g}")).unwrap_or_default()
-        ))?;
+        ) + &pointer))?;
+        // Experiment (OXIDIVE_FAST_PICK=1, after Hover): clicks the planner
+        // would surely make are picked by one Decision 2 pass each (about
+        // 0.4 s) before the planner's first look; anything unclear, risky or
+        // not a click goes to the planner as usual.
+        // On unless OXIDIVE_POINTER_ASK=0 (after Glide): "what does this do?"
+        // with the mouse on a control names that control for the planner and
+        // marks it on screen.
+        if !picked.is_empty() {
+            live.send_text(&format!("Already done for this task before this look (clicked by a quick picker; check the screen): {}", picked.join(", then ")))?;
+        }
         if let Some(line) = lean_first.filter(|l| !l.is_empty()) {
             live.send_text(&format!("Already done for this task before this look: {line}"))?;
         }
@@ -3823,7 +3967,13 @@ fn went_nowhere(outcome: &Outcome, summary: &str) -> bool {
     }
 }
 
+/// Where the user's pointer was when the task arrived, before anything moved it.
+static START_POINTER: std::sync::Mutex<Option<(f64, f64)>> = std::sync::Mutex::new(None);
+
 pub fn run_task(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Control, policy: Policy, emit: &dyn Fn(Event)) -> Receipt {
+    if let Ok(mut p) = START_POINTER.lock() {
+        *p = d.pointer();
+    }
     crate::pointer::warm(&cfg.pointer_cmd);
     let start = Instant::now();
     let (mut outcome, mut summary, mut t) = run_once(cfg, planner, d, ctl, policy, emit);
