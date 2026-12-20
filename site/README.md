@@ -14,7 +14,7 @@ Node 22.18 or later. The site is a standalone npm project in `site/`.
 ```sh
 npm --prefix site ci --ignore-scripts
 npm --prefix site run dev         # http://localhost:3100
-npm --prefix site run build:site  # sync + cf build + finalize; output in site/.cloudflare/output/v0/
+npm --prefix site run build:site  # sync + cf build + finalize; output in site/.cloudflare/output/v1/
 npm --prefix site run preview     # the built site, served by the Workers runtime
 npm --prefix site test            # unit tests
 npm --prefix site run lint
