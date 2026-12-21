@@ -357,7 +357,7 @@ impl Cdp {
     }
 
     /// The session for a page, attaching once.
-    fn session(&mut self, target: &str) -> Result<String> {
+    pub(crate) fn session(&mut self, target: &str) -> Result<String> {
         if let Some(p) = self.pages.get(target) {
             return Ok(p.session.clone());
         }
@@ -774,7 +774,7 @@ pub fn connected() -> bool {
 
 /// One shared connection for every process: through the resident link
 /// holder, started if needed (`OXIDIVE_LINK=direct` connects straight).
-fn open_link(ep: &str) -> Result<Cdp> {
+pub(crate) fn open_link(ep: &str) -> Result<Cdp> {
     #[cfg(unix)]
     if std::env::var("OXIDIVE_LINK").as_deref() != Ok("direct") {
         let sock = crate::chrome_hold::socket_path();

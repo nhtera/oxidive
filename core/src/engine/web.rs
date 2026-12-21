@@ -20,6 +20,9 @@ impl Run<'_> {
         if !self.web_on {
             return None;
         }
+        if let Some((app, _)) = self.d.web_page() {
+            return Some(app);
+        }
         let app = self.d.front_app().unwrap_or_default();
         if !chrome::is_chromium(&app) || safety::is_excluded(&app, &self.cfg.excluded_apps) {
             return None;
@@ -39,8 +42,9 @@ impl Run<'_> {
             self.state(State::Thinking, "Linking to Chrome (answer Allow in Chrome if it asks)");
         }
         let t = std::time::Instant::now();
+        let own = self.d.web_page().map(|(_, p)| p);
         let got = chrome::with_link(&app, |c| {
-            let page = c.front_page(&title)?;
+            let page = match &own { Some(p) => p.clone(), None => c.front_page(&title)? };
             Ok((page.clone(), c.tools(&page)?))
         });
         self.t.find += super::ms(t.elapsed());
@@ -89,7 +93,8 @@ impl Run<'_> {
             return Ok(Next::Failed(json!({"ok": false, "error": why})));
         };
         let title = self.d.window_title().unwrap_or_default();
-        let page = match chrome::with_link(&app, |c| c.front_page(&title)) {
+        let own = self.d.web_page().map(|(_, p)| p);
+        let page = match own.map(Ok).unwrap_or_else(|| chrome::with_link(&app, |c| c.front_page(&title))) {
             Ok(p) => p,
             Err(e) => return Ok(Next::Failed(json!({"ok": false, "error": format!("{e:#}")}))),
         };

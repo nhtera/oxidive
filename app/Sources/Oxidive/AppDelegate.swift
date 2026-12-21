@@ -786,6 +786,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             "route": Provider.current.id == "gemini" && UserDefaults.standard.bool(forKey: "routeHard"),
             "game": UserDefaults.standard.bool(forKey: "gameMode"),
             "web_link": UserDefaults.standard.bool(forKey: "webLink"),
+            "bg_web": UserDefaults.standard.bool(forKey: "bgWeb"),
             "reasoning": UserDefaults.standard.string(forKey: "reasoningEffort") ?? "",
             "mcp_servers": MCPServersEditor.current,
             "hard_model": UserDefaults.standard.string(forKey: "hardModel") ?? "gemini-3.8-flash",

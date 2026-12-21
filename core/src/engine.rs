@@ -4022,6 +4022,7 @@ pub const ESCALATE_URL: &str = "https://generativelanguage.googleapis.com/v1beta
 fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Control, policy: Policy, emit: &dyn Fn(Event)) -> (Outcome, String, Totals) {
     let points = d.points();
     let scale = d.grab().map(|f| f.w as f64 / points.0.max(1.0)).unwrap_or(1.0);
+    let own_page = d.web_page().is_some();
     let mut run = Run {
         cfg,
         planner,
@@ -4079,7 +4080,7 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         mcp: crate::mcp_client::McpClients::default(),
         web_sent: String::new(),
         web_error: String::new(),
-        web_on: !cfg.game && web_ready(cfg.web_link),
+        web_on: !cfg.game && (own_page || web_ready(cfg.web_link)),
         last_after: None,
         prev_after: None,
         text_lane: text_lane(),

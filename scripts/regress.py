@@ -51,6 +51,7 @@ def run(task, mode="act", limit=60, timeout=int(os.environ.get("REGRESS_TIMEOUT"
     args = [str(CORE), "run", "--task", task, "--mode", mode, "--speed", "fast", "--yes-holds", "--max-actions", str(limit)]
     args += ["--planner-url", os.environ["REGRESS_PLANNER"]] if os.environ.get("REGRESS_PLANNER") else [] if os.environ.get("REGRESS_NOROUTE") else ["--route"]
     args += ["--verify-done"] if os.environ.get("REGRESS_VERIFY") else []
+    args += ["--web-link", "--bg-web"] if os.environ.get("REGRESS_BG") else []
     args += ["--model", os.environ["REGRESS_MODEL"]] if os.environ.get("REGRESS_MODEL") else []
     p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:

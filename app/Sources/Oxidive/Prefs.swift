@@ -25,6 +25,8 @@ enum Prefs {
             "checkRisky": true,
             // Chrome link (beta): WebMCP tools and page elements by name.
             "webLink": false,
+            // Web-only tasks in a background Chrome window (needs webLink).
+            "bgWeb": false,
             // Start on a finished part of a spoken task while still talking.
             "actWhileSpeaking": true,
             // Install new versions from GitHub Releases between tasks.

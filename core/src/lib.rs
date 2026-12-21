@@ -4,6 +4,7 @@
 pub mod chrome;
 #[cfg(unix)]
 pub mod chrome_hold;
+pub mod browser_lane;
 pub mod cli_planner;
 pub mod decision;
 pub mod desktop;

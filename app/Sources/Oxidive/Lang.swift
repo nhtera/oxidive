@@ -44,6 +44,8 @@ enum Lang {
         "Don't send the selected text": "Không gửi đoạn chữ đã chọn",
         "Chrome link (beta)": "Kết nối Chrome (thử nghiệm)",
         "In Chrome, use the web page's own tools (WebMCP) and click and fill pages by name": "Trong Chrome, dùng công cụ riêng của trang web (WebMCP) và bấm, điền trang theo tên",
+        "Run web tasks in a background Chrome window": "Chạy việc trên web trong một cửa sổ Chrome chạy nền",
+        "A task that only needs web pages runs in a Chrome window of its own behind your work, so you keep the mouse and keyboard. Other tasks run as usual.": "Việc chỉ cần trang web sẽ chạy trong một cửa sổ Chrome riêng nằm phía sau, nên bạn vẫn dùng chuột và bàn phím. Các việc khác chạy như bình thường.",
         "Turn it on in Chrome too: open chrome://inspect/#remote-debugging and allow remote debugging. Chrome asks you once to allow the connection.": "Bật cả trong Chrome: mở chrome://inspect/#remote-debugging và cho phép remote debugging. Chrome sẽ hỏi bạn một lần để cho phép kết nối.",
         "Double-check “done” against the screen with Gemini Decision 2 (about +0.7 s, Gemini key)": "Kiểm tra lại “xong” với màn hình bằng Gemini Decision 2 (thêm khoảng 0,7 giây)",
         "Double-tap Left Option": "Nhấn đúp Option trái",

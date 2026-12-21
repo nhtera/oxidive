@@ -49,6 +49,17 @@ pub fn top_window_in(list: &[WindowInfo], x: f64, y: f64, screen: (f64, f64)) ->
 }
 
 pub trait Desktop {
+    /// Run JavaScript in the page this desktop drives, when it is a
+    /// browser lane (tests and benches check results this way).
+    fn page_eval(&mut self, _expr: &str) -> Option<serde_json::Value> {
+        None
+    }
+    /// The browser and DevTools target of the page this desktop drives, when
+    /// the Chrome link can reach it (a background window): the web_* tools
+    /// then act on that page, whatever is in front.
+    fn web_page(&self) -> Option<(String, String)> {
+        None
+    }
     fn grab(&mut self) -> Result<Frame>;
     /// Screen size in points, the unit clicks and Accessibility use.
     fn points(&self) -> (f64, f64);

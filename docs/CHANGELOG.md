@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.12.16, 2026-12-22
+
+- New setting, off by default: run web tasks in a background Chrome window (Settings, under Chrome link, which must be on). A task that names a web address or asks for a web search runs in a Chrome window of its own behind your work, driven through the page itself, so the mouse, the keyboard and the app you are using stay yours. Your Chrome's sign-ins are used; your tabs are not touched. Tasks that involve another app, a file, the clipboard or a page you already have open run as before, and so does any task when the window cannot be opened. In a test of 15 web tasks run 3 times each, the background window finished 41 of 45 with a median of 4.9 s and kept the app in front every time, against 34 of 45 at 6.1 s in the front window. Long sign-up forms and heavy pages are still slow.
+- Full regression with Gemini, setting off: 29 of 35 on the first pass; the failed scenarios passed on a rerun apart from the known flaky screenshot and Shortcuts ones (two failures were dropped connections to the model).
+
 ## 0.12.15, 2026-12-22
 
 - A click aimed at a spot with no named control is no longer sent when another app's window or a notification banner sits on top at that point. The click would have landed in the wrong app; instead the planner is told what covers the spot and can move it, bring the right app forward or look again. The Dock and full-screen overlays are not counted as covers. The check takes under a millisecond. In a full regression with it on and off it refused no click wrongly (31 of 35 against 30 of 35, the rest the known flaky scenarios). OXIDIVE_POINT_CHECK=0 turns it off.

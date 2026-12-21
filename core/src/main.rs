@@ -30,6 +30,16 @@ fn fake_planner() -> Result<MockServer> {
     mock_server(script, Duration::from_millis(600))
 }
 
+/// The desktop for a task: a web task with the background setting on gets a
+/// window of its own in Chrome; anything else, or a failure there, gets the
+/// real desktop.
+fn open_desktop_for(cfg: &TaskConfig, fake: bool) -> Result<Box<dyn Desktop>> {
+    if !fake && let Some(d) = oxidive_core::browser_lane::BrowserDesktop::for_task(cfg) {
+        return Ok(Box::new(d));
+    }
+    open_desktop(fake)
+}
+
 fn open_desktop(fake: bool) -> Result<Box<dyn Desktop>> {
     if fake {
         return Ok(Box::new(FakeDesktop::new()));
@@ -239,7 +249,7 @@ fn serve(fake: bool) -> Result<()> {
                             log(Event::Plan { steps });
                         }
                     }
-                    let started = planner_for(&cfg, fake).and_then(|(p, m)| open_desktop(fake).map(|d| (p, m, d)));
+                    let started = planner_for(&cfg, fake).and_then(|(p, m)| open_desktop_for(&cfg, fake).map(|d| (p, m, d)));
                     match started {
                         Ok((planner, _mock, mut d)) => {
                             let r = run_task(&cfg, &planner, d.as_mut(), &c2, Policy::default(), &log);
@@ -383,6 +393,7 @@ fn run(args: &[String], fake: bool) -> Result<()> {
         "route": args.iter().any(|a| a == "--route"),
         "game": args.iter().any(|a| a == "--game"),
         "web_link": args.iter().any(|a| a == "--web-link"),
+        "bg_web": args.iter().any(|a| a == "--bg-web"),
         // --mcp-config <file>: the user's MCP servers, as mcpServers JSON.
         "mcp_servers": arg(args, "--mcp-config").and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()).unwrap_or_default(),
         "settle_first": arg(args, "--settle").as_deref() == Some("first"),
@@ -402,7 +413,7 @@ fn run(args: &[String], fake: bool) -> Result<()> {
         }
         None => planner_for(&cfg, fake)?,
     };
-    let mut d = open_desktop(fake)?;
+    let mut d = open_desktop_for(&cfg, fake)?;
     let yes_holds = args.iter().any(|a| a == "--yes-holds");
     let ctl = Arc::new(Control::new(Arc::new(Mutex::new(Vec::new()))));
     // --audio speech.raw (PCM16 mono 16 kHz): say the task to the planner in
@@ -466,6 +477,9 @@ fn run(args: &[String], fake: bool) -> Result<()> {
             println!("{line}");
         }
     });
+    if let Ok(expr) = std::env::var("OXIDIVE_BG_CHECK") {
+        eprintln!("BG_CHECK {}", d.page_eval(&expr).unwrap_or(serde_json::Value::Null));
+    }
     eprintln!("\n{:?}: {} ({} looks, {} actions, {:.1} s)", receipt.outcome, receipt.summary, receipt.looks, receipt.actions, receipt.secs);
     Ok(())
 }

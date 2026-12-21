@@ -1,0 +1,477 @@
+//! Background browser lane: a window of its own in the user's Chrome, that
+//! the engine drives entirely through the DevTools
+//! Protocol. Pictures come from `Page.captureScreenshot`, clicks and keys
+//! from `Input.*`, controls from the page's DOM. Nothing touches the real
+//! mouse, keyboard or the windows in front, so the user keeps working while
+//! a web task runs. The app shows the page in a floating panel
+//! (`Page.startScreencast`) and can hand control to the user (Take over).
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow};
+use serde_json::{Value, json};
+
+use crate::chrome::Cdp;
+use crate::desktop::Desktop;
+use crate::target::Element;
+use crate::vision::Frame;
+
+/// Reads as a browser to the engine (`is_browser`), but is not the user's
+/// Chrome, so the Chrome link never reaches for the user's profile.
+pub const APP_NAME: &str = "Oxidive Web (Chromium)";
+const T: Duration = Duration::from_secs(10);
+
+/// How commands reach the page.
+enum Link {
+    /// A DevTools connection of our own: a Chrome Oxidive started, or the
+    /// user's Chrome through the Chrome link, on a page in its own window.
+    Ws { cdp: Cdp, session: String },
+}
+
+pub struct BrowserDesktop {
+    link: Link,
+    target: String,
+    w: f64,
+    h: f64,
+    cursor: (i32, i32),
+    link_app: Option<String>,
+}
+
+const ELEMENTS_JS: &str = r#"(() => {
+  const sel = 'a,button,input,textarea,select,summary,label,[role=button],[role=link],[role=tab],[role=checkbox],[role=menuitem],[role=option],[role=textbox],[contenteditable=true],[onclick],h1,h2,h3';
+  const lab = (el) => { const l = el.labels && el.labels[0]; if (!l) return ''; const c = l.cloneNode(true); c.querySelectorAll('input,select,textarea,button').forEach(x => x.remove()); return c.innerText || c.textContent || ''; };
+  const out = [];
+  for (const el of document.querySelectorAll(sel)) {
+    if (out.length >= 300) break;
+    const r = el.getBoundingClientRect();
+    if (r.width < 2 || r.height < 2 || r.bottom < 0 || r.right < 0 || r.top > innerHeight || r.left > innerWidth) continue;
+    const s = getComputedStyle(el);
+    if (s.visibility === 'hidden' || s.display === 'none') continue;
+    const tag = el.tagName.toLowerCase();
+    const type = (el.getAttribute('type') || '').toLowerCase();
+    const aria = {button:'AXButton',link:'AXLink',tab:'AXTab',checkbox:'AXCheckBox',menuitem:'AXMenuItem',option:'AXMenuItem',textbox:'AXTextField'};
+    let role = aria[el.getAttribute('role')] || ({a:'AXLink',button:'AXButton',select:'AXPopUpButton',textarea:'AXTextArea',summary:'AXDisclosureTriangle',label:'AXStaticText',h1:'AXHeading',h2:'AXHeading',h3:'AXHeading'})[tag]
+      || (tag === 'input' ? (type === 'checkbox' ? 'AXCheckBox' : type === 'radio' ? 'AXRadioButton' : ['submit','button','reset'].includes(type) ? 'AXButton' : type === 'search' ? 'AXSearchField' : 'AXTextField') : el.isContentEditable ? 'AXTextArea' : 'AXGroup');
+    let name = el.getAttribute('aria-label') || lab(el) || el.getAttribute('placeholder') || el.innerText || el.value || el.getAttribute('name') || el.title || '';
+    name = String(name).replace(/\s+/g, ' ').trim().slice(0, 80);
+    if (type === 'password') role = 'AXSecureTextField';
+    let value = '';
+    if (tag === 'select') value = el.options[el.selectedIndex] ? el.options[el.selectedIndex].text : '';
+    else if (type === 'checkbox' || type === 'radio') value = el.checked ? 'on' : 'off';
+    else if ((tag === 'input' || tag === 'textarea') && type !== 'password') value = String(el.value).slice(0, 80);
+    out.push([role, name, value, r.left, r.top, r.width, r.height]);
+  }
+  return out;
+})()"#;
+
+impl BrowserDesktop {
+    fn ws_endpoint(endpoint: &str) -> Result<String> {
+        Ok(if endpoint.starts_with("http") {
+            let v: Value = ureq::get(&format!("{}/json/version", endpoint.trim_end_matches('/'))).call()?.body_mut().read_json()?;
+            v["webSocketDebuggerUrl"].as_str().context("no webSocketDebuggerUrl")?.to_string()
+        } else {
+            endpoint.to_string()
+        })
+    }
+
+    /// Attach to the first page of a Chrome Oxidive started itself
+    /// (`endpoint` is its ws:// or http://host:port address).
+    pub fn attach(endpoint: &str, w: u32, h: u32) -> Result<Self> {
+        let mut cdp = Cdp::connect(&Self::ws_endpoint(endpoint)?)?;
+        let r = cdp.send("Target.getTargets", json!({}), None, T)?;
+        let target = r["targetInfos"]
+            .as_array()
+            .and_then(|a| a.iter().find(|t| t["type"] == "page"))
+            .and_then(|t| t["targetId"].as_str())
+            .context("no page in the background browser")?
+            .to_string();
+        let session = cdp.session(&target)?;
+        Self::ready(Link::Ws { cdp, session }, target, w, h)
+    }
+
+    /// A new window of its own, behind the user's work, in a Chrome that is
+    /// already open (the user's, through the Chrome link): their cookies and
+    /// sign-ins, none of their tabs.
+    pub fn space(endpoint: &str, w: u32, h: u32) -> Result<Self> {
+        let mut cdp = Cdp::connect(&Self::ws_endpoint(endpoint)?)?;
+        let r = cdp.send("Target.createTarget", json!({"url": "about:blank", "newWindow": true, "background": true, "width": w, "height": h}), None, T)?;
+        let target = r["targetId"].as_str().context("no new window")?.to_string();
+        let session = cdp.session(&target)?;
+        Self::ready(Link::Ws { cdp, session }, target, w, h)
+    }
+
+    /// Like `space`, in the user's Chrome through the Chrome link (the
+    /// shared link holder, so Chrome asks Allow once, not every task).
+    pub fn space_via_link(app: &str, w: u32, h: u32) -> Result<Self> {
+        let ep = crate::chrome::endpoint_for(app)?;
+        let mut cdp = crate::chrome::open_link(&ep)?;
+        let r = cdp.send("Target.createTarget", json!({"url": "about:blank", "newWindow": true, "background": true, "width": w, "height": h}), None, T)?;
+        let target = r["targetId"].as_str().context("no new window")?.to_string();
+        let session = cdp.session(&target)?;
+        let mut me = Self::ready(Link::Ws { cdp, session }, target, w, h)?;
+        me.link_app = Some(app.to_string());
+        Ok(me)
+    }
+
+    /// The background window for a task, when it should get one: the
+    /// setting is on, the Chrome link is on, and the task is a web task.
+    /// Any failure here leaves the task on the normal path.
+    pub fn for_task(cfg: &crate::protocol::TaskConfig) -> Option<Self> {
+        if !cfg.bg_web || !cfg.web_link || cfg.game || !is_web_task(&cfg.task) {
+            return None;
+        }
+        let app = "Google Chrome";
+        crate::chrome::endpoint_for(app).ok()?;
+        let mut d = Self::space_via_link(app, 1280, 800).ok()?;
+        if let Some(url) = first_url(&cfg.task) {
+            let _ = d.open_url(&url);
+        }
+        Some(d)
+    }
+
+    fn ready(link: Link, target: String, w: u32, h: u32) -> Result<Self> {
+        let mut me = Self { link, target, w: w as f64, h: h as f64, cursor: (0, 0), link_app: None };
+        me.call("Page.enable", json!({}))?;
+        me.call("Emulation.setDeviceMetricsOverride", json!({"width": w, "height": h, "deviceScaleFactor": 1, "mobile": false}))?;
+        // A window behind others (or a headless page) still acts focused, so
+        // pages that pause when they lose focus keep running.
+        let _ = me.call("Emulation.setFocusEmulationEnabled", json!({"enabled": true}));
+        Ok(me)
+    }
+
+    pub fn target(&self) -> &str {
+        &self.target
+    }
+
+    fn call(&mut self, method: &str, params: Value) -> Result<Value> {
+        self.call_wait(method, params, T)
+    }
+
+    fn call_wait(&mut self, method: &str, params: Value, wait: Duration) -> Result<Value> {
+        let Link::Ws { cdp, session } = &mut self.link;
+        let s = session.clone();
+        cdp.send(method, params, Some(&s), wait)
+    }
+
+    pub fn eval(&mut self, expr: &str) -> Result<Value> {
+        let r = self.call("Runtime.evaluate", json!({"expression": expr, "returnByValue": true, "awaitPromise": true}))?;
+        if let Some(e) = r.get("exceptionDetails") {
+            return Err(anyhow!("page error: {e}"));
+        }
+        Ok(r["result"]["value"].clone())
+    }
+
+    fn mouse(&mut self, ty: &str, x: i32, y: i32, button: &str, count: u32, mods: u32) -> Result<()> {
+        self.call("Input.dispatchMouseEvent", json!({"type": ty, "x": x, "y": y, "button": button, "clickCount": count, "modifiers": mods}))?;
+        Ok(())
+    }
+
+    fn key_event(&mut self, key: &str, mods: u32) -> Result<()> {
+        let named: Option<(&str, i32, &str)> = match key.to_lowercase().as_str() {
+            "return" | "enter" => Some(("Enter", 13, "\r")),
+            "tab" => Some(("Tab", 9, "")),
+            "escape" | "esc" => Some(("Escape", 27, "")),
+            "delete" | "backspace" => Some(("Backspace", 8, "")),
+            "space" => Some((" ", 32, " ")),
+            "left" => Some(("ArrowLeft", 37, "")),
+            "up" => Some(("ArrowUp", 38, "")),
+            "right" => Some(("ArrowRight", 39, "")),
+            "down" => Some(("ArrowDown", 40, "")),
+            "pagedown" => Some(("PageDown", 34, "")),
+            "pageup" => Some(("PageUp", 33, "")),
+            "home" => Some(("Home", 36, "")),
+            "end" => Some(("End", 35, "")),
+            _ => None,
+        };
+        let (k, code, vk, text): (String, String, i32, String) = match named {
+            Some((k, vk, t)) => (k.into(), if k == " " { "Space".into() } else { k.into() }, vk, t.into()),
+            None => {
+                let c = key.chars().next().unwrap_or(' ').to_ascii_uppercase();
+                let code = if c.is_ascii_alphabetic() { format!("Key{c}") } else if c.is_ascii_digit() { format!("Digit{c}") } else { String::new() };
+                (key.into(), code, c as i32, if mods & 6 == 0 { key.into() } else { String::new() })
+            }
+        };
+        let mut down = json!({"type": if text.is_empty() { "rawKeyDown" } else { "keyDown" }, "key": k, "code": code, "windowsVirtualKeyCode": vk, "modifiers": mods});
+        if !text.is_empty() {
+            down["text"] = json!(text);
+        }
+        self.call("Input.dispatchKeyEvent", down)?;
+        self.call("Input.dispatchKeyEvent", json!({"type": "keyUp", "key": k, "code": code, "windowsVirtualKeyCode": vk, "modifiers": mods}))?;
+        Ok(())
+    }
+}
+
+/// CDP modifier bits: Alt=1, Ctrl=2, Meta=4, Shift=8.
+fn mods_of(parts: &[&str]) -> u32 {
+    parts.iter().fold(0, |m, p| m | match p.to_lowercase().as_str() {
+        "alt" | "option" | "opt" => 1,
+        "ctrl" | "control" => 2,
+        "cmd" | "command" | "meta" => 4,
+        "shift" => 8,
+        _ => 0,
+    })
+}
+
+impl Drop for BrowserDesktop {
+    /// The window goes with the task.
+    fn drop(&mut self) {
+        if std::env::var("OXIDIVE_BG_KEEP").is_ok() {
+            return;
+        }
+        let Link::Ws { cdp, .. } = &mut self.link;
+        let _ = cdp.send("Target.closeTarget", json!({"targetId": self.target}), None, Duration::from_secs(2));
+    }
+}
+
+impl Desktop for BrowserDesktop {
+    fn web_page(&self) -> Option<(String, String)> {
+        Some((self.link_app.clone()?, self.target.clone()))
+    }
+    fn page_eval(&mut self, expr: &str) -> Option<Value> {
+        self.eval(expr).ok()
+    }
+
+    fn grab(&mut self) -> Result<Frame> {
+        // A capture asked for while a form submit swaps the document can go
+        // unanswered: ask again rather than wait the full 10 s.
+        let p = json!({"format": "jpeg", "quality": 85, "optimizeForSpeed": true});
+        let r = match self.call_wait("Page.captureScreenshot", p.clone(), Duration::from_secs(2)) {
+            Ok(r) => r,
+            Err(_) => {
+                std::thread::sleep(Duration::from_millis(200));
+                self.call("Page.captureScreenshot", p)?
+            }
+        };
+        let b64 = r["data"].as_str().context("no screenshot")?;
+        use base64::Engine;
+        let bytes = base64::engine::general_purpose::STANDARD.decode(b64)?;
+        let img = image::load_from_memory(&bytes)?.to_rgba8();
+        Ok(Frame { w: img.width() as usize, h: img.height() as usize, data: img.into_raw(), bgra: false })
+    }
+
+    fn points(&self) -> (f64, f64) {
+        (self.w, self.h)
+    }
+
+    fn elements(&mut self) -> Vec<Element> {
+        let Ok(v) = self.eval(ELEMENTS_JS) else { return Vec::new() };
+        v.as_array()
+            .map(|a| {
+                a.iter()
+                    .map(|e| Element {
+                        role: e[0].as_str().unwrap_or("").into(),
+                        name: e[1].as_str().unwrap_or("").into(),
+                        value: e[2].as_str().unwrap_or("").into(),
+                        x: e[3].as_f64().unwrap_or(0.0),
+                        y: e[4].as_f64().unwrap_or(0.0),
+                        w: e[5].as_f64().unwrap_or(0.0),
+                        h: e[6].as_f64().unwrap_or(0.0),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn element_at(&mut self, x: f64, y: f64) -> Option<Element> {
+        self.elements()
+            .into_iter()
+            .filter(|e| x >= e.x && x <= e.x + e.w && y >= e.y && y <= e.y + e.h)
+            .min_by(|a, b| (a.w * a.h).total_cmp(&(b.w * b.h)))
+    }
+
+    fn focused(&mut self) -> Option<Element> {
+        let v = self.eval("(() => { const e = document.activeElement; if (!e || e === document.body) return null; const r = e.getBoundingClientRect(); return [e.type === 'password' ? 'AXSecureTextField' : e.tagName === 'TEXTAREA' ? 'AXTextArea' : 'AXTextField', e.getAttribute('aria-label') || e.name || '', r.left, r.top, r.width, r.height]; })()").ok()?;
+        let a = v.as_array()?;
+        Some(Element { role: a[0].as_str()?.into(), name: a[1].as_str()?.into(), x: a[2].as_f64()?, y: a[3].as_f64()?, w: a[4].as_f64()?, h: a[5].as_f64()?, ..Default::default() })
+    }
+
+    fn focused_value(&mut self) -> Option<String> {
+        self.eval("(() => { const e = document.activeElement; return e && 'value' in e && e.type !== 'password' ? String(e.value) : null; })()").ok()?.as_str().map(String::from)
+    }
+
+    fn front_app(&mut self) -> Option<String> {
+        Some(APP_NAME.into())
+    }
+
+    fn click(&mut self, x: i32, y: i32) -> Result<()> {
+        self.click_full(x, y, "left", 1, &[])
+    }
+
+    fn click_with(&mut self, x: i32, y: i32, right: bool, count: u32) -> Result<()> {
+        self.click_full(x, y, if right { "right" } else { "left" }, count.max(1), &[])
+    }
+
+    fn click_full(&mut self, x: i32, y: i32, button: &str, count: u32, mods: &[String]) -> Result<()> {
+        let m = mods_of(&mods.iter().map(String::as_str).collect::<Vec<_>>());
+        // A <select> would open a native popup that a background page never
+        // draws (and Return would then pick the highlighted row): focus it
+        // instead, then type_text picks the option by its text.
+        if button == "left" && count <= 1 {
+            let sel = self.eval(&format!("(() => {{ const s = document.elementsFromPoint({x}, {y}).map(e => e.closest('select')).find(Boolean); if (!s) return false; s.focus(); return true; }})()"))?;
+            if sel == json!(true) {
+                self.cursor = (x, y);
+                return Ok(());
+            }
+        }
+        self.mouse("mouseMoved", x, y, "none", 0, m)?;
+        for n in 1..=count.max(1) {
+            self.mouse("mousePressed", x, y, button, n, m)?;
+            self.mouse("mouseReleased", x, y, button, n, m)?;
+        }
+        self.cursor = (x, y);
+        Ok(())
+    }
+
+    fn hover(&mut self, x: i32, y: i32) -> Result<()> {
+        self.mouse("mouseMoved", x, y, "none", 0, 0)?;
+        self.cursor = (x, y);
+        Ok(())
+    }
+
+    fn drag(&mut self, from: (i32, i32), to: (i32, i32)) -> Result<()> {
+        self.mouse("mousePressed", from.0, from.1, "left", 1, 0)?;
+        for i in 1..=10 {
+            let f = i as f64 / 10.0;
+            let (x, y) = (from.0 as f64 + (to.0 - from.0) as f64 * f, from.1 as f64 + (to.1 - from.1) as f64 * f);
+            self.call("Input.dispatchMouseEvent", json!({"type": "mouseMoved", "x": x, "y": y, "button": "left", "buttons": 1}))?;
+        }
+        self.mouse("mouseReleased", to.0, to.1, "left", 1, 0)
+    }
+
+    fn type_text(&mut self, text: &str) -> Result<()> {
+        // A <select>'s list is a separate popup that a headless page never
+        // draws: pick the option by its text instead, as typing would on a Mac.
+        let picked = self.eval(&format!(
+            "(() => {{ const e = document.activeElement; if (!e || e.tagName !== 'SELECT') return null; const t = {}.toLowerCase(); \
+             const o = [...e.options].find(o => o.text.toLowerCase() === t) || [...e.options].find(o => o.text.toLowerCase().startsWith(t)); \
+             if (!o) return false; e.value = o.value; e.dispatchEvent(new Event('input', {{bubbles: true}})); e.dispatchEvent(new Event('change', {{bubbles: true}})); return true; }})()",
+            json!(text)
+        ))?;
+        if picked.is_boolean() {
+            return Ok(());
+        }
+        self.call("Input.insertText", json!({"text": text}))?;
+        Ok(())
+    }
+
+    fn key(&mut self, combo: &str) -> Result<()> {
+        let parts: Vec<&str> = combo.split('+').map(str::trim).collect();
+        let (key, mods) = parts.split_last().context("empty key")?;
+        // cmd+a / cmd+c etc. on a page: Chrome needs the editing command.
+        let m = mods_of(mods);
+        if m & 4 != 0 && key.len() == 1 {
+            let cmd = match key.to_lowercase().as_str() { "a" => "selectAll", "c" => "copy", "v" => "paste", "x" => "cut", "z" => "undo", _ => "" };
+            if !cmd.is_empty() {
+                self.call("Input.dispatchKeyEvent", json!({"type": "rawKeyDown", "key": key, "modifiers": m, "commands": [cmd]}))?;
+                self.call("Input.dispatchKeyEvent", json!({"type": "keyUp", "key": key, "modifiers": m}))?;
+                return Ok(());
+            }
+            if key.eq_ignore_ascii_case("l") || key.eq_ignore_ascii_case("t") {
+                return Ok(()); // no address bar: open_url is the way
+            }
+        }
+        self.key_event(key, m)
+    }
+
+    fn cursor(&mut self) -> Option<(i32, i32)> {
+        Some(self.cursor)
+    }
+
+    fn scroll(&mut self, x: i32, y: i32, dy: i32) -> Result<()> {
+        // The engine's dy is in notches, positive = down (enigo on the Mac).
+        self.call("Input.dispatchMouseEvent", json!({"type": "mouseWheel", "x": x, "y": y, "deltaX": 0, "deltaY": dy * 100}))?;
+        Ok(())
+    }
+
+    fn scroll_x(&mut self, x: i32, y: i32, dx: i32) -> Result<()> {
+        self.call("Input.dispatchMouseEvent", json!({"type": "mouseWheel", "x": x, "y": y, "deltaX": dx * 100, "deltaY": 0}))?;
+        Ok(())
+    }
+
+    fn open_app(&mut self, name: &str) -> Result<()> {
+        Err(anyhow!("the background browser cannot open {name}; only web pages run here"))
+    }
+
+    fn open_url(&mut self, url: &str) -> Result<()> {
+        self.call("Page.navigate", json!({"url": url}))?;
+        // Wait for the load, at most 8 s.
+        let t = std::time::Instant::now();
+        while t.elapsed() < Duration::from_secs(8) {
+            if self.eval("document.readyState").ok().and_then(|v| v.as_str().map(|s| s == "complete")).unwrap_or(false) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Ok(())
+    }
+
+    fn window_title(&mut self) -> Option<String> {
+        self.eval("document.title").ok()?.as_str().map(String::from)
+    }
+
+    fn app_running(&mut self, app: &str) -> bool {
+        app == APP_NAME
+    }
+
+    fn user_key_idle(&mut self) -> Option<f64> {
+        // The user's keys never reach this browser: always idle.
+        Some(1e6)
+    }
+
+    fn mouse_idle(&mut self) -> Option<f64> {
+        Some(1e6)
+    }
+}
+
+/// Besides a web address, words that make a task a web search, in English
+/// and Vietnamese. A task about "the page" or "the website" with no address
+/// means one the user already has open, so it stays on the normal path.
+const WEB_WORDS: &[&str] = &["google", "search the web", "on the web", "look up online", "tìm trên mạng", "tìm trên web", "tra trên mạng"];
+/// Words that tie a task to the user's own windows or another app: those
+/// stay on the normal path.
+const LOCAL_WORDS: &[&str] = &[
+    "tab", "this page", "current page", "my chrome", "safari", "firefox", "textedit", "finder", "notes", "calculator", "numbers", "pages", "keynote", "mail", "messages",
+    "calendar", "reminders", "settings", "terminal", "slack", "spotify", "music", "photos", "preview", "shortcuts", "word", "excel", "desktop", "file", "folder", "download",
+    "clipboard", "paste", "trang này", "thẻ", "tệp", "thư mục", "dán",
+];
+
+/// A task that only needs web pages: it names a site (or a web search),
+/// and no other app, file or window of the user's.
+pub fn is_web_task(task: &str) -> bool {
+    let t = task.to_lowercase();
+    let words: Vec<&str> = t.split(|c: char| !c.is_alphanumeric() && c != '.' && c != '/' && c != ':').filter(|w| !w.is_empty()).collect();
+    let local = LOCAL_WORDS.iter().any(|w| if w.contains(' ') || !w.is_ascii() { t.contains(w) } else { words.iter().any(|x| x.trim_end_matches('.') == *w) });
+    let spaced = format!(" {} ", words.join(" "));
+    !local && (WEB_WORDS.iter().any(|w| spaced.contains(&format!(" {w} "))) || first_url(task).is_some())
+}
+
+/// The first web address in a task, with https:// added when it has none.
+pub fn first_url(task: &str) -> Option<String> {
+    const TLDS: &[&str] = &["com", "org", "net", "io", "dev", "app", "vn", "co", "ai", "edu", "gov", "info", "me", "uk"];
+    task.split_whitespace()
+        .map(|w| w.trim_matches(|c: char| matches!(c, '"' | '\'' | '(' | ')' | ',' | '<' | '>' | '“' | '”')).trim_end_matches(['.', '!', '?', ':', ';']))
+        .find_map(|w| {
+            if w.starts_with("http://") || w.starts_with("https://") {
+                return Some(w.to_string());
+            }
+            let host = w.split('/').next()?;
+            let tld = host.rsplit('.').next()?;
+            (host.contains('.') && !host.starts_with('.') && TLDS.contains(&tld.to_lowercase().as_str()) && host.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')).then(|| format!("https://{w}"))
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn web_tasks_are_told_apart() {
+        for t in ["Open example.com and tell me the main heading", "Go to https://news.ycombinator.com and read the top story", "Search Google for the weather in Hanoi", "Mở trang web vnexpress.net và đọc tin đầu"] {
+            assert!(is_web_task(t), "{t}");
+        }
+        for t in ["Copy the heading of example.com into a new TextEdit document", "Close my other tabs", "Open Calculator and add 2 and 3", "Save this page as a file", "Read the page in Safari", "Open Notes", "What does this do?", "Sign up on the website with name Test", "On the action test page in the browser, hover over Products"] {
+            assert!(!is_web_task(t), "{t}");
+        }
+        assert_eq!(first_url("Open example.com/pricing, then sign up."), Some("https://example.com/pricing".into()));
+        assert_eq!(first_url("Read version 1.2 notes"), None);
+    }
+}

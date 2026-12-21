@@ -160,6 +160,11 @@ pub struct TaskConfig {
     /// click and fill page elements by name through the page itself.
     #[serde(default)]
     pub web_link: bool,
+    /// Web tasks in the background: with the Chrome link on, a task that
+    /// only needs web pages runs in a window of its own behind the user's
+    /// work, driven through the page itself, never the mouse or keyboard.
+    #[serde(default)]
+    pub bg_web: bool,
     /// The user's MCP servers (`mcpServers` JSON), offered as extra tools.
     #[serde(default)]
     pub mcp_servers: serde_json::Value,
