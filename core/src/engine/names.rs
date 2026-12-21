@@ -80,3 +80,12 @@ pub(super) fn round1(v: f64) -> f64 {
     (v * 10.0).round() / 10.0
 }
 
+
+/// What the bar says while a local game reflex plays.
+pub(super) fn game_caption(tool: &str) -> &'static str {
+    match tool {
+        "flyer" => "Playing: flying through each gap",
+        "platformer" => "Playing: planning each jump over the path ahead",
+        _ => "Playing: pressing each note on time",
+    }
+}

@@ -264,6 +264,24 @@ pub struct Tracker {
     last_t: f64,
     last_hash: u64,
     still_since: f64,
+    /// The band under the ground line: in games whose ground scrolls, its
+    /// stopping is the game over (the rest of the picture may keep moving:
+    /// an explosion, a pulsing background).
+    ground_hash: u64,
+    ground_still: f64,
+    /// The ground band was seen moving in this game, without a stop, for
+    /// half a second (a scrolling ground, not a thing passing by).
+    ground_moved: bool,
+    ground_moving_since: f64,
+    /// The player's own colour, from its first looks: with it the player is
+    /// found in its column wherever it is, in the air or on a step.
+    pcol: Option<[i32; 3]>,
+    /// The row of its feet when it stands (moves when it lands on a step).
+    feet0: f64,
+    /// Recent feet rows, newest last, to see it come to rest at a new level.
+    feet_hist: Vec<(f64, f64)>,
+    /// How long the picture had stood still when the game over was seen.
+    pub over_wait: f64,
     pub stats: GameStats,
     trace: bool,
 }
@@ -297,9 +315,71 @@ impl Tracker {
             last_t: f64::NAN,
             last_hash: 0,
             still_since: f64::NAN,
+            ground_hash: 0,
+            ground_still: f64::NAN,
+            ground_moved: false,
+            ground_moving_since: f64::NAN,
+            pcol: None,
+            feet0: y + h,
+            feet_hist: Vec::new(),
+            over_wait: 0.45,
             stats: GameStats::default(),
             trace: std::env::var_os("OXIDIVE_RUNNER_TRACE").is_some(),
         }
+    }
+
+    /// A new attempt of a game that starts over by itself: forget the
+    /// obstacles and the frozen picture, keep what was measured of the jump.
+    pub fn restart(&mut self) {
+        self.obs.clear();
+        self.player = Player::Ground;
+        self.ready_at = 0.0;
+        self.release_at = None;
+        self.duck_until = 0.0;
+        self.last_t = f64::NAN;
+        self.last_hash = 0;
+        self.still_since = f64::NAN;
+        self.ground_hash = 0;
+        self.ground_still = f64::NAN;
+        self.ground_moved = false;
+        self.ground_moving_since = f64::NAN;
+        self.feet_hist.clear();
+        let (lag, air, peak) = (self.stats.lag_ms, self.stats.air_ms, self.stats.peak);
+        self.stats = GameStats { lag_ms: lag, air_ms: air, peak, ticks: 4, ..Default::default() };
+    }
+
+    /// The player's rows (top, bottom) in this picture, found by its colour
+    /// in the middle of its own columns.
+    fn player_rows(&self, f: &Frame) -> Option<(f64, f64)> {
+        let c = self.pcol?;
+        let q = self.q;
+        let (c0, c1) = ((self.px0 + 0.05 * self.w) as usize, ((self.px0 + 0.95 * self.w) as usize).min(f.w));
+        let ncol = (c0..c1).step_by(q).count().max(1);
+        let rows: Vec<usize> = (0..f.h)
+            .step_by(q)
+            .filter(|&y| {
+                let n = (c0..c1).step_by(q).filter(|&x| {
+                    let p = &f.data[(y * f.w + x) * 4..];
+                    (p[0] as i32 - c[0]).abs() + (p[1] as i32 - c[1]).abs() + (p[2] as i32 - c[2]).abs() < 90
+                }).count();
+                n * 6 >= ncol
+            })
+            .collect();
+        // The longest run of rows, small gaps (the face) joined.
+        let (mut best, mut cur): (Option<(usize, usize)>, Option<(usize, usize)>) = (None, None);
+        for &y in &rows {
+            cur = match cur {
+                Some((a, b)) if y <= b + 3 * q + (0.15 * self.h) as usize => Some((a, y)),
+                _ => Some((y, y)),
+            };
+            if let Some((a, b)) = cur
+                && best.is_none_or(|(x, z)| b - a > z - x)
+            {
+                best = Some((a, b));
+            }
+        }
+        let (a, b) = best?;
+        ((b - a) as f64 >= 0.4 * self.h).then_some((a as f64, (b + q) as f64))
     }
 
     /// Rows of the strip where obstacles that can hit a standing player pass:
@@ -324,10 +404,47 @@ impl Tracker {
                 hash = (hash ^ luma(&f.data[(y * f.w + x) * 4..]) as u64).wrapping_mul(0x100000001b3);
             }
         }
+        // The ground band's pattern: where the picture steps from one sample
+        // to the next. A plain band has none, whatever its colour does (a
+        // fade from day to night is not a scrolling ground), and a band with
+        // no pattern says nothing about the game.
+        let mut ghash = 0xcbf29ce484222325u64;
+        let mut edges = 0usize;
+        let (g0, g1) = (((self.top + 1.2 * self.h) as usize).min(f.h), ((self.top + 1.65 * self.h) as usize).min(f.h));
+        for y in (g0..g1).step_by(q) {
+            let mut before = luma(&f.data[y * f.w * 4..]);
+            for x in (q..f.w).step_by(q) {
+                let l = luma(&f.data[(y * f.w + x) * 4..]);
+                let edge = (l - before).abs() > 24;
+                edges += usize::from(edge);
+                ghash = (ghash ^ u64::from(edge)).wrapping_mul(0x100000001b3);
+                before = l;
+            }
+        }
+        if edges == 0 {
+            self.ground_still = t;
+            self.ground_moving_since = f64::NAN;
+        } else if ghash != self.ground_hash || self.ground_still.is_nan() {
+            if !self.ground_still.is_nan() {
+                if self.ground_moving_since.is_nan() {
+                    self.ground_moving_since = t;
+                }
+                if t - self.ground_moving_since >= 0.5 {
+                    self.ground_moved = true;
+                }
+            }
+            self.ground_still = t;
+        } else {
+            self.ground_moving_since = f64::NAN;
+        }
+        self.ground_hash = ghash;
+        let ground_stopped = self.ground_moved && t - self.ground_still >= 0.3;
         if hash != self.last_hash || self.still_since.is_nan() {
             self.last_hash = hash;
             self.still_since = t;
-        } else if t - self.still_since >= 0.45 {
+        }
+        if ground_stopped || t - self.still_since >= 0.45 {
+            self.over_wait = if t - self.still_since >= 0.45 { 0.45 } else { 0.3 };
             if let Player::Air { dropped: Some(_), .. } = self.player {
                 out.push(Act::DropUp);
             }
@@ -500,13 +617,91 @@ impl Tracker {
         let mut low = full as f64 / cols.max(1) as f64;
         if self.stats.ticks <= 3 {
             self.low0 = self.low0.max(low);
+            if self.pcol.is_none() {
+                // The player's colour: the mean of its middle that stands out.
+                // Brighter and darker than the background are kept apart (a
+                // bright body with dark outlines): the larger part is its colour.
+                // Within that part, the most common colour (a face or a
+                // shine in another colour must not pull it away).
+                let mut bins: std::collections::HashMap<(bool, i32, i32, i32), (i64, [i64; 3])> = std::collections::HashMap::new();
+                let (mut parts, mut counts) = ([[0i64; 3]; 2], [0i64; 2]);
+                for y in ((self.top + 0.15 * self.h) as usize..((self.top + 0.85 * self.h) as usize).min(f.h)).step_by(q) {
+                    for x in ((self.px0 + 0.15 * self.w) as usize..((self.px0 + 0.85 * self.w) as usize).min(f.w)).step_by(q) {
+                        let p = &f.data[(y * f.w + x) * 4..];
+                        let d = luma(p) - bg;
+                        if d.abs() > 40 {
+                            let k = usize::from(d > 0);
+                            for c in 0..3 {
+                                parts[k][c] += p[c] as i64;
+                            }
+                            counts[k] += 1;
+                            let e = bins.entry((d > 0, p[0] as i32 / 40, p[1] as i32 / 40, p[2] as i32 / 40)).or_default();
+                            e.0 += 1;
+                            for c in 0..3 {
+                                e.1[c] += p[c] as i64;
+                            }
+                        }
+                    }
+                }
+                let k = counts[1] >= counts[0];
+                let _ = parts;
+                let (n, sum) = bins.iter().filter(|(b, _)| b.0 == k).map(|(_, v)| *v).max_by_key(|v| v.0).unwrap_or((0, [0; 3]));
+                let c = [(sum[0] / n.max(1)) as i32, (sum[1] / n.max(1)) as i32, (sum[2] / n.max(1)) as i32];
+                // Only a colour of its own helps: one the ground and the
+                // obstacles share would find them instead.
+                let (mut inside, mut outside) = (0usize, 0usize);
+                for y in (0..f.h).step_by(q) {
+                    for x in (0..f.w).step_by(q) {
+                        let p = &f.data[(y * f.w + x) * 4..];
+                        if (p[0] as i32 - c[0]).abs() + (p[1] as i32 - c[1]).abs() + (p[2] as i32 - c[2]).abs() < 90 {
+                            let inb = (x as f64) >= self.px0 && (x as f64) < self.px1 && (y as f64) >= self.top && (y as f64) < self.top + self.h;
+                            if inb {
+                                inside += 1;
+                            } else {
+                                outside += 1;
+                            }
+                        }
+                    }
+                }
+                if n >= 6 && outside * 2 < inside {
+                    self.pcol = Some(c);
+                    if self.trace {
+                        eprintln!("player colour {:?} from {n} samples, bg {bg}, {inside} in, {outside} out", self.pcol);
+                    }
+                }
+            }
             return out; // first looks: learn what standing looks like
         }
         low /= self.low0.max(0.05);
-        if self.trace && (self.stats.ticks % 6 == 0 || std::env::var_os("OXIDIVE_RUNNER_TRACE").is_some_and(|v| v == "all")) {
-            eprintln!("t={t:.3} low={low:.2} cref={cref} thr={thr} obs={:?} {:?}", self.obs.iter().map(|o| (o.front as i32, o.width as i32, o.v as i32)).collect::<Vec<_>>(), self.player);
+        // Better: the player found by its colour. It stands when its feet
+        // are at the standing row; when it comes to rest at another row (on
+        // a step, or down from one), that row is the new standing row.
+        let mut seen_by_colour = false;
+        if let Some((_, feet)) = self.player_rows(f) {
+            seen_by_colour = true;
+            // At rest for 0.15 s: the top of a jump is still for less.
+            self.feet_hist.push((t, feet));
+            while self.feet_hist.len() > 2 && t - self.feet_hist[1].0 >= 0.15 {
+                self.feet_hist.remove(0);
+            }
+            let rest = t - self.feet_hist[0].0 >= 0.15 && self.feet_hist.iter().all(|(_, y)| (y - feet).abs() <= 0.04 * self.h + q as f64);
+            let pressed_lately = matches!(self.player, Player::Air { press, off: None, .. } if t - press < self.lag + 0.15);
+            if rest && !pressed_lately && (feet - self.feet0).abs() > 0.3 * self.h {
+                let shift = feet - self.feet0;
+                self.feet0 = feet;
+                self.top += shift;
+                if self.trace {
+                    eprintln!("t={t:.3} new standing row {feet:.0} (moved {shift:+.0})");
+                }
+            }
+            low = if (feet - self.feet0).abs() <= 0.12 * self.h { 1.0 } else { 0.0 };
+        } else {
+            self.feet_hist.clear();
         }
-        let hidden = self.obs.iter().any(|o| o.front < self.px1 + 0.15 * self.w && o.front + o.width > self.px0 - 0.15 * self.w);
+        if self.trace && (self.stats.ticks % 6 == 0 || std::env::var_os("OXIDIVE_RUNNER_TRACE").is_some_and(|v| v == "all")) {
+            eprintln!("t={t:.3} feet={:?}/{:.0} low={low:.2} cref={cref} thr={thr} obs={:?} {:?}", self.feet_hist.last().map(|v| v.1), self.feet0, self.obs.iter().map(|o| (o.front as i32, o.width as i32, o.v as i32)).collect::<Vec<_>>(), self.player);
+        }
+        let hidden = !seen_by_colour && self.obs.iter().any(|o| o.front < self.px1 + 0.15 * self.w && o.front + o.width > self.px0 - 0.15 * self.w);
         let more_ahead = self.obs.iter().any(|o| !o.jumped && o.front > self.px1);
 
         if let Player::Air { press, off, dropped, hidden: was_hidden } = self.player {
@@ -594,7 +789,24 @@ impl Tracker {
             if !self.calibrated && self.lags.is_empty() && self.obs.is_empty() && self.stats.jumps == 0 {
                 // One jump with nothing around, to measure the jump and the lag.
                 fire = true;
-            } else if let Some(o) = self.obs.iter_mut().find(|o| !o.jumped && o.front + o.width > self.px0) {
+            } else if let Some(i) = self.obs.iter().position(|o| !o.jumped && o.front + o.width > self.px0) {
+                // Obstacles with gaps too narrow to land in between are one
+                // jump: take them together.
+                let mut j = i;
+                while j + 1 < self.obs.len() && self.obs[j + 1].front - (self.obs[j].front + self.obs[j].width) < 1.2 * self.w {
+                    j += 1;
+                }
+                let rear = self.obs[i..=j].iter().map(|o| o.front + o.width).fold(f64::MIN, f64::max);
+                let top_all = self.obs[i..=j].iter().map(|o| o.top).fold(f64::MAX, f64::min);
+                let whole_all = self.obs[i..=j].iter().all(|o| o.whole);
+                for o in &mut self.obs[i + 1..=j] {
+                    o.jumped = true; // marked now; unmarked below if no jump goes
+                }
+                let mut o = self.obs[i].clone();
+                o.width = rear - o.front;
+                o.top = top_all;
+                o.whole = whole_all;
+                let o = &mut o;
                 let v = if o.v > 0.0 { o.v } else { self.v_ground.unwrap_or(0.0) };
                 let d_front = o.front - self.px1;
                 if v <= 0.0 {
@@ -616,8 +828,8 @@ impl Tracker {
                         eprintln!("t={t:.3} jump d={:.0} v={:.0} W={:.0} H={:.0} up={up:.3} down={down:.3} t_front={t_front:.3} lag={:.3} air={:.3} peak={:.0} {}", d_front, v, o.width, height, self.lag, self.air, self.peak, if last_call && !early { "LATE" } else { "" });
                     }
                 }
-                if fire {
-                    o.jumped = true;
+                for o in &mut self.obs[i..=j] {
+                    o.jumped = fire;
                 }
             }
             if fire {
@@ -643,7 +855,14 @@ impl Tracker {
 pub fn run(host: &mut dyn Host, cfg: &Config, area: Rect, cancel: &dyn Fn() -> bool) -> Result<Vec<GameStats>> {
     let begin = host.now();
     let mut games = Vec::new();
+    // A game with no start key starts over by itself after a game over, with
+    // the player where it was: keep the tracker and what it measured.
+    let mut kept: Option<(Tracker, Rect)> = None;
     for n in 0..cfg.games.max(1) {
+        let (mut tr, strip) = if let Some((mut tr, strip)) = kept.take() {
+            tr.restart();
+            (tr, strip)
+        } else {
         if let Some(k) = &cfg.start_key {
             if n > 0 {
                 host.sleep(1.4); // Dino takes no key for 1.2 s after a game over
@@ -670,7 +889,8 @@ pub fn run(host: &mut dyn Host, cfg: &Config, area: Rect, cancel: &dyn Fn() -> b
         while host.now() < give_up {
             let f = host.grab(area)?;
             let k = f.w as f64 / area.2.max(1.0);
-            looks.push(standing(&f));
+            // Specks (a trail, sparks) are not the player.
+            looks.push(standing(&f).into_iter().filter(|p| p.3 * 40 >= f.h).collect());
             let n = looks.len();
             let steady: Vec<(usize, usize, usize, usize)> = if n > need { looks[n - 1].iter().filter(|p| looks[n - 1 - need..n - 1].iter().all(|l| l.iter().any(|q| near(p, q)))).copied().collect() } else { Vec::new() };
             let away = |p: &(usize, usize, usize, usize)| looks.iter().filter(|l| !l.iter().any(|q| near(p, q))).count() >= 2;
@@ -702,10 +922,12 @@ pub fn run(host: &mut dyn Host, cfg: &Config, area: Rect, cancel: &dyn Fn() -> b
         let strip = (sx, sy, area.0 + area.2 - sx, (py + 1.7 * ph - sy).min(area.1 + area.3 - sy));
         let f = host.grab(strip)?;
         let k = f.w as f64 / strip.2.max(1.0);
-        let mut tr = Tracker::new(((px - sx) * k, (py - sy) * k, pw * k, ph * k), cfg);
+        let tr = Tracker::new(((px - sx) * k, (py - sy) * k, pw * k, ph * k), cfg);
         if tr.trace {
             eprintln!("player={player:?} strip={strip:?} frame={}x{} k={k}", f.w, f.h);
         }
+        (tr, strip)
+        };
         let t0 = host.now();
         let mut ended = "time up";
         let mut held = false;
@@ -757,12 +979,15 @@ pub fn run(host: &mut dyn Host, cfg: &Config, area: Rect, cancel: &dyn Fn() -> b
             host.key_up(&cfg.jump_key)?;
         }
         let mut s = tr.stats.clone();
-        s.secs = host.now() - t0 - if ended == "game over" { 0.45 } else { 0.0 };
+        s.secs = host.now() - t0 - if ended == "game over" { tr.over_wait } else { 0.0 };
         s.tick_ms = (host.now() - t0) * 1e3 / s.ticks.max(1) as f64;
         s.ended = ended.into();
         games.push(s);
         if ended != "game over" {
             break;
+        }
+        if cfg.start_key.is_none() {
+            kept = Some((tr, strip));
         }
     }
     Ok(games)
@@ -949,6 +1174,59 @@ mod tests {
         // old, and a jump lasts 2 * 620 / 2200 s.
         assert!((35.0..75.0).contains(&s.lag_ms), "{s:?}");
         assert!((500.0..620.0).contains(&s.air_ms), "{s:?}");
+    }
+
+    /// A 400x200 picture: a player on a ground line, a speck that keeps
+    /// moving in the sky, and under the ground line either a plain band or
+    /// dashes at `scroll`.
+    fn scene(t: f64, bg: u8, scroll: Option<f64>) -> Frame {
+        let (w, h) = (400usize, 200usize);
+        let mut data = vec![bg; w * h * 4];
+        let mut fill = |x0: usize, y0: usize, x1: usize, y1: usize, v: u8| {
+            for y in y0..y1 {
+                for x in x0..x1.min(w) {
+                    data[(y * w + x) * 4..(y * w + x) * 4 + 3].fill(v);
+                }
+            }
+        };
+        fill(40, 80, 70, 120, 60);
+        fill(0, 120, w, 122, 60);
+        let sx = 80 + (t * 120.0) as usize % 300;
+        fill(sx, 8, sx + 6, 14, 60);
+        if let Some(off) = scroll {
+            for k in 0..12 {
+                let x = (k * 40 + 400 - off as usize % 40) % 400;
+                fill(x, 128, x + 14, 146, 60);
+            }
+        }
+        Frame { w, h, data, bgra: false }
+    }
+
+    #[test]
+    fn a_fading_background_is_not_a_game_over() {
+        // Day turns to night over a second, then stays: the band under the
+        // ground line is plain all along, and the game goes on (the speck).
+        let mut tr = Tracker::new((40.0, 80.0, 30.0, 40.0), &Config::default());
+        for i in 0..120 {
+            let t = i as f64 / 60.0;
+            let acts = tr.step(&scene(t, 240 - (60.0 * t.min(1.0)) as u8, None), t);
+            assert!(!acts.contains(&Act::Over), "game over called at {t:.2} s");
+        }
+    }
+
+    #[test]
+    fn a_ground_that_stops_scrolling_is_a_game_over() {
+        // The ground scrolls for a second and stops; the speck moves on.
+        let mut tr = Tracker::new((40.0, 80.0, 30.0, 40.0), &Config::default());
+        let mut over = None;
+        for i in 0..120 {
+            let t = i as f64 / 60.0;
+            if tr.step(&scene(t, 240, Some(t.min(1.0) * 300.0)), t).contains(&Act::Over) {
+                over = Some(t);
+                break;
+            }
+        }
+        assert!(over.is_some_and(|t| (1.25..1.45).contains(&t)), "{over:?}");
     }
 
     #[test]

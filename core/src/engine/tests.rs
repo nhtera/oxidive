@@ -1097,3 +1097,53 @@ fn fence_matrix() {
     }
     unsafe { std::env::remove_var("OXIDIVE_FENCE") };
 }
+
+fn game_cfg(mode: Mode) -> TaskConfig {
+    let mut c = cfg(mode);
+    c.game = true;
+    c
+}
+
+#[test]
+fn the_platformer_tool_is_offered_in_game_mode_only() {
+    let names = |game: bool| -> Vec<String> { declarations_for(game).as_array().unwrap().iter().filter_map(|d| d["name"].as_str().map(str::to_string)).collect() };
+    for tool in ["runner", "flyer", "tapper", "platformer"] {
+        assert!(names(true).iter().any(|n| n == tool), "{tool} is a game tool");
+        assert!(!names(false).iter().any(|n| n == tool), "{tool} is not offered outside game mode");
+    }
+    let all = declarations_for(true);
+    let d = all.as_array().unwrap().iter().find(|d| d["name"] == "platformer").unwrap();
+    let text = d["description"].as_str().unwrap();
+    assert!(text.contains("spikes") && text.contains("use runner instead"), "says when to pick it: {text}");
+    for k in ["key", "games", "seconds"] {
+        assert!(d["parameters"]["properties"][k].is_object(), "{k}");
+    }
+    assert!(d["parameters"]["properties"]["learn"].is_null(), "learning stays off");
+    assert!(system_for(true).contains("call platformer") && !system_for(false).contains("platformer"));
+}
+
+#[test]
+fn the_platformer_tool_shows_its_guide_and_presses_nothing_in_a_dry_run() {
+    let mut d = FakeDesktop::new();
+    let script = vec![calls(&[("platformer", json!({"key": "space", "games": 2}))])];
+    let (r, ev, _) = run_cfg(script, game_cfg(Mode::DryRun), &mut d, nothing);
+    assert_eq!(r.outcome, Outcome::Done);
+    assert!(d.keys.is_empty() && d.clicks.is_empty(), "{:?}", d.keys);
+    assert!(ev.iter().any(|e| matches!(e, Event::Aim { kind, caption, .. } if kind == "guide" && caption.contains("planning each jump"))), "the bar says what it is doing");
+}
+
+#[test]
+fn the_platformer_tool_refuses_a_risky_key_and_is_unknown_outside_game_mode() {
+    let mut d = FakeDesktop::new();
+    let script = vec![calls(&[("platformer", json!({"key": "cmd+q"}))]), calls(&[("done", json!({"summary": "ok"}))])];
+    let (_, ev, got) = run_cfg(script, game_cfg(Mode::Act), &mut d, nothing);
+    assert!(d.keys.is_empty(), "{:?}", d.keys);
+    assert!(!ev.iter().any(|e| matches!(e, Event::Aim { kind, .. } if kind == "guide")));
+    assert!(got.iter().any(|m| m.to_string().contains("not in game mode")), "the planner is told why");
+
+    let mut d = FakeDesktop::new();
+    let script = vec![calls(&[("platformer", json!({"key": "space"}))]), calls(&[("done", json!({"summary": "ok"}))])];
+    let (_, ev, _) = run(script, Mode::Act, &mut d, nothing);
+    assert!(d.keys.is_empty(), "{:?}", d.keys);
+    assert!(!ev.iter().any(|e| matches!(e, Event::Aim { kind, .. } if kind == "guide")));
+}

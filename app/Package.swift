@@ -12,6 +12,7 @@ let package = Package(
             dependencies: ["OxidiveObjC"],
             path: "Sources/Oxidive",
             swiftSettings: [.swiftLanguageMode(.v5)]
-        )
+        ),
+        .testTarget(name: "OxidiveTests", dependencies: ["Oxidive"], path: "Tests/OxidiveTests", swiftSettings: [.swiftLanguageMode(.v5)])
     ]
 )

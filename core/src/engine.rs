@@ -1361,7 +1361,9 @@ impl Run<'_> {
                 // sheet, a popover or another app may cover it). If not, look
                 // again once; still covered, do not click.
                 let (x, y, what, how, verified, el) = match &el {
-                    Some(e) if click_check_on() && mode == Mode::Act && how != "on target" && self.d.hit_ok(x, y, e) == Some(false) => {
+                    // Not for a large area (a game canvas, a picture): what lies
+                    // on it (a Play button over a game) is what the click is for.
+                    Some(e) if click_check_on() && mode == Mode::Act && how != "on target" && e.w * e.h < 40_000.0 && self.d.hit_ok(x, y, e) == Some(false) => {
                         entry["hit_check"] = json!("covered");
                         let mut fresh = self.d.elements_near(x, y);
                         let (sw, sh) = self.points;
@@ -2495,8 +2497,9 @@ impl Run<'_> {
                 }
                 Ok(Next::Ok(json!({"ok": true, "games": list, "note": "the score is on screen: read it from the next look"})))
             }
-            "flyer" | "tapper" if self.cfg.game => {
-                // Fly through gaps (`flyer.rs`) or press notes in time (`tapper.rs`).
+            "flyer" | "tapper" | "platformer" if self.cfg.game => {
+                // Fly through gaps (`flyer.rs`), press notes in time (`tapper.rs`)
+                // or plan each jump over the path ahead (`platformer.rs`).
                 let text = |k: &str| a[k].as_str().filter(|v| !v.is_empty()).map(str::to_string);
                 let keys: Vec<String> = match &a["keys"] {
                     Value::Array(v) => v.iter().filter_map(|k| k.as_str()).map(str::to_string).collect(),
@@ -2514,7 +2517,7 @@ impl Run<'_> {
                 let (pw, ph) = self.points;
                 let front = self.d.front_app().unwrap_or_default();
                 let area = self.d.app_windows(&front).first().map(|w| (w[0].max(0.0), w[1].max(0.0), w[2].min(pw), w[3].min(ph))).unwrap_or((0.0, 0.0, pw, ph));
-                let caption = if call.name == "flyer" { "Playing: flying through each gap" } else { "Playing: pressing each note on time" }.to_string();
+                let caption = game_caption(&call.name).to_string();
                 (self.emit)(Event::Aim { kind: "guide".into(), caption: caption.clone(), x: area.0, y: area.1, w: area.2, h: area.3 });
                 if mode != Mode::Act {
                     return Ok(Next::Ok(json!({"ok": true, "dry_run": true})));
@@ -2526,6 +2529,12 @@ impl Run<'_> {
                     let cfg = crate::flyer::Config { key, start_key: start, games: a["games"].as_u64().unwrap_or(1).clamp(1, 10) as usize, max_secs: secs, ..Default::default() };
                     match crate::flyer::run(&mut host, &cfg, area, &|| ctl.stopped()) {
                         Ok(g) => (json!(g.iter().map(|g| json!({"seconds_survived": round1(g.secs), "gates_passed": g.gates, "ended": g.ended, "looked_every_ms": round1(g.tick_ms)})).collect::<Vec<_>>()), g.last().is_some_and(|g| g.ended == "stopped")),
+                        Err(e) => return Ok(Next::Failed(json!({"ok": false, "error": format!("{e:#}")}))),
+                    }
+                } else if call.name == "platformer" {
+                    let cfg = crate::platformer::Config { key, games: a["games"].as_u64().unwrap_or(1).clamp(1, 10) as usize, max_secs: secs, ..Default::default() };
+                    match crate::platformer::run(&mut host, &cfg, area, &|| ctl.stopped()) {
+                        Ok(g) => (json!(g.iter().map(|g| json!({"seconds_survived": round1(g.secs), "jumps": g.jumps, "ended": g.ended, "looked_every_ms": round1(g.look_ms), "key_lag_ms": round1(g.lag_ms)})).collect::<Vec<_>>()), g.last().is_some_and(|g| g.ended == "stopped")),
                         Err(e) => return Ok(Next::Failed(json!({"ok": false, "error": format!("{e:#}")}))),
                     }
                 } else {

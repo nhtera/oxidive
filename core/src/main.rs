@@ -678,6 +678,36 @@ fn flyer(args: &[String], fake: bool) -> Result<()> {
     Ok(())
 }
 
+/// Play a platform runner (run by itself, one key jumps, blocks to land on
+/// and spikes to avoid) with the look-ahead reflex alone:
+/// `oxidive-core platformer --key space --games 6`. `--pipe` as for `runner`.
+fn platformer(args: &[String], fake: bool) -> Result<()> {
+    use oxidive_core::platformer::{self, Config};
+    let num = |k: &str, d: f64| arg(args, k).and_then(|v| v.parse().ok()).unwrap_or(d);
+    let cfg = Config {
+        key: arg(args, "--key").unwrap_or_else(|| "space".into()),
+        games: num("--games", 1.0) as usize,
+        max_secs: num("--secs", 300.0),
+        lag_secs: num("--lag-ms", 30.0) / 1e3,
+        forgive: num("--forgive", 0.12),
+        learn: args.iter().any(|a| a == "--learn"),
+    };
+    let games = if args.iter().any(|a| a == "--pipe") {
+        let mut d = FakeDesktop::new();
+        platformer::run(&mut PipeHost { t: 0.0 }, &cfg, game_area(args, &mut d)?, &|| false)?
+    } else {
+        let mut d = open_desktop(fake)?;
+        let area = game_area(args, &mut *d)?;
+        let mut host = oxidive_core::runner::DesktopHost { d: &mut *d, start: std::time::Instant::now() };
+        platformer::run(&mut host, &cfg, area, &|| false)?
+    };
+    for g in &games {
+        println!("{}", json!({"secs": (g.secs * 10.0).round() / 10.0, "jumps": g.jumps, "looks": g.looks, "look_ms": (g.look_ms * 10.0).round() / 10.0, "lag_ms": g.lag_ms.round(),
+            "speed": (g.speed * 100.0).round() / 100.0, "gravity": (g.gravity * 10.0).round() / 10.0, "takeoff": (g.takeoff * 100.0).round() / 100.0, "ended": g.ended}));
+    }
+    Ok(())
+}
+
 /// Play a tap-timing game with the tapper reflex alone:
 /// `oxidive-core tapper --keys d,f,j,k --start-key space`. `--pipe` as for `runner`.
 fn tapper(args: &[String], fake: bool) -> Result<()> {
@@ -1148,6 +1178,7 @@ fn main() -> Result<()> {
         Some("reflex") => reflex(&args, fake),
         Some("runner") => runner(&args, fake),
         Some("flyer") => flyer(&args, fake),
+        Some("platformer") => platformer(&args, fake),
         Some("tapper") => tapper(&args, fake),
         Some("web") => web(&args),
         Some("ax-bench") => ax_bench(&args),

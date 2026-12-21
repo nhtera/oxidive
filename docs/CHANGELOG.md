@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.12.13, 2026-12-21
+
+- Game mode plays side-scrolling platform games where the character runs by itself and one key jumps: it maps the path ahead from the screen, tells blocks to land on from spikes and pits, and measures the game's speed and jump. The model picks it for such levels and keeps the endless-runner reflex for flat runners. On one well-known platform level it reached 56 to 85 percent of the level, where the runner reflex reached 5 percent.
+- The endless-runner reflex recovers in games that restart by themselves, finds the player by its colour on busy backgrounds, handles obstacles that come in clusters, and no longer takes a background that fades (day to night) for game over.
+- A click on a large area such as a game's canvas is no longer refused because something is drawn on top of it.
+- Behind a switch, off by default: voice commands for Oxidive itself (hide, show, be quiet, speak again, repeat), in English and Vietnamese.
+- Limits: the game's window must be in front with keyboard focus and the level running; levels with unusual art, moving platforms or gravity changes may not be read well.
+- Full regression with Gemini: 32 of 35 (the reading scenario passed 2 of 2 on a rerun; the others are the known flaky ones).
+
 ## 0.12.12, 2026-12-21
 
 - Ask about what the mouse is on: point at something and ask "What does this do?" or "Cái này để làm gì?". Oxidive marks the control under the pointer and answers about that control, without clicking it. Checked in System Settings, Finder and Chrome, in English and Vietnamese: 6 of 6 answers were about the item under the pointer, against 0 of 6 before (it described the whole app or clicked around). It applies only to short requests that say "this", "that", "here", "cái này", "nút này", "đây" and the like; OXIDIVE_POINTER_ASK=0 turns it off.

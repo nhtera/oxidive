@@ -17,6 +17,7 @@ pub mod lean;
 pub mod live;
 pub mod mcp;
 pub mod mcp_client;
+pub mod platformer;
 #[cfg(target_os = "macos")]
 pub mod macos;
 pub mod pointer;

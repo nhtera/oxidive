@@ -89,6 +89,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 return
             }
             self.store.apply(e)
+            // A task spoken straight to Gemini Live has no transcript before
+            // it starts: its own transcript is checked as it arrives, and a
+            // self-command ("ẩn đi") stops the task and is done here instead.
+            if e["ev"] as? String == "heard", self.liveSpoken, SelfCommand.enabled, let t = e["text"] as? String {
+                self.liveHeard += t
+                // The transcript comes in pieces ("ẩn" before "ẩn file này
+                // đi"): only the whole of it, 0.6 s after the last piece.
+                self.liveCheck?.cancel()
+                let check = DispatchWorkItem { [weak self] in
+                    guard let self, self.liveSpoken, let cmd = SelfCommand.classify(self.liveHeard) else { return }
+                    self.liveSpoken = false
+                    self.quietThisTask = true
+                    self.stop()
+                    self.selfCommand(cmd)
+                }
+                self.liveCheck = check
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: check)
+            }
+            if e["ev"] as? String == "done", let s = e["summary"] as? String, !s.isEmpty, !self.quietThisTask { self.lastReply = s }
             // The watchdog restarted a stuck core: carry on with the task
             // once, from the screen as it is, so a long task does not just end.
             if e["ev"] as? String == "error", e["fatal"] as? Bool == true, let task = self.lastTask, !self.resumedOnce {
@@ -101,7 +120,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             // The result and any question are read aloud: by a Gemini voice
             // (natural) or the Mac's own voice (offline).
-            if Prefs.replyVoice == "mac" || Prefs.replyVoice == "gemini" {
+            if (Prefs.replyVoice == "mac" || Prefs.replyVoice == "gemini") && !self.quietThisTask {
                 let say: (String) -> Void = Prefs.replyVoice == "gemini" ? self.geminiVoice.say : self.macVoice.say
                 switch e["ev"] as? String {
                 case "done": say(e["summary"] as? String ?? "")
@@ -169,13 +188,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }.store(in: &subs)
 
         store.$phase.removeDuplicates().sink { [weak self] p in self?.phaseChanged(p) }.store(in: &subs)
-        store.$hold.removeDuplicates().sink { [weak self] h in if h != nil { self?.bar.makeKeyAndOrderFront(nil) } }.store(in: &subs)
+        store.$hold.removeDuplicates().sink { [weak self] h in if h != nil { self?.selfHidden = false; self?.bar.makeKeyAndOrderFront(nil) } }.store(in: &subs)
         Publishers.Merge4(store.$phase.map { _ in () }, store.$hold.map { _ in () }, store.$receipt.map { _ in () }, Publishers.Merge(store.$showReceipt.map { _ in () }, store.$notice.map { _ in () }))
             .receive(on: RunLoop.main)
             .sink { [weak self] in DispatchQueue.main.async { self?.resizeBar() } }
             .store(in: &subs)
         store.$ink.sink { [weak self] ink in
-            guard let self, !ink.isEmpty, Prefs.overlay else { return }
+            guard let self, !ink.isEmpty, Prefs.overlay, !self.selfHidden else { return }
             self.overlay.orderFrontRegardless()
         }.store(in: &subs)
         store.$sharing.removeDuplicates().sink { [weak self] on in
@@ -545,6 +564,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func showBar(focus: Bool) {
+        // Hidden by "ẩn đi": only the talk key, the shortcut or a question
+        // brings the bar back (focus = the user asked for it).
+        if selfHidden && !focus { return }
+        selfHidden = false
         if focus && !store.phase.working { captureSelection() }
         if !bar.isVisible { placeBar() }
         if focus && !store.phase.working { prewarm() }
@@ -593,9 +616,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func phaseChanged(_ p: Store.Phase) {
+        if !p.working { liveSpoken = false }
         setIcon(p)
         if p.working || !store.ink.isEmpty {
-            if Prefs.overlay { overlay.orderFrontRegardless() }
+            if Prefs.overlay && !selfHidden { overlay.orderFrontRegardless() }
         } else {
             overlay.orderOut(nil)
         }
@@ -665,6 +689,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var resumedOnce = false
 
     private func submit(_ text: String, replay: String? = nil, spoken: Bool = false, resuming: Bool = false) {
+        if SelfCommand.enabled, replay == nil, store.hold == nil, let cmd = SelfCommand.classify(text) {
+            store.draft = ""
+            selfCommand(cmd)
+            return
+        }
         var word = text.lowercased().trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
         if store.phase.working && store.hold == nil && AppDelegate.meansStop(text) { word = "stop" }
         if store.phase.working {
@@ -695,6 +724,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         store.draft = ""
         store.notice = nil
         if !spoken { Prefs.remember(text) }
+        // "Im lặng" lasts for the task it was said in.
+        quietThisTask = false
         var text = text
         if replay == nil, let sel = store.selection {
             text += "\n\nThe text selected in \(store.selectionApp) when I asked:\n\"\"\"\n\(sel)\n\"\"\""
@@ -817,6 +848,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func talkStarted() {
         store.heardDone = false
+        selfHidden = false
         if store.phase.working && store.phase != .paused && !voiceTesting {
             core.send(["cmd": "pause"])
             pausedForTalk = true
@@ -846,6 +878,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Fastest: say the task straight to Gemini Live. The session, screen
         // and controls are ready while you speak; no speech-to-text step.
         if Prefs.voiceEngine == "live" && !store.phase.working && !voiceTesting && Provider.current.id == "gemini" {
+            liveHeard = ""
+            liveSpoken = true
             submit("(spoken task)", spoken: true)
             // Words as they are spoken, from the Mac's recognizer, only where
             // it runs on this Mac: a finished part ("open Calculator, then")
@@ -929,6 +963,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         guard !text.isEmpty else { return }
         submit(text)
+    }
+
+    // MARK: self-commands (trial, OXIDIVE_SELFCMD=1)
+
+    private var selfHidden = false
+    private var quietThisTask = false
+    private var lastReply: String?
+    private var liveSpoken = false
+    private var liveHeard = ""
+    private var liveCheck: DispatchWorkItem?
+
+    private func selfCommand(_ cmd: SelfCommand) {
+        Log.app("self-command: \(cmd.rawValue)")
+        switch cmd {
+        case .hide:
+            selfHidden = true
+            store.showReceipt = false
+            bar.orderOut(nil)
+            overlay.orderOut(nil)
+            sendOwnRects()
+        case .show:
+            showBar(focus: false)
+            if store.phase.working || !store.ink.isEmpty, Prefs.overlay { overlay.orderFrontRegardless() }
+        case .quiet:
+            quietThisTask = true
+            speaker.hush()
+            macVoice.hush()
+            geminiVoice.hush()
+        case .talk:
+            quietThisTask = false
+        case .repeatReply:
+            quietThisTask = false
+            guard let r = lastReply else { return }
+            if Prefs.replyVoice == "gemini" { geminiVoice.say(r) } else { macVoice.say(r) }
+        }
     }
 
     private func stop() {
