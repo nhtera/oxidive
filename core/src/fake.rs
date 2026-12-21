@@ -47,6 +47,10 @@ pub struct FakeDesktop {
     pub change_after_look: Option<usize>,
     /// Windows that opened by themselves (a dialog), for window_signature.
     pub windows_opened: usize,
+    /// Another window on top at every point (a banner, another app).
+    pub cover: Option<crate::desktop::TopWindow>,
+    /// The window list front to back; when set, it decides what is on top.
+    pub windows: Vec<crate::desktop::WindowInfo>,
     sig_reads: usize,
     presses: u64,
     version: u8,
@@ -89,6 +93,8 @@ impl FakeDesktop {
             user_moved_at: None,
             change_after_look: None,
             windows_opened: 0,
+            cover: None,
+            windows: Vec::new(),
             sig_reads: 0,
             user_clicks: Vec::new(),
             presses: 0,
@@ -270,6 +276,13 @@ impl Desktop for FakeDesktop {
     fn mouse_idle(&mut self) -> Option<f64> {
         self.user_moved_at.map(|t| t.elapsed().as_secs_f64())
 }
+
+    fn top_window_at(&mut self, x: f64, y: f64) -> Option<crate::desktop::TopWindow> {
+        if !self.windows.is_empty() {
+            return crate::desktop::top_window_in(&self.windows, x, y, self.points());
+        }
+        Some(self.cover.clone().unwrap_or(crate::desktop::TopWindow { owner: self.front.clone(), layer: 0, front: true, ..Default::default() }))
+    }
 
     fn window_signature(&mut self) -> Option<String> {
         // A dialog opens right after the look that read the list (the

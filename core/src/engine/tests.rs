@@ -1259,3 +1259,114 @@ fn typing_on_a_page_with_nothing_focused_goes_into_its_only_field() {
     assert_eq!(d.clicks, vec![(700, 215)], "the only field was clicked first");
     assert_eq!(d.typed, vec!["e1g1".to_string()]);
 }
+
+/// NOCA's observation-bound click, for a click nothing could name: what
+/// happens when another window is on top at its point. Run with
+/// `cargo test --lib point_check_matrix -- --ignored --nocapture --test-threads=1`.
+#[test]
+#[ignore]
+fn point_check_matrix() {
+    use crate::desktop::{TopWindow, WindowInfo};
+    let script = || vec![calls(&[click("blank spot", at(600.0, 450.0))]), calls(&[("done", json!({"summary": "ok"}))])];
+    let top = |owner: &str, layer: i64| Some(TopWindow { owner: owner.into(), layer, front: false, ..Default::default() });
+    // Window lists, front to back, on the fake's 1000x600 screen; the
+    // click lands at (600, 450).
+    let win = |owner: &str, layer: i64, front: bool, rect: [f64; 4]| WindowInfo { owner: owner.into(), layer, front, rect };
+    let dock = || win("Dock", 20, false, [0.0, 0.0, 1000.0, 600.0]);
+    let overlay = || win("Dimmer", 0, false, [0.0, 0.0, 1000.0, 600.0]);
+    let safari = || win("Safari", 0, false, [400.0, 300.0, 500.0, 250.0]);
+    let mine = || win("TextEdit", 0, true, [0.0, 25.0, 1000.0, 575.0]);
+    let cases: Vec<(&str, Option<TopWindow>, Vec<WindowInfo>)> = vec![
+        ("nothing on top (control)", None, vec![]),
+        ("another app's window", top("Safari", 0), vec![]),
+        ("a notification banner", top("Notification Center", 23), vec![]),
+        ("the Dock", top("Dock", 20), vec![]),
+        ("the Dock shown, front app under it", None, vec![dock(), mine()]),
+        ("the Dock shown, another app's window under it", None, vec![dock(), safari(), mine()]),
+        ("a full-display overlay, front app under it", None, vec![overlay(), mine()]),
+        ("a full-display overlay, another app's window under it", None, vec![overlay(), safari(), mine()]),
+    ];
+    for flag in ["0", "1"] {
+        // SAFETY: single-threaded run (see the doc comment).
+        unsafe { std::env::set_var("OXIDIVE_POINT_CHECK", flag) };
+        for (name, cover, windows) in cases.iter() {
+            let mut d = FakeDesktop::new();
+            d.cover = cover.clone();
+            d.windows = windows.clone();
+            let (r, ev, _) = run(script(), Mode::Act, &mut d, |e, c| if matches!(e, Event::Hold { .. }) { c.answer_hold(true) });
+            let logged = ev.iter().any(|e| matches!(e, Event::Step { entry } if entry["point_check"] == "covered"));
+            let skipped = ev.iter().find_map(|e| match e {
+                Event::Step { entry } if entry["top_window"]["skipped_overlay"].is_array() => Some(entry["top_window"]["skipped_overlay"].to_string()),
+                _ => None,
+            });
+            println!(
+                "POINT_CHECK={flag} | {name}: clicks landed = {}, flagged covered = {logged}, refused = {}, skipped_overlay = {}",
+                d.clicks.len(),
+                r.refused,
+                skipped.unwrap_or_else(|| "-".into())
+            );
+        }
+    }
+    unsafe { std::env::remove_var("OXIDIVE_POINT_CHECK") };
+}
+
+#[test]
+fn the_top_window_passes_over_the_dock_and_full_display_overlays() {
+    use crate::desktop::{WindowInfo, top_window_in};
+    let win = |owner: &str, layer: i64, front: bool, rect: [f64; 4]| WindowInfo { owner: owner.into(), layer, front, rect };
+    let screen = (1000.0, 600.0);
+    let dock = win("Dock", 20, false, [0.0, 0.0, 1000.0, 600.0]);
+    let overlay = win("Dimmer", 0, false, [0.0, 0.0, 1000.0, 600.0]);
+    let safari = win("Safari", 0, false, [400.0, 300.0, 500.0, 250.0]);
+    let mine = win("TextEdit", 0, true, [0.0, 25.0, 1000.0, 575.0]);
+    let t = top_window_in(&[dock.clone(), safari.clone(), mine.clone()], 600.0, 450.0, screen).unwrap();
+    assert_eq!((t.owner.as_str(), t.front, t.skipped_overlay.len()), ("Safari", false, 0), "the Dock does not hide a cover");
+    let t = top_window_in(&[overlay.clone(), dock.clone(), mine.clone()], 600.0, 450.0, screen).unwrap();
+    assert_eq!((t.owner.as_str(), t.front), ("TextEdit", true));
+    assert_eq!(t.skipped_overlay, vec!["Dimmer".to_string()]);
+    // A large window that leaves the menu bar free is a real window, not an overlay.
+    let big = win("Safari", 0, false, [0.0, 25.0, 1000.0, 575.0]);
+    let t = top_window_in(&[big, mine.clone()], 600.0, 450.0, screen).unwrap();
+    assert_eq!((t.owner.as_str(), t.front), ("Safari", false));
+    // The front app's own full-display window is what the click is for.
+    let full_mine = win("Keynote", 0, true, [0.0, 0.0, 1000.0, 600.0]);
+    let t = top_window_in(&[full_mine], 600.0, 450.0, screen).unwrap();
+    assert!(t.front && t.skipped_overlay.is_empty());
+    assert_eq!(top_window_in(&[dock], 600.0, 450.0, screen), None, "only the Dock there: nothing to judge");
+}
+
+/// NOCA's evidence-gated done on a 6-action task: how many planner replies
+/// the ending takes, with and without evidence. Run with
+/// `cargo test --lib evidence_matrix -- --ignored --nocapture --test-threads=1`.
+#[test]
+#[ignore]
+fn evidence_matrix() {
+    let keys = || (0..6).map(|i| ("key", json!({"combo": format!("f{}", i + 1)}))).collect::<Vec<_>>();
+    let good = json!({"summary": "Wi-Fi shown", "evidence": [{"label": "Wi-Fi", "expect": "Wi-Fi", "x": 50, "y": 258}]});
+    let bad = json!({"summary": "Bluetooth shown", "evidence": [{"label": "Wi-Fi", "expect": "Bluetooth", "x": 50, "y": 258}]});
+    let plain = json!({"summary": "Wi-Fi shown"});
+    let cases: [(&str, Vec<Value>); 3] = [
+        ("done without evidence", vec![plain.clone(), plain.clone(), plain.clone()]),
+        ("done with true evidence", vec![good.clone(), plain.clone(), plain.clone()]),
+        ("done with false evidence, then true", vec![bad.clone(), good.clone(), plain.clone()]),
+    ];
+    for flag in ["0", "1"] {
+        // SAFETY: single-threaded run (see the doc comment).
+        unsafe { std::env::set_var("OXIDIVE_EVIDENCE", flag) };
+        for (name, dones) in cases.iter() {
+            let mut d = FakeDesktop::new();
+            let k = keys();
+            let ks: Vec<(&str, Value)> = k.iter().map(|(n, v)| (*n, v.clone())).collect();
+            let mut script = vec![calls(&ks)];
+            script.extend(dones.iter().map(|v| calls(&[("done", v.clone())])));
+            let (r, ev, got) = run(script, Mode::Act, &mut d, nothing);
+            let sent = got.iter().map(|v| v.to_string()).collect::<String>();
+            let by_evidence = ev.iter().any(|e| matches!(e, Event::Step { entry } if entry["done_by_evidence"] == true));
+            println!(
+                "EVIDENCE={flag} | {name}: outcome {:?}, planner replies {}, part-by-part bounce {}, false evidence caught {}, ended by evidence {by_evidence}",
+                r.outcome, r.looks, sent.contains("check the task part by part"), sent.contains("parts of your evidence do not show"),
+            );
+        }
+    }
+    unsafe { std::env::remove_var("OXIDIVE_EVIDENCE") };
+}

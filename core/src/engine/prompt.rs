@@ -157,7 +157,12 @@ pub(super) fn base_declarations() -> Value {
           json!({"shape": {"type": "STRING", "enum": ["circle", "arrow", "highlight"]}, "label": s, "x": i, "y": i, "note": s, "clear": {"type": "BOOLEAN"}}), &["shape", "label"]),
         f("ask_user", "Hand over to the user for something only they can do, such as signing in, entering a code, or answering a question or choice. The run waits until they press Continue; any words they typed come back as user_says.", json!({"question": s}), &["question"]),
         f("wait", "Wait for the screen to change. Give label (a control's name) or text to wait until it appears instead, up to seconds (default 30, at most 120): a download finishing, a page loading, a result showing.", json!({"why": s, "label": s, "text": s, "seconds": i}), &[]),
-        f("done", "The request is complete, or cannot be completed. When the result shows on screen as text (a number, a name, a title, a status), also give check_label (the control or area where it shows, as in visible_controls) and expect (the text it should read, such as 69104): Oxidive reads it itself and ends the task at once if it matches, so no extra check is needed. x, y aim at that place.", json!({"summary": s, "check_label": s, "expect": s, "x": i, "y": i}), &["summary"]),
+        if super::evidence_on() {
+            f("done", "The request is complete, or cannot be completed. Back it with evidence: one {label, expect} per part the user asked for (each value, name, setting, file and answer), label being the control or area where that part shows now (as in visible_controls) and expect the text it reads there, such as 69104 or Dark. Cite the result itself, not the button you pressed to get it. Oxidive reads each part back: if all match, the task ends at once with no extra check; if one does not, you get what it really reads. x, y aim at each place.",
+              json!({"summary": s, "evidence": {"type": "ARRAY", "items": {"type": "OBJECT", "properties": {"label": s, "expect": s, "x": i, "y": i}, "required": ["label", "expect"]}}}), &["summary"])
+        } else {
+            f("done", "The request is complete, or cannot be completed. When the result shows on screen as text (a number, a name, a title, a status), also give check_label (the control or area where it shows, as in visible_controls) and expect (the text it should read, such as 69104): Oxidive reads it itself and ends the task at once if it matches, so no extra check is needed. x, y aim at that place.", json!({"summary": s, "check_label": s, "expect": s, "x": i, "y": i}), &["summary"])
+        },
     ])
 }
 

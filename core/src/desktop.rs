@@ -5,6 +5,49 @@ use anyhow::Result;
 use crate::target::Element;
 use crate::vision::Frame;
 
+/// What a click at a point would reach first, from the window server.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TopWindow {
+    pub owner: String,
+    pub layer: i64,
+    pub front: bool,
+    /// Other apps' windows over the point that span the whole display (an
+    /// overlay, a screen dimmer), passed over to find the real one.
+    pub skipped_overlay: Vec<String>,
+}
+
+/// One on-screen window as the window server lists it, front to back.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WindowInfo {
+    pub owner: String,
+    pub layer: i64,
+    pub front: bool,
+    /// x, y, width, height in points.
+    pub rect: [f64; 4],
+}
+
+/// The window a click at (x, y) reaches first, from a front-to-back list
+/// (Oxidive's own windows already left out). The Dock is passed over: once
+/// shown its window spans the screen, though it takes clicks only on its
+/// icons, and stopping there would hide a real cover under it. So is
+/// another app's window that spans the whole display (an overlay), which
+/// is named in skipped_overlay.
+pub fn top_window_in(list: &[WindowInfo], x: f64, y: f64, screen: (f64, f64)) -> Option<TopWindow> {
+    let mut skipped = Vec::new();
+    for w in list {
+        let [bx, by, bw, bh] = w.rect;
+        if !(x >= bx && x < bx + bw && y >= by && y < by + bh) || w.owner == "Dock" {
+            continue;
+        }
+        if !w.front && bx <= 0.5 && by <= 0.5 && bx + bw >= screen.0 - 0.5 && by + bh >= screen.1 - 0.5 {
+            skipped.push(w.owner.clone());
+            continue;
+        }
+        return Some(TopWindow { owner: w.owner.clone(), layer: w.layer, front: w.front, skipped_overlay: skipped });
+    }
+    None
+}
+
 pub trait Desktop {
     fn grab(&mut self) -> Result<Frame>;
     /// Screen size in points, the unit clicks and Accessibility use.
@@ -212,6 +255,12 @@ pub trait Desktop {
     }
     /// Title of the frontmost app's focused window.
     fn window_title(&mut self) -> Option<String> {
+        None
+    }
+    /// The window on top at a point (Oxidive's own skipped): whose it is,
+    /// its window-server layer, and whether it belongs to the front app.
+    /// A click there reaches that window, whatever the last look showed.
+    fn top_window_at(&mut self, _x: f64, _y: f64) -> Option<TopWindow> {
         None
     }
     /// Undo in a given app and window by the app's own Edit > Undo, so the

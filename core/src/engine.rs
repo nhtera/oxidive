@@ -199,6 +199,10 @@ struct Totals {
     guard_stops: usize,
     /// Replies dropped because the screen changed while the planner thought.
     fence_drops: usize,
+    /// Clicks refused because another window was on top at the point.
+    point_refusals: usize,
+    /// "done" calls whose evidence all read back as claimed.
+    evidenced_dones: usize,
 }
 
 impl Totals {
@@ -215,6 +219,8 @@ impl Totals {
         self.user_pauses += o.user_pauses;
         self.guard_stops += o.guard_stops;
         self.fence_drops += o.fence_drops;
+        self.point_refusals += o.point_refusals;
+        self.evidenced_dones += o.evidenced_dones;
         self.undo.extend(o.undo.iter().cloned());
         self.undo_partial |= o.undo_partial;
         self.reconnects += o.reconnects;
@@ -1479,6 +1485,29 @@ impl Run<'_> {
                 if safety::inside(&self.ctl.own_rects(), x, y) {
                     return Ok(self.refuse(&label, "That is Oxidive's own control".into(), "not clicked: that is Oxidive's own control, which only the user can press".into()));
                 }
+                // NOCA's observation-bound click, for a click nothing could
+                // name (aim only, the local pointing model): the window on
+                // top at that point must be the front app's. Another app's
+                // window or a notification banner there would take the
+                // click. Logged always; refuses with OXIDIVE_POINT_CHECK=1.
+                if el.is_none() && mode == Mode::Act && y > 30.0
+                    && let Some(top) = self.d.top_window_at(x, y)
+                {
+                    entry["top_window"] = json!({"owner": top.owner, "layer": top.layer, "front": top.front});
+                    if !top.skipped_overlay.is_empty() {
+                        entry["top_window"]["skipped_overlay"] = json!(top.skipped_overlay);
+                    }
+                    if covers_click(&top) {
+                        entry["point_check"] = json!("covered");
+                        if point_check_on() {
+                            self.t.point_refusals += 1;
+                            return Ok(self.refuse(&label, format!("{label} is covered"), format!(
+                                "not clicked: at that point {}'s window is on top, not the app you work in, so the click would land there. Close or move what covers it, bring the right app forward with open_app, or look again.",
+                                top.owner
+                            )));
+                        }
+                    }
+                }
                 let (name, role, rect) = match &el {
                     Some(e) => (e.name.clone(), e.role.clone(), [e.x, e.y, e.w, e.h]),
                     None => (String::new(), String::new(), [x - 12.0, y - 12.0, 24.0, 24.0]),
@@ -2210,28 +2239,56 @@ impl Run<'_> {
             }
             "done" => {
                 let summary = a["summary"].as_str().unwrap_or("").to_string();
+                // NOCA's evidence-gated completion: one {label, expect} per
+                // part of the request, each read back by Oxidive. All of
+                // them showing is the proof, so the part-by-part bounce and
+                // the screen check are skipped; any part missing goes back
+                // with what the screen really reads there.
+                let mut evidenced = false;
+                if mode == Mode::Act
+                    && evidence_on()
+                    && let Some(parts) = a["evidence"].as_array().filter(|p| !p.is_empty())
+                {
+                    let mut report: Vec<Value> = Vec::new();
+                    let mut missing = 0;
+                    for p in parts.iter().take(8) {
+                        let (Some(label), Some(expect)) = (p["label"].as_str().filter(|l| !l.trim().is_empty()), p["expect"].as_str().filter(|e| !e.trim().is_empty())) else { continue };
+                        let (seen, shown, weak) = self.shows(label, expect, &p["x"], &p["y"])?;
+                        // The control just clicked naming itself proves
+                        // nothing; said once, then taken at its word.
+                        let weak_block = weak && !self.weak_done_asked;
+                        if seen && !weak_block {
+                            report.push(json!({"label": label, "expect": expect, "ok": true}));
+                        } else {
+                            missing += 1;
+                            let why = if weak_block { "that is the control you just clicked: its own name shows nothing new; cite the result itself" } else { "it does not read that" };
+                            report.push(json!({"label": label, "expect": expect, "ok": false, "why": why, "reads": shown.chars().take(300).collect::<String>()}));
+                        }
+                    }
+                    entry["evidence"] = json!(report);
+                    if missing > 0 {
+                        if report.iter().any(|r| r["why"].as_str().is_some_and(|w| w.starts_with("that is"))) {
+                            self.weak_done_asked = true;
+                        }
+                        return Ok(Next::Failed(json!({"ok": false, "error": format!("not done: {missing} of {} parts of your evidence do not show on screen. Fix what is wrong (or report what the screen really shows), then call done again with evidence.", report.len()), "evidence": report})));
+                    }
+                    if !report.is_empty() {
+                        evidenced = true;
+                        self.t.evidenced_dones += 1;
+                    }
+                }
                 // A result the Mac can check itself: the model names where
                 // the result shows and what it should read; Oxidive reads it.
                 // A match ends the task at once, with no extra look; a
                 // mismatch goes back with what the screen really reads.
                 if let (Some(where_), Some(expect)) = (a["check_label"].as_str().filter(|l| !l.trim().is_empty()), a["expect"].as_str().filter(|e| !e.trim().is_empty())) {
                     if mode == Mode::Act {
-                        let probe = FnCall { id: String::new(), name: "read_text".into(), args: json!({"label": where_, "x": a["x"], "y": a["y"]}) };
-                        let pa = probe.args.clone();
-                        let mut scratch = json!({});
-                        let read = match self.execute_inner(&probe, &pa, &mut scratch)? {
-                            Next::Ok(v) | Next::Failed(v) => v,
-                            _ => json!({}),
-                        };
-                        let shown = format!("{} {} {}", read["text"].as_str().unwrap_or(""), read["texts_nearby"], read["longer_texts_in_window"]);
+                        let (seen, shown, weak) = self.shows(where_, expect, &a["x"], &a["y"])?;
                         let norm = |t: &str| t.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect::<String>();
-                        // Idea H: the control just clicked reading its own name
-                        // shows only that it is there, not that the task is done.
-                        let weak = strict_done_on() && !self.last_click.is_empty() && (norm(where_) == norm(&self.last_click) || norm(expect) == norm(&self.last_click));
                         if weak {
                             entry["weak_evidence"] = json!(format!("{where_} is the control just clicked"));
                         }
-                        if !weak && norm(&shown).contains(&norm(expect)) {
+                        if !weak && seen {
                             entry["checked"] = json!(format!("{where_} reads {expect}"));
                             // The checked text is the answer: make sure the user sees it.
                             if !norm(&summary).contains(&norm(expect)) && norm(expect) != norm(where_) {
@@ -2267,9 +2324,14 @@ impl Run<'_> {
                 // Skipped when the model already read the result back after
                 // its last change: the check would only repeat that (and on a
                 // rename once argued for a minute over a name it had read).
-                if mode == Mode::Act && self.t.actions >= 5 && !self.requirements_checked && !self.read_since_change {
+                if mode == Mode::Act && self.t.actions >= 5 && !self.requirements_checked && !self.read_since_change && !evidenced {
                     self.requirements_checked = true;
-                    return Ok(Next::Failed(json!({"ok": false, "error": "not finished yet: first check the task part by part. For each thing the user asked for (every value, name, setting, file and answer), confirm it on the current screen or with read_text. If the screen already shows everything, call done again at once. Otherwise do whatever is missing, then call done again, giving the answer the user asked for in the summary."})));
+                    let how = if evidence_on() {
+                        "If the screen already shows everything, call done again at once with evidence: one {label, expect} per part, where it shows now and what it reads."
+                    } else {
+                        "If the screen already shows everything, call done again at once."
+                    };
+                    return Ok(Next::Failed(json!({"ok": false, "error": format!("not finished yet: first check the task part by part. For each thing the user asked for (every value, name, setting, file and answer), confirm it on the current screen or with read_text. {how} Otherwise do whatever is missing, then call done again, giving the answer the user asked for in the summary.")})));
                 }
                 // A number in the answer that the task did not give and no
                 // text read on screen showed was made up (a model once read
@@ -2331,6 +2393,10 @@ impl Run<'_> {
                             "not done: the text you typed (“{t}”) never showed in a field, so what came after it ran without it. Click the field by its name, type it again, check the field shows it, then finish the step."
                         )})));
                     }
+                }
+                if evidenced {
+                    entry["done_by_evidence"] = json!(true);
+                    return Ok(Next::Done(summary));
                 }
                 if let Some(why) = self.doubt_done(&summary, entry) {
                     return Ok(Next::Failed(json!({"ok": false, "error": why})));
@@ -2858,6 +2924,23 @@ impl Run<'_> {
                 false
             }
         }
+    }
+
+    /// Read `label` back and whether it shows `expect`: (shows, what it
+    /// read, weak). Weak: the control just clicked, whose own name is no
+    /// evidence of a result (idea H, OXIDIVE_STRICT_DONE=1, or evidence).
+    fn shows(&mut self, label: &str, expect: &str, x: &Value, y: &Value) -> Result<(bool, String, bool)> {
+        let probe = FnCall { id: String::new(), name: "read_text".into(), args: json!({"label": label, "x": x, "y": y}) };
+        let pa = probe.args.clone();
+        let mut scratch = json!({});
+        let read = match self.execute_inner(&probe, &pa, &mut scratch)? {
+            Next::Ok(v) | Next::Failed(v) => v,
+            _ => json!({}),
+        };
+        let shown = format!("{} {} {}", read["text"].as_str().unwrap_or(""), read["texts_nearby"], read["longer_texts_in_window"]);
+        let norm = |t: &str| t.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect::<String>();
+        let weak = (strict_done_on() || evidence_on()) && !self.last_click.is_empty() && (norm(label) == norm(&self.last_click) || norm(expect) == norm(&self.last_click));
+        Ok((norm(&shown).contains(&norm(expect)), shown, weak))
     }
 
     /// Before trusting a "done" after actions, ask Gemini Decision 2 whether
@@ -4060,6 +4143,26 @@ fn settle3_on() -> bool {
 /// foreground too, even before Oxidive has placed the pointer (rival idea 2).
 fn handback_on() -> bool {
     std::env::var("OXIDIVE_HANDBACK").is_ok_and(|v| v == "1")
+}
+
+/// Refuse a click nothing could name when another app's window or a banner
+/// is on top at its point. On by default; OXIDIVE_POINT_CHECK=0 turns it off.
+fn point_check_on() -> bool {
+    !std::env::var("OXIDIVE_POINT_CHECK").is_ok_and(|v| v == "0")
+}
+
+/// OXIDIVE_EVIDENCE=1: done may carry evidence, one {label, expect} per part
+/// of the request; Oxidive reads each back, and all matching ends the task
+/// without the part-by-part bounce or the screen check.
+pub(crate) fn evidence_on() -> bool {
+    std::env::var("OXIDIVE_EVIDENCE").is_ok_and(|v| v == "1")
+}
+
+/// Whether the window on top at a click's point would take a click meant
+/// for the front app: another app's ordinary window, or a banner. The Dock,
+/// menus and status items (other layers) are left alone.
+fn covers_click(top: &crate::desktop::TopWindow) -> bool {
+    !top.front && (top.layer == 0 || matches!(top.owner.as_str(), "Notification Center" | "NotificationCenter" | "Spotlight"))
 }
 
 /// OXIDIVE_FENCE=1: the window guard also checks the first action of a

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.12.15, 2026-12-22
+
+- A click aimed at a spot with no named control is no longer sent when another app's window or a notification banner sits on top at that point. The click would have landed in the wrong app; instead the planner is told what covers the spot and can move it, bring the right app forward or look again. The Dock and full-screen overlays are not counted as covers. The check takes under a millisecond. In a full regression with it on and off it refused no click wrongly (31 of 35 against 30 of 35, the rest the known flaky scenarios). OXIDIVE_POINT_CHECK=0 turns it off.
+
 ## 0.12.14, 2026-12-21
 
 - Oxidive now works out at the start what kind of task it has, from the request and the first screen, in the background. Tasks that need thinking several moves ahead, such as board games and puzzles, get more reasoning for that task only; the saved setting is not changed and ordinary tasks stay fast. On a test set of 37 screens this check was right 97 to 100 percent of the time. Without a Gemini key, the planner answers the same check. OXIDIVE_TASK_KIND=0 turns it off, and OXIDIVE_LOOKAHEAD_EFFORT sets the raised effort (default high, 0 for none).

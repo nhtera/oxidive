@@ -816,6 +816,42 @@ impl Desktop for MacDesktop {
         }
     }
 
+    fn top_window_at(&mut self, x: f64, y: f64) -> Option<crate::desktop::TopWindow> {
+        use core_foundation::dictionary::CFDictionary;
+        use core_foundation::number::CFNumber;
+        unsafe extern "C" {
+            fn CGWindowListCopyWindowInfo(option: u32, relative_to: u32) -> CFArrayRef;
+        }
+        unsafe {
+            let front = front_pid().ok()?;
+            // kCGWindowListOptionOnScreenOnly | ExcludeDesktopElements:
+            // front to back; top_window_in picks the one a click reaches.
+            let raw = CGWindowListCopyWindowInfo(1 | 16, 0);
+            if raw.is_null() {
+                return None;
+            }
+            let list: CFArray<CFDictionary<CFString, CFType>> = CFArray::wrap_under_create_rule(raw);
+            let num = |d: &CFDictionary<CFString, CFType>, k: &str| d.find(CFString::new(k)).and_then(|v| v.downcast::<CFNumber>()).and_then(|n| n.to_f64());
+            let text = |d: &CFDictionary<CFString, CFType>, k: &str| d.find(CFString::new(k)).and_then(|v| v.downcast::<CFString>()).map(|s| s.to_string()).unwrap_or_default();
+            let mut windows = Vec::new();
+            for d in list.iter() {
+                if num(&d, "kCGWindowAlpha").is_some_and(|a| a <= 0.01) {
+                    continue;
+                }
+                let Some(b) = d.find(CFString::new("kCGWindowBounds")).and_then(|v| v.downcast::<CFDictionary>()) else { continue };
+                let b: CFDictionary<CFString, CFType> = CFDictionary::wrap_under_get_rule(b.as_concrete_TypeRef());
+                let rect = ["X", "Y", "Width", "Height"].map(|k| num(&b, k).unwrap_or(0.0));
+                let owner = text(&d, "kCGWindowOwnerName");
+                if owner == "Oxidive" {
+                    continue;
+                }
+                let pid = num(&d, "kCGWindowOwnerPID").unwrap_or(-1.0) as i32;
+                windows.push(crate::desktop::WindowInfo { owner, layer: num(&d, "kCGWindowLayer").unwrap_or(0.0) as i64, front: pid == front, rect });
+            }
+            crate::desktop::top_window_in(&windows, x, y, self.points())
+        }
+    }
+
     fn window_title(&mut self) -> Option<String> {
         unsafe {
             let app = front_app_element().ok()?;
