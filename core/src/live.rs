@@ -164,6 +164,12 @@ pub trait Session: Send {
     fn end_audio(&mut self) -> Result<()> {
         Ok(())
     }
+    /// Think harder (or less) from the next turn on: a reasoning effort
+    /// such as "high". Planners without an effort setting keep theirs and
+    /// return false.
+    fn set_reasoning(&mut self, _effort: &str) -> bool {
+        false
+    }
     fn next_events(&mut self, limit: Duration, cancel: &dyn Fn() -> bool) -> Result<Vec<Event>>;
     /// Whatever the model sent in the next moment (at most one read, about
     /// 0.1 s), without waiting for more: the user's words as they are heard.

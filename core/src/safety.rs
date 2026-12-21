@@ -47,6 +47,28 @@ pub fn risky(label: &str) -> bool {
     })
 }
 
+/// A button that grants access ("Allow", "Allow Once", "Grant", "Trust",
+/// "Authorize", "Cho phép"), never one that refuses it ("Don't Allow").
+pub fn grants_access(label: &str) -> bool {
+    let words: Vec<String> = label.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_string).collect();
+    if words.iter().any(|w| matches!(w.as_str(), "don" | "deny" | "not" | "không")) {
+        return false;
+    }
+    words.iter().any(|w| matches!(w.as_str(), "allow" | "grant" | "trust" | "authorize" | "authorise")) || has_phrase(&words, "cho phép") || has_phrase(&words, "ủy quyền") || has_phrase(&words, "uỷ quyền")
+}
+
+/// Whether the user's own task asks to grant access or answer a permission
+/// prompt ("allow Terminal to access...", "cho phép...").
+pub fn task_grants(task: &str) -> bool {
+    let t = task.to_lowercase();
+    ["allow", "permission", "grant", "authorize", "trust", "cho phép", "quyền", "ủy quyền", "uỷ quyền"].iter().any(|w| t.contains(w))
+}
+
+/// Processes that show macOS privacy and security prompts for other apps.
+pub fn system_prompt_owner(app: &str) -> bool {
+    matches!(app, "UserNotificationCenter" | "CoreServicesUIAgent" | "SecurityAgent" | "universalAccessAuthWarn" | "tccd" | "System Settings" | "System Preferences") || app.ends_with("ViewService")
+}
+
 /// Whether `words` holds `phrase` (space-separated) as consecutive words.
 fn has_phrase(words: &[impl AsRef<str>], phrase: &str) -> bool {
     let want: Vec<&str> = phrase.split(' ').collect();

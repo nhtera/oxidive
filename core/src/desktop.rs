@@ -39,6 +39,11 @@ pub trait Desktop {
     fn window_elements(&mut self) -> Vec<Element> {
         self.elements()
     }
+    /// The app (process) that owns the element at a point: a privacy prompt
+    /// belongs to a system helper, not to the app in front.
+    fn owner_at(&mut self, _x: f64, _y: f64) -> Option<String> {
+        None
+    }
     /// The element that has keyboard focus.
     fn focused(&mut self) -> Option<Element>;
     /// The text in the focused field (never a password field).

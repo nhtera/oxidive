@@ -167,6 +167,48 @@ pub fn trace(took: Duration, sent: usize, reply: Option<&Value>) {
 /// POST a chat request, trying again after each delay in `waits` (ms) when
 /// the server is busy (429), failing (5xx) or unreachable. A refused key or
 /// a used-up quota gets a message that says so.
+/// Without a Gemini key, the planner itself is asked once at the start of a
+/// task, in the background, what Decision 2 would answer: does the task need
+/// look-ahead, and is the window a 2048-style tile game. One short request
+/// with the first screen, no thinking.
+pub const KIND_PROMPT: &str = "You operate a Mac for the user. Before you start the task, answer two things about it, as two words on one line.\nFirst word: deep if doing the task well needs thinking several moves ahead or solving a puzzle (a board game against an opponent such as chess, checkers or Connect Four, tic-tac-toe, sudoku, minesweeper, a crossword or word puzzle, a sliding puzzle), or quick for anything else (opening, finding, reading, filling in, clicking, typing, comparing a few items, a fast reflex game).\nSecond word: tiles if the app in front is a sliding number tile game played with the arrow keys where every key slides all tiles at once, like 2048, or other for anything else.\nReply with only the two words, like: quick other";
+
+pub fn kind_body(model: &str, base: &str, jpeg: &[u8], task: &str) -> Value {
+    let img = base64::engine::general_purpose::STANDARD.encode(jpeg);
+    let mut body = json!({
+        "model": model,
+        "messages": [
+            {"role": "system", "content": KIND_PROMPT},
+            {"role": "user", "content": [
+                {"type": "text", "text": format!("Task: {task}")},
+                {"type": "image_url", "image_url": {"url": format!("data:image/jpeg;base64,{img}")}},
+            ]},
+        ],
+    });
+    body[if base.contains("api.openai.com") { "max_completion_tokens" } else { "max_tokens" }] = json!(16);
+    if base.contains("api.openai.com") {
+        body["reasoning_effort"] = json!("none");
+        body["service_tier"] = json!("fast");
+    }
+    body
+}
+
+/// The two words of the planner's answer: (look-ahead, tile game), as
+/// probabilities 0 or 1. None when the reply is not two such words.
+pub fn parse_kind(text: &str) -> Option<crate::decision::TaskKind> {
+    let t = text.to_lowercase();
+    let w: Vec<&str> = t.split(|c: char| !c.is_alphabetic()).filter(|w| !w.is_empty()).collect();
+    let deep = w.iter().find_map(|w| match *w { "deep" => Some(1.0), "quick" => Some(0.0), _ => None })?;
+    let tile = w.iter().find_map(|w| match *w { "tiles" | "tile" => Some(1.0), "other" => Some(0.0), _ => None })?;
+    Some(crate::decision::TaskKind { lookahead: deep, tile_game: tile })
+}
+
+pub fn task_kind(base: &str, key: Option<&str>, model: &str, jpeg: &[u8], task: &str) -> Result<crate::decision::TaskKind> {
+    let v = post_with_retries(&format!("{base}/chat/completions"), key, &kind_body(model, base, jpeg, task), &[])?;
+    let text = v["choices"][0]["message"]["content"].as_str().unwrap_or("");
+    parse_kind(text).ok_or_else(|| anyhow::anyhow!("the planner's task kind was not two words: {}", text.chars().take(60).collect::<String>()))
+}
+
 pub fn post_with_retries(url: &str, key: Option<&str>, body: &Value, waits: &[u64]) -> Result<Value> {
     let hide = |e: String| match key {
         Some(k) if !k.is_empty() => e.replace(k, "<key>"),
@@ -223,6 +265,11 @@ pub fn parse_reply(v: &Value) -> (Vec<FnCall>, String) {
 }
 
 impl Session for HttpSession {
+    fn set_reasoning(&mut self, effort: &str) -> bool {
+        self.reasoning = Some(effort.to_string());
+        true
+    }
+
     fn send_frame(&mut self, jpeg: &[u8]) -> Result<()> {
         self.frame = Some(base64::engine::general_purpose::STANDARD.encode(jpeg));
         if self.waiting_frame {
@@ -313,6 +360,25 @@ impl Session for HttpSession {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_planner_names_the_task_kind_in_two_words() {
+        let k = |l: f64, t: f64| Some(crate::decision::TaskKind { lookahead: l, tile_game: t });
+        assert_eq!(parse_kind("deep other"), k(1.0, 0.0));
+        assert_eq!(parse_kind("Quick, tiles."), k(0.0, 1.0));
+        assert_eq!(parse_kind("quick other"), k(0.0, 0.0));
+        assert_eq!(parse_kind("I will click the button"), None);
+        assert_eq!(parse_kind("deep"), None, "both words are needed");
+    }
+
+    #[test]
+    fn the_kind_question_asks_openai_for_no_thinking_and_others_plainly() {
+        let o = kind_body("gpt-6.1-terra", "https://api.openai.com/v1", b"jpeg", "Play chess");
+        assert_eq!((o["reasoning_effort"].as_str(), o["max_completion_tokens"].as_i64()), (Some("none"), Some(16)));
+        assert_eq!(o["messages"][1]["content"][0]["text"], "Task: Play chess");
+        let other = kind_body("qwen", "http://127.0.0.1:11434/v1", b"jpeg", "x");
+        assert!(other.get("reasoning_effort").is_none() && other["max_tokens"] == 16);
+    }
+
     use super::*;
 
     #[test]

@@ -8,6 +8,8 @@ use crate::target::Element;
 use crate::vision::Frame;
 
 pub struct FakeDesktop {
+    /// The app that owns every point (a privacy prompt's helper), if set.
+    pub owner: Option<String>,
     pub size: (usize, usize),
     pub elements: Vec<Element>,
     pub front: String,
@@ -56,6 +58,7 @@ impl FakeDesktop {
     pub fn new() -> Self {
         let el = |role: &str, name: &str, x: f64, y: f64| Element { role: role.into(), name: name.into(), x, y, w: 120.0, h: 30.0, ..Default::default() };
         Self {
+            owner: None,
             size: (1000, 600),
             elements: vec![
                 el("AXRow", "Appearance", 40.0, 100.0),
@@ -109,6 +112,10 @@ impl Default for FakeDesktop {
 }
 
 impl Desktop for FakeDesktop {
+    fn owner_at(&mut self, _x: f64, _y: f64) -> Option<String> {
+        self.owner.clone()
+    }
+
     fn grab(&mut self) -> Result<Frame> {
         self.grabs += 1;
         if self.user_moves_on_look == Some(self.grabs) {

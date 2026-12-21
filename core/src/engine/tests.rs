@@ -1147,3 +1147,115 @@ fn the_platformer_tool_refuses_a_risky_key_and_is_unknown_outside_game_mode() {
     assert!(d.keys.is_empty(), "{:?}", d.keys);
     assert!(!ev.iter().any(|e| matches!(e, Event::Aim { kind, .. } if kind == "guide")));
 }
+
+#[test]
+fn only_a_grid_of_numbers_is_a_tile_board() {
+    assert!(numbers_grid(". . 2 .\n. 4 . .\n. . . 2\n2 . . ."));
+    assert!(numbers_grid("128 16 . .\n4 . . ."));
+    // A chessboard read as text: piece glyphs, not numbers.
+    assert!(!numbers_grid("\u{265c} \u{265e} \u{265d} \u{265b}\n. . . .\n\u{2659} \u{2659} . ."));
+    // A word grid, and an empty lattice.
+    assert!(!numbers_grid("C R A N E\nS L O T H"));
+    assert!(!numbers_grid(". .\n. ."));
+}
+
+#[test]
+fn look_ahead_raises_the_effort_only_from_a_low_one_and_never_for_a_tile_game() {
+    let _turn = DECISION_ENV.lock().unwrap_or_else(|e| e.into_inner());
+    let k = |l: f64| crate::decision::TaskKind { lookahead: l, tile_game: 0.0 };
+    assert_eq!(raised_effort("none", k(0.98), false).as_deref(), Some("high"));
+    assert_eq!(raised_effort("", k(0.98), false).as_deref(), Some("high"));
+    assert_eq!(raised_effort("low", k(0.98), false).as_deref(), Some("high"));
+    assert_eq!(raised_effort("none", k(0.02), false), None, "an ordinary task keeps its effort");
+    assert_eq!(raised_effort("none", k(0.98), true), None, "2048 stays on the fast key lane");
+    assert_eq!(raised_effort("high", k(0.98), false), None, "a saved medium or higher stands");
+    // SAFETY: tests that read this variable take turns (DECISION_ENV).
+    unsafe { std::env::set_var("OXIDIVE_LOOKAHEAD_EFFORT", "medium") };
+    assert_eq!(raised_effort("none", k(0.98), false).as_deref(), Some("medium"));
+    unsafe { std::env::set_var("OXIDIVE_LOOKAHEAD_EFFORT", "0") };
+    assert_eq!(raised_effort("none", k(0.98), false), None);
+    unsafe { std::env::remove_var("OXIDIVE_LOOKAHEAD_EFFORT") };
+}
+
+/// The fake screen with a privacy prompt's Allow button at (600, 300).
+fn with_allow(owner: Option<&str>) -> FakeDesktop {
+    let mut d = FakeDesktop::new();
+    d.elements.push(crate::target::Element { role: "AXButton".into(), name: "Allow".into(), x: 560.0, y: 285.0, w: 80.0, h: 30.0, ..Default::default() });
+    d.owner = owner.map(str::to_string);
+    d
+}
+
+fn run_allow(d: &mut FakeDesktop, task: &str, bypass: bool, answer: bool) -> (Receipt, Vec<String>, Vec<String>) {
+    let script = vec![calls(&[click("Allow", at(600.0, 300.0))]), calls(&[("done", json!({"summary": "ok"}))])];
+    let m = mock_server(script, Duration::from_millis(1)).unwrap();
+    let mut c = cfg(Mode::Act);
+    c.bypass = bypass;
+    c.task = task.into();
+    let ctl = Arc::new(Control::new(Arc::new(Mutex::new(Vec::new()))));
+    let ctl2 = ctl.clone();
+    let kinds = Arc::new(Mutex::new(Vec::new()));
+    let logged = Arc::new(Mutex::new(Vec::new()));
+    let (k2, l2) = (kinds.clone(), logged.clone());
+    let r = run_task(&c, &Planner { url: m.url.clone(), key: None }, d, &ctl, fast(), &move |e| match &e {
+        Event::Hold { kind, .. } => {
+            k2.lock().unwrap().push(kind.clone());
+            ctl2.answer_hold(answer);
+        }
+        Event::Step { entry } if entry.get("permission_prompt").is_some() => l2.lock().unwrap().push(entry["permission_prompt"].to_string()),
+        _ => {}
+    });
+    let (k, l) = (kinds.lock().unwrap().clone(), logged.lock().unwrap().clone());
+    (r, k, l)
+}
+
+#[test]
+fn without_bypass_a_privacy_prompt_is_the_user_s_to_answer() {
+    let mut d = with_allow(Some("UserNotificationCenter"));
+    let (_, kinds, log) = run_allow(&mut d, "Play this chess game in Chrome", false, false);
+    assert_eq!(kinds, vec!["permission".to_string()], "the user was asked");
+    assert!(d.clicks.is_empty() && d.ax_presses.is_empty(), "the user said no, so Allow was not clicked");
+    assert!(log[0].contains("asked the user") && log[0].contains("UserNotificationCenter"), "{log:?}");
+    // An Allow in the app itself that the task did not ask for: asked too.
+    let mut d = with_allow(None);
+    let (_, kinds, _) = run_allow(&mut d, "Open Appearance", false, true);
+    assert_eq!(kinds, vec!["permission".to_string()]);
+    assert_eq!(d.clicks.len() + d.ax_presses.len(), 1, "the user said yes, so it was clicked");
+    // A task that asks to allow: no permission card (the usual hold for Allow only).
+    let mut d = with_allow(None);
+    let (_, kinds, log) = run_allow(&mut d, "Allow notifications for this site", false, true);
+    assert!(!kinds.contains(&"permission".to_string()) && log.is_empty(), "{kinds:?} {log:?}");
+}
+
+#[test]
+fn with_bypass_a_privacy_prompt_is_allowed_and_logged_with_its_owner() {
+    let mut d = with_allow(Some("UserNotificationCenter"));
+    let (r, kinds, log) = run_allow(&mut d, "Play this chess game in Chrome", true, false);
+    assert!(kinds.is_empty(), "no card in bypass");
+    assert_eq!(d.clicks.len() + d.ax_presses.len(), 1, "Allow was clicked");
+    assert_eq!(log.len(), 1);
+    assert!(log[0].contains("UserNotificationCenter") && log[0].contains("Allow") && log[0].contains("auto-allowed"), "{log:?}");
+    assert!(r.held >= 1, "counted in the receipt");
+}
+
+#[test]
+fn grant_buttons_are_told_from_refusals() {
+    for yes in ["Allow", "Allow Once", "Always Allow", "Grant access", "Trust", "Cho phép"] {
+        assert!(safety::grants_access(yes), "{yes}");
+    }
+    for no in ["Don't Allow", "Don’t Allow", "Deny", "Không cho phép", "OK", "Open"] {
+        assert!(!safety::grants_access(no), "{no}");
+    }
+}
+
+#[test]
+fn typing_on_a_page_with_nothing_focused_goes_into_its_only_field() {
+    // Run a4: after Return the move box lost the focus and "e1g1" went nowhere.
+    let mut d = FakeDesktop::new();
+    d.front = "Chrome".into();
+    d.focused_role = "AXWebArea".into();
+    d.elements = vec![crate::target::Element { role: "AXTextField".into(), name: "Type a move and press Enter:".into(), x: 600.0, y: 200.0, w: 200.0, h: 30.0, ..Default::default() }];
+    let script = vec![calls(&[("type_text", json!({"text": "e1g1"}))]), calls(&[("done", json!({"summary": "ok"}))])];
+    let (_, _, _) = run(script, Mode::Act, &mut d, nothing);
+    assert_eq!(d.clicks, vec![(700, 215)], "the only field was clicked first");
+    assert_eq!(d.typed, vec!["e1g1".to_string()]);
+}

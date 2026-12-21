@@ -138,6 +138,33 @@ impl Desktop for MacDesktop {
         }
     }
 
+    fn owner_at(&mut self, x: f64, y: f64) -> Option<String> {
+        unsafe {
+            if !AXIsProcessTrusted() {
+                return None;
+            }
+            let sys = CFType::wrap_under_create_rule(AXUIElementCreateSystemWide() as CFTypeRef);
+            let mut hit: AXUIElementRef = std::ptr::null_mut();
+            if AXUIElementCopyElementAtPosition(sys.as_CFTypeRef() as AXUIElementRef, x as f32, y as f32, &mut hit) != kAXErrorSuccess || hit.is_null() {
+                return None;
+            }
+            let h = CFType::wrap_under_create_rule(hit as CFTypeRef);
+            let mut pid = 0;
+            if AXUIElementGetPid(h.as_CFTypeRef() as AXUIElementRef, &mut pid) != kAXErrorSuccess || pid <= 0 {
+                return None;
+            }
+            let app = CFType::wrap_under_create_rule(AXUIElementCreateApplication(pid) as CFTypeRef);
+            let t = string_attr(app.as_CFTypeRef() as AXUIElementRef, "AXTitle");
+            if !t.is_empty() {
+                return Some(t);
+            }
+            // Background helpers often have no title: their process name.
+            let out = std::process::Command::new("ps").args(["-p", &pid.to_string(), "-o", "comm="]).output().ok()?;
+            let comm = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            comm.rsplit('/').next().map(str::to_string).filter(|c| !c.is_empty())
+        }
+    }
+
     fn hit_ok(&mut self, x: f64, y: f64, el: &Element) -> Option<bool> {
         unsafe {
             if !AXIsProcessTrusted() {

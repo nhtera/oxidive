@@ -219,6 +219,11 @@ pub fn parse(resp: &Value) -> (Vec<FnCall>, String) {
 }
 
 impl Session for WsResponses {
+    fn set_reasoning(&mut self, effort: &str) -> bool {
+        self.reasoning = Some(effort.to_string());
+        true
+    }
+
     fn send_frame(&mut self, jpeg: &[u8]) -> Result<()> {
         self.frame = Some(base64::engine::general_purpose::STANDARD.encode(jpeg));
         if self.waiting_frame {

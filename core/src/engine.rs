@@ -354,6 +354,14 @@ struct Run<'a> {
     /// The grid as last read, and in which window ("app: title").
     grid_now: Option<String>,
     grid_window: String,
+    /// Whether a window ("app: title") is a sliding number tile game played
+    /// with the arrow keys (2048): the only grid the key-only lane is for.
+    tile_game: std::collections::HashMap<String, bool>,
+    /// The task's kind (look-ahead, tile game), asked of Decision 2 at the
+    /// start, in the background; the window it was asked about.
+    kind_rx: Option<(String, std::sync::mpsc::Receiver<Result<crate::decision::TaskKind>>)>,
+    /// The planner's reasoning effort, when it was raised for this task.
+    effort_raised: Option<String>,
     /// Text-only turns since the last full look.
     fast_turns: u32,
     /// The look of the turn now being planned (ms) and whether it was a fast one.
@@ -694,6 +702,89 @@ impl Run<'_> {
         // (a grid of short texts) it once took ordinary tasks: its first turn
         // now carries START_GATE, and a "no" hands the task to the planner.
         std::env::var("OXIDIVE_FREE_START").map_or(true, |v| v.trim() != "0") && self.text_lane && crate::lean::free_batch().is_some() && !self.cfg.spoken && self.cfg.mode == Mode::Act && self.planner.url.starts_with("http") && self.planner.key.is_some()
+    }
+
+    /// The Gemini key for Decision 2, if there is one.
+    fn decision_key(&self) -> Option<String> {
+        self.cfg.decision_key.clone().or_else(|| self.cfg.key.clone()).or_else(|| std::env::var("GEMINI_API_KEY").ok()).filter(|k| !k.is_empty())
+    }
+
+    /// At the start of a task (Act mode): one Decision 2 pass on the task and
+    /// the first screen (or, without a Gemini key, one short question to the
+    /// planner), in the background, so the planner's first turn does not
+    /// wait. OXIDIVE_TASK_KIND=0 turns it off.
+    fn start_kind_check(&mut self, jpeg: &[u8]) {
+        if self.cfg.mode != Mode::Act || std::env::var("OXIDIVE_TASK_KIND").is_ok_and(|v| v.trim() == "0") {
+            return;
+        }
+        let (jpeg, task) = (jpeg.to_vec(), self.cfg.task.clone());
+        let (tx, rx) = std::sync::mpsc::channel();
+        if let Some(key) = self.decision_key() {
+            let url = std::env::var("OXIDIVE_DECISION_URL").unwrap_or_else(|_| crate::decision::URL.to_string());
+            std::thread::spawn(move || {
+                let _ = tx.send(crate::decision::task_kind(&url, &key, &jpeg, &task));
+            });
+        } else if self.planner.url.starts_with("http") && crate::cli_planner::parse(&self.planner.url).is_none() {
+            // No Gemini key: the planner answers the same two questions (about
+            // 1.3 s with Terra, in the background like Decision 2).
+            let (base, key, model) = (self.planner.url.clone(), self.planner.key.clone(), self.cfg.model.clone());
+            std::thread::spawn(move || {
+                let _ = tx.send(crate::http_planner::task_kind(&base, key.as_deref(), &model, &jpeg, &task));
+            });
+        } else {
+            return;
+        }
+        self.kind_rx = Some((self.grid_window.clone(), rx));
+    }
+
+    /// The start check's answer, once it is in: a task that needs look-ahead
+    /// (and is not a tile game, which the fast key lane plays) gets a planner
+    /// that thinks harder from the next turn on, for this task only (the
+    /// saved setting is not changed). The tile answer is kept for the window.
+    fn take_kind(&mut self, live: &mut Box<dyn Session>) {
+        let Some((window, rx)) = &self.kind_rx else { return };
+        let Ok(answer) = rx.try_recv() else { return };
+        let window = window.clone();
+        self.kind_rx = None;
+        let kind = match answer {
+            Ok(k) => k,
+            Err(e) => {
+                eprintln!("task kind check: {e:#}");
+                return;
+            }
+        };
+        let tile = kind.tile_game >= 0.5;
+        if !window.is_empty() {
+            self.tile_game.insert(window, tile);
+        }
+        if let Some(effort) = raised_effort(&self.cfg.reasoning, kind, tile) {
+            if live.set_reasoning(&effort) {
+                self.state(State::Thinking, &format!("Thinking harder ({effort}): this task needs looking ahead"));
+                self.effort_raised = Some(effort);
+            }
+        }
+    }
+
+    /// Whether the grid's window is a tile game for the key lane: Decision 2
+    /// once a window (asked at the start, or now with this screen), or,
+    /// without a Gemini key, a grid of numbers only.
+    fn tile_game_here(&mut self) -> bool {
+        let window = self.grid_window.clone();
+        if let Some(&t) = self.tile_game.get(&window) {
+            return t;
+        }
+        let numbers = self.grid_now.as_deref().is_some_and(numbers_grid);
+        let Some(key) = self.decision_key().filter(|_| std::env::var("OXIDIVE_TASK_KIND").map_or(true, |v| v.trim() != "0")) else { return numbers };
+        let url = std::env::var("OXIDIVE_DECISION_URL").unwrap_or_else(|_| crate::decision::URL.to_string());
+        let t = match self.look().map_err(anyhow::Error::from).and_then(|jpeg| crate::decision::task_kind(&url, &key, &jpeg, &self.cfg.task)) {
+            Ok(k) => k.tile_game >= 0.5,
+            Err(e) => {
+                eprintln!("tile game check: {e:#}");
+                numbers
+            }
+        };
+        self.tile_game.insert(window, t);
+        t
     }
 
     /// The text lane: the grid in the front window now, read from that
@@ -1427,7 +1518,29 @@ impl Run<'_> {
                     Mode::DryRun => Ok(Next::Ok(json!({"ok": true, "dry_run": true, "would_click": what, "how": how, "verified": verified, "would_hold": matches!(verdict, Verdict::Hold(_))}))),
                     Mode::Guide => Ok(Next::Ok(self.wait_for_user_click(&caption, rect)?)),
                     Mode::Act => {
-                        if let Verdict::Hold(text) = &verdict {
+                        // A privacy or security prompt (a system helper's
+                        // dialog, or a button that grants access the task
+                        // did not ask for): the user answers it, unless bypass
+                        // is on (the user's choice: Tien, 2026-12-21). Every
+                        // prompt answered under bypass is written to the run
+                        // log with its owner and button, so it can be checked.
+                        let owner = self.d.owner_at(x, y).unwrap_or_default();
+                        let grants = safety::grants_access(&label) || safety::grants_access(&name);
+                        let prompt = (safety::system_prompt_owner(&owner) && owner != self.d.front_app().unwrap_or_default()) || (grants && !safety::task_grants(&self.cfg.task));
+                        if prompt && self.cfg.bypass {
+                            let who = if owner.is_empty() { "the app".to_string() } else { owner.clone() };
+                            entry["permission_prompt"] = json!({"owner": who, "button": shown, "answered": "auto-allowed (bypass is on)"});
+                            self.t.held += 1;
+                            self.state(State::Acting, format!("Allowing a permission prompt of {who}: “{shown}” (bypass is on)"));
+                        } else if prompt {
+                            entry["permission_prompt"] = json!({"owner": if owner.is_empty() { "the app".to_string() } else { owner.clone() }, "button": shown, "answered": "asked the user"});
+                            let text = format!("A permission prompt asks for access. Click “{shown}”?");
+                            match self.wait_card("permission", &text, rect) {
+                                None => return Ok(Next::End(Outcome::Stopped, "Stopped".into())),
+                                Some(false) => return Ok(Next::Failed(json!({"ok": false, "error": "the user did not allow it: leave permission prompts to the user and go on with the task"}))),
+                                Some(true) => {}
+                            }
+                        } else if let Verdict::Hold(text) = &verdict {
                             match self.wait_hold(text, rect, verified) {
                                 None => return Ok(Next::End(Outcome::Stopped, "Stopped".into())),
                                 Some(false) => return Ok(Next::Failed(json!({"ok": false, "error": "the user said no to this action"}))),
@@ -1699,6 +1812,19 @@ impl Run<'_> {
                         std::thread::sleep(Duration::from_millis(250));
                         focused = self.d.focused();
                         entry["raised_window"] = json!(focused.is_some());
+                    }
+                }
+                // Typing on a web page with no field focused (the focus left the
+                // field after Return): when the page has one text field only,
+                // put the cursor in it first. Run a4 lost a typed chess move so.
+                if typing && mode == Mode::Act && is_browser(&self.d.front_app().unwrap_or_default()) && focused.as_ref().is_none_or(|e| e.role == "AXWebArea" || !crate::target::editable(e)) {
+                    let fields: Vec<Element> = self.d.window_elements().into_iter().filter(crate::target::page_field).collect();
+                    if let [f] = fields.as_slice() {
+                        let (cx, cy) = f.center();
+                        let ok = self.d.focus_field(cx, cy).unwrap_or(false) || self.d.click(cx.round() as i32, cy.round() as i32).is_ok();
+                        std::thread::sleep(Duration::from_millis(60));
+                        focused = self.d.focused();
+                        entry["focused_only_field"] = json!(if ok { f.describe() } else { "failed".into() });
                     }
                 }
                 // A one-letter shortcut (Excalidraw's "r") while a browser's
@@ -3316,7 +3442,7 @@ The assistant reports: {summary}", self.cfg.task.trim());
         let mut lean_first = None;
         if self.free_start_ok() {
             self.context();
-            if let Some(g) = self.grid_now.clone() {
+            if let Some(g) = self.grid_now.clone().filter(|g| numbers_grid(g)) {
                 match self.lean_lane(g, true)? {
                     Ok(line) => lean_first = Some(line),
                     Err((o, s)) => return Ok((o, s)),
@@ -3331,6 +3457,7 @@ The assistant reports: {summary}", self.cfg.task.trim());
         let jpeg = self.look()?;
         live.send_frame(&jpeg)?;
         let ctx = self.context();
+        self.start_kind_check(&jpeg);
         live.send_text(&(format!(
             "{}\nThe frontmost app is {}; use what is already open instead of launching it again.\nIts visible controls, by name: {}{}{}",
             opening(self.cfg),
@@ -3605,7 +3732,9 @@ The assistant reports: {summary}", self.cfg.task.trim());
                         // then this conversation gets one line of what was pressed
                         // and a full look.
                         let look_started = Instant::now();
-                        let lean_ok = self.text_lane && keys_only && self.grid_now.is_some() && !paused && more.is_empty() && !renew && self.cfg.mode == Mode::Act && self.planner.url.starts_with("http") && self.planner.key.is_some();
+                        self.take_kind(&mut live);
+                        let move_keys_only = keys_only && calls.iter().all(|c| c.args["combo"].as_str().unwrap_or("").split(',').filter(|k| !k.trim().is_empty()).all(is_move_key));
+                        let lean_ok = self.text_lane && move_keys_only && self.grid_now.is_some() && self.tile_game_here() && !paused && more.is_empty() && !renew && self.cfg.mode == Mode::Act && self.planner.url.starts_with("http") && self.planner.key.is_some();
                         if let Some(g) = if lean_ok { self.read_grid().filter(|_| self.lattice.stable()) } else { None } {
                             match self.lean_lane(g, false)? {
                                 Ok(line) => {
@@ -3874,6 +4003,9 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         lattice: Default::default(),
         grid_now: None,
         grid_window: String::new(),
+        tile_game: Default::default(),
+        kind_rx: None,
+        effort_raised: None,
         fast_turns: 0,
         turn_look_ms: 0.0,
         turn_fast: false,
@@ -4090,6 +4222,25 @@ fn turn_trace(v: &Value) {
 /// An arrow key or WASD: how key-played games (2048) are moved.
 pub(crate) fn is_move_key(k: &str) -> bool {
     matches!(k.trim().to_lowercase().as_str(), "up" | "down" | "left" | "right" | "w" | "a" | "s" | "d")
+}
+
+/// A grid read as text whose cells are all numbers or empty ('.'), with at
+/// least one number: a tile game's board (2048), not a chessboard of glyphs
+/// or a word grid.
+pub(crate) fn numbers_grid(g: &str) -> bool {
+    let cells: Vec<&str> = g.split_whitespace().filter(|c| *c != ".").collect();
+    !cells.is_empty() && cells.iter().all(|c| c.parse::<u64>().is_ok())
+}
+
+/// The effort a task gets when Decision 2 says it needs look-ahead: the
+/// saved effort when it is already medium or more, or for a tile game (the
+/// key lane plays those fast); else OXIDIVE_LOOKAHEAD_EFFORT or "high".
+/// Chess on Terra: effort none lost 2 games of 2 (pieces left hanging),
+/// high won by mate in 57 at a median of 5 s a move.
+pub(crate) fn raised_effort(saved: &str, kind: crate::decision::TaskKind, tile: bool) -> Option<String> {
+    let low = matches!(saved.trim(), "" | "none" | "minimal" | "low");
+    let to = std::env::var("OXIDIVE_LOOKAHEAD_EFFORT").unwrap_or_else(|_| "high".into());
+    (kind.lookahead >= 0.5 && !tile && low && to != "0" && !to.is_empty()).then_some(to)
 }
 
 /// The number a task aims for: "Reach 256 in 2048", "get to 1000 points",

@@ -790,9 +790,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             "mcp_servers": MCPServersEditor.current,
             "hard_model": UserDefaults.standard.string(forKey: "hardModel") ?? "gemini-3.8-flash",
         ]
-        // The double-check runs on Gemini Decision 2 with the Gemini key,
-        // whichever provider plans.
-        if UserDefaults.standard.bool(forKey: "verifyDone") || UserDefaults.standard.bool(forKey: "checkRisky"), let g = Keychain.read("gemini") ?? ProcessInfo.processInfo.environment["GEMINI_API_KEY"] {
+        // Gemini Decision 2 runs with the Gemini key, whichever provider
+        // plans: the double-checks when they are on, and at every task's
+        // start one pass that tells board games and puzzles (the planner
+        // thinks harder) and 2048-style tile games (the fast key lane) apart.
+        if let g = Keychain.read("gemini") ?? ProcessInfo.processInfo.environment["GEMINI_API_KEY"] {
             cmd["decision_key"] = g
         }
         if let key { cmd["key"] = key }

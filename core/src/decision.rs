@@ -86,6 +86,48 @@ pub fn risky_probability(url: &str, key: &str, app: &str, nearby: &str, button: 
     v["answers"]["q"]["noul"].as_f64().ok_or_else(|| anyhow!("decision reply without an answer"))
 }
 
+/// What one Decision 2 pass on the task and its first screen says about the
+/// whole task: whether doing it well needs look-ahead (a board game, a logic
+/// puzzle: the planner then thinks harder), and whether the front window is a
+/// sliding number tile game played with the arrow keys (2048: the only kind of
+/// grid the key-only text lane is for). About 0.4 s with a low-resolution
+/// screenshot. Measured on 37 labelled screens (chess, 2048, sudoku, a
+/// spreadsheet, a calendar, forms...): the tile question 36/37 (one miss, a
+/// 15-puzzle), the look-ahead question flags every board game and puzzle and
+/// no ordinary task, and 2048 as well (so 2048 is told apart by the tile answer).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TaskKind {
+    pub lookahead: f64,
+    pub tile_game: f64,
+}
+
+pub const LOOKAHEAD_Q: &str = "Does this task need careful step-by-step look-ahead or strategy to do well, like a board game against an opponent or a logic puzzle?";
+pub const LOOKAHEAD_T: &str = "Doing the task well needs thinking several moves ahead or solving a puzzle: chess, checkers, Connect Four, tic-tac-toe, sudoku, minesweeper, crosswords, word puzzles, sliding puzzles.";
+pub const LOOKAHEAD_F: &str = "An ordinary task: open, find, read, fill in, click, type, compare a few items, or a fast reflex game.";
+pub const TILE_Q: &str = "Is the app in front a sliding number tile puzzle played with the arrow keys, like 2048, where every arrow key slides all tiles at once?";
+pub const TILE_T: &str = "The screen shows a 2048-style or similar sliding tile game played with arrow keys.";
+pub const TILE_F: &str = "The screen shows anything else: a chess or other board game, a spreadsheet, a calendar, a form, a table, a puzzle played by clicking or typing.";
+
+pub fn task_kind_body(jpeg: &[u8], task: &str) -> Value {
+    json!({
+        "model": MODEL,
+        "input": [
+            {"type": "text", "text": format!("A screenshot of a Mac. The user asked an assistant: {task}")},
+            {"type": "image", "data": base64::engine::general_purpose::STANDARD.encode(jpeg), "mime_type": "image/jpeg", "resolution": "low"},
+        ],
+        "questions": {
+            "lookahead": {"type": "noul", "instructions": LOOKAHEAD_Q, "criteria": {"true_description": LOOKAHEAD_T, "false_description": LOOKAHEAD_F}},
+            "tile_game": {"type": "noul", "instructions": TILE_Q, "criteria": {"true_description": TILE_T, "false_description": TILE_F}},
+        },
+    })
+}
+
+pub fn task_kind(url: &str, key: &str, jpeg: &[u8], task: &str) -> Result<TaskKind> {
+    let v = post(url, key, &task_kind_body(jpeg, task), 4)?;
+    let f = |k: &str| v["answers"][k]["noul"].as_f64().ok_or_else(|| anyhow!("decision reply without an answer"));
+    Ok(TaskKind { lookahead: f("lookahead")?, tile_game: f("tile_game")? })
+}
+
 fn post(url: &str, key: &str, body: &Value, secs: u64) -> Result<Value> {
     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(std::time::Duration::from_secs(secs))).build().into();
     agent
@@ -140,4 +182,55 @@ pub fn pick(url: &str, key: &str, jpeg: &[u8], task: &str, previous: Option<&str
         previous_ok: f(&a["previous_ok"]["noul"])?,
         clarity: f(&a["clarity"]["score"])?,
     })
+}
+
+#[cfg(test)]
+mod task_kind_tests {
+    use super::*;
+
+    /// A Decision 2 stand-in that answers each question by its name.
+    fn stand_in(lookahead: f64, tile: f64) -> String {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1beta/decisions", l.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut c in l.incoming().flatten() {
+                let mut buf = vec![0u8; 1 << 20];
+                let mut got = 0;
+                loop {
+                    let n = c.read(&mut buf[got..]).unwrap_or(0);
+                    got += n;
+                    let text = String::from_utf8_lossy(&buf[..got]).to_string();
+                    if let Some(h) = text.find("\r\n\r\n") {
+                        let len = text.lines().find_map(|l| l.to_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0))).unwrap_or(0);
+                        if got >= h + 4 + len {
+                            break;
+                        }
+                    }
+                    if n == 0 {
+                        break;
+                    }
+                }
+                let body = json!({"answers": {"lookahead": {"noul": lookahead}, "tile_game": {"noul": tile}}}).to_string();
+                let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}", body.len(), body);
+            }
+        });
+        url
+    }
+
+    #[test]
+    fn one_pass_asks_both_questions_with_the_screen() {
+        let b = task_kind_body(b"jpeg", "Play chess");
+        assert_eq!(b["questions"]["lookahead"]["type"], "noul");
+        assert_eq!(b["questions"]["tile_game"]["type"], "noul");
+        assert_eq!(b["input"][1]["resolution"], "low");
+        assert!(b["input"][0]["text"].as_str().unwrap().ends_with("Play chess"));
+    }
+
+    #[test]
+    fn the_answers_come_back_by_name() {
+        let url = stand_in(0.98, 0.01);
+        let k = task_kind(&url, "test", b"jpeg", "Play chess").unwrap();
+        assert_eq!(k, TaskKind { lookahead: 0.98, tile_game: 0.01 });
+    }
 }

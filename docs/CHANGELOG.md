@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.12.14, 2026-12-21
+
+- Oxidive now works out at the start what kind of task it has, from the request and the first screen, in the background. Tasks that need thinking several moves ahead, such as board games and puzzles, get more reasoning for that task only; the saved setting is not changed and ordinary tasks stay fast. On a test set of 37 screens this check was right 97 to 100 percent of the time. Without a Gemini key, the planner answers the same check. OXIDIVE_TASK_KIND=0 turns it off, and OXIDIVE_LOOKAHEAD_EFFORT sets the raised effort (default high, 0 for none).
+- The fast arrow-key lane starts only on sliding tile games played with the arrow keys. It no longer takes over other grids such as boards, spreadsheets, calendars and number puzzles.
+- Text fields the planner names in its own words ("move box", "search field") are found and filled. Typing on a page where nothing has focus goes into the page's only field.
+- System permission prompts: without bypass, Oxidive asks you on a card and never answers one by itself. With bypass on, it answers them and writes each one to the run log.
+- Full regression with Gemini: 32 of 35 (the typing scenario passed 2 of 2 on a rerun once test windows left open by another test were closed; the others are the known flaky ones).
+
 ## 0.12.13, 2026-12-21
 
 - Game mode plays side-scrolling platform games where the character runs by itself and one key jumps: it maps the path ahead from the screen, tells blocks to land on from spikes and pits, and measures the game's speed and jump. The model picks it for such levels and keeps the endless-runner reflex for flat runners. On one well-known platform level it reached 56 to 85 percent of the level, where the runner reflex reached 5 percent.
