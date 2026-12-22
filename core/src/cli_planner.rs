@@ -495,19 +495,24 @@ impl CliSession {
                 writeln!(self.stdin.lock().unwrap(), "{line}")?;
             }
             Kind::Codex => {
-                let mut input = vec![json!({"type": "text", "text": body, "text_elements": []})];
-                if let Some(f) = frame {
-                    // One file per turn, the last few kept for the conversation.
-                    let p = self.dir.join(format!("screen-{}-{}.jpg", std::process::id(), self.turn % 4));
-                    std::fs::write(&p, f)?;
-                    input.push(json!({"type": "localImage", "path": p}));
-                }
+                let input = codex_input(&body, frame.as_deref());
                 self.rpc("turn/start", json!({"threadId": self.thread, "input": input, "effort": "low"}))?;
             }
         }
         self.inflight = true;
         Ok(())
     }
+}
+
+/// What a Codex turn is sent. The screenshot goes in the message, never as a
+/// file: a picture of the screen must not stay on the disk after the task.
+fn codex_input(text: &str, frame: Option<&[u8]>) -> Value {
+    let mut input = vec![json!({"type": "text", "text": text, "text_elements": []})];
+    if let Some(f) = frame {
+        let data = base64::engine::general_purpose::STANDARD.encode(f);
+        input.push(json!({"type": "image", "url": format!("data:image/jpeg;base64,{data}")}));
+    }
+    input.into()
 }
 
 /// Keep the model a CLI says it uses. Claude Code writes its own error
@@ -722,6 +727,13 @@ mod tests {
         let (calls, said) = parse_answer("I am not sure what to do.", 1);
         assert!(calls.is_empty());
         assert_eq!(said, "I am not sure what to do.");
+    }
+
+    #[test]
+    fn codex_gets_the_screen_in_the_message_not_as_a_file() {
+        let v = codex_input("Go.", Some(b"abc"));
+        assert_eq!(v[1], json!({"type": "image", "url": "data:image/jpeg;base64,YWJj"}));
+        assert_eq!(codex_input("Go.", None).as_array().unwrap().len(), 1);
     }
 
     #[test]

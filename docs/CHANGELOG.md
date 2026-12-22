@@ -4,6 +4,7 @@
 
 - See the exact model behind Claude Code and Codex. The model list in Settings > Planner now comes from Claude Code itself and names versions ("Claude Sonnet 5.6" instead of "Sonnet (latest)"), and a line under the field says what your choice runs now, with its full id. For Codex, the default is the one your own Codex settings use.
 - The result line names the model that planned the task, as the CLI reported it, and the Flight Recorder shows its full id. When a stronger model took over, both are shown.
+- Tasks planned with Codex no longer leave screenshots on the disk. Earlier versions kept up to four per task in `~/Library/Application Support/Oxidive/cli-work`; those files are not removed for you, and you can delete them.
 
 ## 0.12.26, 2026-12-22
 
