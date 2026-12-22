@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.12.25, 2026-12-22
+
+- Optional, off by default: Oxidive can keep, in its local run record only, the controls it saw at each click by name and the one it chose, to help train a small on-device model. Nothing is sent anywhere. Turn it on with the hidden setting logCandidates (or OXIDIVE_LOG_CANDIDATES=1).
+
 ## 0.12.24, 2026-12-22
 
 - Move around a page by voice or typing, in English or Vietnamese, without the planner. "Scroll down" / "cuộn xuống" moves one screen, "a little" / "một chút" about a third, "more" / "nữa" repeats. "Start scrolling" / "cuộn liên tục" keeps going until "stop" / "dừng"; "faster", "slower" and "scroll up" steer it, and your own key, click or wheel ends it.

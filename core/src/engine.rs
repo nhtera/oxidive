@@ -595,6 +595,20 @@ impl Run<'_> {
         Ok(json!({"ok": true, "done_by_user": changed > 0.0, "screen_changed_percent": round1(changed)}))
     }
 
+    /// Training data for a small local model (OXIDIVE_LOG_CANDIDATES=1,
+    /// off by default; it stays in the local run record): the task, the
+    /// numbered controls the planner saw, the control chosen and how it was
+    /// found. The step's result is in the same entry.
+    fn candidates(&self, label: &str, chosen: Option<&Element>, how: &str) -> Value {
+        json!({
+            "task": self.cfg.task,
+            "label": label,
+            "seen": self.rows.iter().enumerate().map(|(i, e)| json!([i + 1, e.role, e.name])).collect::<Vec<_>>(),
+            "chosen": chosen.map(|e| json!({"role": e.role, "name": e.name, "row": self.rows.iter().position(|r| r.name == e.name && r.role == e.role).map(|i| i + 1)})),
+            "how": how,
+        })
+    }
+
     fn refuse(&mut self, label: &str, user_text: String, model_text: String) -> Next {
         self.t.refused += 1;
         (self.emit)(Event::Refused { text: user_text.clone() });
@@ -1574,6 +1588,9 @@ impl Run<'_> {
                     self.t.unverified += 1;
                 }
                 entry["target"] = json!({"x": x.round(), "y": y.round(), "what": what, "how": how, "verified": verified, "aim_off_by": ((x - aim.0).powi(2) + (y - aim.1).powi(2)).sqrt().round()});
+                if log_candidates_on() {
+                    entry["candidates"] = self.candidates(&label, el.as_ref(), how);
+                }
                 let caption = match (right, count) {
                     (true, _) => format!("Right-click {shown}"),
                     (false, 2) => format!("Double-click {shown}"),
@@ -4561,4 +4578,10 @@ fn auto_game(cfg: &TaskConfig, d: &mut dyn Desktop) -> Option<TaskConfig> {
             None
         }
     }
+}
+
+/// OXIDIVE_LOG_CANDIDATES=1: each click by name writes the controls seen and
+/// the one chosen into the local run record (see `Run::candidates`).
+fn log_candidates_on() -> bool {
+    std::env::var("OXIDIVE_LOG_CANDIDATES").is_ok_and(|v| v == "1")
 }

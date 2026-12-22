@@ -1413,3 +1413,20 @@ fn a_row_that_names_another_square_is_not_clicked() {
     let hit: Vec<_> = d.clicks.iter().chain(d.ax_presses.iter()).collect();
     assert!(hit.iter().all(|(x, _)| *x >= 150), "clicked c3, not b3: {hit:?}");
 }
+
+#[test]
+fn a_click_can_log_the_controls_seen_and_the_one_chosen() {
+    // SAFETY: only adds a field to step entries; other tests ignore it.
+    unsafe { std::env::set_var("OXIDIVE_LOG_CANDIDATES", "1") };
+    let mut d = FakeDesktop::new();
+    d.elements = vec![
+        crate::target::Element { role: "AXButton".into(), name: "Cancel".into(), x: 100.0, y: 500.0, w: 80.0, h: 30.0, ..Default::default() },
+        crate::target::Element { role: "AXButton".into(), name: "Save".into(), x: 200.0, y: 500.0, w: 80.0, h: 30.0, ..Default::default() },
+    ];
+    let script = vec![calls(&[("wait", json!({"seconds": 0}))]), calls(&[click("Save", at(240.0, 515.0))]), calls(&[("done", json!({"summary": "ok"}))])];
+    let (_, ev, _) = run(script, Mode::Act, &mut d, nothing);
+    let c = ev.iter().find_map(|e| match e { Event::Step { entry } => entry.get("candidates").cloned(), _ => None }).expect("a candidates record");
+    assert_eq!(c["chosen"]["name"], "Save");
+    assert!(c["seen"].as_array().is_some_and(|a| a.iter().any(|r| r[2] == "Cancel")), "{c}");
+    assert!(c["task"].is_string() && c["how"].is_string());
+}
