@@ -19,6 +19,7 @@ use crate::vision;
 pub mod early;
 mod grid;
 mod names;
+pub mod nav;
 mod prompt;
 mod web;
 use names::*;
@@ -36,12 +37,19 @@ pub struct Control {
     audio: Mutex<(Vec<String>, bool)>,
     /// The words of a spoken task heard so far, from the Mac's recognizer.
     partial: Mutex<String>,
+    /// The recognizer's final words of a spoken task.
+    last_words: Mutex<Option<String>>,
+    /// The page scrolls by itself now (engine/nav.rs), what the user is
+    /// saying meanwhile, and whether that keeps it still.
+    gliding: AtomicBool,
+    talk: Mutex<nav::Talk>,
+    talk_hold: AtomicBool,
     pub own_rects: Arc<Mutex<Vec<[f64; 4]>>>,
 }
 
 impl Control {
     pub fn new(own_rects: Arc<Mutex<Vec<[f64; 4]>>>) -> Self {
-        Self { stop: AtomicBool::new(false), pause: AtomicBool::new(false), hold: Mutex::new(None), said: Mutex::new(Vec::new()), audio: Mutex::new((Vec::new(), false)), partial: Mutex::new(String::new()), own_rects }
+        Self { stop: AtomicBool::new(false), pause: AtomicBool::new(false), hold: Mutex::new(None), said: Mutex::new(Vec::new()), audio: Mutex::new((Vec::new(), false)), partial: Mutex::new(String::new()), last_words: Mutex::new(None), gliding: AtomicBool::new(false), talk: Mutex::new(nav::Talk::default()), talk_hold: AtomicBool::new(false), own_rects }
     }
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
@@ -65,6 +73,9 @@ impl Control {
         if let Ok(mut a) = self.audio.lock() {
             a.1 = true;
         }
+    }
+    fn audio_ended(&self) -> bool {
+        self.audio.lock().is_ok_and(|a| a.1)
     }
     fn take_audio(&self) -> (Vec<String>, bool) {
         self.audio.lock().map(|mut a| (std::mem::take(&mut a.0), a.1)).unwrap_or_default()
@@ -203,6 +214,9 @@ struct Totals {
     point_refusals: usize,
     /// "done" calls whose evidence all read back as claimed.
     evidenced_dones: usize,
+    /// A navigation request was carried out here: there is no planner's
+    /// "done" to check.
+    local: bool,
 }
 
 impl Totals {
@@ -221,6 +235,7 @@ impl Totals {
         self.fence_drops += o.fence_drops;
         self.point_refusals += o.point_refusals;
         self.evidenced_dones += o.evidenced_dones;
+        self.local |= o.local;
         self.undo.extend(o.undo.iter().cloned());
         self.undo_partial |= o.undo_partial;
         self.reconnects += o.reconnects;
@@ -375,8 +390,19 @@ struct Run<'a> {
     turn_fast: bool,
     /// Move keys pressed so far (for the trace: replaying a seeded game checks every grid sent).
     moves_sent: usize,
+    /// A spoken task's words were already tried as a navigation request.
+    nav_tried: bool,
     t: Totals,
     start: Instant,
+}
+
+/// How a spoken request ended.
+enum Spoken {
+    /// There was a voice: the planner answers.
+    Voice,
+    Silence,
+    /// It was a navigation request, carried out here.
+    Done((Outcome, String)),
 }
 
 fn skipped(why: &str) -> Value {
@@ -3347,7 +3373,9 @@ The assistant reports: {summary}", self.cfg.task.trim());
     /// Returns whether the audio had a voice in it: at least 0.3 s of
     /// 100 ms windows louder than quiet-room noise. Silence or a hum once
     /// made the planner invent a task of its own.
-    fn stream_spoken_task(&mut self, live: &mut Box<dyn Session>) -> Result<bool> {
+    /// A whole request that is a navigation one ("cuộn xuống") is carried
+    /// out here and the planner never hears its end, so it cannot act too.
+    fn stream_spoken_task(&mut self, live: &mut Box<dyn Session>) -> Result<Spoken> {
         self.state(State::Thinking, "Listening");
         let start = Instant::now();
         let mut sent = 0usize;
@@ -3366,7 +3394,7 @@ The assistant reports: {summary}", self.cfg.task.trim());
         let mut pre: Option<(Instant, Vec<crate::target::Element>, Option<crate::target::Element>, bool)> = None;
         loop {
             if self.ctl.stopped() {
-                return Ok(true);
+                return Ok(Spoken::Voice);
             }
             // The words heard so far, from the Mac's recognizer (Gemini's
             // own transcript only arrives once the talk key is up).
@@ -3452,6 +3480,11 @@ The assistant reports: {summary}", self.cfg.task.trim());
             sent += chunks.len();
             if done || start.elapsed() > Duration::from_secs(30) {
                 // The last clause is final now: a strict "click <name>" goes at once.
+                if done && done_early.is_empty() {
+                    if let Some(r) = self.spoken_nav()? {
+                        return Ok(Spoken::Done(r));
+                    }
+                }
                 let cl = early::clauses(&heard);
                 if instant && handled + 1 == cl.len() {
                     let t = Instant::now();
@@ -3479,7 +3512,7 @@ The assistant reports: {summary}", self.cfg.task.trim());
                 live.end_audio()?;
                 (self.emit)(Event::Step { entry: json!({"action": "listen", "args": {}, "result": {"ok": sent > 0, "audio_chunks": sent, "ms": ms(start.elapsed()).round()}}) });
                 self.state(State::Thinking, "Looking at the screen");
-                return Ok(loud_windows >= 3);
+                return Ok(if loud_windows >= 3 { Spoken::Voice } else { Spoken::Silence });
             }
             std::thread::sleep(Duration::from_millis(15));
         }
@@ -3534,7 +3567,64 @@ The assistant reports: {summary}", self.cfg.task.trim());
         Some(self.run_instant(vec![("click".into(), json!({"label": e.name, "x": g(x, self.points.0), "y": g(y, self.points.1)}))]))
     }
 
+    /// Once the talk key is up: whether the words are a navigation request,
+    /// carried out here. Tried once. The recognizer's last words can come a
+    /// moment after the key: worth a short wait when what it heard so far is
+    /// such a request, or when it has said nothing yet about a short one.
+    fn spoken_nav(&mut self) -> Result<Option<(Outcome, String)>> {
+        if !self.cfg.local_words || self.nav_tried || self.cfg.game {
+            return Ok(None);
+        }
+        self.nav_tried = true;
+        let t = Instant::now();
+        let partial = self.ctl.partial();
+        let wait = if crate::nav::parse(&partial).is_some() {
+            700
+        } else if partial.trim().is_empty() {
+            400
+        } else if partial.split_whitespace().count() <= 6 {
+            250
+        } else {
+            0
+        };
+        let words = nav::spoken_words(self.ctl, Duration::from_millis(wait));
+        let parsed = crate::nav::parse(&words);
+        let waited = ms(t.elapsed()).round();
+        (self.emit)(Event::Step { entry: json!({"action": "local_words", "args": {"words": words}, "result": {"ok": parsed.is_some(), "waited_ms": waited}}) });
+        let Some(n) = parsed else { return Ok(None) };
+        let r = self.run_nav(&n)?;
+        self.t.local |= r.is_some();
+        Ok(r)
+    }
+
+    /// A short spoken request need not wait for the planner's connection:
+    /// while that is made in the background, the words may already be in and
+    /// be a navigation request.
+    fn before_connecting(&mut self) -> Result<Option<(Outcome, String)>> {
+        if !self.cfg.spoken || !self.cfg.local_words || self.cfg.game || !self.mcp.is_empty() || !self.planner.url.starts_with("ws") {
+            return Ok(None);
+        }
+        let (url, key, model, web) = (self.planner.url.clone(), self.planner.key.clone(), self.cfg.model.clone(), self.web_on);
+        let warm = std::thread::spawn(move || prewarm(&Planner { url, key }, &model, web));
+        self.state(State::Thinking, "Listening");
+        while !warm.is_finished() && !self.ctl.stopped() {
+            if self.ctl.audio_ended() {
+                let r = self.spoken_nav()?;
+                // The planner gets it: with the connection already half made.
+                if r.is_none() {
+                    let _ = warm.join();
+                }
+                return Ok(r);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(None)
+    }
+
     fn drive(&mut self) -> Result<(Outcome, String)> {
+        if let Some(r) = self.before_connecting()? {
+            return Ok(r);
+        }
         let mut live = self.connect(None)?;
         (self.emit)(Event::Sharing { on: true });
         self.state(State::Thinking, "Looking at the screen");
@@ -3589,7 +3679,12 @@ The assistant reports: {summary}", self.cfg.task.trim());
         if let Some(line) = lean_first.filter(|l| !l.is_empty()) {
             live.send_text(&format!("Already done for this task before this look: {line}"))?;
         }
-        if self.cfg.spoken && !self.stream_spoken_task(&mut live)? {
+        let spoken = if self.cfg.spoken { self.stream_spoken_task(&mut live)? } else { Spoken::Voice };
+        if let Spoken::Done(r) = spoken {
+            live.close();
+            return Ok(r);
+        }
+        if matches!(spoken, Spoken::Silence) {
             let msg = if self.cfg.language.starts_with("vi") {
                 "Mình chưa nghe thấy yêu cầu. Giữ phím Option bên phải, nói việc cần làm rồi thả ra."
             } else {
@@ -4121,9 +4216,24 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         turn_look_ms: 0.0,
         turn_fast: false,
         moves_sent: 0,
+        nav_tried: false,
         t: Totals::default(),
         start: Instant::now(),
     };
+    // Voice navigation: here and at once, or handed over when unsure.
+    if let Some(n) = crate::nav::parse(&cfg.task).filter(|_| !cfg.spoken && !cfg.game) {
+        match run.run_nav(&n) {
+            Ok(Some((o, s))) => {
+                run.t.local = true;
+                return (o, s, run.t);
+            }
+            Ok(None) => {}
+            Err(e) => return (Outcome::Failed, format!("{e:#}"), run.t),
+        }
+        if planner.url.is_empty() && crate::instant::parse(&cfg.task).is_none() {
+            return (Outcome::Failed, "no Gemini API key: add it in Oxidive settings".into(), run.t);
+        }
+    }
     if crate::instant::parse(&cfg.task).is_none() && !crate::mcp_client::servers_in(&cfg.mcp_servers).is_empty() {
         run.state(State::Thinking, "Starting your MCP servers");
         let (m, notes) = crate::mcp_client::McpClients::start(&cfg.mcp_servers);
@@ -4134,7 +4244,10 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
     }
     // Instant commands run without the planner: no network, no key.
     let result = match crate::instant::parse(&cfg.task) {
-        Some(list) => run.run_instant(list),
+        Some(list) => {
+            run.note_scroll(&list);
+            run.run_instant(list)
+        }
         None if instant_click_on() && !cfg.spoken && cfg.mode != Mode::Guide => match run.instant_click(&cfg.task) {
             Some(Ok((o, s))) if o != Outcome::Failed => Ok((o, s)),
             _ => run.drive(),
@@ -4249,7 +4362,8 @@ pub fn run_task(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &
     crate::pointer::warm(&cfg.pointer_cmd);
     let start = Instant::now();
     let game_cfg;
-    let cfg = match auto_game(cfg, d) {
+    let game = if crate::nav::parse(&cfg.task).is_some() { None } else { auto_game(cfg, d) };
+    let cfg = match game {
         Some(c) => {
             emit(Event::State { state: State::Thinking, text: "A real-time game: Game mode for this task".into(), step: 0, elapsed_ms: start.elapsed().as_millis() as u64 });
             game_cfg = c;
@@ -4283,13 +4397,13 @@ pub fn run_task(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &
     // saved file and a feed title it never had.
     let mut doubt = String::new();
     let cli_escalate = crate::cli_planner::parse(&cfg.escalate_model).is_some();
-    if cfg.verify_done && !cli_escalate && !cfg.escalate_model.trim().is_empty() && !ctl.stopped() && outcome == Outcome::Done && cfg.mode == Mode::Act {
+    if !t.local && cfg.verify_done && !cli_escalate && !cfg.escalate_model.trim().is_empty() && !ctl.stopped() && outcome == Outcome::Done && cfg.mode == Mode::Act {
         emit(Event::State { state: State::Thinking, text: format!("Checking the result with {}", cfg.escalate_model), step: t.actions, elapsed_ms: start.elapsed().as_millis() as u64 });
         if let Some(missing) = strong_check(cfg, d, &summary) {
             doubt = missing;
         }
     }
-    if !cfg.escalate_model.trim().is_empty() && !ctl.stopped() && (went_nowhere(&outcome, &summary) || !doubt.is_empty()) {
+    if !t.local && !cfg.escalate_model.trim().is_empty() && !ctl.stopped() && (went_nowhere(&outcome, &summary) || !doubt.is_empty()) {
         if !doubt.is_empty() {
             summary = format!("{summary} (a check found this not finished: {doubt})");
         }

@@ -12,12 +12,18 @@ use core_foundation::string::{CFString, CFStringRef};
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 
 use crate::desktop::Desktop;
+
+mod nav;
 use crate::target::Element;
 use crate::vision::Frame;
 
 pub struct MacDesktop {
     monitor: xcap::Monitor,
     enigo: Enigo,
+    /// The scroll bar of the area found by `scroll_area`, and the headings
+    /// found by `headings`.
+    bar: Option<CFType>,
+    heads: Vec<CFType>,
 }
 
 pub fn accessibility_trusted() -> bool {
@@ -32,7 +38,7 @@ impl MacDesktop {
     pub fn open() -> Result<Self> {
         let monitor = xcap::Monitor::all()?.into_iter().find(|m| m.is_primary().unwrap_or(false)).context("no primary monitor")?;
         let enigo = Enigo::new(&Settings::default()).map_err(|e| anyhow!("input: {e}"))?;
-        Ok(Self { monitor, enigo })
+        Ok(Self { monitor, enigo, bar: None, heads: Vec::new() })
     }
 }
 
@@ -962,6 +968,35 @@ impl Desktop for MacDesktop {
             bail!("could not open {url:?}");
         }
         Ok(())
+    }
+
+    fn scroll_area(&mut self) -> Option<crate::desktop::Area> {
+        self.nav_area()
+    }
+    fn scroll_pos(&mut self) -> Option<f64> {
+        self.nav_pos()
+    }
+    fn set_scroll_pos(&mut self, to: f64) -> bool {
+        self.nav_set_pos(to)
+    }
+    fn wheel(&mut self, area: &crate::desktop::Area) -> Option<Box<dyn crate::desktop::Wheel>> {
+        self.nav_wheel(area)
+    }
+    fn inputs(&mut self) -> crate::desktop::Inputs {
+        nav::inputs()
+    }
+    fn headings(&mut self, name: &str) -> Vec<crate::nav::Part> {
+        self.nav_headings(name)
+    }
+    fn show_heading(&mut self, i: usize) -> Option<f64> {
+        self.nav_show(i)
+    }
+    fn find_count(&mut self) -> Option<(u32, u32)> {
+        nav::find_count()
+    }
+    fn slideshow(&mut self) -> Option<bool> {
+        let app = self.front_app()?;
+        nav::slideshow(&app)
     }
 
     fn mouse_presses(&mut self) -> u64 {

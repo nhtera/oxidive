@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.12.24, 2026-12-22
+
+- Move around a page by voice or typing, in English or Vietnamese, without the planner. "Scroll down" / "cuộn xuống" moves one screen, "a little" / "một chút" about a third, "more" / "nữa" repeats. "Start scrolling" / "cuộn liên tục" keeps going until "stop" / "dừng"; "faster", "slower" and "scroll up" steer it, and your own key, click or wheel ends it.
+- "Jump to the ... section" / "nhảy đến phần ...", "go to the top" / "lên đầu trang", "go to the bottom", and "find ..." / "tìm chữ ..." with "next match" / "kết quả tiếp theo". What is not on the page goes to the planner as before.
+- In a playing Keynote slideshow: next and previous slide, "go to slide 12", first and last slide.
+- With hands-free on, the page reacts to "stop" while you speak, and keeps scrolling when you are talking to your audience rather than to it.
+- Voice through Gemini: words of earlier turns no longer come back in later ones, and the language set in Settings is now passed on as a hint, together with English.
+- Checked on a Mac in Chrome with synthetic speech: 100 of 100 Vietnamese and 20 of 20 English commands did the right thing once. Also checked with typed commands in Safari and Keynote. 10 of 10 existing scenarios around scrolling, short commands and ordinary tasks still pass.
+
 ## 0.12.23, 2026-12-22
 
 - Clicks on boards and lists that change as you play are more accurate: when the planner names one square or item but points at the numbered row of another (the numbers shift after each move), Oxidive goes by the name. In a board game test, 3 of 13 clicks landed on the wrong square before; after the fix, 20 of 20 landed right.

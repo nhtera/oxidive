@@ -96,6 +96,10 @@ pub fn parse(text: &str) -> Option<Vec<(String, Value)>> {
     }
     let down = ["scroll down", "cuộn xuống", "kéo xuống"].iter().any(|p| s.starts_with(p));
     let up = ["scroll up", "cuộn lên", "kéo lên"].iter().any(|p| s.starts_with(p));
+    // "cuộn xuống cuối trang" names a place: five steps down are not it.
+    if (down || up) && crate::nav::has_destination(&s) {
+        return None;
+    }
     if down || up {
         let steps = number(&s).unwrap_or(5) * if down { 1 } else { -1 };
         return Some(scroll(steps));

@@ -37,6 +37,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// A spoken task is also heard by the Mac's own recognizer (on this Mac
     /// only), so the core can start on a finished part before the key is up.
     private var earlyListen = false
+    /// Counts spoken tasks: last words that come late are not the next one's.
+    private var spokenTurn = 0
+    private var glide = GlideTalk()
 
     func applicationDidFinishLaunching(_ note: Notification) {
         Prefs.register()
@@ -54,6 +57,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.handsFree.setEnabled(UserDefaults.standard.bool(forKey: "voice") && UserDefaults.standard.bool(forKey: "handsFree"))
         }
         applyHandsFree()
+        #if DEBUG
+        if let path = ProcessInfo.processInfo.environment["OXIDIVE_MIC_SCRIPT"] { MicCapture.readTest(path) }
+        #endif
         NotificationCenter.default.addObserver(forName: Notification.Name("handsFreeChanged"), object: nil, queue: .main) { _ in applyHandsFree() }
         scheduler = Scheduler { [weak self] task in
             guard let self, !self.store.phase.working, self.store.hold == nil else { return false }
@@ -89,6 +95,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 return
             }
             self.store.apply(e)
+            // Words said over a page scrolling by itself that were a request
+            // of their own: they start once the scroll's task is over (the
+            // core lets go of it a moment after it says so).
+            if let next = self.glide.event(e) {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                    guard let self, !self.store.phase.working else { return }
+                    self.submit(next)
+                }
+            }
             // A task spoken straight to Gemini Live has no transcript before
             // it starts: its own transcript is checked as it arrives, and a
             // self-command ("ẩn đi") stops the task and is done here instead.
@@ -123,7 +138,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if (Prefs.replyVoice == "mac" || Prefs.replyVoice == "gemini") && !self.quietThisTask {
                 let say: (String) -> Void = Prefs.replyVoice == "gemini" ? self.geminiVoice.say : self.macVoice.say
                 switch e["ev"] as? String {
-                case "done": say(e["summary"] as? String ?? "")
+                case "done" where !self.store.navigated: say(e["summary"] as? String ?? "")
                 case "hold" where e["kind"] as? String == "needs_you": say(e["text"] as? String ?? "")
                 default: break
                 }
@@ -151,7 +166,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.showBar(focus: false)
         }
         voice.onChunk = { [weak self] data in
-            guard Prefs.voiceEngine != "mac" else { return }
+            guard Prefs.voiceEngine != "mac", self?.glide.turn != .local else { return }
             self?.core.send(["cmd": "voice_audio", "data": data])
         }
         voice.onBuffer = { [weak self] buf in
@@ -160,14 +175,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 for i in 0..<Int(buf.frameLength) { m = max(m, abs(ch[0][i])) }
                 DispatchQueue.main.async { if let self, m > self.testPeak { self.testPeak = m } }
             }
-            guard Prefs.voiceEngine == "mac" || self?.earlyListen == true else { return }
+            guard Prefs.voiceEngine == "mac" || self?.earlyListen == true || self?.glide.turn == .local else { return }
             self?.listener.append(buf)
         }
         voice.onEnd = { [weak self] in
             guard let self else { return }
+            if self.glide.turn == .local {
+                self.listener.end { [weak self] text in self?.glideSaid(text) }
+                return
+            }
+            if self.glide.turn == .cloud, self.glide.gliding {
+                self.core.send(["cmd": "talk", "on": false, "more": true])
+            }
             if self.earlyListen {
                 self.earlyListen = false
-                self.listener.end { _ in }
+                let turn = self.spokenTurn
+                self.listener.end { [weak self] text in
+                    guard let self, self.spokenTurn == turn else { return }
+                    self.core.send(["cmd": "voice_final", "text": text])
+                }
             }
             if Prefs.voiceEngine == "mac" {
                 self.listener.end { text in
@@ -776,6 +802,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             "planner_url": (replay ?? recipe?.path).map { "replay:" + $0 } ?? Provider.url,
             "recipe_fallback": recipe != nil,
             "spoken": spoken,
+            "local_words": spoken && listensEarly && MacListener.ready(Prefs.voiceLanguage),
             // 0 means no limit; Stop, double Escape and "stop" still end a run.
             "max_actions": { let m = UserDefaults.standard.object(forKey: "maxActions") as? Int ?? 0; return m == 0 ? 100_000 : m }(),
             "verify_done": UserDefaults.standard.bool(forKey: "verifyDone"),
@@ -853,7 +880,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func talkStarted() {
         store.heardDone = false
         selfHidden = false
-        if store.phase.working && store.phase != .paused && !voiceTesting {
+        // The page scrolls by itself: it stands still from here, and the
+        // words steer it. Heard on this Mac when that is possible, so "dừng"
+        // needs no server; else by the chosen engine.
+        let overGlide = !voiceTesting && glide.begin(byKey: voice.keyDown, local: MacListener.ready(Prefs.voiceLanguage))
+        if overGlide {
+            core.send(["cmd": "talk", "on": true, "hands_free": !glide.byKey])
+            if glide.turn == .local {
+                listener.start(locale: Prefs.voiceLanguage, steering: true) { [weak self] partial in
+                    self?.core.send(["cmd": "voice_partial", "text": partial])
+                }
+                return
+            }
+        }
+        if !overGlide && store.phase.working && store.phase != .paused && !voiceTesting {
             core.send(["cmd": "pause"])
             pausedForTalk = true
         }
@@ -884,11 +924,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if Prefs.voiceEngine == "live" && !store.phase.working && !voiceTesting && Provider.current.id == "gemini" {
             liveHeard = ""
             liveSpoken = true
+            spokenTurn += 1
             submit("(spoken task)", spoken: true)
             // Words as they are spoken, from the Mac's recognizer, only where
             // it runs on this Mac: a finished part ("open Calculator, then")
             // can start before the key comes up.
-            if UserDefaults.standard.bool(forKey: "actWhileSpeaking") && MacListener.onDevice(Prefs.voiceLanguage) {
+            if listensEarly {
                 earlyListen = true
                 listener.start(locale: Prefs.voiceLanguage) { [weak self] partial in
                     guard let self, self.earlyListen else { return }
@@ -914,6 +955,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             cmd["language"] = String(Prefs.voiceLanguage.prefix(2))
         } else if let key = Keychain.read() {
             cmd["key"] = key
+            // Gemini transcription: the language the user speaks, as a hint.
+            cmd["language"] = Prefs.voiceLanguage
         }
         if Prefs.voiceEngine != "mac" { core.send(cmd) }
         store.heardDone = false
@@ -941,9 +984,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    private var listensEarly: Bool {
+        UserDefaults.standard.bool(forKey: "actWhileSpeaking") && MacListener.onDevice(Prefs.voiceLanguage)
+    }
+
+    /// The words of a turn that began over a scrolling page. What they mean
+    /// is the core's to say ("dừng chân ở Huế" is no stop), so they do not
+    /// go through `submit`.
+    private func glideSaid(_ text: String) {
+        let cloud = glide.turn == .cloud
+        switch glide.end(text) {
+        case .tell(let t):
+            if cloud && !t.isEmpty { core.send(["cmd": "say", "text": t]) } else { core.send(["cmd": "talk", "on": false, "text": t]) }
+        case .submit(let t): submit(t)
+        case .nothing: break
+        }
+    }
+
     private func talkFinished() {
         let text = store.heard.trimmingCharacters(in: .whitespacesAndNewlines)
         store.heard = ""
+        if glide.turn == .cloud {
+            glideSaid(text)
+            return
+        }
         if voiceTesting {
             voiceTesting = false
             let level = String(format: "mic peak %.2f", testPeak)

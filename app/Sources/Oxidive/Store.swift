@@ -104,6 +104,9 @@ final class Store: ObservableObject {
     @Published var ink: [Ink] = []
     @Published var heardDone = false
     @Published var showReceipt = false
+    /// This task was only a move on the page (scroll, slide, jump, find):
+    /// the page shows the result, so no receipt card and no spoken reply.
+    private(set) var navigated = false
     /// The bar shrunk to a small pill in a corner while a task runs.
     @Published var compact = false
     /// A short note over the idle bar (why voice did not start, what to do).
@@ -160,11 +163,13 @@ final class Store: ObservableObject {
                 undoSteps: (e["undo"] as? [Any])?.count ?? 0,
                 undoPartial: e["undo_partial"] as? Bool ?? false
             )
-            showReceipt = true
+            showReceipt = !navigated
             phase = .done
             hold = nil
             aim = nil
             sharing = false
+        case "navigated":
+            navigated = true
         case "ink":
             if e["clear"] as? Bool == true { ink.removeAll() }
             let r = CGRect(x: num(e["x"]), y: num(e["y"]), width: num(e["w"]), height: num(e["h"]))
@@ -186,6 +191,7 @@ final class Store: ObservableObject {
         said = ""
         receipt = nil
         showReceipt = false
+        navigated = false
         ink = []
         recorder = []
         plan = []
@@ -209,6 +215,8 @@ final class Store: ObservableObject {
         case "open_app": detail = args["name"] as? String ?? ""
         case "open_url": detail = args["url"] as? String ?? ""
         case "done": detail = args["summary"] as? String ?? ""
+        case "navigate": detail = args["what"] as? String ?? ""
+        case "local_words": detail = args["words"] as? String ?? ""
         default: detail = args["why"] as? String ?? ""
         }
         let ok = (result["ok"] as? Bool) ?? true
@@ -247,6 +255,8 @@ extension Store.Step {
         case "read_text": verb = L("Read")
         case "wait": verb = L("Wait")
         case "done": verb = L("Done")
+        case "navigate": verb = L("Navigate")
+        case "local_words": verb = L("Heard on this Mac")
         default:
             let a = action.hasPrefix("mcp__") ? (action.split(separator: "_").last.map(String.init) ?? action) : action.replacingOccurrences(of: "_", with: " ")
             verb = a.prefix(1).uppercased() + a.dropFirst()

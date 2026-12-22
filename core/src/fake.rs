@@ -7,7 +7,52 @@ use crate::desktop::Desktop;
 use crate::target::Element;
 use crate::vision::Frame;
 
+/// A long page behind the fake desktop's front window, for scrolling.
+pub struct FakePage {
+    pub len: f64,
+    pub view: f64,
+    pub pos: f64,
+    /// Whether the scroll bar can be read and set.
+    pub bar: bool,
+    /// Every turn of the wheel and when.
+    pub log: Vec<(std::time::Instant, i32)>,
+    pub inputs: crate::desktop::Inputs,
+}
+
+impl FakePage {
+    pub fn new(len: f64) -> std::sync::Arc<std::sync::Mutex<Self>> {
+        std::sync::Arc::new(std::sync::Mutex::new(Self { len, view: 600.0, pos: 0.0, bar: false, log: Vec::new(), inputs: Default::default() }))
+    }
+    fn max(&self) -> f64 {
+        (self.len - self.view).max(0.0)
+    }
+}
+
+struct FakeWheel(std::sync::Arc<std::sync::Mutex<FakePage>>);
+
+impl crate::desktop::Wheel for FakeWheel {
+    fn by(&mut self, dy: i32) {
+        if let Ok(mut p) = self.0.lock() {
+            p.pos = (p.pos + dy as f64).clamp(0.0, p.max());
+            p.inputs.wheel += 1;
+            p.log.push((std::time::Instant::now(), dy));
+        }
+    }
+}
+
 pub struct FakeDesktop {
+    /// A page that scrolls, if set.
+    pub page: Option<std::sync::Arc<std::sync::Mutex<FakePage>>>,
+    /// Another app comes to the front at this time.
+    pub front_at: Option<(std::time::Instant, String)>,
+    pub headings: Vec<crate::nav::Part>,
+    pub shown: Vec<usize>,
+    pub slideshow: Option<bool>,
+    pub title: String,
+    /// How the focused element changes after Cmd+F: its role.
+    pub find_role: Option<String>,
+    /// What the find bar counts; Return goes to the next match.
+    pub find_count: Option<(u32, u32)>,
     /// The app that owns every point (a privacy prompt's helper), if set.
     pub owner: Option<String>,
     pub size: (usize, usize),
@@ -62,6 +107,14 @@ impl FakeDesktop {
     pub fn new() -> Self {
         let el = |role: &str, name: &str, x: f64, y: f64| Element { role: role.into(), name: name.into(), x, y, w: 120.0, h: 30.0, ..Default::default() };
         Self {
+            page: None,
+            front_at: None,
+            headings: Vec::new(),
+            shown: Vec::new(),
+            slideshow: None,
+            title: String::new(),
+            find_role: None,
+            find_count: None,
             owner: None,
             size: (1000, 600),
             elements: vec![
@@ -111,6 +164,12 @@ impl FakeDesktop {
     }
 }
 
+impl FakeDesktop {
+    pub fn move_pointer(&mut self, x: i32, y: i32) {
+        self.cursor = Some((x, y));
+    }
+}
+
 impl Default for FakeDesktop {
     fn default() -> Self {
         Self::new()
@@ -129,7 +188,8 @@ impl Desktop for FakeDesktop {
             self.user_moved_at = Some(std::time::Instant::now());
         }
         let (w, h) = self.size;
-        let f = Frame { w, h, data: vec![self.version; w * h * 4], bgra: false };
+        let at = self.page.as_ref().and_then(|p| p.lock().ok().map(|p| (p.pos as i64 % 251) as u8)).unwrap_or(0);
+        let f = Frame { w, h, data: vec![self.version.wrapping_add(at); w * h * 4], bgra: false };
         Ok(f)
     }
     fn points(&self) -> (f64, f64) {
@@ -146,7 +206,49 @@ impl Desktop for FakeDesktop {
         self.elements.iter().find(|e| e.role == role).cloned()
     }
     fn front_app(&mut self) -> Option<String> {
+        if let Some((t, app)) = self.front_at.clone().filter(|(t, _)| std::time::Instant::now() >= *t) {
+            let _ = t;
+            self.front = app;
+            self.front_at = None;
+        }
         Some(self.front.clone())
+    }
+    fn window_title(&mut self) -> Option<String> {
+        (!self.title.is_empty()).then(|| self.title.clone())
+    }
+    fn scroll_area(&mut self) -> Option<crate::desktop::Area> {
+        self.page.as_ref().map(|_| crate::desktop::Area { rect: [0.0, 0.0, self.size.0 as f64, self.size.1 as f64], web: true })
+    }
+    fn scroll_pos(&mut self) -> Option<f64> {
+        let p = self.page.as_ref()?.lock().ok()?;
+        (p.bar && p.max() > 0.0).then(|| p.pos / p.max())
+    }
+    fn set_scroll_pos(&mut self, to: f64) -> bool {
+        let Some(mut p) = self.page.as_ref().and_then(|p| p.lock().ok()) else { return false };
+        if p.bar {
+            p.pos = p.max() * to;
+        }
+        p.bar
+    }
+    fn wheel(&mut self, _area: &crate::desktop::Area) -> Option<Box<dyn crate::desktop::Wheel>> {
+        self.page.clone().map(|p| Box::new(FakeWheel(p)) as Box<dyn crate::desktop::Wheel>)
+    }
+    fn inputs(&mut self) -> crate::desktop::Inputs {
+        self.page.as_ref().and_then(|p| p.lock().ok().map(|p| p.inputs)).unwrap_or_default()
+    }
+    fn headings(&mut self, _name: &str) -> Vec<crate::nav::Part> {
+        self.headings.clone()
+    }
+    fn show_heading(&mut self, i: usize) -> Option<f64> {
+        self.shown.push(i);
+        self.headings.get(i).map(|_| 10.0)
+    }
+    fn find_count(&mut self) -> Option<(u32, u32)> {
+        let returns = self.keys.iter().filter(|k| *k == "return").count() as u32;
+        self.find_count.map(|(i, n)| (i + returns, n))
+    }
+    fn slideshow(&mut self) -> Option<bool> {
+        self.slideshow
     }
     fn focused_value(&mut self) -> Option<String> {
         Some(format!("{}{}", self.typed.concat(), self.ax_inserted.concat()))
@@ -227,6 +329,11 @@ impl Desktop for FakeDesktop {
     }
     fn key(&mut self, combo: &str) -> Result<()> {
         self.keys.push(combo.into());
+        if combo == "cmd+f"
+            && let Some(r) = self.find_role.clone()
+        {
+            self.focused_role = r;
+        }
         self.changed();
         Ok(())
     }

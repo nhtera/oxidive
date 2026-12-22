@@ -24,6 +24,8 @@ enum Lang {
         "Add to the task": "Thêm vào yêu cầu",
         "Add your Gemini API key first (Set Up Oxidive, step 2).": "Hãy thêm Gemini API key trước (Cài đặt Oxidive, bước 2).",
         "Allowed": "Đã cho phép",
+        "Navigate": "Điều hướng",
+        "Heard on this Mac": "Nghe được trên máy này",
         "Ask Oxidive": "Hỏi Oxidive",
         "Ask Oxidive…": "Hỏi Oxidive…",
         "Ask before every click and keystroke": "Hỏi trước mỗi lần bấm và gõ phím",

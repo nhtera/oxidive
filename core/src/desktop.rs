@@ -48,7 +48,70 @@ pub fn top_window_in(list: &[WindowInfo], x: f64, y: f64, screen: (f64, f64)) ->
     None
 }
 
+/// The part of the front window that scrolls: what of it is visible, in
+/// points, and whether it is a web page.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Area {
+    pub rect: [f64; 4],
+    pub web: bool,
+}
+
+/// Turns the scroll wheel at one place, from a thread of its own.
+pub trait Wheel: Send {
+    /// Scroll by `dy` points; positive goes down.
+    fn by(&mut self, dy: i32);
+}
+
+/// Input the system has counted so far: key presses, mouse presses and
+/// wheel turns. Oxidive's own wheel turns may be among them.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Inputs {
+    pub keys: u64,
+    pub clicks: u64,
+    pub wheel: u64,
+}
+
 pub trait Desktop {
+    /// The largest scrolling part of the front app's focused window.
+    fn scroll_area(&mut self) -> Option<Area> {
+        None
+    }
+    /// How far down that part is, 0 to 1, when its scroll bar says so.
+    fn scroll_pos(&mut self) -> Option<f64> {
+        None
+    }
+    /// Move its scroll bar there. False when it has none.
+    fn set_scroll_pos(&mut self, _to: f64) -> bool {
+        false
+    }
+    /// A wheel over that part. The pointer moves there only when it is
+    /// elsewhere.
+    fn wheel(&mut self, _area: &Area) -> Option<Box<dyn Wheel>> {
+        None
+    }
+    fn inputs(&mut self) -> Inputs {
+        Inputs::default()
+    }
+    /// The headings of the page or document in front, in order, through
+    /// Accessibility, with how far each is under the top of the view.
+    fn headings(&mut self, _name: &str) -> Vec<crate::nav::Part> {
+        Vec::new()
+    }
+    /// Bring one of the headings just listed into view. Returns how far it
+    /// is under the top of the view then.
+    fn show_heading(&mut self, _i: usize) -> Option<f64> {
+        None
+    }
+    /// What the browser's open find bar counts: the match it is at (0 when it
+    /// is at none yet) and how many there are. None when it does not say.
+    fn find_count(&mut self) -> Option<(u32, u32)> {
+        None
+    }
+    /// Whether the app in front is showing slides full screen now. None when
+    /// it cannot be told: then nothing may be typed.
+    fn slideshow(&mut self) -> Option<bool> {
+        None
+    }
     /// Run JavaScript in the page this desktop drives, when it is a
     /// browser lane (tests and benches check results this way).
     fn page_eval(&mut self, _expr: &str) -> Option<serde_json::Value> {

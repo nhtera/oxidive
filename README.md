@@ -15,7 +15,7 @@ Oxidive is a macOS menu-bar app that operates your apps for you. It looks at the
   <img src="docs/images/no-api-key.jpg" width="49%" alt="No API key needed: the Settings menu that picks Gemini, Claude Code or Codex as the planner">
 </p>
 
-> **Beta (0.12.23).** It works on everyday tasks and is still rough on complex ones. It acts on your real Mac: try it on things you can undo.
+> **Beta (0.12.24).** It works on everyday tasks and is still rough on complex ones. It acts on your real Mac: try it on things you can undo.
 
 ## Install
 
@@ -46,6 +46,8 @@ Requires macOS 14 or later on Apple silicon.
 - "Where is Wi-Fi in System Settings? Show me" (Guide mode draws on the screen instead of clicking)
 
 Short commands such as "scroll down", "next tab", "zoom in", "open Safari" run instantly, without the planner.
+
+Move around a page or a playing slideshow by voice or typing, in English or Vietnamese: "scroll down" (one screen), "a little", "more"; "start scrolling" keeps going until "stop", with "faster", "slower" and "scroll up" on the way; "jump to the pricing section", "go to the bottom"; "find warranty", "next match"; "next slide", "go to slide 12". In hands-free mode you can keep talking while the page scrolls.
 
 ## How to use it
 

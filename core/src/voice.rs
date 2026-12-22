@@ -22,10 +22,21 @@ pub enum VoiceMsg {
     End,
 }
 
-pub fn setup(smart: bool) -> Value {
+pub fn setup(smart: bool, language: &str) -> Value {
     let mut transcription = json!({});
     if smart {
         transcription["mode"] = json!("SMART");
+    }
+    // The language the user speaks, as a hint (with English, for commands
+    // and names said in English). Without it the language is guessed, and a
+    // headset microphone's narrower sound made Vietnamese come out as
+    // English words ("One swan, nine swans").
+    if !language.is_empty() {
+        let mut codes = vec![language.to_string()];
+        if !language.starts_with("en") {
+            codes.push("en-US".into());
+        }
+        transcription["languageCodes"] = json!(codes);
     }
     json!({"setup": {
         "model": format!("models/{MODEL}"),
@@ -50,6 +61,9 @@ pub fn heard(v: &Value) -> Option<String> {
 /// `Heard` events as words arrive and a final one when the turn ends.
 pub fn run(url: &str, rx: Receiver<VoiceMsg>, emit: &dyn Fn(Event)) {
     let mut live: Option<Live> = None;
+    let mut live_lang = String::new();
+    // The connection has carried a turn.
+    let mut spent = false;
     // On-device mode: the helper and the audio of the current turn.
     let mut local_cmd: Option<String> = None;
     let mut local: Option<crate::pointer::Pointer> = None;
@@ -89,8 +103,12 @@ pub fn run(url: &str, rx: Receiver<VoiceMsg>, emit: &dyn Fn(Event)) {
                     talking = local.is_some();
                     continue;
                 }
+                if live_lang != language {
+                    live = None;
+                }
                 if live.is_none() {
-                    live = connect(url, key.as_deref()).map_err(|e| emit(Event::Error { text: format!("voice: {e:#}") })).ok();
+                    live_lang = language.clone();
+                    live = connect(url, key.as_deref(), &language).map_err(|e| emit(Event::Error { text: format!("voice: {e:#}") })).ok();
                 }
                 if let Some(l) = live.as_mut() {
                     if !vad() && l.send_raw(&json!({"realtimeInput": {"activityStart": {}}})).is_err() {
@@ -148,6 +166,7 @@ pub fn run(url: &str, rx: Receiver<VoiceMsg>, emit: &dyn Fn(Event)) {
                     if v["serverContent"]["turnComplete"].as_bool() == Some(true) && ending.is_some() {
                         emit(Event::Heard { text: text.trim().to_string(), done: true });
                         ending = None;
+                        spent = true;
                     }
                 }
             }
@@ -158,15 +177,23 @@ pub fn run(url: &str, rx: Receiver<VoiceMsg>, emit: &dyn Fn(Event)) {
         if ending.is_some_and(|t| (quiet && last_words > t) || t.elapsed() > Duration::from_millis(2500)) {
             emit(Event::Heard { text: text.trim().to_string(), done: true });
             ending = None;
+            spent = true;
+        }
+        // The server writes a turn with the earlier turns of its connection
+        // in mind and repeated them in it ("Scroll down. Go to the top."), so
+        // an old command could run again. Each turn gets a connection of its
+        // own, opened now so that the next turn does not wait for it.
+        if std::mem::take(&mut spent) {
+            live = connect(url, key.as_deref(), &live_lang).ok();
         }
     }
 }
 
-fn connect(url: &str, key: Option<&str>) -> Result<Live> {
-    match Live::connect(url, key, &setup(true)) {
+fn connect(url: &str, key: Option<&str>, language: &str) -> Result<Live> {
+    match Live::connect(url, key, &setup(true, language)) {
         Ok(l) => Ok(l),
-        // An older server may not know the SMART mode.
-        Err(_) => Live::connect(url, key, &setup(false)),
+        // An older server may not know the SMART mode or the language list.
+        Err(_) => Live::connect(url, key, &setup(false, language)).or_else(|_| Live::connect(url, key, &setup(false, ""))),
     }
 }
 
@@ -176,11 +203,13 @@ mod tests {
 
     #[test]
     fn setup_disables_automatic_turns_and_asks_for_transcripts() {
-        let s = setup(true);
+        let s = setup(true, "");
         assert_eq!(s["setup"]["model"], "models/gemini-3.5-transcribe-live");
         assert_eq!(s["setup"]["realtimeInputConfig"]["automaticActivityDetection"]["disabled"], true);
         assert_eq!(s["setup"]["inputAudioTranscription"]["mode"], "SMART");
-        assert!(setup(false)["setup"]["inputAudioTranscription"].get("mode").is_none());
+        assert!(setup(false, "")["setup"]["inputAudioTranscription"].get("mode").is_none());
+        assert_eq!(setup(true, "vi-VN")["setup"]["inputAudioTranscription"]["languageCodes"], json!(["vi-VN", "en-US"]));
+        assert!(setup(true, "")["setup"]["inputAudioTranscription"].get("languageCodes").is_none());
         assert_eq!(heard(&json!({"serverContent": {"inputTranscription": {"text": "open notes"}}})), Some("open notes".into()));
     }
 }

@@ -21,6 +21,8 @@ pub mod mcp_client;
 pub mod platformer;
 #[cfg(target_os = "macos")]
 pub mod macos;
+pub mod nav;
+pub mod page_nav;
 pub mod pointer;
 pub mod protocol;
 pub mod reflex;

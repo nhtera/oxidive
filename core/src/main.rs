@@ -34,15 +34,48 @@ fn fake_planner() -> Result<MockServer> {
 /// window of its own in Chrome; anything else, or a failure there, gets the
 /// real desktop.
 fn open_desktop_for(cfg: &TaskConfig, fake: bool) -> Result<Box<dyn Desktop>> {
-    if !fake && let Some(d) = oxidive_core::browser_lane::BrowserDesktop::for_task(cfg) {
+    // Navigation is about the window the user is looking at.
+    let nav = oxidive_core::nav::parse(&cfg.task).is_some();
+    if !fake && !nav && let Some(d) = oxidive_core::browser_lane::BrowserDesktop::for_task(cfg) {
         return Ok(Box::new(d));
     }
     open_desktop(fake)
 }
 
+/// Voice tests without a screen (debug builds): one long page for every task,
+/// whose position goes to `path`, a line with the time and place per change.
+#[cfg(debug_assertions)]
+fn fake_page(path: String) -> Arc<Mutex<oxidive_core::fake::FakePage>> {
+    static PAGE: std::sync::OnceLock<Arc<Mutex<oxidive_core::fake::FakePage>>> = std::sync::OnceLock::new();
+    PAGE.get_or_init(|| {
+        let page = oxidive_core::fake::FakePage::new(100_000.0);
+        let p = page.clone();
+        std::thread::spawn(move || {
+            let mut was = -1.0;
+            while let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+                let now = p.lock().map(|p| p.pos).unwrap_or(was);
+                if now != was {
+                    was = now;
+                    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64();
+                    let _ = writeln!(f, "{t:.3} {now}");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        });
+        page
+    })
+    .clone()
+}
+
 fn open_desktop(fake: bool) -> Result<Box<dyn Desktop>> {
     if fake {
-        return Ok(Box::new(FakeDesktop::new()));
+        #[allow(unused_mut)]
+        let mut d = FakeDesktop::new();
+        #[cfg(debug_assertions)]
+        if let Ok(path) = std::env::var("OXIDIVE_FAKE_PAGE") {
+            d.page = Some(fake_page(path));
+        }
+        return Ok(Box::new(d));
     }
     #[cfg(target_os = "macos")]
     {
@@ -61,10 +94,17 @@ fn route(cfg: &mut TaskConfig) -> Option<String> {
     if !cfg.route || cfg.spoken || !cfg.planner_url.trim().is_empty() || oxidive_core::instant::parse(&cfg.task).is_some() {
         return None;
     }
+    let nav = oxidive_core::nav::parse(&cfg.task).is_some();
     let key = cfg.key.clone().filter(|k| !k.is_empty()).or_else(|| std::env::var("GEMINI_API_KEY").ok())?;
     let model = Some(cfg.hard_model.trim().to_string()).filter(|m| !m.is_empty()).unwrap_or_else(|| "gemini-3.8-flash".into());
     let url = std::env::var("OXIDIVE_DECISION_URL").unwrap_or_else(|_| oxidive_core::decision::URL.to_string());
     cfg.key = Some(key.clone());
+    // "Scroll down" needs no judging; if it is handed over after all, the
+    // stronger model still stands by.
+    if nav {
+        cfg.escalate_model = model;
+        return None;
+    }
     // Hard tasks plan with the stronger model from the start: measured,
     // letting Gemini Live try first made them slower (it often claimed a
     // result it did not have). Easy ones stay on Live, and the stronger
@@ -117,6 +157,14 @@ fn planner_for(cfg: &TaskConfig, fake: bool) -> Result<(Planner, Option<MockServ
     if oxidive_core::instant::parse(&cfg.task).is_some() {
         return Ok((Planner { url: String::new(), key: None }, None));
     }
+    // Voice navigation may hand its request over, but works without a key.
+    if !cfg.spoken && oxidive_core::nav::parse(&cfg.task).is_some() {
+        return planner_with_key(cfg, fake).or_else(|_| Ok((Planner { url: String::new(), key: None }, None)));
+    }
+    planner_with_key(cfg, fake)
+}
+
+fn planner_with_key(cfg: &TaskConfig, fake: bool) -> Result<(Planner, Option<MockServer>)> {
     // For testing the whole app on the real desktop without a key.
     if let Ok(labels) = std::env::var("OXIDIVE_STAND_IN") {
         let m = stand_in(&labels)?;
@@ -317,8 +365,22 @@ fn serve(fake: bool) -> Result<()> {
                 }
             },
             Command::VoicePartial { text } => {
-                if let Some(c) = running.as_ref().filter(|_| spoken_task) {
-                    c.set_partial(&text);
+                if let Some(c) = running.as_ref() {
+                    if c.gliding() {
+                        c.talk_words(&text);
+                    } else if spoken_task {
+                        c.set_partial(&text);
+                    }
+                }
+            }
+            Command::VoiceFinal { text } => {
+                if let Some(c) = running {
+                    c.set_final(&text);
+                }
+            }
+            Command::Talk { on, hands_free, text, more } => {
+                if let Some(c) = running {
+                    c.talk(on, hands_free, &text, more);
                 }
             }
             Command::VoiceEnd => match running.as_ref().filter(|_| spoken_task) {
@@ -509,7 +571,7 @@ fn transcribe(args: &[String]) -> Result<()> {
             }
         })
     });
-    tx.send(oxidive_core::voice::VoiceMsg::Start { key: std::env::var("GEMINI_API_KEY").ok(), local: std::env::var("OXIDIVE_STT").ok(), hint: std::env::var("OXIDIVE_STT_HINT").unwrap_or_default(), language: String::new() })?;
+    tx.send(oxidive_core::voice::VoiceMsg::Start { key: std::env::var("GEMINI_API_KEY").ok(), local: std::env::var("OXIDIVE_STT").ok(), hint: std::env::var("OXIDIVE_STT_HINT").unwrap_or_default(), language: arg(args, "--language").unwrap_or_default() })?;
     // 100 ms chunks in real time, as a microphone would deliver them.
     for chunk in pcm.chunks(3200) {
         tx.send(oxidive_core::voice::VoiceMsg::Audio(base64::engine::general_purpose::STANDARD.encode(chunk)))?;
@@ -566,7 +628,7 @@ fn doctor() -> Result<()> {
             Err(e) => println!("FIX  planner: {e:#}"),
         }
         let t = std::time::Instant::now();
-        match oxidive_core::live::Live::connect(&url, Some(k), &oxidive_core::voice::setup(true)) {
+        match oxidive_core::live::Live::connect(&url, Some(k), &oxidive_core::voice::setup(true, "vi-VN")) {
             Ok(l) => {
                 println!("ok   voice {} answers ({:.0} ms)", oxidive_core::voice::MODEL, t.elapsed().as_secs_f64() * 1e3);
                 l.close();

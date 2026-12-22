@@ -35,6 +35,12 @@ final class Voice {
     /// The last 0.4 s heard while the gate was closed: a turn starts a
     /// moment after speech does, and these are its first words.
     private var preroll = Data()
+    /// The same first words as the microphone gave them, for the Mac's own
+    /// recognizer: without them a short word such as "dừng" loses its start.
+    /// Filled on the microphone's thread and emptied on the main one.
+    private var early: [AVAudioPCMBuffer] = []
+    private var keepEarly = false
+    private let earlyLock = NSLock()
     /// The peak level of each buffer, for hands-free turn taking.
     var onLevel: ((Float) -> Void)?
     private let target = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true)!
@@ -43,12 +49,18 @@ final class Voice {
         let handle: (NSEvent) -> Void = { [weak self] e in self?.flags(e) }
         if let g = NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged, handler: handle) { monitors.append(g) }
         if let l = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged, handler: { handle($0); return $0 }) { monitors.append(l) }
+        #if DEBUG
+        MicCapture.testKey = { [weak self] down in self?.talkKey(down) }
+        #endif
     }
 
     /// Right Option is key code 61; its own bit in the device-dependent flags.
     private func flags(_ e: NSEvent) {
         guard e.keyCode == 61, UserDefaults.standard.bool(forKey: "voice") else { return }
-        let isDown = e.modifierFlags.contains(.option)
+        talkKey(e.modifierFlags.contains(.option))
+    }
+
+    private func talkKey(_ isDown: Bool) {
         if isDown && !down {
             down = true
             if openMic { beginTurn() } else { start() }
@@ -149,10 +161,20 @@ final class Voice {
             for i in 0..<Int(buf.frameLength) { peak = max(peak, abs(ch[i])) }
             DispatchQueue.main.async { cb(peak) }
         }
-        if !gate {
-            if openMic { convert(buf) }
+        earlyLock.lock()
+        if openMic && (!gate || keepEarly) {
+            if let c = Voice.copy(buf) { early.append(c) }
+            var frames = early.reduce(0) { $0 + Double($1.frameLength) / $1.format.sampleRate }
+            while !keepEarly, early.count > 1, frames > 0.5 {
+                frames -= Double(early[0].frameLength) / early[0].format.sampleRate
+                early.removeFirst()
+            }
+            earlyLock.unlock()
+            convert(buf)
             return
         }
+        earlyLock.unlock()
+        guard gate else { return }
         onBuffer?(buf)
         convert(buf)
     }
@@ -175,6 +197,9 @@ final class Voice {
         stop()
     }
 
+    /// The talk key is down (hands-free turns start without it).
+    var keyDown: Bool { down }
+
     var handsFreeOpen: Bool { openMic && active }
 
     /// A turn of speech starts (hands-free).
@@ -182,8 +207,25 @@ final class Voice {
         guard openMic, active, !gate else { return }
         pending = preroll
         preroll.removeAll()
+        earlyLock.lock()
+        keepEarly = true
         gate = true
+        earlyLock.unlock()
         onStart?()
+        // The recognizer listens now: first what came before, in order.
+        earlyLock.lock()
+        for b in early { onBuffer?(b) }
+        early.removeAll()
+        keepEarly = false
+        earlyLock.unlock()
+    }
+
+    static func copy(_ b: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+        guard let c = AVAudioPCMBuffer(pcmFormat: b.format, frameCapacity: max(1, b.frameLength)), let from = b.floatChannelData, let to = c.floatChannelData else { return nil }
+        c.frameLength = b.frameLength
+        let n = Int(b.frameLength) * b.stride
+        for i in 0..<(b.format.isInterleaved ? 1 : Int(b.format.channelCount)) { memcpy(to[i], from[i], n * MemoryLayout<Float>.size) }
+        return c
     }
 
     /// The turn ends: flush its audio and finish it, keeping the mic open.

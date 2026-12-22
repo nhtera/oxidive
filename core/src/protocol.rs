@@ -104,6 +104,10 @@ pub struct TaskConfig {
     /// goes straight to the planner (Gemini Live), with no speech to text.
     #[serde(default)]
     pub spoken: bool,
+    /// The Mac's own recognizer listens to this spoken task too, and its
+    /// words come as `voice_partial` and `voice_final`.
+    #[serde(default)]
+    pub local_words: bool,
     /// Play the model's voice; the transcript is shown either way.
     #[serde(default)]
     pub speak: bool,
@@ -241,6 +245,21 @@ pub enum Command {
     VoiceAudio { data: String },
     /// The talk key came up.
     VoiceEnd,
+    /// The user began to speak while the page scrolls by itself (`on`), or
+    /// finished: `text` is what the Mac's recognizer made of it, and `more`
+    /// says that another transcript follows as `say`.
+    Talk {
+        on: bool,
+        #[serde(default)]
+        hands_free: bool,
+        #[serde(default)]
+        text: String,
+        #[serde(default)]
+        more: bool,
+    },
+    /// The Mac's recognizer finished a spoken task: its last words. They come
+    /// before `voice_end` or shortly after it.
+    VoiceFinal { text: String },
     /// What the Mac's own recognizer has heard so far of a spoken task, as
     /// the user speaks (the whole text so far, not only the new words).
     VoicePartial { text: String },
@@ -346,6 +365,16 @@ pub enum Event {
     /// Words heard on the voice lane; `done` marks the end of a turn.
     Heard { text: String, done: bool },
     Error { text: String },
+    /// The page scrolls by itself (`on`), or stopped. While it does, speech
+    /// steers it (`talk`). `next`: words that ended it and are a request of
+    /// their own, to be started now.
+    Glide {
+        on: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        next: Option<String>,
+    },
+    /// A navigation request was carried out here, without the planner.
+    Navigated { what: String },
 }
 
 #[cfg(test)]

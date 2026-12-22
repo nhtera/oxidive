@@ -5,10 +5,15 @@ import Speech
 /// the Mac; languages without an on-device model, such as Vietnamese on
 /// macOS 15, go through Apple's servers.
 final class MacListener {
-    private var task: SFSpeechRecognitionTask?
-    private var request: SFSpeechAudioBufferRecognitionRequest?
-    private var latest = ""
-    private var finish: ((String) -> Void)?
+    /// One turn of speech. Each has its own words: the last ones of a turn
+    /// can come after the next has begun.
+    private final class Turn {
+        let request = SFSpeechAudioBufferRecognitionRequest()
+        var task: SFSpeechRecognitionTask?
+        var latest = ""
+        var finish: ((String) -> Void)?
+    }
+    private var turn: Turn?
     /// Why the last recognition ended without words, for the voice test.
     var lastError = ""
 
@@ -23,28 +28,48 @@ final class MacListener {
         SFSpeechRecognizer(locale: Locale(identifier: locale))?.supportsOnDeviceRecognition ?? false
     }
 
-    func start(locale: String, onPartial: @escaping (String) -> Void) {
+    /// Whether speech will be recognized now, on this Mac, without asking.
+    static func ready(_ locale: String) -> Bool {
+        SFSpeechRecognizer.authorizationStatus() == .authorized && onDevice(locale)
+    }
+
+    /// Short commands the recognizer should expect: without them "dừng" came
+    /// out as "rừng" and "cuộn liên tục" as "của liên tục".
+    static func expected(_ locale: String, steering: Bool) -> [String] {
+        let vi = locale.hasPrefix("vi")
+        let steer = vi
+            ? ["dừng", "dừng lại", "dừng cuộn", "nhanh hơn", "chậm lại", "chậm hơn", "cuộn lên", "cuộn xuống", "ngược lại", "thôi", "đủ rồi", "stop"]
+            : ["stop", "stop scrolling", "faster", "slower", "slow down", "speed up", "scroll up", "scroll down", "go back up", "reverse", "that's enough"]
+        if steering { return steer }
+        return steer + (vi
+            ? ["cuộn xuống một chút", "cuộn lên một chút", "cuộn liên tục", "cuộn lên liên tục", "tự cuộn", "bắt đầu cuộn", "kéo xuống", "kéo lên", "nữa", "tiếp", "tiếp theo", "đầu trang", "cuối trang", "giữa trang", "lên đầu trang", "xuống cuối trang", "slide tiếp theo", "slide trước", "trang tiếp theo", "trang trước", "đến slide", "slide cuối", "slide đầu tiên", "nhảy đến phần", "tới mục", "tìm chữ", "kết quả tiếp theo", "kết quả trước", "scroll down", "scroll up", "next slide"]
+            : ["start scrolling", "start scrolling down", "keep scrolling", "scroll down a little", "scroll up a little", "more", "again", "next slide", "previous slide", "go to slide", "first slide", "last slide", "go to the top", "go to the bottom", "jump to the section", "find on this page", "next match", "previous match"])
+    }
+
+    func start(locale: String, steering: Bool = false, onPartial: @escaping (String) -> Void) {
         MacListener.authorize()
         guard let rec = SFSpeechRecognizer(locale: Locale(identifier: locale)), rec.isAvailable else { lastError = "recognizer unavailable for \(locale)"; return }
-        let req = SFSpeechAudioBufferRecognitionRequest()
+        let t = Turn()
+        let req = t.request
         req.shouldReportPartialResults = true
         req.requiresOnDeviceRecognition = rec.supportsOnDeviceRecognition
         req.addsPunctuation = true
-        latest = ""
+        req.contextualStrings = MacListener.expected(locale, steering: steering)
         lastError = ""
-        request = req
-        task = rec.recognitionTask(with: req) { [weak self] result, error in
+        turn = t
+        t.task = rec.recognitionTask(with: req) { [weak self] result, error in
             guard let self else { return }
             if let r = result {
-                self.latest = r.bestTranscription.formattedString
-                DispatchQueue.main.async { onPartial(self.latest) }
+                let text = r.bestTranscription.formattedString
+                t.latest = text
+                DispatchQueue.main.async { if self.turn === t { onPartial(text) } }
             }
             if let error { self.lastError = (error as NSError).localizedDescription + " (\((error as NSError).code))" }
             if result?.isFinal == true || error != nil {
-                let text = self.latest
+                let text = t.latest
                 DispatchQueue.main.async {
-                    self.finish?(text)
-                    self.finish = nil
+                    t.finish?(text)
+                    t.finish = nil
                 }
             }
         }
@@ -67,20 +92,20 @@ final class MacListener {
     private var warm: SFSpeechRecognitionTask?
 
     func append(_ buf: AVAudioPCMBuffer) {
-        request?.append(buf)
+        turn?.request.append(buf)
     }
 
     /// The talk key came up: wait for the final words (at most 2 s).
     func end(_ done: @escaping (String) -> Void) {
-        guard request != nil else { done(""); return }
-        finish = done
-        request?.endAudio()
-        request = nil
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
-            guard let self, let f = self.finish else { return }
-            self.finish = nil
-            self.task?.cancel()
-            f(self.latest)
+        guard let t = turn else { done(""); return }
+        t.finish = done
+        t.request.endAudio()
+        turn = nil
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+            guard let f = t.finish else { return }
+            t.finish = nil
+            t.task?.cancel()
+            f(t.latest)
         }
     }
 }

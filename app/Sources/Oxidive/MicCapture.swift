@@ -34,6 +34,9 @@ final class MicCapture {
     /// Returns what went wrong, for the user, or nil.
     func start(deviceUID: String?) -> String? {
         stop()
+        #if DEBUG
+        if let path = ProcessInfo.processInfo.environment["OXIDIVE_MIC_SCRIPT"] { startTest(path); return nil }
+        #endif
         var asbd = AudioStreamBasicDescription(
             mSampleRate: 16000, mFormatID: kAudioFormatLinearPCM,
             mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
@@ -68,14 +71,71 @@ final class MicCapture {
         return nil
     }
 
+    #if DEBUG
+    /// Voice tests without a microphone: with OXIDIVE_MIC_SCRIPT=<file>, what
+    /// is "heard" is faint noise plus the audio the lines of that file name,
+    /// at real speed: `play <16 kHz mono float32 file>`, `down`, `up` (the
+    /// talk key). Not in release builds.
+    static var testKey: ((Bool) -> Void)?
+    private static var samples: [Float] = []
+    private static let testLock = NSLock()
+    private static var reader: Timer?
+    private var test: DispatchSourceTimer?
+
+    static func readTest(_ path: String) {
+        guard reader == nil else { return }
+        var done = 0
+        reader = Timer.scheduledTimer(withTimeInterval: 0.01, repeats: true) { _ in
+            guard let all = try? String(contentsOfFile: path, encoding: .utf8) else { return }
+            let lines = all.split(separator: "\n")
+            while done < lines.count, all.hasSuffix("\n") || done < lines.count - 1 {
+                let l = lines[done]
+                done += 1
+                if l == "down" || l == "up" { testKey?(l == "down") }
+                if l.hasPrefix("play "), let d = try? Data(contentsOf: URL(fileURLWithPath: String(l.dropFirst(5)))) {
+                    let s = d.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
+                    testLock.lock(); samples += s; testLock.unlock()
+                }
+            }
+        }
+    }
+
+    private func startTest(_ path: String) {
+        let t = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "test-mic"))
+        t.schedule(deadline: .now(), repeating: .milliseconds(50), leeway: .milliseconds(1))
+        t.setEventHandler { [weak self] in
+            guard let self, let pcm = AVAudioPCMBuffer(pcmFormat: self.format, frameCapacity: 800), let dst = pcm.floatChannelData?[0] else { return }
+            MicCapture.testLock.lock()
+            let n = min(800, MicCapture.samples.count)
+            for i in 0..<800 { dst[i] = (i < n ? MicCapture.samples[i] : 0) + Float.random(in: -0.002...0.002) }
+            MicCapture.samples.removeFirst(n)
+            MicCapture.testLock.unlock()
+            pcm.frameLength = 800
+            self.lock.lock(); self.last = Date(); self.lock.unlock()
+            self.onAudio(pcm)
+        }
+        t.resume()
+        test = t
+    }
+    #endif
+
     func stop() {
+        #if DEBUG
+        test?.cancel()
+        test = nil
+        #endif
         guard let q = queue else { return }
         queue = nil
         AudioQueueStop(q, true)
         AudioQueueDispose(q, true)
     }
 
-    var running: Bool { queue != nil }
+    var running: Bool {
+        #if DEBUG
+        if test != nil { return true }
+        #endif
+        return queue != nil
+    }
 
     private func deliver(_ b: AudioQueueBufferRef) {
         let frames = Int(b.pointee.mAudioDataByteSize) / 4
