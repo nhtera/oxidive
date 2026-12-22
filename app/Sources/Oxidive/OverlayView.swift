@@ -1,8 +1,9 @@
 import AppKit
 import SwiftUI
 
-/// The click-through layer: a soft edge glow while Oxidive works (teal) or
-/// waits (amber), a thin outline on the target and a small frosted caption.
+/// The click-through layer: a thin outline on the target with a small
+/// caption, and an amber glow around the screen only while Oxidive waits for
+/// an answer. The bar or the corner pill says that it is working.
 struct OverlayView: View {
     @ObservedObject var store: Store
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -10,7 +11,7 @@ struct OverlayView: View {
     var body: some View {
         GeometryReader { _ in
             ZStack(alignment: .topLeading) {
-                if store.phase.working && store.phase != .paused {
+                if store.phase == .holding {
                     Rectangle()
                         .strokeBorder(Theme.color(store.phase).opacity(0.55), lineWidth: 3)
                         .blur(radius: 3)
@@ -40,7 +41,8 @@ struct OverlayView: View {
     @ViewBuilder
     private func target(_ aim: Store.Aim) -> some View {
         let color = store.phase == .holding ? Theme.amber : Theme.teal
-        let hasRect = aim.rect.width > 0 && aim.rect.height > 0
+        // An outline around most of the screen points at nothing.
+        let hasRect = aim.rect.width > 0 && aim.rect.height > 0 && !Self.vast(aim.rect)
         if hasRect {
             // A thin, softly glowing outline; no second cursor next to the
             // real one.
@@ -51,8 +53,18 @@ struct OverlayView: View {
                 .frame(width: aim.rect.width + 8, height: aim.rect.height + 8)
                 .position(x: aim.rect.midX, y: aim.rect.midY)
         }
-        Chip(text: aim.caption, accent: color)
-            .position(hasRect ? Chip.place(near: aim.rect.insetBy(dx: -4, dy: -4), text: aim.caption) : CGPoint(x: 180, y: 48))
+        // Without a target the caption only repeats the bar; in Guide mode it
+        // is the instruction.
+        if hasRect || store.mode == .guide {
+            Chip(text: aim.caption, accent: color)
+                .position(hasRect ? Chip.place(near: aim.rect.insetBy(dx: -4, dy: -4), text: aim.caption) : CGPoint(x: 180, y: 48))
+        }
+    }
+
+    /// A page, a scroll area or a window, not a control.
+    static func vast(_ r: CGRect, on screen: CGSize? = nil) -> Bool {
+        let s = screen ?? NSScreen.main?.frame.size ?? CGSize(width: 1440, height: 900)
+        return r.width * r.height > s.width * s.height * 0.25
     }
 }
 
@@ -63,14 +75,14 @@ struct Chip: View {
     var accent: Color
 
     var body: some View {
-        HStack(spacing: 6) {
-            Circle().fill(accent).frame(width: 6, height: 6)
+        HStack(spacing: 5) {
+            Circle().fill(accent).frame(width: 5, height: 5)
             Text(text)
-                .font(.system(size: 12, weight: .medium))
+                .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(.white.opacity(0.92))
                 .lineLimit(1)
         }
-        .padding(.horizontal, 10).padding(.vertical, 5)
+        .padding(.horizontal, 8).padding(.vertical, 3)
         .background(.ultraThinMaterial, in: Capsule())
         .environment(\.colorScheme, .dark)
         .overlay(Capsule().stroke(.white.opacity(0.12), lineWidth: 0.5))
@@ -83,7 +95,7 @@ struct Chip: View {
     /// screen, under the menu bar and above the command bar.
     static func place(near r: CGRect, text: String) -> CGPoint {
         let screen = NSScreen.main?.frame.size ?? CGSize(width: 1440, height: 900)
-        let w = CGFloat(text.count) * 6.8 + 34
+        let w = CGFloat(text.count) * 6.2 + 28
         let gap: CGFloat = 12
         let y = min(max(r.midY, 44), screen.height - 150)
         if r.maxX + gap + w < screen.width - 8 && r.width < screen.width * 0.5 {

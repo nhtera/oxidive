@@ -235,7 +235,7 @@ struct SettingsView: View {
                     TextField(L("Notes for one app, one per line (Mail: sign emails with Best, Alex)"), text: $appNotes, axis: .vertical).lineLimit(2...6)
                     Toggle(L("Work in the background: act through Accessibility, your pointer stays free"), isOn: $background)
                     Toggle(L("Show the watch overlay"), isOn: $overlay)
-                    Toggle(L("Shrink the bar to the corner while a task runs"), isOn: $autoShrink)
+                    Toggle(L("Keep the bar small when it isn't needed"), isOn: $autoShrink)
                     Picker(L("Game mode: react to real-time games on the Mac itself (holds keys, presses as things arrive)"), selection: Binding(get: { gameChoice }, set: { GameChoice(rawValue: $0).map(GameChoice.set) })) {
                         Text(L("Auto: when a task plays a real-time game")).tag("auto")
                         Text(L("On for every request to play")).tag("on")

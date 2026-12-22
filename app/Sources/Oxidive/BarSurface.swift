@@ -19,7 +19,9 @@ private struct Blur: NSViewRepresentable {
         return v
     }
 
-    func updateNSView(_ v: NSVisualEffectView, context: Context) {}
+    func updateNSView(_ v: NSVisualEffectView, context: Context) {
+        if v.maskImage?.capInsets.left != radius { v.maskImage = Self.mask(radius) }
+    }
 
     private static func mask(_ r: CGFloat) -> NSImage {
         let side = r * 2 + 1
@@ -52,6 +54,23 @@ extension View {
             shape.strokeBorder(edge.map { AnyShapeStyle($0.opacity(0.7)) } ?? AnyShapeStyle(neutral), lineWidth: edge == nil ? 0.75 : 1)
                 .allowsHitTesting(false)
         }
+        .background(GeometryReader { g in Color.clear.preference(key: DrawnPieces.self, value: [g.frame(in: .global)]) })
+    }
+}
+
+/// Every piece of glass as it is drawn, in its window, from the top left. The
+/// room between and beside them belongs to the apps below.
+struct DrawnPieces: PreferenceKey {
+    static let defaultValue: [CGRect] = []
+    static func reduce(value: inout [CGRect], nextValue: () -> [CGRect]) { value += nextValue() }
+
+    /// The pieces on the screen, counted from its top left as the core does,
+    /// each with a little room around it. Not measured yet: the whole window.
+    static func onScreen(_ pieces: [CGRect], window: NSRect, screenHeight: CGFloat) -> [CGRect] {
+        guard window.width > 0, window.height > 0 else { return [] }
+        let whole = CGRect(x: window.minX, y: screenHeight - window.maxY, width: window.width, height: window.height)
+        let drawn = pieces.filter { !$0.isEmpty }.map { $0.offsetBy(dx: whole.minX, dy: whole.minY).insetBy(dx: -4, dy: -4) }
+        return drawn.isEmpty ? [whole] : drawn
     }
 }
 
