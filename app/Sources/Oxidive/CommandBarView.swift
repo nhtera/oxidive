@@ -664,6 +664,7 @@ struct ReceiptCard: View {
 
     var caption: String {
         var c = String(format: L("%d looks · %d actions · %.1f s"), receipt.looks, receipt.actions, receipt.secs)
+        if !receipt.planners.isEmpty { c += " · " + receipt.planners.joined(separator: " → ") }
         if receipt.actions > 0 && receipt.undoSteps == 0 { c += " · " + L("nothing to undo") }
         if receipt.undoSteps > 0 && receipt.undoPartial { c += " · " + L("Undo covers typing and switches only") }
         return c

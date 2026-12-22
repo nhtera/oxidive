@@ -306,6 +306,7 @@ enum Lang {
         "Servers: ": "Server: ",
         "Model for multi-step tasks": "Model cho tác vụ nhiều bước",
         "default": "mặc định",
+        "Runs now: ": "Đang chạy: ",
         "Default": "Mặc định",
         "Loading models…": "Đang tải danh sách model…",
         "No list from this provider: type a model name": "Nhà cung cấp này không có danh sách: gõ tên model",

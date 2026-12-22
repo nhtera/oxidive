@@ -949,7 +949,8 @@ fn install_panic_hook() {
 /// for Gemini, whose address is empty).
 fn models(args: &[String]) -> Result<()> {
     let url = arg(args, "--planner-url").unwrap_or_default();
-    let list: Vec<(String, String, bool)> = if let Some((kind, _)) = oxidive_core::cli_planner::parse(&url) {
+    use oxidive_core::cli_planner::Listed;
+    let list: Vec<Listed> = if let Some((kind, _)) = oxidive_core::cli_planner::parse(&url) {
         oxidive_core::cli_planner::list_models(kind)?
     } else {
         let gemini = url.trim().is_empty();
@@ -961,19 +962,18 @@ fn models(args: &[String]) -> Result<()> {
             req = req.header("authorization", &format!("Bearer {k}"));
         }
         let v: serde_json::Value = req.call().map_err(|e| anyhow::anyhow!("listing models: {}", e.to_string().replace(key.as_deref().unwrap_or("\u{0}"), "<key>")))?.into_body().read_json()?;
-        let mut out: Vec<(String, String, bool)> = v["data"]
+        let mut out: Vec<String> = v["data"]
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(|m| m["id"].as_str())
             .map(|id| id.trim_start_matches("models/").to_string())
-            .map(|id| (id.clone(), id, false))
             .collect();
         out.sort();
         out.dedup();
-        out
+        out.into_iter().map(|id| Listed { name: id.clone(), exact: id.clone(), id, default: false }).collect()
     };
-    let arr: Vec<serde_json::Value> = list.into_iter().map(|(id, name, d)| json!({"id": id, "name": name, "default": d})).collect();
+    let arr: Vec<serde_json::Value> = list.into_iter().map(|m| json!({"id": m.id, "name": m.name, "exact": m.exact, "default": m.default})).collect();
     println!("{}", serde_json::Value::Array(arr));
     Ok(())
 }

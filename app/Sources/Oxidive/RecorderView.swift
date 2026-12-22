@@ -26,6 +26,10 @@ struct RecorderView: View {
             if let r = store.receipt {
                 Text("\(r.outcome.capitalized): \(r.summary)").font(.subheadline).foregroundStyle(.secondary).lineLimit(3)
             }
+            if !store.planners.isEmpty {
+                Text(L("Model") + ": " + store.planners.map(\.full).joined(separator: " → "))
+                    .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+            }
             Table(store.recorder) {
                 TableColumn("") { s in
                     Image(systemName: s.ok ? "checkmark.circle" : "xmark.octagon").foregroundStyle(s.ok ? Theme.teal : Theme.amber)
