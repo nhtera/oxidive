@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.12.21, 2026-12-22
+
+- Game mode turns on by itself when a task asks to play a real-time game that is on the screen (a platform runner, an endless runner, a flying or rhythm game), for that task only; the saved setting is not changed. The check looks at the request and the first screen in about 0.7 s, and only runs when the request has a word like play, game or chơi. On 45 test screens it was right every time: action games turned it on, while board games, 2048, puzzles and ordinary tasks did not. OXIDIVE_AUTO_GAME=0 turns it off.
+- With Gemini as the planner for harder tasks, a reasoning setting of none no longer makes every request fail: it is sent as low, the lowest Gemini accepts. Refused planner requests now show the server's reason.
+
 ## 0.12.20, 2026-12-22
 
 - Game mode plays a game embedded in a web page within the game itself, not the whole browser window: the page's header, footer and bars are no longer read as part of the level.

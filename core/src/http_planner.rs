@@ -132,6 +132,11 @@ impl HttpSession {
             // answers sooner (a 4-pane Settings tour 30 s instead of 48 s).
             body["reasoning_effort"] = json!("low");
         }
+        // Gemini's newer models have no "none" (it maps to MINIMAL, which
+        // they refuse with 400): the lowest they take is low.
+        if self.base.contains("generativelanguage.googleapis.com") && body["reasoning_effort"] == "none" {
+            body["reasoning_effort"] = json!("low");
+        }
         // DeepSeek thinks by default and has no effort "none": its switch is
         // thinking disabled.
         if self.base.contains("deepseek") && body["reasoning_effort"].as_str().is_none_or(|e| e == "none") {
@@ -217,15 +222,22 @@ pub fn post_with_retries(url: &str, key: Option<&str>, body: &Value, waits: &[u6
     // One agent for the whole run: its kept-alive connection saves a new
     // TLS handshake on every turn.
     static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
-    let agent = AGENT.get_or_init(|| ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(90))).build().into());
+    let agent = AGENT.get_or_init(|| ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(90))).http_status_as_error(false).build().into());
     let mut attempt = 0;
     loop {
         let mut req = agent.post(url);
         if let Some(k) = key {
             req = req.header("authorization", &format!("Bearer {k}"));
         }
+        // A refused request says why in its body: kept for the error.
+        let mut said = String::new();
         let err = match req.send_json(body) {
-            Ok(resp) => return resp.into_body().read_json::<Value>().map_err(|e| anyhow!("planner reply: {e}")),
+            Ok(resp) if resp.status().is_success() => return resp.into_body().read_json::<Value>().map_err(|e| anyhow!("planner reply: {e}")),
+            Ok(mut resp) => {
+                let code = resp.status().as_u16();
+                said = resp.body_mut().read_to_string().unwrap_or_default().chars().take(300).collect();
+                ureq::Error::StatusCode(code)
+            }
             Err(e) => e,
         };
         let status = match &err {
@@ -242,7 +254,7 @@ pub fn post_with_retries(url: &str, key: Option<&str>, body: &Value, waits: &[u6
             Some(401) | Some(403) => "The planner refused the API key (401/403). Check the key in Settings > Planner.".to_string(),
             Some(429) => "The planner's rate limit or quota is used up (429), even after waiting. Try again in a minute, or check your plan's quota.".to_string(),
             Some(c) if (500..=599).contains(&c) => format!("The planner's server failed ({c}) three times. Try again in a minute."),
-            _ => format!("planner request: {}", hide(err.to_string())),
+            _ => format!("planner request: {}{}", hide(err.to_string()), if said.is_empty() { String::new() } else { format!(": {}", hide(said.clone())) }),
         });
     }
 }

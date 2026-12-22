@@ -128,6 +128,35 @@ pub fn task_kind(url: &str, key: &str, jpeg: &[u8], task: &str) -> Result<TaskKi
     Ok(TaskKind { lookahead: f("lookahead")?, tile_game: f("tile_game")? })
 }
 
+pub const GAME_Q: &str = "Does the user want to play a real-time game that is on the screen, one where things move on their own and the player must react within a second (jump, dodge, fly, tap in time)?";
+pub const GAME_T: &str = "A real-time action game: a platform runner like Geometry Dash, an endless runner like the dinosaur game, a flappy-bird game, a rhythm game, an arcade game, and the task is to play it.";
+pub const GAME_F: &str = "Anything else: a turn-based game (chess, cards, 2048, sudoku, puzzles, word games), a game the user only wants opened, installed, read about or set up, or an ordinary task.";
+
+pub fn game_body(jpeg: &[u8], task: &str) -> Value {
+    json!({
+        "model": MODEL,
+        "input": [
+            {"type": "text", "text": format!("A screenshot of a Mac. The user asked an assistant: {task}")},
+            {"type": "image", "data": base64::engine::general_purpose::STANDARD.encode(jpeg), "mime_type": "image/jpeg", "resolution": "low"},
+        ],
+        "questions": {"game": {"type": "noul", "instructions": GAME_Q, "criteria": {"true_description": GAME_T, "false_description": GAME_F}}},
+    })
+}
+
+/// How likely the task is to play a real-time game on the screen: Game mode
+/// is then turned on for this task (its reflexes need it).
+pub fn realtime_game(url: &str, key: &str, jpeg: &[u8], task: &str) -> Result<f64> {
+    let v = post(url, key, &game_body(jpeg, task), 4)?;
+    v["answers"]["game"]["noul"].as_f64().ok_or_else(|| anyhow!("decision reply without an answer"))
+}
+
+/// Words that may ask to play a game, in English and Vietnamese: only such a
+/// task pays for the check.
+pub fn may_be_play(task: &str) -> bool {
+    let t = task.to_lowercase();
+    ["play", "game", "chơi", "trò", "level", "màn", "jump", "nhảy", "geometry", "dino", "flappy"].iter().any(|w| t.contains(w))
+}
+
 fn post(url: &str, key: &str, body: &Value, secs: u64) -> Result<Value> {
     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(std::time::Duration::from_secs(secs))).build().into();
     agent
@@ -232,5 +261,19 @@ mod task_kind_tests {
         let url = stand_in(0.98, 0.01);
         let k = task_kind(&url, "test", b"jpeg", "Play chess").unwrap();
         assert_eq!(k, TaskKind { lookahead: 0.98, tile_game: 0.01 });
+    }
+}
+
+#[cfg(test)]
+mod game_check_tests {
+    #[test]
+    fn only_tasks_that_may_play_pay_for_the_check() {
+        for t in ["Chơi game Geometry Dash", "Play this game", "chơi tiếp đi", "Play the dino game"] {
+            assert!(super::may_be_play(t), "{t}");
+        }
+        for t in ["Open Calculator and add 2 and 3", "Mở Finder", "Search the web for the population of Iceland"] {
+            assert!(!super::may_be_play(t), "{t}");
+        }
+        assert_eq!(super::game_body(b"jpeg", "Play")["questions"]["game"]["type"], "noul");
     }
 }

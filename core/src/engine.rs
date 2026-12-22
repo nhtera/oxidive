@@ -4237,6 +4237,15 @@ pub fn run_task(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &
     }
     crate::pointer::warm(&cfg.pointer_cmd);
     let start = Instant::now();
+    let game_cfg;
+    let cfg = match auto_game(cfg, d) {
+        Some(c) => {
+            emit(Event::State { state: State::Thinking, text: "A real-time game: Game mode for this task".into(), step: 0, elapsed_ms: start.elapsed().as_millis() as u64 });
+            game_cfg = c;
+            &game_cfg
+        }
+        None => cfg,
+    };
     let (mut outcome, mut summary, mut t) = run_once(cfg, planner, d, ctl, policy, emit);
     // Escalation: Gemini Live goes first; only if it gets nowhere does the
     // stronger planner take over, from the screen as it is now.
@@ -4402,4 +4411,29 @@ pub(crate) fn canvas_in(elements: &[crate::target::Element], window: (f64, f64, 
         })
         .filter(|r| r.2 > 0.0 && r.3 > 0.0)
         .max_by(|a, b| (a.2 * a.3).total_cmp(&(b.2 * b.3)))
+}
+
+/// Game mode for this task only, when it asks to play a real-time game on the
+/// screen (Gemini Decision 2 on the task and the first screen, about 0.5 s,
+/// asked only when the task has a word like play, game or chơi). The saved
+/// setting is not changed. OXIDIVE_AUTO_GAME=0 turns it off.
+fn auto_game(cfg: &TaskConfig, d: &mut dyn Desktop) -> Option<TaskConfig> {
+    if cfg.game || cfg.mode != Mode::Act || std::env::var("OXIDIVE_AUTO_GAME").is_ok_and(|v| v.trim() == "0") || !crate::decision::may_be_play(&cfg.task) {
+        return None;
+    }
+    let key = cfg.decision_key.clone().or_else(|| cfg.key.clone()).or_else(|| std::env::var("GEMINI_API_KEY").ok()).filter(|k| !k.is_empty())?;
+    let url = std::env::var("OXIDIVE_DECISION_URL").unwrap_or_else(|_| crate::decision::URL.to_string());
+    let jpeg = vision::encode_jpeg(&d.grab().ok()?, None, 1024, 70).ok()?;
+    match crate::decision::realtime_game(&url, &key, &jpeg, &cfg.task) {
+        Ok(p) if p >= 0.5 => {
+            let mut c = cfg.clone();
+            c.game = true;
+            Some(c)
+        }
+        Ok(_) => None,
+        Err(e) => {
+            eprintln!("game check: {e:#}");
+            None
+        }
+    }
 }
