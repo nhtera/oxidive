@@ -104,6 +104,11 @@ pub struct TaskConfig {
     /// goes straight to the planner (Gemini Live), with no speech to text.
     #[serde(default)]
     pub spoken: bool,
+    /// The words came from the open microphone, with no key held: anyone in
+    /// the room may have said them. Such a task asks before it sends, spends,
+    /// deletes or grants access, also when `bypass` is on.
+    #[serde(default)]
+    pub hands_free: bool,
     /// The Mac's own recognizer listens to this spoken task too, and its
     /// words come as `voice_partial` and `voice_final`.
     #[serde(default)]
@@ -173,6 +178,10 @@ pub struct TaskConfig {
     /// (the default; the user can choose Off or Always on instead).
     #[serde(default = "yes")]
     pub auto_game: bool,
+    /// Folder for the control log (`control_log.rs`): the control names each
+    /// click chose from, kept on this Mac. Empty (the default) writes nothing.
+    #[serde(default)]
+    pub control_log: String,
     /// The user's MCP servers (`mcpServers` JSON), offered as extra tools.
     #[serde(default)]
     pub mcp_servers: serde_json::Value,
@@ -215,7 +224,12 @@ pub enum Command {
     Hold { go: bool },
     /// More words from the user during a run; they reach the model with the
     /// next look.
-    Say { text: String },
+    Say {
+        text: String,
+        /// See `TaskConfig::hands_free`; from here on it holds for the run.
+        #[serde(default)]
+        hands_free: bool,
+    },
     /// Oxidive's own windows, (x, y, w, h) in top-left screen points. Clicks
     /// there are refused.
     OwnRects { rects: Vec<[f64; 4]> },
@@ -362,8 +376,19 @@ pub enum Event {
     /// The model's spoken reply, base64 PCM16 mono 24 kHz, sent only when
     /// spoken replies are on.
     Speech { data: String },
-    /// Words heard on the voice lane; `done` marks the end of a turn.
-    Heard { text: String, done: bool },
+    /// What the user said, all of it so far; `done` when no more comes. Empty
+    /// and done: nothing clear was heard. `command`: the words were carried
+    /// out here as this command, without the planner.
+    Heard {
+        text: String,
+        done: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        command: Option<String>,
+        /// These are the running task's own words, not a turn of the voice
+        /// lane whose words are still to be handled.
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        task: bool,
+    },
     Error { text: String },
     /// The page scrolls by itself (`on`), or stopped. While it does, speech
     /// steers it (`talk`). `next`: words that ended it and are a request of

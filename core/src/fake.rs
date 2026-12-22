@@ -14,6 +14,8 @@ pub struct FakePage {
     pub pos: f64,
     /// Whether the scroll bar can be read and set.
     pub bar: bool,
+    /// Turns of the wheel that reach nothing.
+    pub deaf: u32,
     /// Every turn of the wheel and when.
     pub log: Vec<(std::time::Instant, i32)>,
     pub inputs: crate::desktop::Inputs,
@@ -21,7 +23,7 @@ pub struct FakePage {
 
 impl FakePage {
     pub fn new(len: f64) -> std::sync::Arc<std::sync::Mutex<Self>> {
-        std::sync::Arc::new(std::sync::Mutex::new(Self { len, view: 600.0, pos: 0.0, bar: false, log: Vec::new(), inputs: Default::default() }))
+        std::sync::Arc::new(std::sync::Mutex::new(Self { len, view: 600.0, pos: 0.0, bar: false, deaf: 0, log: Vec::new(), inputs: Default::default() }))
     }
     fn max(&self) -> f64 {
         (self.len - self.view).max(0.0)
@@ -33,6 +35,10 @@ struct FakeWheel(std::sync::Arc<std::sync::Mutex<FakePage>>);
 impl crate::desktop::Wheel for FakeWheel {
     fn by(&mut self, dy: i32) {
         if let Ok(mut p) = self.0.lock() {
+            if p.deaf > 0 {
+                p.deaf -= 1;
+                return;
+            }
             p.pos = (p.pos + dy as f64).clamp(0.0, p.max());
             p.inputs.wheel += 1;
             p.log.push((std::time::Instant::now(), dy));

@@ -21,6 +21,12 @@ final class MicCapture {
     private var last = Date.distantPast
     private(set) var deviceName = ""
 
+    #if DEBUG
+    static var testing: Bool { ProcessInfo.processInfo.environment["OXIDIVE_MIC_SCRIPT"] != nil }
+    /// Nothing on screen either, unless OXIDIVE_TEST_SHOW is set.
+    static var hidden: Bool { testing && ProcessInfo.processInfo.environment["OXIDIVE_TEST_SHOW"] == nil }
+    #endif
+
     init(onAudio: @escaping (AVAudioPCMBuffer) -> Void) {
         self.onAudio = onAudio
     }

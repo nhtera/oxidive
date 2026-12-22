@@ -1,9 +1,14 @@
 import AppKit
 import SwiftUI
 
-/// The floating pill: orb, task or status, mode, step count and time,
-/// pause and stop. The hold card and the receipt sit above it.
+/// The floating bar: mark, task or status, mode, step count and time, pause
+/// and stop. While the user speaks, the whole bar turns to the voice. What was
+/// heard, the hold card and the receipt sit above it.
 struct CommandBarView: View {
+    /// Clear room around the bar for its shadow and the voice glow.
+    static let margin: CGFloat = 24
+    static let height: CGFloat = 44
+
     @ObservedObject var store: Store
     var submit: (String) -> Void
     var stop: () -> Void
@@ -15,14 +20,35 @@ struct CommandBarView: View {
     var hide: () -> Void = {}
     var setCompact: (Bool) -> Void = { _ in }
     var relayout: () -> Void = {}
+    /// The microphone button: start talking, or send what was said.
+    var talk: () -> Void = {}
+    var cancelTalk: () -> Void = {}
+    /// Open the heard sentence for typing, and what came of it (nil: nothing).
+    var correct: () -> Void = {}
+    var corrected: (String?) -> Void = { _ in }
     @FocusState private var focused: Bool
+    @AppStorage("voice") private var voiceOn = true
+    @AppStorage("handsFree") private var handsFree = false
+    /// The microphone is open but nothing has come from it for a while.
+    @State private var noSound = false
+
+    /// The words now, or on their way: the bar shows the voice, not a field.
+    /// Once a task has acted, late words must not hide what it does.
+    private var hearing: Bool {
+        store.voice == .listening || (store.voice == .recognising && store.step == 0) || store.phase == .listening
+    }
 
     var body: some View {
-        if store.compact && store.phase.working && store.hold == nil {
-            mini
-        } else {
-            full
+        Group {
+            if store.compact && store.phase.working && store.hold == nil {
+                mini
+            } else {
+                full
+            }
         }
+        // The glass is dark whatever the Mac's appearance: placeholders and
+        // buttons must be the light ones.
+        .environment(\.colorScheme, .dark)
     }
 
     @State private var pillHover = false
@@ -31,8 +57,14 @@ struct CommandBarView: View {
     /// Hovering shows the last steps under it.
     private var mini: some View {
         VStack(alignment: .trailing, spacing: 4) {
-            if pillHover && !(store.recorder.isEmpty && store.plan.isEmpty) {
+            if pillHover && !(store.recorder.isEmpty && store.plan.isEmpty && store.heardText.isEmpty) {
                 VStack(alignment: .leading, spacing: 3) {
+                    if !store.heardText.isEmpty && !hearing {
+                        Text("“\(store.heardText)”").font(.system(size: 11, weight: .medium)).foregroundStyle(.white.opacity(0.9)).lineLimit(3)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.bottom, store.plan.isEmpty && store.recorder.isEmpty ? 0 : 3)
+                            .accessibilityLabel(L("Heard") + ": " + store.heardText)
+                    }
                     if !store.plan.isEmpty {
                         Text(L("Plan")).font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.dim)
                         ForEach(Array(store.plan.prefix(8).enumerated()), id: \.offset) { _, step in
@@ -42,7 +74,8 @@ struct CommandBarView: View {
                             Text(L("Done so far")).font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.dim).padding(.top, 3)
                         }
                     }
-                    ForEach(store.recorder.suffix(5)) { st in
+                    // Its sentence is above; the pill lists what was done.
+                    ForEach(store.recorder.filter { !["listen", "heard", "local_words"].contains($0.action) }.suffix(5)) { st in
                         HStack(spacing: 6) {
                             Image(systemName: st.ok ? "checkmark" : "xmark").font(.system(size: 8, weight: .bold))
                                 .foregroundStyle(st.ok ? Theme.teal : Theme.amber).frame(width: 10)
@@ -52,10 +85,14 @@ struct CommandBarView: View {
                     }
                 }
                 .padding(.horizontal, 12).padding(.vertical, 8)
-                .frame(maxWidth: 300, alignment: .leading)
-                .background(RoundedRectangle(cornerRadius: 12).fill(Theme.surface))
-                .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.white.opacity(0.08)))
-                .padding(.horizontal, 6)
+                // The panel is measured with no width proposed: without an
+                // ideal one a sentence that wraps came out a line too short
+                // and pushed the pill out of the panel.
+                .frame(idealWidth: 300, maxWidth: 300, alignment: .leading)
+                .barGlass(radius: 12)
+                .contentShape(Rectangle())
+                .onTapGesture { setCompact(false) }
+                .padding(.horizontal, 12)
             }
             miniPill
         }
@@ -72,26 +109,29 @@ struct CommandBarView: View {
         HStack(spacing: 8) {
             Button { setCompact(false) } label: {
                 HStack(spacing: 8) {
-                    Orb(phase: store.phase, ok: true).scaleEffect(0.75)
-                    Text(store.status).font(.system(size: 12, weight: .medium)).foregroundStyle(.white).lineLimit(1)
-                        .frame(maxWidth: 150, alignment: .leading)
-                    Text("\(store.step)").font(.system(size: 11).monospacedDigit()).foregroundStyle(Theme.dim)
+                    BarMark(phase: store.phase, voice: store.voice, ok: true).scaleEffect(0.85)
+                    if hearing {
+                        VoiceWave(bars: 15, height: 16)
+                    } else {
+                        Text(L(store.voice == .notHeard ? "Didn't catch that" : store.status))
+                            .font(.system(size: 12, weight: .medium)).foregroundStyle(.white).lineLimit(1)
+                            .frame(maxWidth: 150, alignment: .leading)
+                        Text("\(store.step)").font(.system(size: 11).monospacedDigit()).foregroundStyle(Theme.dim)
+                    }
                 }
+                .frame(maxHeight: .infinity)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help(L("Show the whole bar (Option+Space)"))
             .accessibilityLabel(L("Show the whole bar"))
-            Button(action: stop) {
-                Image(systemName: "stop.fill").font(.system(size: 9)).padding(5).background(Circle().fill(Color.red.opacity(0.85)))
-            }
-            .buttonStyle(.plain).foregroundStyle(.white)
-            .accessibilityLabel(L("Stop"))
+            stopButton(size: 20)
         }
-        .padding(.horizontal, 12).padding(.vertical, 8)
-        .background(Capsule().fill(Theme.surface))
-        .overlay(Capsule().stroke(Theme.color(store.phase).opacity(0.8), lineWidth: 1))
-        .padding(6)
+        .padding(.leading, 8).padding(.trailing, 7)
+        .frame(height: 34)
+        .barGlass(radius: 17, edge: Theme.color(store.phase))
+        .overlay { if hearing { VoiceEdge() } }
+        .padding(12)
         .fixedSize()
     }
 
@@ -106,19 +146,43 @@ struct CommandBarView: View {
                         .buttonStyle(.plain).foregroundStyle(Theme.dim).accessibilityLabel(L("Dismiss note"))
                 }
                 .padding(.horizontal, 14).padding(.vertical, 9)
-                .background(RoundedRectangle(cornerRadius: 14).fill(Theme.surface))
-                .overlay(RoundedRectangle(cornerRadius: 14).stroke(Theme.amber.opacity(0.35), lineWidth: 1))
+                .barGlass(radius: 14, edge: Theme.amber.opacity(0.5))
             }
             if let hold = store.hold {
-                HoldCard(text: hold, needsYou: store.holdKind == "needs_you", countdown: store.holdKind == "confirm" ? max(0, UserDefaults.standard.object(forKey: "holdCountdown") as? Int ?? -1) : 0, answer: answer)
+                HoldCard(text: L(hold), request: store.heardText.isEmpty ? store.task : store.heardText, needsYou: store.holdKind == "needs_you", countdown: store.holdKind == "confirm" ? max(0, UserDefaults.standard.object(forKey: "holdCountdown") as? Int ?? -1) : 0, answer: answer)
             } else if let r = store.receipt, store.showReceipt, !store.phase.working {
-                ReceiptCard(receipt: r, undo: undo, details: details, saveRecipe: saveRecipe, dismiss: { store.showReceipt = false })
+                ReceiptCard(receipt: r, heard: store.correcting ? "" : store.heardText, undo: undo, details: details, saveRecipe: saveRecipe, correct: store.canCorrect && !store.correcting ? correct : nil, dismiss: { store.showReceipt = false })
+            }
+            if store.correcting {
+                HeardEditor(heard: store.heardText, adds: store.heardAdds && store.phase.working, relayout: relayout, finish: corrected)
+            } else if showsHeard {
+                HeardLine(text: store.heardText, command: store.heardCommand, leftBehind: store.leftBehind, correct: store.canCorrect ? correct : nil)
             }
             pill
         }
-        .padding(14)
-        .frame(width: 480)
+        .frame(width: 460)
+        .padding(Self.margin)
         .onAppear { focused = true }
+        .task(id: store.voice) {
+            // Two seconds of an open microphone without a sound is a wrong or
+            // muted input far more often than a pause: say so while the key
+            // is still down.
+            noSound = false
+            guard store.voice == .listening else { return }
+            let opened = Date().timeIntervalSinceReferenceDate
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(250))
+                let quiet = VoiceMeter.shared.lastSpeech < opened && Date().timeIntervalSinceReferenceDate - opened > 2
+                if quiet != noSound { noSound = quiet }
+            }
+        }
+    }
+
+    /// What was heard stays over the bar while the task runs. The receipt
+    /// carries it afterwards.
+    private var showsHeard: Bool {
+        guard !store.heardText.isEmpty, !hearing, store.hold == nil else { return false }
+        return store.phase.working || (store.phase == .done && !(store.showReceipt && store.receipt != nil))
     }
 
     private func cycleMode() {
@@ -137,130 +201,343 @@ struct CommandBarView: View {
     private func send() {
         store.historyIndex = -1
         let t = store.draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !t.isEmpty { submit(t) }
+        if !t.isEmpty {
+            submit(t)
+        } else if store.phase == .paused {
+            // Return in the empty box goes on with a paused task.
+            pauseOrResume()
+        }
     }
 
     private var pill: some View {
         HStack(spacing: 10) {
-            Orb(phase: store.phase, ok: store.receipt.map { $0.outcome == "done" } ?? true)
-                .scaleEffect(0.8)
+            BarMark(phase: store.phase, voice: store.voice, ok: store.receipt.map { $0.outcome == "done" } ?? true)
                 .help(L("Drag to move the bar"))
-            if store.phase.working {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(store.status).font(.system(size: 13, weight: .medium)).foregroundStyle(.white).lineLimit(1)
-                    // Words typed here reach the model with the next look;
-                    // stop, pause, resume, go and cancel act at once.
-                    TextField(store.task, text: $store.draft)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 11))
-                        .foregroundStyle(.white.opacity(0.85))
-                        .onSubmit(send)
-                        .accessibilityLabel(L("Add to the task"))
-                }
-                Spacer(minLength: 4)
-                Text("\(store.step) · \(String(format: "%.1f", Double(store.elapsedMs) / 1000))s")
-                    .font(.system(size: 11).monospacedDigit()).foregroundStyle(Theme.dim)
-                    .help("Step \(store.step)")
-                iconButton(store.phase == .paused ? "play.fill" : "pause.fill", label: store.phase == .paused ? "Resume" : "Pause", action: pauseOrResume)
-                iconButton("arrow.down.right.and.arrow.up.left", label: "Minimize", action: { setCompact(true) })
-                    .help(L("Shrink to a small pill in the corner"))
-                Button(action: stop) {
-                    Image(systemName: "stop.fill").font(.system(size: 9)).foregroundStyle(.white)
-                        .frame(width: 22, height: 22).background(Circle().fill(Color.red.opacity(0.85)))
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(L("Stop"))
+            if hearing {
+                hearingRow.transition(.opacity)
+            } else if store.voice == .notHeard {
+                notHeardRow.transition(.opacity)
+            } else if store.phase.working {
+                workingRow.transition(.opacity)
             } else {
-                if let sel = store.selection {
-                    // The selected text goes with the task; x drops it.
-                    HStack(spacing: 4) {
-                        Image(systemName: "text.quote").font(.system(size: 9))
-                        Text(sel.replacingOccurrences(of: "\n", with: " ")).lineLimit(1).truncationMode(.tail).frame(maxWidth: 120, alignment: .leading)
-                        Button { store.selection = nil } label: { Image(systemName: "xmark").font(.system(size: 8, weight: .bold)) }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel(L("Don't send the selected text"))
-                    }
-                    .font(.system(size: 11)).foregroundStyle(Theme.teal)
-                    .padding(.horizontal, 7).padding(.vertical, 3)
-                    .background(Capsule().fill(Theme.teal.opacity(0.14)))
-                    .help("Selected in \(store.selectionApp): sent with your task")
-                }
-                TextField(store.selection != nil ? L("What to do with it?") : store.mode == .act ? L("Ask Oxidive…") : store.mode == .guide ? L("Guide me: what should I do?") : L("Dry run: plan without touching"), text: $store.draft)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 14))
-                    .foregroundStyle(.white)
-                    .focused($focused)
-                    .onSubmit(send)
-                    .onExitCommand(perform: hide)
-                    // Up and Down step through earlier tasks, as in a terminal.
-                    .onKeyPress(.upArrow) { recall(1); return .handled }
-                    .onKeyPress(.downArrow) { recall(-1); return .handled }
-                    .onKeyPress(.tab) { cycleMode(); return .handled }
-                // One small mode button: click (or Tab) to change. Act is
-                // just an icon; Guide and Dry run show their name in amber.
-                Button(action: cycleMode) {
-                    HStack(spacing: 4) {
-                        Image(systemName: store.mode.icon).font(.system(size: 12))
-                        if store.mode != .act { Text(store.mode.title).font(.system(size: 11, weight: .medium)) }
-                    }
-                    .foregroundStyle(store.mode == .act ? Theme.dim : Theme.amber)
-                    .padding(.horizontal, store.mode == .act ? 0 : 8)
-                    .frame(minWidth: 24, minHeight: 24)
-                    .background(Capsule().fill(store.mode == .act ? Color.white.opacity(0.06) : Theme.amber.opacity(0.14)))
-                    .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .help("Mode: \(store.mode.title). Click or press Tab to change: Act does it, Guide shows you how, Dry run only plans.")
-                .accessibilityLabel("Mode \(store.mode.title)")
-                let empty = store.draft.trimmingCharacters(in: .whitespaces).isEmpty
-                Button(action: send) {
-                    Image(systemName: "arrow.up").font(.system(size: 11, weight: .bold))
-                        .foregroundStyle(empty ? Theme.dim : .black)
-                        .frame(width: 24, height: 24)
-                        .background(Circle().fill(empty ? Color.white.opacity(0.08) : Theme.teal))
-                }
-                .buttonStyle(.plain)
-                .disabled(empty)
-                .accessibilityLabel(L("Start task"))
+                askRow.transition(.opacity)
             }
         }
-        .padding(.leading, 10).padding(.trailing, 8).padding(.vertical, 7)
-        .background(Capsule().fill(Theme.surface))
-        .overlay(Capsule().stroke(store.phase.working ? Theme.color(store.phase).opacity(0.7) : Color.white.opacity(0.10), lineWidth: 1))
-        .shadow(color: .black.opacity(0.35), radius: 12, y: 4)
+        .padding(.leading, 11).padding(.trailing, 9)
+        .frame(height: Self.height)
+        .barGlass(radius: Self.height / 2, edge: edge)
+        .overlay { if hearing && store.voice != .recognising { VoiceEdge().transition(.opacity) } }
+        .animation(.easeOut(duration: 0.16), value: store.voice)
+        .animation(.easeOut(duration: 0.16), value: store.phase)
     }
 
-    private func iconButton(_ name: String, label: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: name).font(.system(size: 11)).foregroundStyle(.white.opacity(0.8))
-                .frame(width: 22, height: 22).contentShape(Rectangle())
+    private var edge: Color? {
+        if store.voice == .notHeard { return Theme.amber }
+        return store.phase.working ? Theme.color(store.phase) : nil
+    }
+
+    /// While the key is down (or a hands-free turn runs) and until the words
+    /// are in: the words so far, and bars that move with the voice.
+    @ViewBuilder private var hearingRow: some View {
+        let words = store.heardText.isEmpty ? store.heard : store.heardText
+        if store.voice == .recognising {
+            Text(words.isEmpty ? L("Working out what you said…") : words)
+                .font(.system(size: 14)).foregroundStyle(.white.opacity(0.75)).lineLimit(1).truncationMode(.head)
+            Spacer(minLength: 8)
+        } else {
+            Text(!words.isEmpty ? words : noSound ? L("No sound from the microphone") : L("Listening…"))
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(noSound && words.isEmpty ? Theme.amber : .white)
+                // The newest words are the ones to check.
+                .lineLimit(1).truncationMode(.head)
+                .contentTransition(.opacity)
+            Spacer(minLength: 8)
+            // The words need the room more than the wave does.
+            VoiceWave(bars: words.isEmpty ? 31 : store.buttonTalk ? 9 : 17, height: 26)
+        }
+        if store.buttonTalk && store.voice != .recognising {
+            // No key to let go of: the same button place sends it, and the
+            // cross drops it.
+            HStack(spacing: 6) {
+                BarButton(icon: "xmark", label: L("Cancel, send nothing") + " (Esc)", action: cancelTalk)
+                BarButton(icon: "arrow.up", label: L("Send what you said") + " (⌘D)", tint: .black, fill: Theme.teal, action: talk)
+            }
+        } else if store.phase.working {
+            stopButton(size: 26)
+        }
+    }
+
+    /// Hands-free listens by itself; without voice there is nothing to press.
+    private var showsMic: Bool { voiceOn && !handsFree }
+
+    private func micButton(fill: Color?) -> some View {
+        BarButton(icon: "mic.fill", label: L("Talk: click, speak, click again to send") + " (⌘D)", glyph: 12, tint: .white.opacity(0.9), fill: fill, action: talk)
+            .keyboardShortcut("d", modifiers: .command)
+    }
+
+    @ViewBuilder private var notHeardRow: some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text(L("Didn't catch that")).font(.system(size: 13, weight: .medium)).foregroundStyle(.white)
+            Text(handsFree ? L("Please say it again.") : L("Click the microphone or hold Right Option to say it again."))
+                .font(.system(size: 11)).foregroundStyle(.white.opacity(0.65))
+        }
+        .lineLimit(1)
+        Spacer(minLength: 4)
+        if showsMic { micButton(fill: .white.opacity(0.14)) }
+        if store.phase.working { stopButton(size: 26) }
+    }
+
+    @ViewBuilder private var workingRow: some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text(L(store.status)).font(.system(size: 13, weight: .medium)).foregroundStyle(.white).lineLimit(1)
+                .contentTransition(.opacity)
+                .animation(.easeOut(duration: 0.15), value: store.status)
+            // Words typed here reach the model with the next look;
+            // stop, pause, resume, go and cancel act at once.
+            TextField("", text: $store.draft, prompt: hint(store.heardText.isEmpty && store.hold == nil ? store.task : L("Add to the task")))
+                .textFieldStyle(.plain)
+                .font(.system(size: 11))
+                .foregroundStyle(.white.opacity(0.85))
+                .onSubmit(send)
+                .accessibilityLabel(L("Add to the task"))
+        }
+        Spacer(minLength: 4)
+        Text("\(store.step) · \(Self.clock(store.elapsedMs))")
+            .font(.system(size: 11).monospacedDigit()).foregroundStyle(.white.opacity(0.6))
+            .help("Step \(store.step)")
+        HStack(spacing: 2) {
+            if showsMic && !store.correcting { micButton(fill: nil) }
+            // A question is up: there is nothing to pause, and the bar stays.
+            if store.hold == nil {
+                BarButton(icon: store.phase == .paused ? "play.fill" : "pause.fill", label: L(store.phase == .paused ? "Resume" : "Pause"), action: pauseOrResume)
+                BarButton(icon: "arrow.down.right.and.arrow.up.left", label: L("Shrink to a small pill in the corner"), action: { setCompact(true) })
+            }
+        }
+        stopButton(size: 26)
+    }
+
+    @ViewBuilder private var askRow: some View {
+        let empty = store.draft.trimmingCharacters(in: .whitespaces).isEmpty
+        if let sel = store.selection {
+            // The selected text goes with the task; x drops it.
+            HStack(spacing: 4) {
+                Image(systemName: "text.quote").font(.system(size: 9))
+                Text(sel.replacingOccurrences(of: "\n", with: " ")).lineLimit(1).truncationMode(.tail).frame(maxWidth: 120, alignment: .leading)
+                Button { store.selection = nil } label: { Image(systemName: "xmark").font(.system(size: 8, weight: .bold)) }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(L("Don't send the selected text"))
+            }
+            .font(.system(size: 11)).foregroundStyle(Theme.teal)
+            .padding(.horizontal, 7).padding(.vertical, 3)
+            .background(Capsule().fill(Theme.teal.opacity(0.14)))
+            .help("Selected in \(store.selectionApp): sent with your task")
+        }
+        TextField("", text: $store.draft)
+            .textFieldStyle(.plain)
+            .font(.system(size: 14))
+            .foregroundStyle(.white)
+            .focused($focused)
+            .onSubmit(send)
+            .onExitCommand(perform: hide)
+            // Up and Down step through earlier tasks, as in a terminal.
+            .onKeyPress(.upArrow) { recall(1); return .handled }
+            .onKeyPress(.downArrow) { recall(-1); return .handled }
+            .onKeyPress(.tab) { cycleMode(); return .handled }
+            .accessibilityLabel(askHint)
+            // Drawn here, not as the field's own prompt: with the keyboard in
+            // the field, AppKit draws the prompt in its dark grey.
+            .background(alignment: .leading) {
+                if store.draft.isEmpty {
+                    Text(askHint).font(.system(size: 14)).foregroundStyle(.white.opacity(0.6)).lineLimit(1)
+                        .allowsHitTesting(false).accessibilityHidden(true)
+                }
+            }
+        if empty && voiceOn && store.selection == nil && store.mode == .act {
+            // How to speak, until there is something typed.
+            Text(handsFree ? L("Just speak") : L("Hold right ⌥ to talk"))
+                .font(.system(size: 11)).foregroundStyle(.white.opacity(0.55)).lineLimit(1).fixedSize()
+        }
+        // One small mode button: click (or Tab) to change. Act is
+        // just an icon; Guide and Dry run show their name in amber.
+        Button(action: cycleMode) {
+            HStack(spacing: 4) {
+                Image(systemName: store.mode.icon).font(.system(size: 12))
+                if store.mode != .act { Text(store.mode.title).font(.system(size: 11, weight: .medium)) }
+            }
+            .foregroundStyle(store.mode == .act ? Color.white.opacity(0.6) : Theme.amber)
+            .padding(.horizontal, store.mode == .act ? 0 : 9)
+            .frame(minWidth: 26, minHeight: 26)
+            .background(Capsule().fill(store.mode == .act ? Color.clear : Theme.amber.opacity(0.16)))
+            .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(label)
+        .help("Mode: \(store.mode.title). Click or press Tab to change: Act does it, Guide shows you how, Dry run only plans.")
+        .accessibilityLabel("Mode \(store.mode.title)")
+        // Send appears with the first letter: an empty bar has nothing to send.
+        if !empty {
+            BarButton(icon: "arrow.up", label: L("Start task"), tint: .black, fill: Theme.teal, action: send)
+                .transition(.scale(scale: 0.5).combined(with: .opacity))
+        } else if showsMic {
+            micButton(fill: .white.opacity(0.14))
+        }
+    }
+
+    private var askHint: String {
+        if store.selection != nil { return L("What to do with it?") }
+        switch store.mode {
+        case .act: return L("Ask Oxidive…")
+        case .guide: return L("Guide me: what should I do?")
+        case .dry_run: return L("Dry run: plan without touching")
+        }
+    }
+
+    /// "4.2s", and "2:04" from a minute on.
+    static func clock(_ ms: Int) -> String {
+        ms < 60_000 ? String(format: "%.1fs", Double(ms) / 1000) : String(format: "%d:%02d", ms / 60_000, ms / 1000 % 60)
+    }
+
+    private func hint(_ text: String) -> Text {
+        Text(text).foregroundStyle(.white.opacity(0.6))
+    }
+
+    private func stopButton(size: CGFloat) -> some View {
+        BarButton(icon: "stop.fill", label: L("Stop"), size: size, glyph: size * 0.36, tint: .white, fill: Color(red: 0.86, green: 0.24, blue: 0.22), action: stop)
     }
 }
 
-/// Shape and colour both change with the state, so colour is never the
-/// only signal.
-struct Orb: View {
-    var phase: Store.Phase
-    /// False when the last run ended stopped, failed or needing the user.
-    var ok = true
+/// What Oxidive heard, over the bar: a wrong word shows at once, before the
+/// task has gone far. Click it to put it right.
+struct HeardLine: View {
+    var text: String
+    /// What the words became, when a local command took them.
+    var command: String?
+    /// Actions of the first try, when this is the corrected sentence.
+    var leftBehind = 0
+    /// Nil when there is nothing left to correct.
+    var correct: (() -> Void)?
+    @State private var hover = false
+
     var body: some View {
-        ZStack {
-            switch phase {
-            case .holding: RoundedRectangle(cornerRadius: 4).fill(Theme.amber)
-            case .paused: Image(systemName: "pause.fill").foregroundStyle(Theme.dim)
-            case .done:
-                Image(systemName: ok ? "checkmark" : "exclamationmark")
-                    .foregroundStyle(ok ? Theme.teal : Theme.amber).font(.system(size: 14, weight: .bold))
-            case .idle: Circle().fill(Theme.dim.opacity(0.6))
-            case .listening: Image(systemName: "waveform").foregroundStyle(Theme.teal).symbolEffect(.variableColor.iterative)
-            default: Circle().fill(Theme.teal)
+        Button { correct?() } label: {
+            VStack(alignment: .leading, spacing: 3) {
+                // The command beside the words, or under them when both are long.
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 6) { words; became; pencil }
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) { words; pencil }
+                        HStack(spacing: 6) { became }
+                    }
+                }
+                if leftBehind > 0 {
+                    Text(String(format: L("Done before the correction and kept: %d"), leftBehind))
+                        .font(.system(size: 11)).foregroundStyle(Theme.amber)
+                }
+            }
+            .font(.system(size: 12))
+            .padding(.horizontal, 12).padding(.vertical, 6)
+            .barGlass(radius: 13)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hover = $0 }
+        .contextMenu {
+            Button(L("Copy what was heard")) {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(text, forType: .string)
             }
         }
-        .frame(width: 18, height: 18)
-        .accessibilityLabel(phase.rawValue)
+        .help(correct == nil ? "" : L("Heard wrong? Click to correct it"))
+        .accessibilityLabel(L("Heard") + ": " + text)
+        .accessibilityHint(correct == nil ? "" : L("Heard wrong? Click to correct it"))
+        .transition(.opacity)
+    }
+
+    @ViewBuilder private var words: some View {
+        Image(systemName: "waveform").font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.teal)
+        Text("“\(text)”").foregroundStyle(.white.opacity(0.9)).lineLimit(3).multilineTextAlignment(.leading)
+    }
+
+    @ViewBuilder private var pencil: some View {
+        if correct != nil {
+            Image(systemName: "pencil").font(.system(size: 11, weight: .semibold)).foregroundStyle(.white.opacity(hover ? 0.95 : 0.5))
+        }
+    }
+
+    @ViewBuilder private var became: some View {
+        if let command, !command.isEmpty {
+            Image(systemName: "arrow.right").font(.system(size: 9, weight: .semibold)).foregroundStyle(.white.opacity(0.5))
+            Text(command).foregroundStyle(Theme.teal).lineLimit(1)
+        }
+    }
+}
+
+/// The heard sentence, open for typing. Return runs it, Esc leaves it.
+struct HeardEditor: View {
+    var heard: String
+    /// The words were added to a running task: only they are sent again.
+    var adds = false
+    var relayout: () -> Void = {}
+    var finish: (String?) -> Void
+    @State private var text: String
+    @FocusState private var focused: Bool
+
+    init(heard: String, adds: Bool = false, relayout: @escaping () -> Void = {}, finish: @escaping (String?) -> Void) {
+        self.heard = heard
+        self.adds = adds
+        self.relayout = relayout
+        self.finish = finish
+        _text = State(initialValue: heard)
+    }
+
+    private var empty: Bool { text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(alignment: .center, spacing: 8) {
+                Image(systemName: "pencil").font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.teal)
+                TextField("", text: $text, axis: .vertical)
+                    .textFieldStyle(.plain).font(.system(size: 14)).foregroundStyle(.white)
+                    .lineLimit(1...4)
+                    .focused($focused)
+                    .onSubmit { if !empty { finish(text) } }
+                    .onExitCommand { finish(nil) }
+                    .accessibilityLabel(L("Correct what was heard"))
+                BarButton(icon: "xmark", label: L("Leave it as it was"), action: { finish(nil) })
+                BarButton(icon: adds ? "arrow.up" : "arrow.clockwise", label: L(adds ? "Send the correction" : "Run again"), tint: .black, fill: Theme.teal.opacity(empty ? 0.4 : 1), action: { finish(text) })
+                    .disabled(empty)
+            }
+            Text(L(adds ? "Return sends the correction · Esc leaves it as it was" : "Return runs it again · Esc leaves it as it was"))
+                .font(.system(size: 11)).foregroundStyle(.white.opacity(0.6)).padding(.leading, 20)
+        }
+        .padding(.leading, 13).padding(.trailing, 9).padding(.vertical, 9)
+        .barGlass(radius: 16, edge: Theme.teal.opacity(0.7))
+        // The panel becomes the key window with the same click.
+        .onAppear {
+            DispatchQueue.main.async {
+                focused = true
+                // A new field selects everything, and the first letter typed
+                // would wipe the sentence. The caret goes to its end.
+                DispatchQueue.main.async {
+                    guard let field = NSApp.windows.first(where: \.isKeyWindow)?.firstResponder as? NSTextView else { return }
+                    field.setSelectedRange(NSRange(location: (field.string as NSString).length, length: 0))
+                }
+            }
+        }
+        // A sentence that wraps needs a taller panel.
+        .onChange(of: text) { _, _ in DispatchQueue.main.async { relayout() } }
+    }
+}
+
+/// The button that goes ahead. The system's own prominent style turns grey in
+/// a window that is not the active one, and after a spoken request the bar
+/// never is.
+struct GoButton: ButtonStyle {
+    let fill: Color
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .padding(.horizontal, 8).padding(.vertical, 2)
+            .background(fill.opacity(configuration.isPressed ? 0.7 : 1), in: RoundedRectangle(cornerRadius: 5))
     }
 }
 
@@ -268,6 +545,8 @@ struct Orb: View {
 /// something only they can do, such as a sign-in (Continue or Stop).
 struct HoldCard: View {
     var text: String
+    /// What the user asked for, in view while they decide.
+    var request = ""
     var needsYou = false
     /// Seconds before a confirm card goes ahead by itself; 0 waits forever.
     /// Never applies to "needs you" cards.
@@ -279,20 +558,27 @@ struct HoldCard: View {
         HStack(spacing: 12) {
             Image(systemName: needsYou ? "person.fill.questionmark" : "hand.raised.fill").foregroundStyle(Theme.amber)
             VStack(alignment: .leading, spacing: 2) {
-                Text(needsYou ? "Needs you: \(text)" : text).font(.system(size: 14, weight: .semibold)).foregroundStyle(.white)
+                Text(needsYou ? L("Needs you:") + " " + text : text).font(.system(size: 14, weight: .semibold)).foregroundStyle(.white)
                     .lineLimit(2).truncationMode(.tail)
-                Text(needsYou ? "Answer in the box below, or do it yourself on screen, then press Continue."
-                              : left > 0 ? "Going ahead in \(left) s. Press Cancel to stop it."
-                              : "Oxidive waits for you. It never goes ahead on its own.")
-                    .font(.system(size: 11)).foregroundStyle(Theme.dim)
+                if !request.isEmpty {
+                    Text("“\(request)”").font(.system(size: 12)).foregroundStyle(.white.opacity(0.85)).lineLimit(2)
+                        .accessibilityLabel(L("You asked") + ": " + request)
+                }
+                Text(needsYou ? L("Answer in the box below, or do it yourself on screen, then press Continue.")
+                              : left > 0 ? String(format: L("Going ahead in %d s. Press Cancel to stop it."), left)
+                              : L("Oxidive waits for you. It never goes ahead on its own."))
+                    .font(.system(size: 11)).foregroundStyle(.white.opacity(0.6))
             }
             Spacer()
-            Button(needsYou ? "Stop" : "Cancel") { answer(false) }.keyboardShortcut(.cancelAction)
-            Button(needsYou ? "Continue" : left > 0 ? "Go now" : "Go") { answer(true) }.keyboardShortcut(.defaultAction)
+            Button(needsYou ? L("Stop") : L("Cancel")) { answer(false) }.keyboardShortcut(.cancelAction)
+            Button { answer(true) } label: {
+                Text(needsYou ? L("Continue") : left > 0 ? L("Go now") : L("Go")).foregroundStyle(.black)
+            }
+            .buttonStyle(GoButton(fill: needsYou ? Theme.teal : Theme.amber))
+            .keyboardShortcut(.defaultAction)
         }
         .padding(14)
-        .background(RoundedRectangle(cornerRadius: 14).fill(Theme.surface))
-        .overlay(RoundedRectangle(cornerRadius: 14).stroke(Theme.amber, lineWidth: 1.5))
+        .barGlass(radius: 16, edge: Theme.amber)
         .onAppear { startCountdown() }
         .onChange(of: text) { _, _ in startCountdown() }
         .onDisappear { timer?.invalidate() }
@@ -316,9 +602,13 @@ struct HoldCard: View {
 /// can be reversed. It stays until the next task or until dismissed.
 struct ReceiptCard: View {
     var receipt: Store.Receipt
+    /// The spoken request this answers, as it was heard.
+    var heard = ""
     var undo: () -> Void
     var details: () -> Void
     var saveRecipe: () -> Void = {}
+    /// Correct the heard sentence and run it again.
+    var correct: (() -> Void)?
     var dismiss: () -> Void
     var body: some View {
         HStack(spacing: 12) {
@@ -328,9 +618,22 @@ struct ReceiptCard: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(receipt.summary.isEmpty ? receipt.outcome.capitalized : receipt.summary)
                     .font(.system(size: 13, weight: .medium)).foregroundStyle(.white).lineLimit(4).textSelection(.enabled)
-                Text(caption).font(.system(size: 11)).foregroundStyle(Theme.dim)
+                if !heard.isEmpty {
+                    Button { correct?() } label: {
+                        HStack(spacing: 5) {
+                            Text("“\(heard)”").foregroundStyle(.white.opacity(0.75)).lineLimit(2).multilineTextAlignment(.leading)
+                            if correct != nil { Image(systemName: "pencil").fontWeight(.semibold).foregroundStyle(.white.opacity(0.6)) }
+                        }
+                        .font(.system(size: 11)).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(correct == nil ? "" : L("Heard wrong? Click to correct it"))
+                    .accessibilityLabel(L("Heard") + ": " + heard)
+                    .accessibilityHint(correct == nil ? "" : L("Heard wrong? Click to correct it"))
+                }
+                Text(caption).font(.system(size: 11)).foregroundStyle(.white.opacity(0.55))
             }
-            Spacer()
+            .frame(maxWidth: .infinity, alignment: .leading)
             HStack(spacing: 2) {
                 if !receipt.summary.isEmpty {
                     small("doc.on.doc", "Copy the answer") {
@@ -352,24 +655,17 @@ struct ReceiptCard: View {
             }
         }
         .padding(.horizontal, 14).padding(.vertical, 10)
-        .background(RoundedRectangle(cornerRadius: 16).fill(Theme.surface))
-        .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.white.opacity(0.08), lineWidth: 1))
-        .shadow(color: .black.opacity(0.3), radius: 10, y: 3)
+        .barGlass(radius: 16)
     }
 
     private func small(_ icon: String, _ help: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: icon).font(.system(size: 12)).foregroundStyle(.white.opacity(0.7))
-                .frame(width: 26, height: 26).contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .help(help)
+        BarButton(icon: icon, label: L(help), glyph: 12, tint: .white.opacity(0.7), action: action)
     }
 
-    private var caption: String {
-        var c = "\(receipt.looks) looks · \(receipt.actions) actions · \(String(format: "%.1f", receipt.secs)) s"
-        if receipt.actions > 0 && receipt.undoSteps == 0 { c += " · nothing to undo" }
-        if receipt.undoSteps > 0 && receipt.undoPartial { c += " · Undo covers typing and switches only" }
+    var caption: String {
+        var c = String(format: L("%d looks · %d actions · %.1f s"), receipt.looks, receipt.actions, receipt.secs)
+        if receipt.actions > 0 && receipt.undoSteps == 0 { c += " · " + L("nothing to undo") }
+        if receipt.undoSteps > 0 && receipt.undoPartial { c += " · " + L("Undo covers typing and switches only") }
         return c
     }
 }

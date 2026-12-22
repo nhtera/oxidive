@@ -21,10 +21,18 @@ final class Voice {
     private var startedAt = Date()
     private var restarts = 0
     /// Where the next 16 kHz sample falls in the next microphone buffer.
-    private var resamplePos = 0.0
+    private var resampler = Resampler()
     private var pending = Data()
     private var monitors: [Any] = []
     private var down = false
+    /// The turn was started by the microphone button on the bar: it lasts
+    /// until the button is clicked again, not until a key comes up.
+    private(set) var byButton = false {
+        didSet { if byButton != oldValue { onButton?(byButton) } }
+    }
+    var onButton: ((Bool) -> Void)?
+    /// The turn was dropped: its words are not wanted.
+    var onCancel: (() -> Void)?
     /// A hold whose audio started: its end must always be reported, or the
     /// spoken task waits forever.
     private var active = false
@@ -46,12 +54,14 @@ final class Voice {
     private let target = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true)!
 
     init() {
+        #if DEBUG
+        MicCapture.testKey = { [weak self] down in self?.talkKey(down) }
+        // A test copy beside the installed app leaves the real key to it.
+        if MicCapture.testing { return }
+        #endif
         let handle: (NSEvent) -> Void = { [weak self] e in self?.flags(e) }
         if let g = NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged, handler: handle) { monitors.append(g) }
         if let l = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged, handler: { handle($0); return $0 }) { monitors.append(l) }
-        #if DEBUG
-        MicCapture.testKey = { [weak self] down in self?.talkKey(down) }
-        #endif
     }
 
     /// Right Option is key code 61; its own bit in the device-dependent flags.
@@ -64,7 +74,10 @@ final class Voice {
         if isDown && !down {
             down = true
             if openMic { beginTurn() } else { start() }
-        } else if !isDown && down {
+        } else if isDown {
+            // The key takes over a turn the button began: letting go sends it.
+            byButton = false
+        } else if down && !byButton {
             down = false
             if openMic { endTurn() } else { stop() }
         }
@@ -80,7 +93,39 @@ final class Voice {
     func release() {
         guard down else { return }
         down = false
+        byButton = false
         stop()
+    }
+
+    /// The microphone button: start a turn, or finish the one it started.
+    /// From there on it is the same turn as with the key held.
+    func button() {
+        if byButton { release(); return }
+        guard !down, !openMic else { return }
+        down = true
+        byButton = true
+        start()
+    }
+
+    /// Drop the turn that runs: close the microphone and send nothing more.
+    func cancel() {
+        guard down, !openMic else { return }
+        down = false
+        byButton = false
+        guard active else { return }
+        active = false
+        VoiceMeter.shared.push(0)
+        watchdog?.invalidate()
+        mic.stop()
+        pending.removeAll()
+        onCancel?()
+    }
+
+    /// The microphone cannot be used. No key will come up to end a turn that
+    /// the button started, so it ends here.
+    private func problem(_ text: String) {
+        onProblem?(text)
+        if byButton { release() }
     }
 
     private func start() {
@@ -93,12 +138,12 @@ final class Voice {
             AVCaptureDevice.requestAccess(for: .audio) { [weak self] ok in
                 DispatchQueue.main.async {
                     guard let self else { return }
-                    if !ok { self.onProblem?(Voice.deniedText); return }
+                    if !ok { self.problem(Voice.deniedText); return }
                     if self.down { self.begin() } else { self.onAllowed?() }
                 }
             }
         default:
-            onProblem?(Voice.deniedText)
+            problem(Voice.deniedText)
         }
     }
 
@@ -106,17 +151,17 @@ final class Voice {
 
     private func begin() {
         guard AVCaptureDevice.default(for: .audio) != nil || Microphones.chosenID() != nil else {
-            onProblem?("No microphone found. Connect one, or pick an input in System Settings > Sound.")
+            problem("No microphone found. Connect one, or pick an input in System Settings > Sound.")
             return
         }
-        resamplePos = 0
+        resampler = Resampler()
         pending.removeAll()
         restarts = 0
         if let problem = openMic(uid: Microphones.chosenID() != nil ? Microphones.chosen : nil) {
             // Let the Mac's own microphone take this request rather than
             // not listening at all.
             guard let mac = Microphones.builtInUID(), openMic(uid: mac) == nil else {
-                onProblem?(problem)
+                self.problem(problem)
                 return
             }
             Log.app("microphone would not start (\(problem)); using the Mac's own microphone")
@@ -128,7 +173,7 @@ final class Voice {
     }
 
     private func openMic(uid: String?) -> String? {
-        resamplePos = 0
+        resampler = Resampler()
         startedAt = Date()
         if let problem = mic.start(deviceUID: uid) { return problem }
         Log.app("microphone started (audio queue, 16 kHz) on \(mic.deviceName.isEmpty ? "the system input" : mic.deviceName)")
@@ -149,17 +194,23 @@ final class Voice {
         let uid = restarts <= 2 ? (Microphones.chosenID() != nil ? Microphones.chosen : nil) : mac
         if restarts > 4 {
             watchdog?.invalidate()
-            onProblem?("The microphone gives no sound. Pick another input in Settings > Voice.")
+            problem("The microphone gives no sound. Pick another input in Settings > Voice.")
             return
         }
         if let problem = openMic(uid: uid) { Log.app("microphone restart failed: \(problem)") }
     }
 
     private func tapped(_ buf: AVAudioPCMBuffer) {
-        if let ch = buf.floatChannelData?[0], let cb = onLevel {
+        if let ch = buf.floatChannelData?[0] {
             var peak: Float = 0
             for i in 0..<Int(buf.frameLength) { peak = max(peak, abs(ch[i])) }
-            DispatchQueue.main.async { cb(peak) }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.onLevel?(peak)
+                // Only while someone is being listened to: an open hands-free
+                // microphone between turns moves nothing on screen.
+                if self.gate && self.active { VoiceMeter.shared.push(peak) }
+            }
         }
         earlyLock.lock()
         if openMic && (!gate || keepEarly) {
@@ -183,6 +234,7 @@ final class Voice {
     /// until a turn starts.
     func openHandsFree() {
         guard !openMic else { return }
+        release()
         openMic = true
         gate = false
         down = false
@@ -232,6 +284,7 @@ final class Voice {
     func endTurn() {
         guard openMic, gate else { return }
         gate = false
+        VoiceMeter.shared.push(0)
         if !pending.isEmpty {
             onChunk?(pending.base64EncodedString())
             pending.removeAll()
@@ -245,18 +298,7 @@ final class Voice {
     private func convert(_ buf: AVAudioPCMBuffer) {
         guard let src = buf.floatChannelData?[0], buf.frameLength > 0 else { return }
         let n = Int(buf.frameLength)
-        let step = buf.format.sampleRate / 16000
-        var samples: [Int16] = []
-        samples.reserveCapacity(Int(Double(n) / step) + 1)
-        var pos = resamplePos
-        while pos < Double(n - 1) {
-            let i = Int(pos)
-            let f = Float(pos - Double(i))
-            let v = src[i] * (1 - f) + src[i + 1] * f
-            samples.append(Int16(max(-1, min(1, v)) * 32767))
-            pos += step
-        }
-        resamplePos = pos - Double(n)
+        let samples = resampler.pcm16(UnsafeBufferPointer(start: src, count: n), rate: buf.format.sampleRate)
         let bytes = samples.withUnsafeBufferPointer { Data(buffer: $0) }
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
@@ -278,6 +320,7 @@ final class Voice {
     private func stop() {
         guard active else { return }
         active = false
+        VoiceMeter.shared.push(0)
         watchdog?.invalidate()
         mic.stop()
         if !pending.isEmpty {
@@ -285,5 +328,34 @@ final class Voice {
             pending.removeAll()
         }
         onEnd?()
+    }
+}
+
+/// Microphone buffers of any rate to 16 kHz PCM16, as one unbroken sound.
+struct Resampler {
+    /// Where the next output sample falls, from the start of the next buffer;
+    /// between -1 and 0 it lies between the last buffer and that one.
+    private var pos = 0.0
+    private var last: Float = 0
+
+    mutating func pcm16(_ src: UnsafeBufferPointer<Float>, rate: Double) -> [Int16] {
+        guard let end = src.last else { return [] }
+        let step = rate / 16000
+        var out: [Int16] = []
+        out.reserveCapacity(Int(Double(src.count) / step) + 1)
+        while pos < Double(src.count - 1) {
+            let at = pos.rounded(.down)
+            let i = Int(at), f = Float(pos - at)
+            // The sample before this buffer is the last one of the buffer
+            // before. Read from src[-1] it was whatever lay in memory there:
+            // a click every 50 ms, loud enough to pass for a voice.
+            let a = i < 0 ? last : src[i]
+            let v = a * (1 - f) + src[i + 1] * f
+            out.append(v.isFinite ? Int16(max(-1, min(1, v)) * 32767) : 0)
+            pos += step
+        }
+        pos -= Double(src.count)
+        last = end
+        return out
     }
 }

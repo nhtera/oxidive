@@ -244,6 +244,10 @@ unsafe fn search_headings(web: AXUIElementRef) -> Vec<CFType> {
     }
 }
 
+/// Where the pointer may turn the wheel, as shares of the area: the middle
+/// first, then around it within the main column.
+const SPOTS: [(f64, f64); 7] = [(0.5, 0.5), (0.5, 0.3), (0.5, 0.7), (0.3, 0.5), (0.7, 0.5), (0.5, 0.15), (0.5, 0.85)];
+
 impl MacDesktop {
     fn screen(&self) -> [f64; 4] {
         let (w, h) = self.points();
@@ -299,7 +303,11 @@ impl MacDesktop {
             inside && unsafe { pid_at(px, py) } == Some(front)
         });
         if !good {
-            self.move_to(mid.x as i32, mid.y as i32).ok()?;
+            // The middle, unless something lies over it: Oxidive's bar dragged
+            // there, a floating window. Then the nearest clear place.
+            let clear = SPOTS.iter().map(|(fx, fy)| (x + w * fx, y + h * fy)).find(|(px, py)| unsafe { pid_at(*px, *py) } == Some(front));
+            let (px, py) = clear.unwrap_or((mid.x, mid.y));
+            self.move_to(px as i32, py as i32).ok()?;
         }
         Some(Box::new(MacWheel))
     }

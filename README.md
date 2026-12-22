@@ -15,7 +15,7 @@ Oxidive is a macOS menu-bar app that operates your apps for you. It looks at the
   <img src="docs/images/no-api-key.jpg" width="49%" alt="No API key needed: the Settings menu that picks Gemini, Claude Code or Codex as the planner">
 </p>
 
-> **Beta (0.12.25).** It works on everyday tasks and is still rough on complex ones. It acts on your real Mac: try it on things you can undo.
+> **Beta (0.12.26).** It works on everyday tasks and is still rough on complex ones. It acts on your real Mac: try it on things you can undo.
 
 ## Install
 
@@ -53,13 +53,15 @@ Move around a page or a playing slideshow by voice or typing, in English or Viet
 
 | Do this | Keys |
 |---|---|
-| Open or hide the command bar | Option+Space, or double-tap Option; Esc hides it |
+| Open or hide the command bar | Option+Space, or double-tap Option (Control+Space in Settings); Esc hides it |
 | Shrink a running task to a corner pill | Option+Space, or the bar's minimize button |
 | Switch mode (Act, Guide, Dry run) | Tab, or click the mode button |
 | Recall an earlier task | Up and Down in the bar |
 | Use text you selected | Select it in any app, then open the bar: it goes with the task |
-| Say a task | Hold Right Option, speak, release |
-| Stop anything | Esc twice, the Stop button, or type "stop" |
+| Say a task | Hold Right Option, speak, release. Or click the microphone (Command+D in the bar), speak, and click or press it again; Esc drops it |
+| Correct what was heard | Click the sentence over the bar, edit it, Return |
+| Stop anything | Esc twice within a second, the Stop button, or type "stop" |
+| Go on with a paused task | Return in the bar, or the play button |
 | Add to a running task | Type in the bar while it runs |
 | Repeat a past task without the model | Menu bar > Recent Tasks, hold Option |
 

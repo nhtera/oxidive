@@ -39,6 +39,7 @@ struct SettingsView: View {
     @AppStorage("excludedApps") private var excluded = Prefs.defaultExcluded
     @AppStorage("instructions") private var instructions = ""
     @AppStorage("overlay") private var overlay = true
+    @AppStorage("autoShrink") private var autoShrink = true
     @AppStorage("model") private var model = "gemini-3.8-live"
     @State private var key = ""
     @State private var keySaved = Keychain.read(UserDefaults.standard.string(forKey: "provider") ?? "gemini") != nil
@@ -231,6 +232,7 @@ struct SettingsView: View {
                     TextField(L("Notes for one app, one per line (Mail: sign emails with Best, Alex)"), text: $appNotes, axis: .vertical).lineLimit(2...6)
                     Toggle(L("Work in the background: act through Accessibility, your pointer stays free"), isOn: $background)
                     Toggle(L("Show the watch overlay"), isOn: $overlay)
+                    Toggle(L("Shrink the bar to the corner while a task runs"), isOn: $autoShrink)
                     Picker(L("Game mode: react to real-time games on the Mac itself (holds keys, presses as things arrive)"), selection: $gameChoice) {
                         Text(L("Auto: when a task plays a real-time game")).tag("auto")
                         Text(L("Always on")).tag("on")
@@ -246,7 +248,7 @@ struct SettingsView: View {
                         Text(L("Never ask (bypass)")).tag(-1)
                     }
                     if holdCountdown == -1 {
-                        Text(L("Oxidive will send, delete, pay, allow and click unchecked spots without asking. Password fields are still never touched. Stop with Esc twice."))
+                        Text(L("Oxidive will send, delete, pay, allow and click unchecked spots without asking. Password fields are still never touched. Stop with Esc twice. Hands-free requests always ask: click Go to allow one."))
                             .font(.caption).foregroundStyle(.orange)
                     }
                     Toggle(L("Second look at plain buttons (OK, Continue, Confirm): ask first if the text around them means send, pay or delete (about +0.3 s, Gemini key)"), isOn: $checkRisky)
@@ -300,8 +302,14 @@ struct SettingsView: View {
                         Text(L("Option+Space or double-tap Option")).tag("both")
                         Text(L("Option+Space")).tag("option_space")
                         Text(L("Double-tap Left Option")).tag("double_option")
+                        Text("Control+Space").tag("control_space")
                     }
-                    Text(L("Hold Right Option to speak a task. Esc hides the bar; during a task the same shortcut shrinks it to a corner pill. Up and Down recall earlier tasks. Text you have selected goes with the task."))
+                    .onChange(of: barShortcut) { _, _ in NotificationCenter.default.post(name: Notification.Name("barShortcutChanged"), object: nil) }
+                    if barShortcut == "control_space" {
+                        Text(L("macOS also uses Control+Space to switch the input language. If the bar does not open, turn that off in System Settings > Keyboard > Keyboard Shortcuts > Input Sources."))
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Text(L("Hold Right Option to speak a task, or press Command+D in the bar and again to send; Esc drops it. Esc twice stops a running task, Return continues a paused one. Esc hides the bar; during a task the same shortcut shrinks it to a corner pill. Up and Down recall earlier tasks. Text you have selected goes with the task."))
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Section(L("Interface language")) {
@@ -639,7 +647,7 @@ struct VoiceModePicker: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Text(L("Mode")).font(.headline).padding(.bottom, 6)
-            row("push", L("Push to talk"), L("Hold Right Option to speak, let go to send."))
+            row("push", L("Push to talk"), L("Hold Right Option to speak, let go to send. Or click the microphone on the bar, and click again to send."))
             Divider().padding(.leading, 28)
             row("hands", L("Hands free"), L("Just speak; a short pause sends it. Best in quiet places: in a noisy room, other voices can be taken for a request."))
             Divider().padding(.leading, 28)

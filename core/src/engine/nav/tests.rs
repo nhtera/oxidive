@@ -100,8 +100,40 @@ fn a_scroll_up_and_the_ends_of_the_page() {
     go(cfg("cuộn lên"), &mut d, finished(), |_| {});
     assert_eq!(p.lock().unwrap().pos, 520.0);
     p.lock().unwrap().pos = 4400.0;
+    p.lock().unwrap().bar = true;
     let (r, _, _) = go(cfg("scroll down"), &mut d, finished(), |_| {});
     assert_eq!(r.summary, "Already at the end of the page");
+}
+
+#[test]
+fn a_scroll_that_misses_is_tried_again_and_never_called_the_end() {
+    let _g = alone();
+    for bar in [true, false] {
+        // The first scroll reaches nothing, the second does.
+        let mut d = FakeDesktop::new();
+        let p = page(&mut d, 5000.0);
+        p.lock().unwrap().bar = bar;
+        let q = p.clone();
+        p.lock().unwrap().deaf = u32::MAX;
+        let (r, _, _) = go(cfg("cuộn xuống"), &mut d, finished(), move |ctl| {
+            let _ = ctl;
+            while q.lock().unwrap().deaf == u32::MAX { ms_(1) }
+            ms_(500);
+            q.lock().unwrap().deaf = 0;
+        });
+        assert_eq!(r.outcome, Outcome::Done, "bar {bar}: {}", r.summary);
+        assert!(p.lock().unwrap().pos > 0.0);
+        // Nothing ever lands.
+        let mut d = FakeDesktop::new();
+        let p = page(&mut d, 5000.0);
+        p.lock().unwrap().bar = bar;
+        p.lock().unwrap().deaf = u32::MAX;
+        let (r, e, _) = go(cfg("scroll down"), &mut d, finished(), |_| {});
+        assert_eq!((r.outcome, r.summary.as_str()), (Outcome::Failed, "The page did not move"), "bar {bar}");
+        assert!(!e.iter().any(|(_, e)| matches!(e, Event::Navigated { .. })), "not ticked off");
+        let tries = e.iter().filter(|(_, e)| matches!(e, Event::Step { entry } if entry["action"] == "scroll_check")).count();
+        assert_eq!(tries, 2);
+    }
 }
 
 #[test]
@@ -658,7 +690,11 @@ fn spoken(d: &mut FakeDesktop, partial: &'static str, last: Option<(&'static str
     use base64::Engine as _;
     let loud: Vec<u8> = (0..1600i16).flat_map(|i| (if i % 2 == 0 { 9000i16 } else { -9000 }).to_le_bytes()).collect();
     let loud = base64::engine::general_purpose::STANDARD.encode(loud);
-    go(c, d, finished(), move |ctl| {
+    // What the planner writes down of the same words.
+    let words = last.map_or(partial, |l| l.0);
+    let mut script = finished();
+    script.insert(0, Turn::Heard(if words.is_empty() { "mở giúp mình trang báo" } else { words }.into()));
+    go(c, d, script, move |ctl| {
         for _ in 0..8 {
             ctl.push_audio(loud.clone());
             ms_(40);

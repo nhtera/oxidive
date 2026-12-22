@@ -98,6 +98,116 @@ final class Store: ObservableObject {
     @Published var recorder: [Step] = []
     /// The plan of a multi-step task, from the stronger model.
     @Published var plan: [String] = []
+    /// What the microphone is doing for the user right now, whatever the
+    /// engine and whatever the task is doing (`phase`).
+    enum VoiceState: String {
+        case off
+        /// The microphone is open for a turn: talk key held, or hands-free.
+        case listening
+        /// The turn is over and its words are not all in yet.
+        case recognising
+        /// The words are in (`heardText`); stays until the next turn or task.
+        case heard
+        /// Nothing clear was said; back to `off` by itself after 4 s.
+        case notHeard
+    }
+    @Published private(set) var voice: VoiceState = .off
+    /// The words of the last turn, as far as they are known; kept until the
+    /// next turn or task. Never a guess: empty when nothing was understood.
+    @Published private(set) var heardText = ""
+    @Published private(set) var heardFinal = false
+    /// The local command the words became ("Cuộn xuống"), if they did.
+    @Published private(set) var heardCommand: String?
+    /// The words were said to a task that was running already, so they are
+    /// not the task itself.
+    @Published private(set) var heardAdds = false
+    /// The microphone button started the turn: the bar shows how to send it
+    /// and how to drop it.
+    @Published var buttonTalk = false
+    /// The heard sentence is being corrected in the bar.
+    @Published var correcting = false
+    /// Actions of the first try that the corrected task found done already.
+    @Published var leftBehind = 0
+    /// The heard sentence can still be corrected: words added to a task mean
+    /// nothing once that task is over.
+    var canCorrect: Bool {
+        !heardText.isEmpty && voice != .listening && (!heardAdds || phase.working)
+    }
+    /// The running task was said, so its title is what was heard.
+    private var taskSpoken = false
+    private var turnCount = 0
+
+    func voiceStarted() {
+        turnCount += 1
+        heardText = ""
+        heardFinal = false
+        heardCommand = nil
+        heardAdds = phase.working
+        voice = .listening
+    }
+
+    /// The talk key came up, or the hands-free turn ended.
+    func voiceEnded() {
+        if voice == .listening { voice = .recognising }
+    }
+
+    /// The microphone did not open, or the turn is of no interest any more.
+    func voiceOff() {
+        if voice != .off { voice = .off }
+    }
+
+    /// The turn was dropped: nothing it heard counts.
+    func voiceDropped() {
+        turnCount += 1
+        heardText = ""
+        heardFinal = false
+        heardCommand = nil
+        voice = .off
+    }
+
+    /// The words so far, all of them.
+    func heardSoFar(_ text: String) {
+        guard !heardFinal, voice == .listening || voice == .recognising, !text.isEmpty, text != heardText else { return }
+        heardText = text
+        if taskSpoken && !heardAdds { task = text }
+    }
+
+    /// The user put the heard sentence right.
+    func corrected(_ text: String) {
+        turnCount += 1
+        heardText = text
+        heardFinal = true
+        heardCommand = nil
+        voice = .heard
+    }
+
+    /// All the words of the turn; empty when nothing clear was heard.
+    func heardAll(_ text: String, command: String? = nil) {
+        guard voice != .off else { return }
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        heardText = t
+        heardFinal = true
+        heardCommand = command
+        if taskSpoken && !heardAdds { task = t.isEmpty ? L("(not heard clearly)") : t }
+        voice = t.isEmpty ? .notHeard : .heard
+        guard t.isEmpty else { return }
+        let turn = turnCount
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
+            guard let self, self.turnCount == turn, self.voice == .notHeard else { return }
+            self.voice = .off
+        }
+    }
+
+    #if DEBUG
+    /// Any state without a microphone, for previews and pictures.
+    func showVoice(_ v: VoiceState, text: String = "", final: Bool = false, command: String? = nil) {
+        voice = v
+        heardText = text
+        heardFinal = final
+        heardCommand = command
+    }
+    #endif
+
     @Published var heard = ""
     /// The Settings voice test: what was heard, or where it is.
     @Published var voiceTest = ""
@@ -163,22 +273,33 @@ final class Store: ObservableObject {
                 undoSteps: (e["undo"] as? [Any])?.count ?? 0,
                 undoPartial: e["undo_partial"] as? Bool ?? false
             )
-            showReceipt = !navigated
+            // Nothing heard, nothing done: the bar says so already.
+            showReceipt = !navigated && !(voice == .notHeard && receipt?.actions == 0)
+            if voice == .recognising && taskSpoken { voice = .off }
             phase = .done
             hold = nil
             aim = nil
             sharing = false
         case "navigated":
             navigated = true
+            if voice == .heard, heardCommand == nil { heardCommand = e["what"] as? String }
         case "ink":
             if e["clear"] as? Bool == true { ink.removeAll() }
             let r = CGRect(x: num(e["x"]), y: num(e["y"]), width: num(e["w"]), height: num(e["h"]))
             ink.append(Ink(shape: e["shape"] as? String ?? "circle", note: e["note"] as? String ?? "", rect: r))
         case "heard":
-            heard = e["text"] as? String ?? ""
-            heardDone = e["done"] as? Bool ?? false
+            let words = e["text"] as? String ?? "", done = e["done"] as? Bool ?? false
+            // A running task's own words are only shown: `heardDone` hands a
+            // turn's words on, and they would come back to the task as
+            // something the user added.
+            if e["task"] as? Bool != true {
+                heard = words
+                heardDone = done
+            }
+            if done { heardAll(words, command: e["command"] as? String) } else { heardSoFar(words) }
         case "error":
             status = e["text"] as? String ?? "Something went wrong"
+            if voice == .recognising { voice = .off }
             // The core was restarted: no task is running any more.
             if !phase.working || e["fatal"] as? Bool == true { phase = .idle }
         default:
@@ -186,9 +307,23 @@ final class Store: ObservableObject {
         }
     }
 
-    func beginTask(_ text: String) {
+    /// `live`: the task is being said right now. `said`: it was said, and
+    /// these are its words.
+    func beginTask(_ text: String, live: Bool = false, said: Bool = false) {
         task = text
-        said = ""
+        taskSpoken = live
+        if !live && !said {
+            turnCount += 1
+            heardText = ""
+            heardFinal = false
+            heardCommand = nil
+            voice = .off
+        }
+        // From here the words, if there are any, are this task.
+        heardAdds = false
+        correcting = false
+        leftBehind = 0
+        self.said = ""
         receipt = nil
         showReceipt = false
         navigated = false
@@ -217,19 +352,34 @@ final class Store: ObservableObject {
         case "done": detail = args["summary"] as? String ?? ""
         case "navigate": detail = args["what"] as? String ?? ""
         case "local_words": detail = args["words"] as? String ?? ""
+        case "listen":
+            detail = [args["seconds"].map { "\($0) s" }, args["level"].map { "level \(Int((num($0) * 100).rounded()))%" }, args["language"] as? String].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+        case "heard":
+            let words = args["text"] as? String ?? ""
+            detail = words.isEmpty ? "" : "“\(words)”"
+        case "user_adds": detail = "“\(args["text"] as? String ?? "")”"
         default: detail = args["why"] as? String ?? ""
         }
         let ok = (result["ok"] as? Bool) ?? true
         return Step(
             action: action,
             detail: detail,
-            how: target["how"] as? String ?? "",
+            how: target["how"] as? String ?? Store.recognizer(result),
             ok: ok,
             result: (result["error"] as? String) ?? (ok ? "" : "failed"),
             thinkMs: Int(num(e["think_ms"])),
             findMs: num(e["find_ms"]),
             settleMs: Int(num(e["settle_ms"]))
         )
+    }
+
+    /// Whose transcript it is. The planner listens to the sound itself; the
+    /// text is a second output beside that, so both can differ.
+    private static func recognizer(_ result: [String: Any]) -> String {
+        guard let by = result["by"] as? String else { return "" }
+        let who = ["planner": "Gemini's transcript", "mac": "this Mac's recognizer", "second transcript": "second transcript of the same sound"][by] ?? by
+        guard let ms = result["ms_after_key_up"] as? NSNumber else { return who }
+        return "\(who), \(ms.intValue) ms after you stopped"
     }
 
     private func num(_ v: Any?) -> Double {
@@ -257,6 +407,7 @@ extension Store.Step {
         case "done": verb = L("Done")
         case "navigate": verb = L("Navigate")
         case "local_words": verb = L("Heard on this Mac")
+        case "user_adds": verb = L("You added")
         default:
             let a = action.hasPrefix("mcp__") ? (action.split(separator: "_").last.map(String.init) ?? action) : action.replacingOccurrences(of: "_", with: " ")
             verb = a.prefix(1).uppercased() + a.dropFirst()

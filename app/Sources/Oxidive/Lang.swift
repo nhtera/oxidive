@@ -4,7 +4,13 @@ import Foundation
 /// picks it; "System" follows the Mac's preferred language.
 func L(_ en: String) -> String {
     guard Lang.vietnamese else { return en }
-    return Lang.vi[en] ?? en
+    if let t = Lang.vi[en] { return t }
+    // What a task is doing, with a name in it: "Open Calculator".
+    for verb in ["Waiting for", "Right-click", "Double-click", "Click", "Type", "Press", "Open"] where en.hasPrefix(verb + " ") {
+        if let t = Lang.vi[verb] { return t + en.dropFirst(verb.count) }
+    }
+    if en.hasPrefix("Your turn: ") { return "Bạn làm bước này: " + L(String(en.dropFirst(11))) }
+    return en
 }
 
 enum Lang {
@@ -17,6 +23,51 @@ enum Lang {
     }
 
     static let vi: [String: String] = [
+        "Needs you:": "Cần bạn:",
+        "Answer in the box below, or do it yourself on screen, then press Continue.": "Trả lời ở ô bên dưới, hoặc tự làm trên màn hình rồi bấm Tiếp tục.",
+        "Going ahead in %d s. Press Cancel to stop it.": "Sẽ làm sau %d giây. Bấm Huỷ để dừng.",
+        "Oxidive waits for you. It never goes ahead on its own.": "Oxidive đang chờ bạn và sẽ không tự làm tiếp.",
+        "You asked": "Bạn yêu cầu",
+        "Go now": "Làm ngay",
+        "Go": "Làm đi",
+        "%d looks · %d actions · %.1f s": "%d lần nhìn · %d thao tác · %.1f s",
+        "nothing to undo": "không thể hoàn tác",
+        "Undo covers typing and switches only": "chỉ hoàn tác chữ gõ, công tắc",
+        "Copy the answer": "Sao chép câu trả lời",
+        "Details: every step of this task": "Chi tiết: từng bước của việc này",
+        "Save as a recipe: next time, typing its name repeats these steps without the model": "Lưu thành công thức: lần sau gõ tên là làm lại các bước này, không cần model",
+        "Undo typing and switches": "Hoàn tác phần gõ chữ và công tắc",
+        "Undo this task": "Hoàn tác việc này",
+        "Listening…": "Đang nghe…",
+        "No sound from the microphone": "Micro không có tiếng",
+        "Working out what you said…": "Đang nhận ra lời bạn nói…",
+        "Didn't catch that": "Mình chưa nghe rõ",
+        "Please say it again.": "Bạn nói lại nhé.",
+        "Click the microphone or hold Right Option to say it again.": "Bấm micro hoặc giữ Option phải rồi nói lại nhé.",
+        "Talk: click, speak, click again to send": "Nói: bấm, nói, rồi bấm lần nữa để gửi",
+        "macOS also uses Control+Space to switch the input language. If the bar does not open, turn that off in System Settings > Keyboard > Keyboard Shortcuts > Input Sources.": "macOS cũng dùng Control+Space để đổi bộ gõ. Nếu thanh lệnh không mở, hãy tắt phím đó trong Cài đặt hệ thống > Bàn phím > Phím tắt bàn phím > Nguồn đầu vào.",
+        "Send what you said": "Gửi câu vừa nói",
+        "Cancel, send nothing": "Huỷ, không gửi gì",
+        "Stopped listening after a long silence. Nothing was sent.": "Đã tắt micro vì im lặng quá lâu. Chưa gửi gì cả.",
+        "Heard wrong? Click to correct it": "Nghe sai? Bấm để sửa",
+        "Correct what was heard": "Sửa câu đã nghe",
+        "Leave it as it was": "Giữ nguyên câu cũ",
+        "Send the correction": "Gửi câu đã sửa",
+        "Return runs it again · Esc leaves it as it was": "Return để chạy lại · Esc để giữ nguyên",
+        "Return sends the correction · Esc leaves it as it was": "Return để gửi câu đã sửa · Esc để giữ nguyên",
+        "Done before the correction and kept: %d": "Số thao tác đã làm trước khi sửa, giữ nguyên: %d",
+        "Starting again with your words": "Đang làm lại theo câu đã sửa",
+        "Shrink the bar to the corner while a task runs": "Thu thanh lệnh về góc khi đang làm việc",
+        "Just speak": "Cứ nói",
+        "Hold right ⌥ to talk": "Giữ ⌥ phải để nói",
+        "Copy what was heard": "Sao chép câu đã nghe",
+        "Heard": "Đã nghe",
+        "Working": "Đang làm",
+        "Waiting for you": "Đang chờ bạn",
+        "Waiting for the screen": "Đang chờ màn hình",
+        "Paused": "Đã tạm dừng",
+        "Not heard": "Chưa nghe rõ",
+        "Ended early": "Kết thúc sớm",
         "150 actions": "150 thao tác",
         "40 actions": "40 thao tác",
         "80 actions": "80 thao tác",
@@ -70,7 +121,7 @@ enum Lang {
         "Go ahead after 3 s unless I cancel": "Tự làm sau 3 giây nếu tôi không huỷ",
         "Go ahead after 5 s unless I cancel": "Tự làm sau 5 giây nếu tôi không huỷ",
         "Hold Option to replay a task without the model": "Giữ Option để chạy lại một tác vụ không cần model",
-        "Hold Right Option to speak a task. Esc hides the bar; during a task the same shortcut shrinks it to a corner pill. Up and Down recall earlier tasks. Text you have selected goes with the task.": "Giữ Option phải để nói yêu cầu. Esc ẩn thanh lệnh; khi đang làm, cùng phím tắt đó thu thanh lệnh thành viên nhỏ ở góc. Mũi tên lên/xuống gọi lại yêu cầu cũ. Đoạn chữ đang chọn được gửi kèm yêu cầu.",
+        "Hold Right Option to speak a task, or press Command+D in the bar and again to send; Esc drops it. Esc twice stops a running task, Return continues a paused one. Esc hides the bar; during a task the same shortcut shrinks it to a corner pill. Up and Down recall earlier tasks. Text you have selected goes with the task.": "Giữ Option phải để nói yêu cầu, hoặc bấm Command+D trong thanh lệnh rồi bấm lần nữa để gửi; Esc để bỏ. Nhấn Esc hai lần để dừng việc đang làm, Return để làm tiếp việc đang tạm dừng. Esc ẩn thanh lệnh; khi đang làm, cùng phím tắt đó thu thanh lệnh thành viên nhỏ ở góc. Mũi tên lên/xuống gọi lại yêu cầu cũ. Đoạn chữ đang chọn được gửi kèm yêu cầu.",
         "Hold Right Option to talk": "Giữ Option phải để nói",
         "Install new versions automatically (between tasks)": "Tự cài bản mới (giữa các tác vụ)",
         "Language you speak": "Ngôn ngữ bạn nói",
@@ -78,7 +129,7 @@ enum Lang {
         "System": "Theo hệ thống",
         "Local pointing model": "Model định vị trên máy",
         "Mac voice (offline)": "Giọng Mac (không cần mạng)",
-        "Microphone allowed. Hold Right Option again and speak.": "Đã cho phép micro. Giữ Option phải lần nữa rồi nói.",
+        "Microphone allowed. Hold Right Option, or click the microphone, and speak.": "Đã cho phép micro. Giữ Option phải, hoặc bấm nút micro, rồi nói.",
         "Microphone": "Micro",
         "Model": "Model",
         "Never ask (bypass)": "Không bao giờ hỏi (bypass)",
@@ -95,7 +146,7 @@ enum Lang {
         "Open the bar with": "Mở thanh lệnh bằng",
         "Open the runs folder": "Mở thư mục nhật ký",
         "Option+Space or double-tap Option": "Option+Space hoặc nhấn đúp Option",
-        "Oxidive will send, delete, pay, allow and click unchecked spots without asking. Password fields are still never touched. Stop with Esc twice.": "Oxidive sẽ gửi, xoá, trả tiền, cho phép và bấm vào chỗ chưa xác nhận mà không hỏi. Ô mật khẩu vẫn không bao giờ bị động tới. Dừng bằng Esc hai lần.",
+        "Oxidive will send, delete, pay, allow and click unchecked spots without asking. Password fields are still never touched. Stop with Esc twice. Hands-free requests always ask: click Go to allow one.": "Oxidive sẽ gửi, xoá, trả tiền, cho phép và bấm vào chỗ chưa xác nhận mà không hỏi. Ô mật khẩu vẫn không bao giờ bị động tới. Dừng bằng Esc hai lần. Yêu cầu nói rảnh tay thì luôn hỏi lại: bấm Làm đi để cho phép.",
         "Paste your key": "Dán key vào đây",
         "Permissions": "Quyền",
         "Plan multi-step tasks with a stronger model (Gemini Live stays for simple ones)": "Dùng model mạnh hơn cho tác vụ nhiều bước (tác vụ đơn giản vẫn dùng Gemini Live)",
@@ -104,7 +155,7 @@ enum Lang {
         "Provider": "Nhà cung cấp",
         "Quit Oxidive": "Thoát Oxidive",
         "Read replies aloud": "Đọc câu trả lời thành tiếng",
-        "Ready. Hold Right Option and speak.": "Sẵn sàng. Giữ Option phải rồi nói.",
+        "Ready. Hold Right Option, or click the microphone, and speak.": "Sẵn sàng. Giữ Option phải, hoặc bấm nút micro, rồi nói.",
         "Recent Tasks": "Tác vụ gần đây",
         "Recipes": "Công thức",
         "Recordings": "Bản ghi",
@@ -179,6 +230,7 @@ enum Lang {
         "Guide": "Hướng dẫn",
         "Dry run": "Chạy thử",
         "Listening": "Đang nghe",
+        "(not heard clearly)": "(không nghe rõ)",
         "Looking at the screen": "Đang xem màn hình",
         "Stopping": "Đang dừng",
         "Undoing": "Đang hoàn tác",
@@ -211,7 +263,7 @@ enum Lang {
         "Multi-step tasks": "Tác vụ nhiều bước",
         "Second look at plain buttons (OK, Continue, Confirm): ask first if the text around them means send, pay or delete (about +0.3 s, Gemini key)": "Xem kỹ các nút chung chung (OK, Tiếp tục, Xác nhận): hỏi trước nếu chữ xung quanh cho thấy nút đó gửi, trả tiền hay xoá (thêm khoảng 0,3 giây, cần khoá Gemini)",
         "Push to talk": "Giữ để nói",
-        "Hold Right Option to speak, let go to send.": "Giữ phím Option phải để nói, thả ra để gửi.",
+        "Hold Right Option to speak, let go to send. Or click the microphone on the bar, and click again to send.": "Giữ phím Option phải để nói, thả ra để gửi. Hoặc bấm nút micro trên thanh lệnh, bấm lần nữa để gửi.",
         "Hands free": "Rảnh tay",
         "Just speak; a short pause sends it. Best in quiet places: in a noisy room, other voices can be taken for a request.": "Cứ nói, ngừng một chút là gửi. Hợp với nơi yên tĩnh: ở chỗ ồn, tiếng người khác có thể bị nhận nhầm thành lệnh.",
         "No voice input. Type in the bar instead.": "Không dùng giọng nói. Gõ vào thanh lệnh.",
@@ -235,6 +287,10 @@ enum Lang {
         "The download failed. Check the connection and try again.": "Tải về không được. Kiểm tra mạng rồi thử lại.",
         "The downloaded file could not be unpacked.": "Không giải nén được file đã tải.",
         "The model files are missing after the download.": "Tải xong nhưng thiếu file model.",
+        "Waiting for": "Đang chờ",
+        "Right-click": "Bấm chuột phải",
+        "Double-click": "Bấm đúp",
+        "You added": "Bạn thêm",
         "Click": "Bấm",
         "Type": "Gõ",
         "Press": "Nhấn",

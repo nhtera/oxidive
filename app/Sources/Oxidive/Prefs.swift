@@ -36,6 +36,8 @@ enum Prefs {
             "barShortcut": "both",
             "hardModel": "gemini-3.8-flash",
             "confirmAll": false,
+            // A few seconds into a task the bar becomes the corner pill.
+            "autoShrink": true,
             "voice": true,
             "speak": true,
             "background": true,
@@ -90,7 +92,12 @@ enum Prefs {
         return LocalModel.by(UserDefaults.standard.string(forKey: "localModel") ?? "") ?? LocalModel.by(LocalModel.recommended(for: voiceLanguage))
     }
     static var voiceLanguage: String { UserDefaults.standard.string(forKey: "voiceLanguage") ?? "vi-VN" }
-    static var replyVoice: String { UserDefaults.standard.string(forKey: "replyVoice") ?? "gemini" }
+    static var replyVoice: String {
+        #if DEBUG
+        if MicCapture.testing { return "off" }
+        #endif
+        return UserDefaults.standard.string(forKey: "replyVoice") ?? "gemini"
+    }
     static var sttCmd: String { UserDefaults.standard.string(forKey: "sttCmd") ?? "" }
     /// "App: note" lines, one per app, as a map for the core.
     static var appNotes: [String: String] {

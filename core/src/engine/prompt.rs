@@ -248,7 +248,10 @@ pub(super) fn language_name(code: &str) -> Option<&'static str> {
 
 pub(super) fn opening(cfg: &TaskConfig) -> String {
     let mut s = if cfg.spoken {
-        "The user is saying the task out loud right now. Listen, then do it without asking them to repeat it.".to_string()
+        "The user is saying the task out loud right now. Listen, then do it without asking them to repeat it. \
+         The microphone also picks up other talk: when what was said asks nothing of this computer (people chatting, a piece of a sentence, \
+         \"stop\" with nothing going on), act on nothing, do not guess a task from it, and call done with a summary that says you heard no request. \
+         A short command is still a request: \"undo\", \"go back\", \"close this\", or just the name of an app to open.".to_string()
     } else {
         format!("Task: {}", cfg.task.trim())
     };

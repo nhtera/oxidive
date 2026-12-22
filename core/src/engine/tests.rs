@@ -1237,6 +1237,75 @@ fn with_bypass_a_privacy_prompt_is_allowed_and_logged_with_its_owner() {
     assert!(r.held >= 1, "counted in the receipt");
 }
 
+/// One click on Send with bypass on: the kinds of card shown, and whether
+/// Send was clicked. `answer` None leaves the card alone but says "go" to the
+/// run, then stops it.
+fn send_with_bypass(hands_free: bool, added: bool, answer: Option<bool>) -> (Vec<String>, bool) {
+    let mut d = FakeDesktop::new();
+    let mut script = vec![calls(&[click("Send", at(840.0, 55.0))]), calls(&[("done", json!({"summary": "ok"}))])];
+    if added {
+        // What was planned before the new words is dropped: planned again.
+        script.insert(0, script[0].clone());
+    }
+    let m = mock_server(script, Duration::from_millis(1)).unwrap();
+    let mut c = cfg(Mode::Act);
+    c.bypass = true;
+    c.hands_free = hands_free;
+    let ctl = Arc::new(Control::new(Arc::new(Mutex::new(Vec::new()))));
+    let (c2, kinds) = (ctl.clone(), Arc::new(Mutex::new(Vec::new())));
+    let k2 = kinds.clone();
+    run_task(&c, &Planner { url: m.url.clone(), key: None }, &mut d, &ctl, fast(), &move |e| match &e {
+        Event::Sharing { on: true } if added => {
+            c2.heard_hands_free();
+            c2.say("and send it");
+        }
+        Event::Hold { kind, .. } => {
+            k2.lock().unwrap().push(kind.clone());
+            match answer {
+                Some(go) => c2.answer_hold(go),
+                None => {
+                    c2.say("go");
+                    c2.say("ok");
+                    let c3 = c2.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(200));
+                        c3.stop();
+                    });
+                }
+            }
+        }
+        _ => {}
+    });
+    let k = kinds.lock().unwrap().clone();
+    (k, d.clicks.len() + d.ax_presses.len() > 0)
+}
+
+#[test]
+fn a_hands_free_task_asks_before_it_sends_even_with_bypass() {
+    // Typed, or said with the talk key held: the user's own setting counts.
+    assert_eq!(send_with_bypass(false, false, Some(false)), (vec![], true));
+    // The open microphone: a card that never goes ahead by itself.
+    let card = vec!["confirm_unchecked".to_string()];
+    assert_eq!(send_with_bypass(true, false, Some(false)), (card.clone(), false));
+    assert_eq!(send_with_bypass(true, false, Some(true)), (card.clone(), true));
+    // Words from the open microphone added to a typed task count too.
+    assert_eq!(send_with_bypass(false, true, Some(false)), (card.clone(), false));
+    // More talk is no answer to the card.
+    assert_eq!(send_with_bypass(true, false, None), (card, false));
+}
+
+#[test]
+fn a_hands_free_task_leaves_privacy_prompts_to_the_user_even_with_bypass() {
+    let mut d = with_allow(Some("UserNotificationCenter"));
+    let script = vec![calls(&[click("Allow", at(600.0, 300.0))]), calls(&[("done", json!({"summary": "ok"}))])];
+    let mut c = cfg(Mode::Act);
+    c.bypass = true;
+    c.hands_free = true;
+    let (_, ev, _) = run_cfg(script, c, &mut d, |e, ctl| if matches!(e, Event::Hold { .. }) { ctl.answer_hold(false) });
+    assert!(ev.iter().any(|e| matches!(e, Event::Hold { kind, .. } if kind == "permission")));
+    assert!(d.clicks.is_empty() && d.ax_presses.is_empty());
+}
+
 #[test]
 fn grant_buttons_are_told_from_refusals() {
     for yes in ["Allow", "Allow Once", "Always Allow", "Grant access", "Trust", "Cho phép"] {
@@ -1415,18 +1484,80 @@ fn a_row_that_names_another_square_is_not_clicked() {
 }
 
 #[test]
-fn a_click_can_log_the_controls_seen_and_the_one_chosen() {
-    // SAFETY: only adds a field to step entries; other tests ignore it.
-    unsafe { std::env::set_var("OXIDIVE_LOG_CANDIDATES", "1") };
-    let mut d = FakeDesktop::new();
-    d.elements = vec![
-        crate::target::Element { role: "AXButton".into(), name: "Cancel".into(), x: 100.0, y: 500.0, w: 80.0, h: 30.0, ..Default::default() },
-        crate::target::Element { role: "AXButton".into(), name: "Save".into(), x: 200.0, y: 500.0, w: 80.0, h: 30.0, ..Default::default() },
-    ];
-    let script = vec![calls(&[("wait", json!({"seconds": 0}))]), calls(&[click("Save", at(240.0, 515.0))]), calls(&[("done", json!({"summary": "ok"}))])];
-    let (_, ev, _) = run(script, Mode::Act, &mut d, nothing);
-    let c = ev.iter().find_map(|e| match e { Event::Step { entry } => entry.get("candidates").cloned(), _ => None }).expect("a candidates record");
-    assert_eq!(c["chosen"]["name"], "Save");
-    assert!(c["seen"].as_array().is_some_and(|a| a.iter().any(|r| r[2] == "Cancel")), "{c}");
-    assert!(c["task"].is_string() && c["how"].is_string());
+fn the_control_log_is_off_by_default_and_skips_private_and_excluded_apps() {
+    let dir = std::env::temp_dir().join(format!("oxidive-control-log-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let script = || vec![calls(&[click("Appearance", at(50.0, 110.0))]), calls(&[("done", json!({"summary": "ok"}))])];
+    let lines = || -> Vec<Value> {
+        let Ok(files) = std::fs::read_dir(&dir) else { return Vec::new() };
+        files.flat_map(|f| std::fs::read_to_string(f.unwrap().path()).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect::<Vec<Value>>()).collect()
+    };
+    assert!(cfg(Mode::Act).control_log.is_empty());
+    let app = FakeDesktop::new().front_app().unwrap();
+    let on = || { let mut c = cfg(Mode::Act); c.control_log = dir.to_string_lossy().into(); c };
+    run_cfg(script(), TaskConfig { private_app: app.clone(), ..on() }, &mut FakeDesktop::new(), nothing);
+    run_cfg(script(), TaskConfig { excluded_apps: vec![app.clone()], ..on() }, &mut FakeDesktop::new(), nothing);
+    assert!(lines().is_empty());
+    let (_, ev, _) = run_cfg(script(), on(), &mut FakeDesktop::new(), nothing);
+    let l = lines();
+    assert_eq!(l.len(), 1);
+    assert_eq!((l[0]["task"].as_str(), l[0]["app"].as_str(), l[0]["ok"].as_bool()), (Some("Open Appearance"), Some(app.as_str()), Some(true)));
+    let i = l[0]["chosen"].as_u64().unwrap() as usize;
+    assert_eq!(l[0]["controls"][i][1], json!("Appearance"));
+    // Not in the steps other agents can read.
+    assert!(!ev.iter().any(|e| matches!(e, Event::Step { entry } if entry.get("controls").is_some())));
+    use std::os::unix::fs::PermissionsExt as _;
+    let f = std::fs::read_dir(&dir).unwrap().next().unwrap().unwrap();
+    assert_eq!(f.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+// --- a spoken task: what was heard decides whether anything runs
+
+/// Speak for a third of a second to a planner that writes down `first` and
+/// clicks Appearance; `second` is the other transcript of the same audio.
+fn say(d: &mut FakeDesktop, peak: i16, first: Option<&str>, second: &str) -> (Receipt, Vec<Event>) {
+    let mut c = cfg(Mode::Act);
+    c.task = "(spoken task)".into();
+    c.spoken = true;
+    let mut script: Vec<Turn> = first.iter().map(|t| Turn::Heard(t.to_string())).collect();
+    script.push(calls(&[click("Appearance", at(50.0, 110.0))]));
+    script.push(calls(&[("done", json!({"summary": "ok"}))]));
+    let m = crate::live::mock_server_with(script, Duration::from_millis(1), second).unwrap();
+    let ctl = Control::new(Arc::new(Mutex::new(Vec::new())));
+    let pcm: Vec<u8> = (0..1600i16).flat_map(|i| (if i % 2 == 0 { peak } else { -peak }).to_le_bytes()).collect();
+    for _ in 0..4 {
+        ctl.push_audio(base64::engine::general_purpose::STANDARD.encode(&pcm));
+    }
+    ctl.end_audio();
+    let events = Mutex::new(Vec::new());
+    let r = run_task(&c, &Planner { url: m.url.clone(), key: None }, d, &ctl, fast(), &|e| events.lock().unwrap().push(e));
+    (r, events.into_inner().unwrap())
+}
+
+fn last_heard(ev: &[Event]) -> Option<String> {
+    ev.iter().rev().find_map(|e| if let Event::Heard { text, done: true, .. } = e { Some(text.clone()) } else { None })
+}
+
+#[test]
+fn nothing_runs_when_no_words_were_heard() {
+    // Loud, faint and dead microphones; the planner calls a click anyway.
+    for (peak, first, second) in [(9000, None, ""), (9000, Some("Ừm."), ""), (600, None, "à"), (20, None, "")] {
+        let mut d = FakeDesktop::new();
+        let (r, ev) = say(&mut d, peak, first, second);
+        assert_eq!((r.outcome, r.actions), (Outcome::NeedsYou, 0), "{peak} {first:?}: {}", r.summary);
+        assert!(d.clicks.is_empty(), "{peak} {first:?}");
+        assert_eq!(last_heard(&ev).as_deref(), Some(""));
+    }
+}
+
+#[test]
+fn clear_words_run_whoever_wrote_them_down() {
+    for (first, second, want) in [(Some("Mở giao diện."), "", "Mở giao diện."), (None, "open appearance", "open appearance"), (Some("Appearance"), "", "Appearance")] {
+        let mut d = FakeDesktop::new();
+        let (r, ev) = say(&mut d, 600, first, second);
+        assert_eq!((r.outcome, r.summary.as_str()), (Outcome::Done, "ok"), "{first:?} {second}");
+        assert_eq!(d.clicks, vec![(50, 110)]);
+        assert_eq!(last_heard(&ev).as_deref(), Some(want));
+    }
 }

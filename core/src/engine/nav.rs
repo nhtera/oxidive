@@ -80,14 +80,21 @@ const LONGEST: Duration = Duration::from_millis(2500);
 const LATE: Duration = Duration::from_secs(4);
 
 impl Talk {
+    /// The words of the turn: its last ones, or what was heard on the way.
+    fn said(&self) -> &str {
+        match &self.ended {
+            Some((_, text, _)) if !text.trim().is_empty() => text,
+            _ => &self.words,
+        }
+    }
     /// The page stops the moment speech starts; this says what then. With
     /// the talk key held it waits for the words. Hands-free, where a presenter
     /// may simply go on talking, it waits only while the words can still be
     /// for it.
     pub fn decide(&self, now: Instant) -> Do {
         let Some(since) = self.since else { return Do::Run };
-        if let Some((at, text, more)) = &self.ended {
-            let said = if text.trim().is_empty() { &self.words } else { text };
+        if let Some((at, _, more)) = &self.ended {
+            let said = self.said();
             if let Some(s) = nav::steer(said) {
                 return Do::Steer(s);
             }
@@ -125,6 +132,9 @@ impl Control {
         let Ok(mut t) = self.talk.lock() else { return };
         if on {
             *t = Talk { since: Some(Instant::now()), hands_free, ..Default::default() };
+            if hands_free {
+                self.heard_hands_free();
+            }
             // The scrolling thread looks at this before every step.
             self.talk_hold.store(true, Ordering::SeqCst);
         } else if t.since.is_some() {
@@ -214,6 +224,9 @@ impl Run<'_> {
             return Ok(Some((Outcome::Failed, no)));
         }
         let what = self.caption(&nav);
+        if self.cfg.spoken {
+            (self.emit)(Event::Heard { text: self.heard.clone(), done: true, command: Some(what.clone()), task: true });
+        }
         if self.cfg.mode != Mode::Act {
             self.t.actions += 1;
             (self.emit)(Event::Step { entry: json!({"action": "navigate", "args": {"what": what}, "result": {"ok": true, "dry_run": true}}) });
@@ -240,10 +253,14 @@ impl Run<'_> {
         (self.emit)(Event::Step { entry: json!({"action": "navigate", "app": app, "args": {"what": what}, "result": {"ok": done.is_some(), "handed_over": done.is_none(), "ms": ms(t.elapsed()).round()}}) });
         if done.is_some() {
             self.t.actions += 1;
+            // A page that did not move is said in words, not ticked off.
+            let missed = matches!((&nav, &done), (Nav::Page { .. }, Some((Outcome::Failed, _))));
             if let Ok(mut l) = LAST.lock() {
                 *l = Some((Instant::now(), app, nav));
             }
-            (self.emit)(Event::Navigated { what });
+            if !missed {
+                (self.emit)(Event::Navigated { what });
+            }
         }
         Ok(done)
     }
@@ -316,6 +333,16 @@ impl Run<'_> {
         }
     }
 
+    fn steer_caption(&self, s: Steer) -> String {
+        match s {
+            Steer::Stop => self.tell("Dừng cuộn", "Stop scrolling"),
+            Steer::Faster => self.tell("Cuộn nhanh hơn", "Scroll faster"),
+            Steer::Slower => self.tell("Cuộn chậm lại", "Scroll slower"),
+            Steer::Reverse => self.tell("Cuộn ngược lại", "Scroll the other way"),
+            Steer::Go { down, .. } => self.caption(&Nav::Page { down, little: false }),
+        }
+    }
+
     /// Run `f` in the page in front over the Chrome link. None when the link
     /// is off, another app is in front, or the link failed: the way without
     /// the link is tried then.
@@ -355,47 +382,77 @@ impl Run<'_> {
 
     fn nav_page(&mut self, down: bool, little: bool) -> Result<Option<(Outcome, String)>> {
         let share = if little { LITTLE } else { SCREEN } * if down { 1.0 } else { -1.0 };
-        let end = |me: &Self| if down { me.tell("Đã ở cuối trang", "Already at the end of the page") } else { me.tell("Đã ở đầu trang", "Already at the top of the page") };
-        let ok = |me: &Self| me.caption(&Nav::Page { down, little });
         if let Some(Some(v)) = self.on_page(|c, p| page_nav::page(c, p, share)) {
-            let moved = (v["y"].as_f64().unwrap_or(0.0) - v["from"].as_f64().unwrap_or(0.0)).abs() >= 1.0;
-            return Ok(Some((Outcome::Done, if moved { ok(self) } else { end(self) })));
+            let n = |k: &str| v[k].as_f64().unwrap_or(0.0);
+            let there = if down { n("y") >= n("max") - 2.0 } else { n("y") <= 2.0 };
+            return Ok(Some(self.scrolled(down, little, (n("y") - n("from")).abs() >= 1.0, there)));
         }
-        let Some(area) = self.area() else { return Ok(None) };
-        let bar = self.d.scroll_pos();
-        let before = self.picture(&area);
-        let Some(mut wheel) = self.d.wheel(&area) else { return Ok(None) };
-        self.own_input_at = Some(Instant::now());
-        // Eased in and out over 0.4 s; a stop on the way is obeyed.
-        let (dist, took) = (area.rect[3] * share, 0.4);
-        let (t, mut sent) = (Instant::now(), 0i32);
-        while !self.ctl.stopped() {
-            std::thread::sleep(TICK);
-            let k = (t.elapsed().as_secs_f64() / took).min(1.0);
-            let e = if k < 0.5 { 2.0 * k * k } else { 1.0 - 2.0 * (1.0 - k) * (1.0 - k) };
-            let to = (dist * e).round() as i32;
-            if to != sent {
-                wheel.by(to - sent);
-                sent = to;
+        // A wheel turn can miss: the page may still be loading, or the pointer
+        // was moved off it. Look again, then try once more.
+        for again in [false, true] {
+            let Some(area) = self.area() else { return Ok(None) };
+            let bar = self.d.scroll_pos();
+            let before = self.picture(&area);
+            let Some(mut wheel) = self.d.wheel(&area) else { return Ok(None) };
+            let pointer = self.d.pointer();
+            self.own_input_at = Some(Instant::now());
+            // Eased in and out over 0.4 s; a stop on the way is obeyed.
+            let (dist, took) = (area.rect[3] * share, 0.4);
+            let (t, mut sent) = (Instant::now(), 0i32);
+            while !self.ctl.stopped() {
+                std::thread::sleep(TICK);
+                let k = (t.elapsed().as_secs_f64() / took).min(1.0);
+                let e = if k < 0.5 { 2.0 * k * k } else { 1.0 - 2.0 * (1.0 - k) * (1.0 - k) };
+                let to = (dist * e).round() as i32;
+                if to != sent {
+                    wheel.by(to - sent);
+                    sent = to;
+                }
+                if k >= 1.0 {
+                    break;
+                }
             }
-            if k >= 1.0 {
-                break;
+            self.own_input_at = Some(Instant::now());
+            self.pointer = self.d.cursor();
+            // Accessibility may tell the new position a moment late.
+            let (mut moved, mut now) = (false, None);
+            for wait in [60, 120, 240] {
+                if self.ctl.stopped() {
+                    return Ok(Some((Outcome::Stopped, "Stopped".into())));
+                }
+                std::thread::sleep(Duration::from_millis(wait));
+                now = self.d.scroll_pos();
+                moved = match (bar, now) {
+                    (Some(a), Some(b)) => (a - b).abs() > 1e-6,
+                    _ => match (&before, self.picture(&area)) {
+                        (Some(a), Some(b)) => vision::tile_diff(a, &b).fraction() > 0.01,
+                        _ => true,
+                    },
+                };
+                if moved {
+                    break;
+                }
+            }
+            let there = now.is_some_and(|p| if down { p > 0.98 } else { p < 0.02 });
+            if !moved {
+                (self.emit)(Event::Step { entry: json!({"action": "scroll_check", "args": {"why": "the page did not move"}, "result": {"ok": there, "position": now, "area": area.rect, "pointer_before": pointer, "pointer_after": self.d.pointer(), "turned": sent, "second_try": again}}) });
+            }
+            if moved || there || again {
+                return Ok(Some(self.scrolled(down, little, moved, there)));
             }
         }
-        self.own_input_at = Some(Instant::now());
-        self.pointer = self.d.cursor();
-        if self.ctl.stopped() {
-            return Ok(Some((Outcome::Stopped, "Stopped".into())));
+        Ok(None)
+    }
+
+    /// What a scroll came to. The end of the page is claimed only when its
+    /// position proves it.
+    fn scrolled(&self, down: bool, little: bool, moved: bool, there: bool) -> (Outcome, String) {
+        match (moved, there, down) {
+            (true, ..) => (Outcome::Done, self.caption(&Nav::Page { down, little })),
+            (_, true, true) => (Outcome::Done, self.tell("Đã ở cuối trang", "Already at the end of the page")),
+            (_, true, false) => (Outcome::Done, self.tell("Đã ở đầu trang", "Already at the top of the page")),
+            _ => (Outcome::Failed, self.tell("Trang không cuộn được", "The page did not move")),
         }
-        std::thread::sleep(Duration::from_millis(60));
-        let moved = match (bar, self.d.scroll_pos()) {
-            (Some(a), Some(b)) => (a - b).abs() > 1e-6,
-            _ => match (before, self.picture(&area)) {
-                (Some(a), Some(b)) => vision::tile_diff(&a, &b).fraction() > 0.01,
-                _ => true,
-            },
-        };
-        Ok(Some((Outcome::Done, if moved { ok(self) } else { end(self) })))
     }
 
     // --- on and on
@@ -468,6 +525,7 @@ impl Run<'_> {
             }
             // --- words
             let mut steer = None;
+            let mut words = String::new();
             let turn = ctl.talk.lock().map(|t| (t.since.is_some(), t.decide(Instant::now()), t.ended.as_ref().is_some_and(|e| e.2))).unwrap_or((false, Do::Run, false));
             if turn.0 {
                 let mut over = false;
@@ -476,6 +534,7 @@ impl Run<'_> {
                     Do::Run => ctl.talk_hold.store(false, Ordering::SeqCst),
                     Do::Resume => over = true,
                     Do::Steer(s) => {
+                        words = ctl.talk.lock().map(|t| t.said().to_string()).unwrap_or_default();
                         steer = Some(s);
                         over = true;
                         skip_say = Some(Instant::now());
@@ -497,7 +556,10 @@ impl Run<'_> {
                 }
                 let hands_free = ctl.talk.lock().is_ok_and(|t| t.since.is_some() && t.hands_free);
                 match nav::steer(&text) {
-                    Some(s) => steer = Some(s),
+                    Some(s) => {
+                        steer = Some(s);
+                        words = text;
+                    }
                     // Someone talking near an open microphone asks for
                     // nothing, unless it is a navigation request.
                     None if hands_free && nav::parse(&text).is_none() => {}
@@ -509,6 +571,11 @@ impl Run<'_> {
                 ctl.talk_hold.store(false, Ordering::SeqCst);
             }
             if let Some(s) = steer {
+                // A key held without a word stops the page too; that is not
+                // something heard.
+                if !words.trim().is_empty() {
+                    (self.emit)(Event::Heard { text: words.trim().to_string(), done: true, command: Some(self.steer_caption(s)), task: true });
+                }
                 match s {
                     Steer::Stop => {
                         ctl.talk_hold.store(true, Ordering::SeqCst);

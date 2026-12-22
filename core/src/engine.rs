@@ -2,8 +2,11 @@
 //! and checks each named target, the safety gate decides, the action runs,
 //! the screen settles, and the model gets the result with a fresh look.
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+use crate::heard::Said;
 
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -30,6 +33,8 @@ pub use prompt::{declarations, declarations_for};
 /// reader and the task thread.
 pub struct Control {
     stop: AtomicBool,
+    /// It has told its result; only its thread is still ending.
+    over: AtomicBool,
     pause: AtomicBool,
     hold: Mutex<Option<bool>>,
     said: Mutex<Vec<String>>,
@@ -44,15 +49,23 @@ pub struct Control {
     gliding: AtomicBool,
     talk: Mutex<nav::Talk>,
     talk_hold: AtomicBool,
+    /// Words from the open microphone reached this run.
+    hands_free: AtomicBool,
     pub own_rects: Arc<Mutex<Vec<[f64; 4]>>>,
 }
 
 impl Control {
     pub fn new(own_rects: Arc<Mutex<Vec<[f64; 4]>>>) -> Self {
-        Self { stop: AtomicBool::new(false), pause: AtomicBool::new(false), hold: Mutex::new(None), said: Mutex::new(Vec::new()), audio: Mutex::new((Vec::new(), false)), partial: Mutex::new(String::new()), last_words: Mutex::new(None), gliding: AtomicBool::new(false), talk: Mutex::new(nav::Talk::default()), talk_hold: AtomicBool::new(false), own_rects }
+        Self { stop: AtomicBool::new(false), over: AtomicBool::new(false), pause: AtomicBool::new(false), hold: Mutex::new(None), said: Mutex::new(Vec::new()), audio: Mutex::new((Vec::new(), false)), partial: Mutex::new(String::new()), last_words: Mutex::new(None), gliding: AtomicBool::new(false), talk: Mutex::new(nav::Talk::default()), talk_hold: AtomicBool::new(false), hands_free: AtomicBool::new(false), own_rects }
     }
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
+    }
+    pub fn over(&self) {
+        self.over.store(true, Ordering::SeqCst);
+    }
+    pub fn is_over(&self) -> bool {
+        self.over.load(Ordering::SeqCst)
     }
     /// The user's voice for a spoken task, as it arrives.
     pub fn push_audio(&self, chunk: String) {
@@ -100,6 +113,11 @@ impl Control {
     fn take_hold(&self) -> Option<bool> {
         self.hold.lock().ok().and_then(|mut h| h.take())
     }
+    /// Words nobody held a key for were added to this run: from here on it
+    /// asks before risky steps, whoever started it.
+    pub fn heard_hands_free(&self) {
+        self.hands_free.store(true, Ordering::SeqCst);
+    }
     pub fn say(&self, text: &str) {
         if let Ok(mut s) = self.said.lock() {
             s.push(text.to_string());
@@ -125,9 +143,9 @@ pub struct Planner {
 
 /// A Gemini Live session opened ahead of time (when the command bar opens),
 /// so the next task skips the connection and setup. Used once, and only
-/// for the same address and model, within 30 s (an idle session may close).
+/// for the same address, model and language, within 30 s (an idle session may close).
 /// The flag says whether it carries the Chrome link's tools.
-type Prewarmed = (Instant, String, String, bool, Box<dyn Session>);
+type Prewarmed = (Instant, String, String, bool, String, Box<dyn Session>);
 static PREWARMED: Mutex<Option<Prewarmed>> = Mutex::new(None);
 
 /// Whether a task may offer the Chrome link's tools: the setting is on and
@@ -148,35 +166,52 @@ fn tools_with(game: bool, web: bool) -> (String, Value) {
     (system, decls)
 }
 
-pub fn prewarm(planner: &Planner, model: &str, web_link: bool) {
+pub fn prewarm(planner: &Planner, model: &str, web_link: bool, language: &str) {
     if !planner.url.starts_with("ws") {
         return;
     }
     let web = web_ready(web_link);
     if let Ok(g) = PREWARMED.lock() {
-        if g.as_ref().is_some_and(|(at, u, m, w, _)| at.elapsed() < Duration::from_secs(25) && *u == planner.url && m == model && *w == web) {
+        if g.as_ref().is_some_and(|(at, u, m, w, l, _)| at.elapsed() < Duration::from_secs(25) && *u == planner.url && m == model && *w == web && l == language) {
             return;
         }
     }
     let (system, decls) = tools_with(false, web);
-    let setup = live::setup_message(model, &system, decls, None);
+    let setup = live::setup_message(model, &system, decls, None, language);
     if let Ok(live) = Live::connect(&planner.url, planner.key.as_deref(), &setup) {
         if let Ok(mut g) = PREWARMED.lock() {
-            if let Some((_, _, _, _, old)) = g.replace((Instant::now(), planner.url.clone(), model.to_string(), web, Box::new(live))) {
+            if let Some((_, _, _, _, _, old)) = g.replace((Instant::now(), planner.url.clone(), model.to_string(), web, language.to_string(), Box::new(live))) {
                 old.close();
             }
         }
     }
 }
 
-fn take_prewarmed(url: &str, model: &str, web: bool) -> Option<Box<dyn Session>> {
-    let (at, u, m, w, s) = PREWARMED.lock().ok()?.take()?;
-    if at.elapsed() < Duration::from_secs(30) && u == url && m == model && w == web {
+fn take_prewarmed(url: &str, model: &str, web: bool, language: &str) -> Option<Box<dyn Session>> {
+    let (at, u, m, w, l, s) = PREWARMED.lock().ok()?.take()?;
+    if at.elapsed() < Duration::from_secs(30) && u == url && m == model && w == web && l == language {
         Some(s)
     } else {
         s.close();
         None
     }
+}
+
+/// Peak (of 32768) under which a microphone gave nothing at all.
+const STILL: u16 = 330;
+
+/// Calls the server took back never run and need no answer.
+fn drop_cancelled(events: &mut Vec<live::Event>) {
+    let gone: Vec<String> = events.iter().filter_map(|e| if let live::Event::Cancelled(ids) = e { Some(ids.clone()) } else { None }).flatten().collect();
+    if gone.is_empty() {
+        return;
+    }
+    for e in events.iter_mut() {
+        if let live::Event::Calls(c) = e {
+            c.retain(|c| !gone.contains(&c.id));
+        }
+    }
+    events.retain(|e| !matches!(e, live::Event::Cancelled(_)) && !matches!(e, live::Event::Calls(c) if c.is_empty()));
 }
 
 /// What happened to one action, for the loop.
@@ -392,6 +427,15 @@ struct Run<'a> {
     moves_sent: usize,
     /// A spoken task's words were already tried as a navigation request.
     nav_tried: bool,
+    /// What a spoken task said, as far as it is known.
+    heard: String,
+    /// The words are final; a late piece of the transcript only adds to them.
+    heard_all: bool,
+    /// A spoken task's audio, for a second look when the planner wrote
+    /// nothing down. Only in memory, for this task.
+    voice: Vec<String>,
+    /// What the planner sent while the user was still speaking.
+    early: Vec<live::Event>,
     t: Totals,
     start: Instant,
 }
@@ -462,19 +506,32 @@ impl Run<'_> {
         }
     }
 
+    /// The open microphone hears everyone in the room, so a run that took
+    /// words from it asks first, whatever the settings say.
+    fn hands_free(&self) -> bool {
+        self.cfg.hands_free || self.ctl.hands_free.load(Ordering::SeqCst)
+    }
+
+    /// Whether risky steps go ahead unasked: the user's setting, for what
+    /// they typed or held the talk key for.
+    fn bypass(&self) -> bool {
+        self.cfg.bypass && !self.hands_free()
+    }
+
     /// Wait for Go or Cancel. `None` when the user stopped the run. A hold
     /// never times out into going ahead.
     /// `sure`: the target was confirmed by name. Only then may the app's
     /// optional countdown go ahead by itself ("confirm"); a hold on a spot
-    /// nothing could check ("confirm_unchecked") always waits for the user.
+    /// nothing could check ("confirm_unchecked") always waits for the user,
+    /// and so does every hold of a hands-free run.
     fn wait_hold(&mut self, text: &str, r: [f64; 4], sure: bool) -> Option<bool> {
-        if self.cfg.bypass {
+        if self.bypass() {
             // Bypass: recorded, shown in the caption, not asked.
             self.t.held += 1;
             self.state(State::Acting, format!("{text} (not asked: bypass is on)"));
             return Some(true);
         }
-        self.wait_card(if sure { "confirm" } else { "confirm_unchecked" }, text, r)
+        self.wait_card(if sure && !self.hands_free() { "confirm" } else { "confirm_unchecked" }, text, r)
     }
 
     fn wait_card(&mut self, kind: &str, text: &str, r: [f64; 4]) -> Option<bool> {
@@ -593,20 +650,6 @@ impl Run<'_> {
         let p = Policy { react: Duration::from_secs(120), timeout: Duration::from_secs(125), near: 0, ..self.policy };
         let (changed, _) = self.act((-9999, -9999), p, |_| Ok(()))?;
         Ok(json!({"ok": true, "done_by_user": changed > 0.0, "screen_changed_percent": round1(changed)}))
-    }
-
-    /// Training data for a small local model (OXIDIVE_LOG_CANDIDATES=1,
-    /// off by default; it stays in the local run record): the task, the
-    /// numbered controls the planner saw, the control chosen and how it was
-    /// found. The step's result is in the same entry.
-    fn candidates(&self, label: &str, chosen: Option<&Element>, how: &str) -> Value {
-        json!({
-            "task": self.cfg.task,
-            "label": label,
-            "seen": self.rows.iter().enumerate().map(|(i, e)| json!([i + 1, e.role, e.name])).collect::<Vec<_>>(),
-            "chosen": chosen.map(|e| json!({"role": e.role, "name": e.name, "row": self.rows.iter().position(|r| r.name == e.name && r.role == e.role).map(|i| i + 1)})),
-            "how": how,
-        })
     }
 
     fn refuse(&mut self, label: &str, user_text: String, model_text: String) -> Next {
@@ -1225,6 +1268,8 @@ impl Run<'_> {
                 return Ok(Next::Failed(v));
             }
         }
+        // The controls as the planner saw them, before the click changes them.
+        let seen = (!self.cfg.control_log.is_empty() && call.name == "click" && self.cfg.mode == Mode::Act && self.private().is_none()).then(|| self.cached.clone());
         let next = self.execute_inner(call, a, &mut entry)?;
         if let Some(c) = self.cmd_to_act.take() {
             entry["cmd_to_act_ms"] = json!(c.round());
@@ -1394,6 +1439,17 @@ impl Run<'_> {
             }
         }
         entry["result"] = result;
+        if let Some(seen) = seen {
+            let app = entry["app"].as_str().unwrap_or("").to_string();
+            if !safety::is_excluded(&app, &self.cfg.excluded_apps) {
+                // A spoken task has no text of its own: the words this Mac heard.
+                let heard = self.ctl.partial();
+                let task = if self.cfg.task.trim().is_empty() { heard } else { self.cfg.task.clone() };
+                let row = crate::control_log::row(&task, &app, &seen, self.points, &entry);
+                // Never in the way of the task: a full disk only loses the line.
+                let _ = crate::control_log::append(std::path::Path::new(&self.cfg.control_log), &row);
+            }
+        }
         (self.emit)(Event::Step { entry });
         Ok(next)
     }
@@ -1588,9 +1644,6 @@ impl Run<'_> {
                     self.t.unverified += 1;
                 }
                 entry["target"] = json!({"x": x.round(), "y": y.round(), "what": what, "how": how, "verified": verified, "aim_off_by": ((x - aim.0).powi(2) + (y - aim.1).powi(2)).sqrt().round()});
-                if log_candidates_on() {
-                    entry["candidates"] = self.candidates(&label, el.as_ref(), how);
-                }
                 let caption = match (right, count) {
                     (true, _) => format!("Right-click {shown}"),
                     (false, 2) => format!("Double-click {shown}"),
@@ -1622,7 +1675,7 @@ impl Run<'_> {
                         let owner = self.d.owner_at(x, y).unwrap_or_default();
                         let grants = safety::grants_access(&label) || safety::grants_access(&name) || (link_prompt && (low(&label) == "allow" || low(&name) == "allow"));
                         let prompt = (safety::system_prompt_owner(&owner) && owner != self.d.front_app().unwrap_or_default()) || (grants && !safety::task_grants(&self.cfg.task));
-                        if prompt && self.cfg.bypass {
+                        if prompt && self.bypass() {
                             let who = if owner.is_empty() { "the app".to_string() } else { owner.clone() };
                             entry["permission_prompt"] = json!({"owner": who, "button": shown, "answered": "auto-allowed (bypass is on)"});
                             self.t.held += 1;
@@ -2220,7 +2273,7 @@ impl Run<'_> {
                     Some(true) => {
                         // The user had the mouse: forget where we left it.
                         self.pointer = None;
-                        let reply = self.ctl.take_said().join(" ");
+                        let reply = self.added().join(" ");
                         let mut r = json!({"ok": true, "note": "the user says they are done; look at the new screenshot before going on"});
                         if !reply.is_empty() {
                             r["user_says"] = json!(reply);
@@ -2954,7 +3007,7 @@ impl Run<'_> {
     /// something, judged by Gemini Decision 2 from the text nearest to it.
     /// Any error (no key, no network) leaves the click as it was.
     fn risky_click(&mut self, button: &str, at: (f64, f64), all: &[Element], entry: &mut Value) -> bool {
-        if !self.cfg.check_risky || self.cfg.bypass {
+        if !self.cfg.check_risky || self.bypass() {
             return false;
         }
         let Some(key) = self.cfg.decision_key.clone().or_else(|| self.cfg.key.clone()).or_else(|| std::env::var("GEMINI_API_KEY").ok()).filter(|k| !k.is_empty()) else {
@@ -3360,7 +3413,7 @@ The assistant reports: {summary}", self.cfg.task.trim());
         // link's when it was ready then), not the game ones.
         let decls = self.declarations();
         if handle.is_none() && !self.cfg.game && self.mcp.is_empty() {
-            if let Some(s) = take_prewarmed(&self.planner.url, &self.cfg.model, self.web_on) {
+            if let Some(s) = take_prewarmed(&self.planner.url, &self.cfg.model, self.web_on, &self.cfg.language) {
                 return Ok(s);
             }
         }
@@ -3380,7 +3433,7 @@ The assistant reports: {summary}", self.cfg.task.trim());
             h.reasoning = Some(self.cfg.reasoning.clone()).filter(|r| !r.is_empty());
             return Ok(Box::new(h));
         }
-        let setup = live::setup_message(&self.cfg.model, &self.system(), decls, handle);
+        let setup = live::setup_message(&self.cfg.model, &self.system(), decls, handle, &self.cfg.language);
         Ok(Box::new(Live::connect(&self.planner.url, self.planner.key.as_deref(), &setup)?))
     }
 
@@ -3397,6 +3450,7 @@ The assistant reports: {summary}", self.cfg.task.trim());
         let start = Instant::now();
         let mut sent = 0usize;
         let mut loud_windows = 0usize;
+        let (mut top, mut bytes, mut answered_at) = (0u16, 0usize, 0usize);
         // Act while speaking (OXIDIVE_EARLY=0 turns it off, to compare).
         let early_on = self.cfg.mode == Mode::Act && std::env::var("OXIDIVE_EARLY").map(|v| v != "0").unwrap_or(true);
         let mut heard = String::new();
@@ -3479,11 +3533,41 @@ The assistant reports: {summary}", self.cfg.task.trim());
                 let pcm = base64::engine::general_purpose::STANDARD.decode(c).unwrap_or_default();
                 for w in pcm.chunks(3200) {
                     let peak = w.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]).unsigned_abs()).max().unwrap_or(0);
+                    top = top.max(peak);
                     if peak > 1500 {
                         loud_windows += 1;
                     }
                 }
+                bytes += pcm.len();
             }
+            // What the planner sent meanwhile: its transcript shows the words
+            // as they come. A call can answer a pause in the speech; it only
+            // stands when no more was said after it.
+            for e in live.arrived()? {
+                match e {
+                    live::Event::Heard(t) => self.heard_piece(&t),
+                    e => {
+                        if matches!(e, live::Event::Calls(_)) {
+                            answered_at = loud_windows;
+                        }
+                        self.early.push(e);
+                    }
+                }
+            }
+            drop_cancelled(&mut self.early);
+            if !self.early.is_empty() && loud_windows >= answered_at + 2 {
+                for e in std::mem::take(&mut self.early) {
+                    match e {
+                        live::Event::Calls(c) => {
+                            let r: Vec<_> = c.into_iter().map(|c| (c, skipped("the user was still speaking, so this did not run: listen to the whole request first"))).collect();
+                            live.send_results(&r, None)?;
+                        }
+                        e @ (live::Event::GoAway | live::Event::Closed) => self.early.push(e),
+                        _ => {}
+                    }
+                }
+            }
+            self.voice.extend(chunks.iter().cloned());
             // OXIDIVE_DUMP_AUDIO=file keeps what was sent, to check the microphone path.
             if let Ok(path) = std::env::var("OXIDIVE_DUMP_AUDIO") {
                 use base64::Engine as _;
@@ -3524,12 +3608,15 @@ The assistant reports: {summary}", self.cfg.task.trim());
                     }
                 }
                 if !done_early.is_empty() {
-                    live.send_text(&format!("While the user was still speaking, these parts of the request were already done; do not do them again, go on with the rest: {}", done_early.join("; ")))?;
+                    self.note(live, &format!("While the user was still speaking, these parts of the request were already done; do not do them again, go on with the rest: {}", done_early.join("; ")))?;
                 }
                 live.end_audio()?;
-                (self.emit)(Event::Step { entry: json!({"action": "listen", "args": {}, "result": {"ok": sent > 0, "audio_chunks": sent, "ms": ms(start.elapsed()).round()}}) });
+                let level = f64::from(top) / 32768.0;
+                (self.emit)(Event::Step { entry: json!({"action": "listen", "args": {"seconds": (bytes as f64 / 3200.0).round() / 10.0, "level": (level * 1000.0).round() / 1000.0, "language": self.cfg.language}, "result": {"ok": sent > 0, "audio_chunks": sent, "loud_windows": loud_windows, "ms": ms(start.elapsed()).round()}}) });
                 self.state(State::Thinking, "Looking at the screen");
-                return Ok(if loud_windows >= 3 { Spoken::Voice } else { Spoken::Silence });
+                // A quiet voice is for the transcripts to judge; only a
+                // microphone with nothing in it is not worth asking about.
+                return Ok(if top >= STILL { Spoken::Voice } else { Spoken::Silence });
             }
             std::thread::sleep(Duration::from_millis(15));
         }
@@ -3546,7 +3633,13 @@ The assistant reports: {summary}", self.cfg.task.trim());
         old.close();
         let jpeg = self.look()?;
         live.send_frame(&jpeg)?;
-        live.send_text(&format!("The connection was renewed. {}\n{note}\nContinue from the screen as it is now.", opening(self.cfg)))?;
+        // A spoken task is over by now: the planner gets its words.
+        let mut cfg = self.cfg.clone();
+        if cfg.spoken && !self.heard.trim().is_empty() {
+            cfg.spoken = false;
+            cfg.task = self.heard.clone();
+        }
+        live.send_text(&format!("The connection was renewed. {}\n{note}\nContinue from the screen as it is now.", opening(&cfg)))?;
         Ok(())
     }
 
@@ -3584,6 +3677,112 @@ The assistant reports: {summary}", self.cfg.task.trim());
         Some(self.run_instant(vec![("click".into(), json!({"label": e.name, "x": g(x, self.points.0), "y": g(y, self.points.1)}))]))
     }
 
+    /// The planner's transcript of the user's voice comes in pieces; what is
+    /// shown is all of it so far.
+    fn heard_piece(&mut self, piece: &str) {
+        self.heard.push_str(piece);
+        (self.emit)(Event::Heard { text: self.heard.trim().to_string(), done: self.heard_all, command: None, task: true });
+    }
+
+    /// Something for the planner to know. In a spoken task it must not be a
+    /// turn, which would be answered before the request is heard.
+    fn note(&self, live: &mut Box<dyn Session>, text: &str) -> Result<()> {
+        if self.cfg.spoken { live.send_context(text, None) } else { live.send_text(text) }
+    }
+
+    /// After the talk key: nothing the planner sends runs before the words of
+    /// the request are known. Usually they are there first and this costs
+    /// nothing. The transcript is a separate output that can come late or not
+    /// at all, so without a clear one the Mac's own words count, and the same
+    /// audio goes through the voice lane as well, while the planner's words
+    /// may still come. Returns what the planner sent so far, or None when no
+    /// request was heard.
+    fn hear_out(&mut self, live: &mut Box<dyn Session>) -> Result<Option<Vec<live::Event>>> {
+        let up = Instant::now();
+        let mut got = std::mem::take(&mut self.early);
+        let mut second: Option<Receiver<String>> = None;
+        let mut words: Option<String> = None;
+        loop {
+            if self.ctl.stopped() {
+                return Ok(Some(Vec::new()));
+            }
+            let said = crate::heard::judge(&self.heard);
+            // One word that the planner acts on by name: what it wrote down
+            // and what it understood are separate, and they agree.
+            let agreed = said == Said::Perhaps && got.iter().any(|e| matches!(e, live::Event::Calls(c) if c.iter().any(|c| crate::heard::names(&c.args, &self.heard))));
+            if said == Said::Clear || agreed {
+                self.words_known("planner", up);
+                return Ok(Some(got));
+            }
+            let mac = self.ctl.partial();
+            if crate::heard::judge(&mac) != Said::Nothing {
+                self.heard = mac;
+                self.words_known("mac", up);
+                return Ok(Some(got));
+            }
+            if let Some(Ok(w)) = second.as_ref().map(Receiver::try_recv) {
+                words = Some(w);
+            }
+            if let Some(w) = &words {
+                let sure = crate::heard::judge(w);
+                if sure != Said::Nothing {
+                    self.heard = w.clone();
+                    self.words_known("second transcript", up);
+                    // The planner did not notice the voice: it gets the words.
+                    if !got.iter().any(|e| matches!(e, live::Event::Calls(_) | live::Event::TurnComplete | live::Event::Closed)) {
+                        live.send_text(&format!("The user said: {}", self.heard))?;
+                    }
+                    return Ok(Some(got));
+                }
+                // Two transcripts of the same audio without a request in it.
+                if up.elapsed() > Duration::from_millis(1200) {
+                    return Ok(None);
+                }
+            }
+            if up.elapsed() > Duration::from_millis(6000) {
+                return Ok(None);
+            }
+            let ended = got.iter().any(|e| matches!(e, live::Event::Calls(_) | live::Event::TurnComplete | live::Event::Closed));
+            if second.is_none() && (ended || said == Said::Perhaps || up.elapsed() > Duration::from_millis(400)) {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let (url, key, language, audio) = (self.planner.url.clone(), self.planner.key.clone(), self.cfg.language.clone(), self.voice.clone());
+                std::thread::spawn(move || {
+                    let _ = tx.send(crate::voice::transcribe(&url, key.as_deref(), &language, &audio).unwrap_or_else(|e| {
+                        eprintln!("second transcript: {e:#}");
+                        String::new()
+                    }));
+                });
+                second = Some(rx);
+            }
+            if !got.iter().any(|e| matches!(e, live::Event::Closed)) {
+                for e in live.arrived()? {
+                    match e {
+                        live::Event::Heard(t) => self.heard_piece(&t),
+                        e => got.push(e),
+                    }
+                }
+                drop_cancelled(&mut got);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// What the user said or typed to the running task, with a row for each.
+    fn added(&mut self) -> Vec<String> {
+        let said = self.ctl.take_said();
+        for t in &said {
+            (self.emit)(Event::Step { entry: json!({"action": "user_adds", "args": {"text": t}, "result": {"ok": true}}) });
+        }
+        said
+    }
+
+    fn words_known(&mut self, by: &str, up: Instant) {
+        self.heard_all = true;
+        let text = self.heard.trim().to_string();
+        (self.emit)(Event::Heard { text: text.clone(), done: true, command: None, task: true });
+        (self.emit)(Event::Step { entry: json!({"action": "heard", "args": {"text": text}, "result": {"ok": true, "by": by, "ms_after_key_up": ms(up.elapsed()).round()}}) });
+    }
+
     /// Once the talk key is up: whether the words are a navigation request,
     /// carried out here. Tried once. The recognizer's last words can come a
     /// moment after the key: worth a short wait when what it heard so far is
@@ -3607,8 +3806,9 @@ The assistant reports: {summary}", self.cfg.task.trim());
         let words = nav::spoken_words(self.ctl, Duration::from_millis(wait));
         let parsed = crate::nav::parse(&words);
         let waited = ms(t.elapsed()).round();
-        (self.emit)(Event::Step { entry: json!({"action": "local_words", "args": {"words": words}, "result": {"ok": parsed.is_some(), "waited_ms": waited}}) });
+        (self.emit)(Event::Step { entry: json!({"action": "local_words", "args": {"words": &words}, "result": {"ok": parsed.is_some(), "waited_ms": waited}}) });
         let Some(n) = parsed else { return Ok(None) };
+        self.heard = words;
         let r = self.run_nav(&n)?;
         self.t.local |= r.is_some();
         Ok(r)
@@ -3621,8 +3821,8 @@ The assistant reports: {summary}", self.cfg.task.trim());
         if !self.cfg.spoken || !self.cfg.local_words || self.cfg.game || !self.mcp.is_empty() || !self.planner.url.starts_with("ws") {
             return Ok(None);
         }
-        let (url, key, model, web) = (self.planner.url.clone(), self.planner.key.clone(), self.cfg.model.clone(), self.web_on);
-        let warm = std::thread::spawn(move || prewarm(&Planner { url, key }, &model, web));
+        let (url, key, model, web, language) = (self.planner.url.clone(), self.planner.key.clone(), self.cfg.model.clone(), self.web_on, self.cfg.language.clone());
+        let warm = std::thread::spawn(move || prewarm(&Planner { url, key }, &model, web, &language));
         self.state(State::Thinking, "Listening");
         while !warm.is_finished() && !self.ctl.stopped() {
             if self.ctl.audio_ended() {
@@ -3672,17 +3872,27 @@ The assistant reports: {summary}", self.cfg.task.trim());
         // before a second message arrives.
         let pointer = self.pointer_note().map(|n| format!("\n{n}")).unwrap_or_default();
         let jpeg = self.look()?;
-        live.send_frame(&jpeg)?;
+        if !self.cfg.spoken {
+            live.send_frame(&jpeg)?;
+        }
         let ctx = self.context();
         self.start_kind_check(&jpeg);
-        live.send_text(&(format!(
+        let intro = format!(
             "{}\nThe frontmost app is {}; use what is already open instead of launching it again.\nIts visible controls, by name: {}{}{}",
             opening(self.cfg),
             ctx["frontmost_app"].as_str().unwrap_or("unknown"),
             ctx["visible_controls"].as_str().unwrap_or(""),
             ctx["notes_for_this_app"].as_str().map(|n| format!("\nThe user's notes for this app: {n}")).unwrap_or_default(),
             ctx["grid_text"].as_str().map(|g| format!("\nA grid of texts in the front window, read exactly (grid_text: rows top to bottom, cells left to right, '.' empty):\n{g}")).unwrap_or_default()
-        ) + &pointer))?;
+        ) + &pointer;
+        // A spoken task: this is only what the planner should know. Sent as a
+        // turn, it was answered at once, before a word was said, and that
+        // answer waited to be carried out when the talk key came up.
+        if self.cfg.spoken {
+            live.send_context(&intro, Some(&jpeg))?;
+        } else {
+            live.send_text(&intro)?;
+        }
         // Experiment (OXIDIVE_FAST_PICK=1, after Hover): clicks the planner
         // would surely make are picked by one Decision 2 pass each (about
         // 0.4 s) before the planner's first look; anything unclear, risky or
@@ -3691,23 +3901,31 @@ The assistant reports: {summary}", self.cfg.task.trim());
         // with the mouse on a control names that control for the planner and
         // marks it on screen.
         if !picked.is_empty() {
-            live.send_text(&format!("Already done for this task before this look (clicked by a quick picker; check the screen): {}", picked.join(", then ")))?;
+            self.note(&mut live, &format!("Already done for this task before this look (clicked by a quick picker; check the screen): {}", picked.join(", then ")))?;
         }
         if let Some(line) = lean_first.filter(|l| !l.is_empty()) {
-            live.send_text(&format!("Already done for this task before this look: {line}"))?;
+            self.note(&mut live, &format!("Already done for this task before this look: {line}"))?;
         }
         let spoken = if self.cfg.spoken { self.stream_spoken_task(&mut live)? } else { Spoken::Voice };
         if let Spoken::Done(r) = spoken {
             live.close();
             return Ok(r);
         }
-        if matches!(spoken, Spoken::Silence) {
-            let msg = if self.cfg.language.starts_with("vi") {
-                "Mình chưa nghe thấy yêu cầu. Giữ phím Option bên phải, nói việc cần làm rồi thả ra."
-            } else {
-                "I didn't hear a task. Hold Right Option, say what to do, then let go."
-            };
-            return Ok((Outcome::NeedsYou, msg.into()));
+        let mut first = None;
+        if self.cfg.spoken {
+            first = if matches!(spoken, Spoken::Silence) { None } else { self.hear_out(&mut live)? };
+            self.voice = Vec::new();
+            if first.is_none() {
+                live.close();
+                (self.emit)(Event::Heard { text: String::new(), done: true, command: None, task: true });
+                (self.emit)(Event::Step { entry: json!({"action": "heard", "args": {"text": ""}, "result": {"ok": false, "error": "no clear words, so nothing was done"}}) });
+                let msg = if self.cfg.language.starts_with("vi") {
+                    "Mình không nghe rõ yêu cầu nên chưa làm gì. Bạn nói lại giúp mình nhé."
+                } else {
+                    "I didn't hear a clear request, so I did nothing. Please say it again."
+                };
+                return Ok((Outcome::NeedsYou, msg.into()));
+            }
         }
         let mut waiting_since = Instant::now();
         let mut said = String::new();
@@ -3719,7 +3937,11 @@ The assistant reports: {summary}", self.cfg.task.trim());
             // A long task outlives connections: a silent or dropped planner is
             // reconnected with growing pauses (1, 2, 4… up to 30 s), and only
             // eight failures in a row with no progress between end the task.
-            let events = match live.next_events(Duration::from_secs(45), &|| ctl.stopped()) {
+            let next = match first.take().filter(|e: &Vec<live::Event>| !e.is_empty()) {
+                Some(ev) => Ok(ev),
+                None => live.next_events(Duration::from_secs(45), &|| ctl.stopped()),
+            };
+            let events = match next {
                 Ok(ev) => ev,
                 Err(e) if !e.to_string().contains("refused the API key") && !e.to_string().contains("quota") => {
                     eprintln!("planner: {e:#}; reconnecting");
@@ -3735,12 +3957,15 @@ The assistant reports: {summary}", self.cfg.task.trim());
                         said.push_str(&t);
                         (self.emit)(Event::Said { text: t });
                     }
-                    live::Event::Heard(t) => (self.emit)(Event::Heard { text: t, done: false }),
+                    live::Event::Heard(t) => self.heard_piece(&t),
                     live::Event::Audio(data) => {
                         if self.cfg.speak {
                             (self.emit)(Event::Speech { data });
                         }
                     }
+                    // A call is carried out as it is read; one taken back
+                    // while the user spoke never got this far.
+                    live::Event::Cancelled(_) => {}
                     live::Event::GoAway => renew = true,
                     live::Event::Closed => {
                         reconnects += 1;
@@ -3946,7 +4171,7 @@ The assistant reports: {summary}", self.cfg.task.trim());
                             turn_trace(&json!({"think_ms": think.round(), "look_ms": self.turn_look_ms.round(), "fast": self.turn_fast, "keys": keys_in_reply, "calls": calls.len(), "settle_ms": (self.t.settle - settle_before).round()}));
                         }
                         self.state(State::Thinking, "Looking at the screen");
-                        let more = self.ctl.take_said();
+                        let more = self.added();
                         // The text lane: after a reply of keys only, with the grid
                         // known and its lattice settled, the next keys come from
                         // lean, stateless text turns (lean.rs) until the model asks
@@ -4233,7 +4458,7 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         turn_look_ms: 0.0,
         turn_fast: false,
         moves_sent: 0,
-        nav_tried: false,
+        nav_tried: false, heard: String::new(), heard_all: false, voice: Vec::new(), early: Vec::new(),
         t: Totals::default(),
         start: Instant::now(),
     };
@@ -4578,10 +4803,4 @@ fn auto_game(cfg: &TaskConfig, d: &mut dyn Desktop) -> Option<TaskConfig> {
             None
         }
     }
-}
-
-/// OXIDIVE_LOG_CANDIDATES=1: each click by name writes the controls seen and
-/// the one chosen into the local run record (see `Run::candidates`).
-fn log_candidates_on() -> bool {
-    std::env::var("OXIDIVE_LOG_CANDIDATES").is_ok_and(|v| v == "1")
 }

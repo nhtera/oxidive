@@ -74,6 +74,10 @@ fn open_desktop(fake: bool) -> Result<Box<dyn Desktop>> {
         #[cfg(debug_assertions)]
         if let Ok(path) = std::env::var("OXIDIVE_FAKE_PAGE") {
             d.page = Some(fake_page(path));
+            if let Ok(app) = std::env::var("OXIDIVE_FAKE_FRONT") {
+                d.slideshow = Some(app == "Keynote");
+                d.front = app;
+            }
         }
         return Ok(Box::new(d));
     }
@@ -170,7 +174,10 @@ fn planner_with_key(cfg: &TaskConfig, fake: bool) -> Result<(Planner, Option<Moc
         let m = stand_in(&labels)?;
         return Ok((Planner { url: m.url.clone(), key: None }, Some(m)));
     }
-    if fake {
+    // OXIDIVE_FAKE_PLANNER=real: the real planner over the pretend screen, to
+    // see what it makes of speech (debug builds).
+    let real = cfg!(debug_assertions) && std::env::var("OXIDIVE_FAKE_PLANNER").is_ok_and(|v| v == "real");
+    if fake && !real {
         let m = fake_planner()?;
         return Ok((Planner { url: m.url.clone(), key: None }, Some(m)));
     }
@@ -246,6 +253,8 @@ fn serve(fake: bool) -> Result<()> {
     // The last run's undo plan, kept for an Undo from the receipt card.
     let last_undo: Arc<Mutex<Vec<UndoStep>>> = Arc::new(Mutex::new(Vec::new()));
     let mut current: Option<(Arc<Control>, std::thread::JoinHandle<()>)> = None;
+    // Held by a task for as long as its thread lives, so two never act at once.
+    let turn: Arc<Mutex<()>> = Arc::new(Mutex::new(()));
     // The running task was spoken: the talk key's audio goes to it.
     let mut spoken_task = false;
     for line in std::io::stdin().lock().lines() {
@@ -264,7 +273,10 @@ fn serve(fake: bool) -> Result<()> {
         let running = current.as_ref().filter(|(_, h)| !h.is_finished()).map(|(c, _)| c.clone());
         match cmd {
             Command::Start(cfg) => {
-                if running.is_some() {
+                // One that was told to stop, or has said it is done, is on its
+                // way out: the new one waits for it on its own thread, where
+                // Stop still reaches it.
+                if running.as_ref().is_some_and(|c| !c.stopped() && !c.is_over()) {
                     emit(Event::Error { text: "a task is already running".into() });
                     continue;
                 }
@@ -276,10 +288,22 @@ fn serve(fake: bool) -> Result<()> {
                 let ctl = Arc::new(Control::new(own_rects.clone()));
                 let (c2, emit2, undo2) = (ctl.clone(), emit.clone(), last_undo.clone());
                 let mut cfg = cfg;
+                let turn = turn.clone();
                 let handle = std::thread::spawn(move || {
+                    let _turn = match my_turn(&turn, &c2) {
+                        Ok(g) => g,
+                        Err((outcome, why)) => {
+                            emit2(ended(outcome, why));
+                            return;
+                        }
+                    };
                     let rec = recorder(&cfg.task);
                     let emit3 = emit2.clone();
+                    let c3 = c2.clone();
                     let log = move |e: Event| {
+                        if matches!(e, Event::Done(_)) {
+                            c3.over();
+                        }
                         if let Some(r) = &rec {
                             if let (Ok(line), Ok(mut f)) = (serde_json::to_string(&e), r.lock()) {
                                 let _ = writeln!(f, "{line}");
@@ -315,6 +339,8 @@ fn serve(fake: bool) -> Result<()> {
             Command::Stop => {
                 if let Some(c) = running {
                     c.stop();
+                    // The talk key's audio is no longer its own.
+                    spoken_task = false;
                 }
             }
             Command::Pause => {
@@ -332,8 +358,11 @@ fn serve(fake: bool) -> Result<()> {
                     c.answer_hold(go);
                 }
             }
-            Command::Say { text } => {
+            Command::Say { text, hands_free } => {
                 if let Some(c) = running {
+                    if hands_free {
+                        c.heard_hands_free();
+                    }
                     c.say(&text);
                 }
             }
@@ -349,7 +378,7 @@ fn serve(fake: bool) -> Result<()> {
                     std::thread::spawn(move || {
                         // Only a real planner: a stand-in lives with its task.
                         if let Ok((planner, None)) = planner_for(&cfg, fake) {
-                            oxidive_core::engine::prewarm(&planner, &cfg.model, cfg.web_link);
+                            oxidive_core::engine::prewarm(&planner, &cfg.model, cfg.web_link, &cfg.language);
                         }
                     });
                 }
@@ -403,13 +432,12 @@ fn serve(fake: bool) -> Result<()> {
                     continue;
                 }
                 let emit2 = emit.clone();
+                let turn = turn.clone();
                 let handle = std::thread::spawn(move || {
+                    let _turn = turn.lock().unwrap_or_else(|e| e.into_inner());
                     let result = open_desktop(fake).and_then(|mut d| run_undo(&steps, d.as_mut(), &*emit2));
                     let summary = result.unwrap_or_else(|e| format!("Undo failed: {e:#}"));
-                    emit2(Event::Done(Receipt {
-                        outcome: Outcome::Done, summary, looks: 0, actions: 0, secs: 0.0, think_ms: 0.0, find_ms: 0.0, settle_ms: 0.0, look_ms: 0.0,
-                        refused: 0, held: 0, unverified: 0, undo: vec![], undo_partial: false, reconnects: 0,
-                    }));
+                    emit2(ended(Outcome::Done, summary));
                 });
                 current = Some((Arc::new(Control::new(own_rects.clone())), handle));
             }
@@ -421,6 +449,34 @@ fn serve(fake: bool) -> Result<()> {
         let _ = h.join();
     }
     Ok(())
+}
+
+/// Wait up to 2 s for the task before this one, which was told to stop.
+fn my_turn<'a>(turn: &'a Mutex<()>, ctl: &Control) -> std::result::Result<std::sync::MutexGuard<'a, ()>, (Outcome, String)> {
+    let t = std::time::Instant::now();
+    loop {
+        match turn.try_lock() {
+            Ok(g) => return Ok(g),
+            // A task that panicked is over too.
+            Err(std::sync::TryLockError::Poisoned(e)) => return Ok(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
+        if ctl.stopped() {
+            return Err((Outcome::Stopped, "Stopped".into()));
+        }
+        if t.elapsed() > Duration::from_secs(2) {
+            return Err((Outcome::Failed, "The task before this one is still stopping, so this one did not start. Try again in a moment.".into()));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// A receipt for something that took no looks and no actions of its own.
+fn ended(outcome: Outcome, summary: String) -> Event {
+    Event::Done(Receipt {
+        outcome, summary, looks: 0, actions: 0, secs: 0.0, think_ms: 0.0, find_ms: 0.0, settle_ms: 0.0, look_ms: 0.0,
+        refused: 0, held: 0, unverified: 0, undo: vec![], undo_partial: false, reconnects: 0,
+    })
 }
 
 fn arg(args: &[String], key: &str) -> Option<String> {
@@ -514,7 +570,7 @@ fn run(args: &[String], fake: bool) -> Result<()> {
     }
     // --prewarm: open the planner session first, as the command bar does.
     if args.iter().any(|a| a == "--prewarm") {
-        oxidive_core::engine::prewarm(&planner, &cfg.model, cfg.web_link);
+        oxidive_core::engine::prewarm(&planner, &cfg.model, cfg.web_link, &cfg.language);
     }
     // Terminal runs are recorded too, so they can be replayed.
     let rec = if fake { None } else { recorder(&cfg.task) };
@@ -560,7 +616,7 @@ fn transcribe(args: &[String]) -> Result<()> {
     let t0 = std::time::Instant::now();
     std::thread::spawn(move || {
         oxidive_core::voice::run(&url, rx, &move |e| {
-            if let Event::Heard { text, done } = &e {
+            if let Event::Heard { text, done, .. } = &e {
                 println!("{:>6.0} ms  {} {text}", t0.elapsed().as_secs_f64() * 1e3, if *done { "FINAL" } else { "     " });
                 if *done {
                     *d2.lock().unwrap() = Some(text.clone());
@@ -619,7 +675,7 @@ fn doctor() -> Result<()> {
         let t = std::time::Instant::now();
         // OXIDIVE_MODEL checks another Live model with the same setup.
         let model = std::env::var("OXIDIVE_MODEL").ok().filter(|m| !m.trim().is_empty()).unwrap_or_else(|| "gemini-3.8-live".into());
-        let planner = oxidive_core::live::Live::connect(&url, Some(k), &oxidive_core::live::setup_message(&model, "ping", oxidive_core::engine::declarations(), None));
+        let planner = oxidive_core::live::Live::connect(&url, Some(k), &oxidive_core::live::setup_message(&model, "ping", oxidive_core::engine::declarations(), None, ""));
         match planner {
             Ok(l) => {
                 println!("ok   planner {model} answers ({:.0} ms)", t.elapsed().as_secs_f64() * 1e3);

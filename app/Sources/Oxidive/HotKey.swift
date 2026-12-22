@@ -28,7 +28,8 @@ final class HotKey {
     }
 }
 
-/// Double Escape, anywhere. The global monitor needs Accessibility, which
+/// Double Escape within a second, anywhere: the pace other Mac assistants
+/// have taught people, and a hurried hand is not a precise one. The global monitor needs Accessibility, which
 /// Oxidive has to have anyway.
 final class DoubleEscape {
     private var last = Date.distantPast
@@ -36,9 +37,9 @@ final class DoubleEscape {
 
     init(action: @escaping () -> Void) {
         let handle: (NSEvent) -> Void = { [weak self] e in
-            guard let self, e.keyCode == UInt16(kVK_Escape) else { return }
+            guard let self, e.keyCode == UInt16(kVK_Escape), !e.isARepeat else { return }
             let now = Date()
-            if now.timeIntervalSince(self.last) < 0.45 {
+            if now.timeIntervalSince(self.last) < 1 {
                 self.last = .distantPast
                 action()
             } else {

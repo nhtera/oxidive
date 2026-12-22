@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.12.26, 2026-12-22
+
+- See what Oxidive heard. The sentence stays above the bar while the task runs and on its result. Click it to correct it: the task starts again with your words. The Flight Recorder keeps the sentence, which recognizer wrote it down, how loud the sound was, and a button to copy it.
+- Nothing heard, nothing done. When no words were recognized, Oxidive says "Didn't catch that" and leaves the screen alone. Before, silence or a cut-off request could start a task that nobody asked for. In 60 tests with silence, hum and noise it did nothing each time; 72 of 72 recorded requests in Vietnamese and English were heard.
+- Hands-free requests always ask before they send, delete, pay or allow something, also when Settings says never to ask, because an open microphone hears everyone in the room. Click Go to allow one; a spoken "go" does not count. Requests you type, or hold the talk key for, work as before.
+- A new command bar: it moves with your voice while you speak, has a microphone button, shrinks to a corner pill while it works, and opens on a click. The question card shows what you asked for, and its buttons stay readable when another app is in front.
+- Keys: Command+D in the bar starts talking and sends, Esc drops it. Esc twice within a second stops a task. Return in the empty box continues a paused one. Control+Space can open the bar (Settings), after you turn off the macOS shortcut that uses it to switch the input language.
+- Scrolling by voice works when a window, such as Oxidive's own bar, lies over the middle of the page. A scroll that did not move the page is tried once more, and "already at the end" is said only when the page really is there.
+- Fixed a fault in microphone capture that put a wrong sample into the sound 20 times a second.
+- Control log for training a small on-device model, off by default and without a switch in Settings; it replaces the candidate logging of 0.12.25. When turned on, it writes the task's text and the names of the controls on screen to a file on this Mac. Nothing is sent anywhere.
+- Known limits: a misheard word can still start the wrong task, so look at the sentence above the bar. Someone else's words can start a task while the microphone is open. A request of one word is sometimes heard and still not acted on: "undo" worked 18 times of 20 and "hoàn tác" 15 of 20 on a pretend desktop; the other times nothing was done. English voice navigation is measured for "scroll down" and the phrases listed under 0.12.24, not beyond them.
+
 ## 0.12.25, 2026-12-22
 
 - Optional, off by default: Oxidive can keep, in its local run record only, the controls it saw at each click by name and the one it chose, to help train a small on-device model. Nothing is sent anywhere. Turn it on with the hidden setting logCandidates (or OXIDIVE_LOG_CANDIDATES=1).

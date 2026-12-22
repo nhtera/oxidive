@@ -37,13 +37,6 @@ final class Core {
         let p = Process()
         p.executableURL = executable
         p.arguments = ["serve"] + (fake ? ["--fake"] : [])
-        // Hidden setting (defaults write <bundle id> logCandidates -bool YES):
-        // each click by name logs the controls seen into the local run record.
-        if UserDefaults.standard.bool(forKey: "logCandidates") {
-            var env = ProcessInfo.processInfo.environment
-            env["OXIDIVE_LOG_CANDIDATES"] = "1"
-            p.environment = env
-        }
         let inPipe = Pipe(), outPipe = Pipe(), errPipe = Pipe()
         p.standardInput = inPipe
         p.standardOutput = outPipe

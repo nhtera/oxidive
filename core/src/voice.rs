@@ -141,7 +141,7 @@ pub fn run(url: &str, rx: Receiver<VoiceMsg>, emit: &dyn Fn(Event)) {
                     .unwrap_or_default();
                 let _ = std::fs::remove_file(&path);
                 pcm.clear();
-                emit(Event::Heard { text: heard.trim().to_string(), done: true });
+                emit(Event::Heard { text: heard.trim().to_string(), done: true, command: None, task: false });
             }
             Some(VoiceMsg::End) => {
                 if let Some(l) = live.as_mut() {
@@ -161,10 +161,10 @@ pub fn run(url: &str, rx: Receiver<VoiceMsg>, emit: &dyn Fn(Event)) {
                     if let Some(t) = heard(&v) {
                         last_words = Instant::now();
                         text.push_str(&t);
-                        emit(Event::Heard { text: text.trim().to_string(), done: false });
+                        emit(Event::Heard { text: text.trim().to_string(), done: false, command: None, task: false });
                     }
                     if v["serverContent"]["turnComplete"].as_bool() == Some(true) && ending.is_some() {
-                        emit(Event::Heard { text: text.trim().to_string(), done: true });
+                        emit(Event::Heard { text: text.trim().to_string(), done: true, command: None, task: false });
                         ending = None;
                         spent = true;
                     }
@@ -175,7 +175,7 @@ pub fn run(url: &str, rx: Receiver<VoiceMsg>, emit: &dyn Fn(Event)) {
         // moment; a turn whose end never comes still finishes.
         let quiet = !text.trim().is_empty() && last_words.elapsed() > Duration::from_millis(350);
         if ending.is_some_and(|t| (quiet && last_words > t) || t.elapsed() > Duration::from_millis(2500)) {
-            emit(Event::Heard { text: text.trim().to_string(), done: true });
+            emit(Event::Heard { text: text.trim().to_string(), done: true, command: None, task: false });
             ending = None;
             spent = true;
         }
@@ -187,6 +187,30 @@ pub fn run(url: &str, rx: Receiver<VoiceMsg>, emit: &dyn Fn(Event)) {
             live = connect(url, key.as_deref(), &live_lang).ok();
         }
     }
+}
+
+/// The words in a recording of one turn (base64 PCM16 at 16 kHz), on a
+/// connection of its own. Empty when none were heard.
+pub fn transcribe(url: &str, key: Option<&str>, language: &str, audio: &[String]) -> Result<String> {
+    let mut l = connect(url, key, language)?;
+    l.send_raw(&json!({"realtimeInput": {"activityStart": {}}}))?;
+    for data in audio {
+        l.send_raw(&json!({"realtimeInput": {"audio": {"data": data, "mimeType": "audio/pcm;rate=16000"}}}))?;
+    }
+    l.send_raw(&json!({"realtimeInput": {"activityEnd": {}}}))?;
+    let (end, mut last, mut text) = (Instant::now(), Instant::now(), String::new());
+    while end.elapsed() < Duration::from_millis(1300) && (text.trim().is_empty() || last.elapsed() < Duration::from_millis(350)) {
+        let Some(v) = l.read_raw()? else { continue };
+        if let Some(t) = heard(&v) {
+            text.push_str(&t);
+            last = Instant::now();
+        }
+        if v.get("__closed").is_some() || v["serverContent"]["turnComplete"].as_bool() == Some(true) {
+            break;
+        }
+    }
+    l.close();
+    Ok(text.trim().to_string())
 }
 
 fn connect(url: &str, key: Option<&str>, language: &str) -> Result<Live> {
