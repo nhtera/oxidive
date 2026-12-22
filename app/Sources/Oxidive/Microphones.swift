@@ -11,6 +11,19 @@ enum Microphones {
         var id: String { uid }
     }
 
+    static let changed = Notification.Name("microphonesChanged")
+
+    /// Posts `changed` on the main thread when a device comes or goes, or the
+    /// system input is another one.
+    static func watch() {
+        for selector in [kAudioHardwarePropertyDevices, kAudioHardwarePropertyDefaultInputDevice] {
+            var addr = AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+            AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, .main) { _, _ in
+                NotificationCenter.default.post(name: changed, object: nil)
+            }
+        }
+    }
+
     static var chosen: String { UserDefaults.standard.string(forKey: "micUID") ?? "" }
 
     static func all() -> [Device] {

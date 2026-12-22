@@ -24,6 +24,7 @@ pub struct MacDesktop {
     /// found by `headings`.
     bar: Option<CFType>,
     heads: Vec<CFType>,
+    guard: Guard,
 }
 
 pub fn accessibility_trusted() -> bool {
@@ -34,11 +35,13 @@ pub fn screen_recording_allowed() -> bool {
     unsafe { CGPreflightScreenCaptureAccess() }
 }
 
+use crate::guard::{Guard, Receiver, To};
+
 impl MacDesktop {
     pub fn open() -> Result<Self> {
         let monitor = xcap::Monitor::all()?.into_iter().find(|m| m.is_primary().unwrap_or(false)).context("no primary monitor")?;
         let enigo = Enigo::new(&Settings::default()).map_err(|e| anyhow!("input: {e}"))?;
-        Ok(Self { monitor, enigo, bar: None, heads: Vec::new() })
+        Ok(Self { monitor, enigo, bar: None, heads: Vec::new(), guard: Guard::from_env() })
     }
 }
 
@@ -46,6 +49,7 @@ impl MacDesktop {
     /// Move the pointer and wait until it has arrived: a click goes where
     /// the pointer is at that moment, and the move lands asynchronously.
     fn move_to(&mut self, x: i32, y: i32) -> Result<()> {
+        self.gate(To::Point(x as f64, y as f64))?;
         let (x, y) = if corner_guard_on() {
             let (w, h) = self.points();
             off_corner(x, y, (w as i32, h as i32))
@@ -66,7 +70,29 @@ impl MacDesktop {
     }
 }
 
+impl MacDesktop {
+    /// A mouse button at the point the pointer is at, after one more look at
+    /// what is there: the move took a moment.
+    fn button(&mut self, b: Button, d: Direction, x: i32, y: i32) -> Result<()> {
+        self.gate(To::Point(x as f64, y as f64))?;
+        self.enigo.button(b, d).map_err(|e| anyhow!("{e}"))
+    }
+}
+
 impl Desktop for MacDesktop {
+    fn guard(&mut self) -> Option<&mut Guard> {
+        Some(&mut self.guard)
+    }
+
+    fn receiver(&mut self, to: To) -> Receiver {
+        receiver(to, self.points())
+    }
+
+    fn front_window(&mut self) -> Option<[f64; 4]> {
+        let w = self.receiver(To::Keys).window;
+        windows(front_pid().unwrap_or(-1)).iter().find(|l| w != 0 && l.0 == w).map(|l| l.1.rect)
+    }
+
     fn grab(&mut self) -> Result<Frame> {
         let img = self.monitor.capture_image()?;
         let (w, h) = (img.width() as usize, img.height() as usize);
@@ -238,6 +264,50 @@ impl Desktop for MacDesktop {
         }
     }
 
+    fn return_buttons(&mut self) -> Vec<Element> {
+        let mut out = Vec::new();
+        unsafe {
+            let Ok(app) = front_app_element() else { return out };
+            let app = app.as_CFTypeRef() as AXUIElementRef;
+            let focused = copy_attr(app, "AXFocusedUIElement");
+            if focused.as_ref().is_some_and(|f| string_attr(f.as_CFTypeRef() as AXUIElementRef, "AXSubrole") == "AXSearchField") {
+                return out;
+            }
+            // The sheet or window around the focus, and its default button.
+            let top = focused.as_ref().and_then(|f| copy_attr(f.as_CFTypeRef() as AXUIElementRef, "AXTopLevelUIElement"));
+            for w in [top, copy_attr(app, "AXFocusedWindow")].into_iter().flatten() {
+                if let Some(b) = copy_attr(w.as_CFTypeRef() as AXUIElementRef, "AXDefaultButton") {
+                    out.push(describe(b.as_CFTypeRef() as AXUIElementRef));
+                    return out;
+                }
+            }
+            // A web page has no default button to read: take the buttons of
+            // the smallest part of the page that holds both the field and one.
+            let Some(field) = focused.filter(|f| matches!(string_attr(f.as_CFTypeRef() as AXUIElementRef, "AXRole").as_str(), "AXTextField" | "AXTextArea" | "AXComboBox" | "AXCheckBox" | "AXRadioButton")) else { return out };
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(150);
+            let (mut chain, mut at, mut web) = (Vec::new(), field, false);
+            while chain.len() < 40 && !web {
+                let Some(p) = copy_attr(at.as_CFTypeRef() as AXUIElementRef, "AXParent") else { break };
+                web = string_attr(p.as_CFTypeRef() as AXUIElementRef, "AXRole") == "AXWebArea";
+                chain.push(p.clone());
+                at = p;
+            }
+            if !web {
+                return out;
+            }
+            for part in chain {
+                let mut found = Vec::new();
+                let mut budget = 400;
+                collect_multi(part.as_CFTypeRef() as AXUIElementRef, &mut found, &mut budget, deadline, true);
+                out.extend(found.into_iter().filter(|e| e.role == "AXButton" && !e.name.trim().is_empty()));
+                if !out.is_empty() || std::time::Instant::now() > deadline {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
     fn focused_value(&mut self) -> Option<String> {
         unsafe {
             let app = front_app_element().ok()?;
@@ -260,8 +330,7 @@ impl Desktop for MacDesktop {
 
     fn click(&mut self, x: i32, y: i32) -> Result<()> {
         self.move_to(x, y)?;
-        self.enigo.button(Button::Left, Direction::Click).map_err(|e| anyhow!("{e}"))?;
-        Ok(())
+        self.button(Button::Left, Direction::Click, x, y)
     }
 
 
@@ -271,7 +340,7 @@ impl Desktop for MacDesktop {
         for _ in 0..count.max(1) {
             // enigo counts presses inside the system double-click interval,
             // so the app sees a real double click.
-            self.enigo.button(b, Direction::Click).map_err(|e| anyhow!("{e}"))?;
+            self.button(b, Direction::Click, x, y)?;
         }
         Ok(())
     }
@@ -291,6 +360,7 @@ impl Desktop for MacDesktop {
                 _ => None,
             })
             .collect();
+        self.gate(To::Point(x as f64, y as f64))?;
         for k in &keys {
             self.enigo.key(*k, Direction::Press).map_err(|e| anyhow!("{e}"))?;
         }
@@ -301,8 +371,8 @@ impl Desktop for MacDesktop {
         };
         let mut r = Ok(());
         for _ in 0..count.max(1) {
-            if let Err(e) = self.enigo.button(b, Direction::Click) {
-                r = Err(anyhow!("{e}"));
+            if let Err(e) = self.button(b, Direction::Click, x, y) {
+                r = Err(e);
                 break;
             }
         }
@@ -353,6 +423,7 @@ impl Desktop for MacDesktop {
     }
 
     fn place_window(&mut self, app: &str, place: &str) -> Result<String> {
+        self.gate_open(app)?;
         let (w, h) = self.points();
         // The menu bar takes the top 25 points.
         let (top, hh) = (25.0, h - 25.0);
@@ -407,13 +478,14 @@ impl Desktop for MacDesktop {
 
     fn scroll_x(&mut self, x: i32, y: i32, dx: i32) -> Result<()> {
         self.move_to(x, y)?;
+        self.gate(To::Point(x as f64, y as f64))?;
         self.enigo.scroll(dx, Axis::Horizontal).map_err(|e| anyhow!("{e}"))
     }
 
     fn mouse_button(&mut self, x: i32, y: i32, down: bool) -> Result<()> {
         if down {
             self.move_to(x, y)?;
-            self.enigo.button(Button::Left, Direction::Press).map_err(|e| anyhow!("{e}"))
+            self.button(Button::Left, Direction::Press, x, y)
         } else {
             // Move while pressed in steps, so apps see a drag, then release.
             if let Some((cx, cy)) = self.cursor() {
@@ -428,7 +500,7 @@ impl Desktop for MacDesktop {
 
     fn drag(&mut self, from: (i32, i32), to: (i32, i32)) -> Result<()> {
         self.move_to(from.0, from.1)?;
-        self.enigo.button(Button::Left, Direction::Press).map_err(|e| anyhow!("{e}"))?;
+        self.button(Button::Left, Direction::Press, from.0, from.1)?;
         // Apps start a drag only after the pointer moves a little while
         // pressed; move in steps so drop targets see the pointer arrive.
         std::thread::sleep(std::time::Duration::from_millis(60));
@@ -445,7 +517,13 @@ impl Desktop for MacDesktop {
     }
 
     fn type_text(&mut self, text: &str) -> Result<()> {
-        self.enigo.text(text).map_err(|e| anyhow!("{e}"))
+        // A few words at a time, with a look before each: a dialog that opens
+        // in the middle of a long text gets none of the rest.
+        for part in pieces(text) {
+            self.gate(To::Keys)?;
+            self.enigo.text(part).map_err(|e| anyhow!("{e}"))?;
+        }
+        Ok(())
     }
 
     fn key(&mut self, combo: &str) -> Result<()> {
@@ -502,6 +580,7 @@ impl Desktop for MacDesktop {
     }
 
     fn set_value(&mut self, x: f64, y: f64, value: f64) -> Result<Option<f64>> {
+        self.gate(To::Point(x, y))?;
         unsafe {
             let sys = CFType::wrap_under_create_rule(AXUIElementCreateSystemWide() as CFTypeRef);
             let mut hit: AXUIElementRef = std::ptr::null_mut();
@@ -561,6 +640,9 @@ impl Desktop for MacDesktop {
     }
 
     fn raise_front_window(&mut self) -> bool {
+        if self.gate(To::Keys).is_err() {
+            return false;
+        }
         unsafe {
             let Ok(app) = front_app_element() else { return false };
             let appr = app.as_CFTypeRef() as AXUIElementRef;
@@ -597,6 +679,9 @@ impl Desktop for MacDesktop {
     }
 
     fn focus_page(&mut self) -> bool {
+        if self.gate(To::Keys).is_err() {
+            return false;
+        }
         unsafe {
             let Ok(app) = front_app_element() else { return false };
             let appr = app.as_CFTypeRef() as AXUIElementRef;
@@ -614,11 +699,16 @@ impl Desktop for MacDesktop {
     fn draw_path(&mut self, pts: &[(i32, i32)]) -> Result<()> {
         let Some(&(x0, y0)) = pts.first() else { return Ok(()) };
         self.move_to(x0, y0)?;
-        self.enigo.button(Button::Left, Direction::Press).map_err(|e| anyhow!("{e}"))?;
+        self.button(Button::Left, Direction::Press, x0, y0)?;
         std::thread::sleep(std::time::Duration::from_millis(40));
         // Each segment in small steps, so canvases see a smooth line.
         let mut at = (x0, y0);
+        let mut ok = Ok(());
         for &(x, y) in &pts[1..] {
+            ok = self.gate(To::Point(x as f64, y as f64));
+            if ok.is_err() {
+                break;
+            }
             let n = (((x - at.0).abs().max((y - at.1).abs())) / 6).clamp(1, 60);
             for i in 1..=n {
                 let _ = self.enigo.move_mouse(at.0 + (x - at.0) * i / n, at.1 + (y - at.1) * i / n, Coordinate::Abs);
@@ -627,10 +717,12 @@ impl Desktop for MacDesktop {
             at = (x, y);
         }
         std::thread::sleep(std::time::Duration::from_millis(30));
-        self.enigo.button(Button::Left, Direction::Release).map_err(|e| anyhow!("{e}"))
+        self.enigo.button(Button::Left, Direction::Release).map_err(|e| anyhow!("{e}"))?;
+        ok
     }
 
     fn choose_menu(&mut self, path: &[String]) -> Result<std::result::Result<(), Vec<String>>> {
+        self.gate(To::Keys)?;
         unsafe {
             let app = front_app_element()?;
             let appr = app.as_CFTypeRef() as AXUIElementRef;
@@ -670,6 +762,7 @@ impl Desktop for MacDesktop {
     }
 
     fn ax_press(&mut self, x: f64, y: f64) -> Result<bool> {
+        self.gate(To::Point(x, y))?;
         unsafe {
             let sys = CFType::wrap_under_create_rule(AXUIElementCreateSystemWide() as CFTypeRef);
             let mut hit: AXUIElementRef = std::ptr::null_mut();
@@ -703,6 +796,7 @@ impl Desktop for MacDesktop {
     }
 
     fn focus_field(&mut self, x: f64, y: f64) -> Result<bool> {
+        self.gate(To::Point(x, y))?;
         unsafe {
             let sys = CFType::wrap_under_create_rule(AXUIElementCreateSystemWide() as CFTypeRef);
             let mut hit: AXUIElementRef = std::ptr::null_mut();
@@ -731,6 +825,7 @@ impl Desktop for MacDesktop {
     }
 
     fn ax_insert(&mut self, text: &str) -> Result<bool> {
+        self.gate(To::Keys)?;
         unsafe {
             let Ok(app) = front_app_element() else { return Ok(false) };
             let Some(f) = copy_attr(app.as_CFTypeRef() as AXUIElementRef, "AXFocusedUIElement") else { return Ok(false) };
@@ -823,39 +918,8 @@ impl Desktop for MacDesktop {
     }
 
     fn top_window_at(&mut self, x: f64, y: f64) -> Option<crate::desktop::TopWindow> {
-        use core_foundation::dictionary::CFDictionary;
-        use core_foundation::number::CFNumber;
-        unsafe extern "C" {
-            fn CGWindowListCopyWindowInfo(option: u32, relative_to: u32) -> CFArrayRef;
-        }
-        unsafe {
-            let front = front_pid().ok()?;
-            // kCGWindowListOptionOnScreenOnly | ExcludeDesktopElements:
-            // front to back; top_window_in picks the one a click reaches.
-            let raw = CGWindowListCopyWindowInfo(1 | 16, 0);
-            if raw.is_null() {
-                return None;
-            }
-            let list: CFArray<CFDictionary<CFString, CFType>> = CFArray::wrap_under_create_rule(raw);
-            let num = |d: &CFDictionary<CFString, CFType>, k: &str| d.find(CFString::new(k)).and_then(|v| v.downcast::<CFNumber>()).and_then(|n| n.to_f64());
-            let text = |d: &CFDictionary<CFString, CFType>, k: &str| d.find(CFString::new(k)).and_then(|v| v.downcast::<CFString>()).map(|s| s.to_string()).unwrap_or_default();
-            let mut windows = Vec::new();
-            for d in list.iter() {
-                if num(&d, "kCGWindowAlpha").is_some_and(|a| a <= 0.01) {
-                    continue;
-                }
-                let Some(b) = d.find(CFString::new("kCGWindowBounds")).and_then(|v| v.downcast::<CFDictionary>()) else { continue };
-                let b: CFDictionary<CFString, CFType> = CFDictionary::wrap_under_get_rule(b.as_concrete_TypeRef());
-                let rect = ["X", "Y", "Width", "Height"].map(|k| num(&b, k).unwrap_or(0.0));
-                let owner = text(&d, "kCGWindowOwnerName");
-                if owner == "Oxidive" {
-                    continue;
-                }
-                let pid = num(&d, "kCGWindowOwnerPID").unwrap_or(-1.0) as i32;
-                windows.push(crate::desktop::WindowInfo { owner, layer: num(&d, "kCGWindowLayer").unwrap_or(0.0) as i64, front: pid == front, rect });
-            }
-            crate::desktop::top_window_in(&windows, x, y, self.points())
-        }
+        let list: Vec<_> = windows(front_pid().ok()?).into_iter().map(|w| w.1).collect();
+        crate::desktop::top_window_in(&list, x, y, self.points())
     }
 
     fn window_title(&mut self) -> Option<String> {
@@ -868,6 +932,7 @@ impl Desktop for MacDesktop {
     }
 
     fn undo_in(&mut self, app: &str, window: &str) -> Result<()> {
+        self.gate_open(app)?;
         let pid = pid_of(app).with_context(|| format!("{app} is not running"))?;
         unsafe {
             let a = CFType::wrap_under_create_rule(AXUIElementCreateApplication(pid) as CFTypeRef);
@@ -905,6 +970,7 @@ impl Desktop for MacDesktop {
     }
 
     fn scroll(&mut self, x: i32, y: i32, dy: i32) -> Result<()> {
+        self.gate(To::Point(x as f64, y as f64))?;
         // Move the scroll area's own scroll bar through Accessibility first:
         // it reaches the right list whatever the pointer and focus are doing.
         if unsafe { ax_scroll(x as f64, y as f64, dy) } {
@@ -913,10 +979,12 @@ impl Desktop for MacDesktop {
         // Wait for the pointer to arrive, so the wheel goes to the right
         // list and the run does not take its late arrival for the user.
         self.move_to(x, y)?;
+        self.gate(To::Point(x as f64, y as f64))?;
         self.enigo.scroll(dy, Axis::Vertical).map_err(|e| anyhow!("{e}"))
     }
 
     fn open_app(&mut self, name: &str) -> Result<()> {
+        self.gate_open(name)?;
         let ok = std::process::Command::new("open").arg("-a").arg(name).stderr(std::process::Stdio::null()).status()?.success();
         // A running app that LaunchServices cannot find by name (a build
         // outside the Applications folders): bring it forward through
@@ -939,6 +1007,7 @@ impl Desktop for MacDesktop {
     }
 
     fn open_url(&mut self, url: &str) -> Result<()> {
+        self.gate_open(url)?;
         // Chrome in front with a tab already showing this address: go to
         // that tab instead of opening another (never navigates a tab away
         // from what it shows).
@@ -977,6 +1046,9 @@ impl Desktop for MacDesktop {
         self.nav_pos()
     }
     fn set_scroll_pos(&mut self, to: f64) -> bool {
+        if self.gate(To::Keys).is_err() {
+            return false;
+        }
         self.nav_set_pos(to)
     }
     fn wheel(&mut self, area: &crate::desktop::Area) -> Option<Box<dyn crate::desktop::Wheel>> {
@@ -989,6 +1061,7 @@ impl Desktop for MacDesktop {
         self.nav_headings(name)
     }
     fn show_heading(&mut self, i: usize) -> Option<f64> {
+        self.gate(To::Keys).ok()?;
         self.nav_show(i)
     }
     fn find_count(&mut self) -> Option<(u32, u32)> {
@@ -1071,6 +1144,10 @@ impl MacDesktop {
             }
         }
         let main = main.context("no main key")?;
+        // Letting go is always allowed.
+        if !matches!(hold, Press::Up) {
+            self.gate(To::Keys)?;
+        }
         for m in &mods {
             self.enigo.key(*m, Direction::Press).map_err(|e| anyhow!("{e}"))?;
         }
@@ -1080,9 +1157,15 @@ impl MacDesktop {
             Press::Up => self.enigo.key(main, Direction::Release).map_err(|e| anyhow!("{e}")),
             Press::Hold(ms) => {
                 let r = self.enigo.key(main, Direction::Press).map_err(|e| anyhow!("{e}"));
-                std::thread::sleep(std::time::Duration::from_millis(ms));
+                // Held only while the same rule still allows it.
+                let t = std::time::Instant::now();
+                let mut ok = Ok(());
+                while ok.is_ok() && t.elapsed().as_millis() < ms as u128 {
+                    std::thread::sleep(std::time::Duration::from_millis((ms - (t.elapsed().as_millis() as u64).min(ms)).min(50)));
+                    ok = self.gate(To::Keys);
+                }
                 let _ = self.enigo.key(main, Direction::Release);
-                r
+                r.and(ok)
             }
         };
         for m in mods.iter().rev() {
@@ -1092,6 +1175,86 @@ impl MacDesktop {
     }
 }
 
+
+/// The windows on the screen, front to back, Oxidive's own left out: number,
+/// what it is, process.
+fn windows(front: i32) -> Vec<(u32, crate::desktop::WindowInfo, i32)> {
+    use core_foundation::dictionary::CFDictionary;
+    use core_foundation::number::CFNumber;
+    unsafe extern "C" {
+        fn CGWindowListCopyWindowInfo(option: u32, relative_to: u32) -> CFArrayRef;
+    }
+    let mut out = Vec::new();
+    unsafe {
+        // kCGWindowListOptionOnScreenOnly | ExcludeDesktopElements.
+        let raw = CGWindowListCopyWindowInfo(1 | 16, 0);
+        if raw.is_null() {
+            return out;
+        }
+        let list: CFArray<CFDictionary<CFString, CFType>> = CFArray::wrap_under_create_rule(raw);
+        let num = |d: &CFDictionary<CFString, CFType>, k: &str| d.find(CFString::new(k)).and_then(|v| v.downcast::<CFNumber>()).and_then(|n| n.to_f64());
+        let text = |d: &CFDictionary<CFString, CFType>, k: &str| d.find(CFString::new(k)).and_then(|v| v.downcast::<CFString>()).map(|s| s.to_string()).unwrap_or_default();
+        for d in list.iter() {
+            if num(&d, "kCGWindowAlpha").is_some_and(|a| a <= 0.01) {
+                continue;
+            }
+            let Some(b) = d.find(CFString::new("kCGWindowBounds")).and_then(|v| v.downcast::<CFDictionary>()) else { continue };
+            let b: CFDictionary<CFString, CFType> = CFDictionary::wrap_under_get_rule(b.as_concrete_TypeRef());
+            let rect = ["X", "Y", "Width", "Height"].map(|k| num(&b, k).unwrap_or(0.0));
+            let owner = text(&d, "kCGWindowOwnerName");
+            if owner == "Oxidive" {
+                continue;
+            }
+            let pid = num(&d, "kCGWindowOwnerPID").unwrap_or(-1.0) as i32;
+            let id = num(&d, "kCGWindowNumber").unwrap_or(0.0) as u32;
+            out.push((id, crate::desktop::WindowInfo { owner, layer: num(&d, "kCGWindowLayer").unwrap_or(0.0) as i64, front: pid == front, rect }, pid));
+        }
+    }
+    out
+}
+
+/// Pieces of a text of about three words each, cut after a space.
+fn pieces(text: &str) -> Vec<&str> {
+    let (mut out, mut from, mut n) = (Vec::new(), 0, 0);
+    for (i, c) in text.char_indices() {
+        n += 1;
+        if n >= 16 && c == ' ' {
+            out.push(&text[from..=i]);
+            (from, n) = (i + 1, 0);
+        }
+    }
+    if from < text.len() {
+        out.push(&text[from..]);
+    }
+    out
+}
+
+/// Who would get an input sent now, from the window server's list (about a
+/// millisecond).
+fn receiver(to: To, screen: (f64, f64)) -> Receiver {
+    let front = front_pid().unwrap_or(-1);
+    let list = windows(front);
+    let dialog = list.iter().map(|w| &w.1.owner).find(|o| crate::safety::system_dialog(o)).cloned();
+    let hit = match to {
+        // The front app's window, not a tooltip or a status line of it.
+        To::Keys => list.iter().find(|w| w.1.front && w.1.layer == 0 && w.1.rect[2] >= 200.0 && w.1.rect[3] >= 120.0).or_else(|| list.iter().find(|w| w.1.front)),
+        To::Point(x, y) => {
+            let infos: Vec<_> = list.iter().map(|w| w.1.clone()).collect();
+            crate::desktop::top_window_in(&infos, x, y, screen).and_then(|t| list.iter().find(|w| w.1.owner == t.owner && w.1.layer == t.layer && x >= w.1.rect[0] && x < w.1.rect[0] + w.1.rect[2] && y >= w.1.rect[1] && y < w.1.rect[1] + w.1.rect[3]))
+        }
+    };
+    match (hit, to) {
+        (Some(w), _) => Receiver { app: w.1.owner.clone(), pid: w.2, window: w.0, dialog },
+        // No window of its own (the menu bar, the desktop).
+        (None, To::Keys) => Receiver { app: comm_of(front), pid: front, window: 0, dialog },
+        (None, _) => Receiver { app: "the desktop".into(), pid: -1, window: 0, dialog },
+    }
+}
+
+fn comm_of(pid: i32) -> String {
+    let out = std::process::Command::new("ps").args(["-p", &pid.to_string(), "-o", "comm="]).output();
+    out.map(|o| String::from_utf8_lossy(&o.stdout).trim().rsplit('/').next().unwrap_or("").to_string()).unwrap_or_default()
+}
 
 /// Oxidive's own windows (the overlay covers the whole screen) must never
 /// stand in for what is under a point: the app shell is our parent process.
@@ -1791,7 +1954,29 @@ pub fn off_corner(x: i32, y: i32, screen: (i32, i32)) -> (i32, i32) {
 
 #[cfg(test)]
 mod corner_tests {
+    use super::{To, pieces, receiver};
     use super::off_corner;
+
+    /// Reads only: what would get a key or a click now.
+    #[test]
+    #[ignore = "reads this Mac's windows"]
+    fn who_gets_the_input_here() {
+        let t = std::time::Instant::now();
+        for _ in 0..50 {
+            receiver(To::Keys, (1440.0, 900.0));
+        }
+        println!("one look {:.2} ms", t.elapsed().as_secs_f64() * 20.0);
+        println!("keys: {:?}", receiver(To::Keys, (1440.0, 900.0)));
+        println!("point: {:?}", receiver(To::Point(400.0, 400.0), (1440.0, 900.0)));
+    }
+
+    #[test]
+    fn a_long_text_goes_in_pieces_and_loses_nothing() {
+        let t = "Xin chào các bạn, hôm nay trời đẹp quá nhỉ\nvà mai cũng vậy 👨‍👩‍👧 nhé";
+        assert!(pieces(t).len() > 2);
+        assert_eq!(pieces(t).concat(), t);
+        assert!(pieces("").is_empty());
+    }
 
     #[test]
     fn corners_are_avoided_edges_are_not() {

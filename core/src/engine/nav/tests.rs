@@ -452,7 +452,7 @@ fn a_late_transcript_of_the_same_words_does_nothing_more() {
 #[test]
 fn a_word_that_may_go_on_is_not_a_stop_yet() {
     let now = Instant::now();
-    let t = |words: &str, ago: u64| Talk { since: Some(now - Duration::from_millis(600)), hands_free: true, words: words.into(), words_at: Some(now - Duration::from_millis(ago)), ended: None };
+    let t = |words: &str, ago: u64| Talk { since: Some(now - Duration::from_millis(600)), hands_free: true, words: words.into(), words_at: Some(now - Duration::from_millis(ago)), ended: None, also: None };
     assert_eq!(t("dừng", 50).decide(now), Do::Hold, "the next word may follow");
     assert_eq!(t("dừng", 320).decide(now), Do::Steer(Steer::Stop));
     assert_eq!(t("dừng chân ở Huế", 320).decide(now), Do::Run);
@@ -684,7 +684,10 @@ fn find_types_only_into_a_find_field() {
 // --- a spoken request
 
 fn spoken(d: &mut FakeDesktop, partial: &'static str, last: Option<(&'static str, u64)>) -> (Receipt, Vec<(Instant, Event)>, Vec<Value>) {
-    let mut c = cfg("(spoken task)");
+    spoken_as(cfg("(spoken task)"), d, partial, last)
+}
+
+fn spoken_as(mut c: TaskConfig, d: &mut FakeDesktop, partial: &'static str, last: Option<(&'static str, u64)>) -> (Receipt, Vec<(Instant, Event)>, Vec<Value>) {
     c.spoken = true;
     c.local_words = true;
     use base64::Engine as _;
@@ -731,6 +734,45 @@ fn a_spoken_scroll_runs_here_and_only_once() {
 }
 
 #[test]
+fn a_spoken_undo_is_pressed_here_and_only_once() {
+    let _g = alone();
+    for (partial, last) in [("hoàn", Some(("Hoàn tác.", 120))), ("undo", None), ("", Some(("undo please", 200)))] {
+        let mut d = FakeDesktop::new();
+        let (r, _, got) = spoken(&mut d, partial, last);
+        assert_eq!(d.keys, ["cmd+z"], "{partial}: {}", r.summary);
+        assert!(!planner_heard(&got), "{partial}: the planner cannot undo again");
+    }
+    for last in ["hoàn tác rồi lưu lại", "đừng hoàn tác", "hoàn tất đơn hàng này", "ừ"] {
+        let mut d = FakeDesktop::new();
+        let (r, _, got) = spoken(&mut d, "hoàn", Some((last, 100)));
+        assert!(d.keys.is_empty() && planner_heard(&got), "{last}: {}", r.summary);
+    }
+}
+
+/// "Hoàn tất" said alone may be a misheard "hoàn tác": nothing is pressed,
+/// the planner is not asked, and the app asks. "Ừ" then answers it, but not
+/// from the open microphone.
+#[test]
+fn a_spoken_hoan_tat_asks_whether_to_undo() {
+    let _g = alone();
+    let mut d = FakeDesktop::new();
+    for words in ["Hoàn tất.", "Hoàn tất bước trước"] {
+        let (r, ev, got) = spoken(&mut d, "hoàn", Some((words, 100)));
+        assert!(d.keys.is_empty() && !planner_heard(&got), "{words}: {}", r.summary);
+        assert!(ev.iter().any(|(_, e)| matches!(e, Event::MaybeUndo { .. })), "{words}");
+    }
+    for (hands_free, keys) in [(false, 1), (true, 0)] {
+        for yes in ["Ừ.", "đúng rồi", "Yes"] {
+            let mut c = cfg("(spoken task)");
+            (c.undo_asked, c.hands_free) = (true, hands_free);
+            let mut d = FakeDesktop::new();
+            spoken_as(c, &mut d, "", Some((yes, 100)));
+            assert_eq!(d.keys.len(), keys, "{yes}, hands-free {hands_free}");
+        }
+    }
+}
+
+#[test]
 fn other_spoken_words_go_to_the_planner_alone() {
     let _g = alone();
     for (partial, last) in [("mở", Some(("mở Safari", 100))), ("cuộn xuống", Some(("cuộn xuống rồi bấm nút Mua", 100))), ("", None)] {
@@ -752,4 +794,31 @@ fn a_spoken_jump_nothing_matches_is_handed_over() {
     assert!(planner_heard(&got));
     assert_eq!(r.summary, "the planner did it");
     assert!(d.shown.is_empty());
+}
+
+#[test]
+fn english_words_count_only_when_the_others_are_no_command() {
+    let c = Control::new(Default::default());
+    assert_eq!(also_words(&c, "rau dao"), None);
+    c.set_also("Scroll down", true);
+    assert_eq!(also_words(&c, "rau dao").as_deref(), Some("Scroll down"));
+    assert_eq!(also_words(&c, "tôi muốn đọc thêm về cách cài đặt"), None);
+    c.set_also("Go soon", true);
+    assert_eq!(also_words(&c, "rau dao"), None);
+    // Asked, and never answered.
+    c.set_also("", false);
+    assert_eq!(also_words(&c, "rau dao"), None);
+    c.talk(true, true, "", false);
+    c.set_also("Stop", true);
+    let said = |c: &Control| c.talk.lock().unwrap().decide(Instant::now());
+    assert_eq!(said(&c), Do::Hold);
+    c.set_also("", false);
+    c.talk(false, true, "tốt", false);
+    assert_eq!(said(&c), Do::Hold);
+    c.set_also("Stop", true);
+    assert_eq!(said(&c), Do::Steer(Steer::Stop));
+    c.talk(true, true, "", false);
+    c.set_also("Stop", true);
+    c.talk(false, true, "phần này nói về cách chúng ta làm", false);
+    assert_ne!(said(&c), Do::Steer(Steer::Stop));
 }

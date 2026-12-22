@@ -6,8 +6,12 @@ final class HotKey {
     private static var actions: [UInt32: () -> Void] = [:]
     private static var installed = false
     private var ref: EventHotKeyRef?
+    private let id: UInt32
+    /// False when another app already has the key.
+    private(set) var registered = false
 
     init(id: UInt32, keyCode: UInt32, modifiers: UInt32, action: @escaping () -> Void) {
+        self.id = id
         HotKey.actions[id] = action
         if !HotKey.installed {
             HotKey.installed = true
@@ -20,7 +24,7 @@ final class HotKey {
             }, 1, &spec, nil, nil)
         }
         let hkID = EventHotKeyID(signature: OSType(0x4F58_4456), id: id)
-        RegisterEventHotKey(keyCode, modifiers, hkID, GetApplicationEventTarget(), 0, &ref)
+        registered = RegisterEventHotKey(keyCode, modifiers, hkID, GetApplicationEventTarget(), 0, &ref) == noErr && ref != nil
     }
 
     deinit {
@@ -35,7 +39,8 @@ final class DoubleEscape {
     private var last = Date.distantPast
     private var monitors: [Any] = []
 
-    init(action: @escaping () -> Void) {
+    /// `once`: every single Escape pressed in another app.
+    init(once: @escaping (TimeInterval) -> Void = { _ in }, action: @escaping () -> Void) {
         let handle: (NSEvent) -> Void = { [weak self] e in
             guard let self, e.keyCode == UInt16(kVK_Escape), !e.isARepeat else { return }
             let now = Date()
@@ -46,7 +51,10 @@ final class DoubleEscape {
                 self.last = now
             }
         }
-        if let g = NSEvent.addGlobalMonitorForEvents(matching: .keyDown, handler: handle) { monitors.append(g) }
+        if let g = NSEvent.addGlobalMonitorForEvents(matching: .keyDown, handler: { e in
+            handle(e)
+            if e.keyCode == UInt16(kVK_Escape), !e.isARepeat { once(e.timestamp) }
+        }) { monitors.append(g) }
         if let l = NSEvent.addLocalMonitorForEvents(matching: .keyDown, handler: { handle($0); return $0 }) { monitors.append(l) }
     }
 }

@@ -1,4 +1,4 @@
-import SwiftUI
+import Foundation
 
 /// The microphone level the bar moves with. The voice path pushes the peak of
 /// each buffer (about 20 a second) and the views read it once per drawn frame.
@@ -21,6 +21,8 @@ final class VoiceMeter {
     private var samples: [(at: TimeInterval, level: Double)] = []
     /// When speech was last heard, for "no sound from the microphone".
     private(set) var lastSpeech: TimeInterval = 0
+    /// When there was last any sound worth drawing.
+    private(set) var lastSound: TimeInterval = 0
 
     /// Peak amplitude to 0…1 on a decibel scale: -46 dB is still, -6 dB full.
     /// Loudness is heard in decibels; on a linear scale quiet voices and
@@ -34,6 +36,7 @@ final class VoiceMeter {
     func push(_ peak: Float, at now: TimeInterval = Date().timeIntervalSinceReferenceDate) {
         let target = Self.scale(peak)
         if target >= Self.speech { lastSpeech = now }
+        if target > 0.05 { lastSound = now }
         let from = samples.last.map { now - $0.at > 0.3 ? 0 : $0.level } ?? 0
         let dt = samples.last.map { max(0, now - $0.at) } ?? 0.05
         let tau = target > from ? Self.rise : Self.fall
@@ -54,56 +57,5 @@ final class VoiceMeter {
         guard let i = samples.lastIndex(where: { $0.at <= t }) else { return 0 }
         let a = samples[i], b = samples[i + 1]
         return a.level + (b.level - a.level) * (t - a.at) / max(b.at - a.at, 0.001)
-    }
-}
-
-/// Bars that open from the middle with the voice: the newest sound is in the
-/// centre and runs outwards. In silence they breathe, so an open microphone
-/// never looks like a frozen one.
-struct VoiceWave: View {
-    /// Odd, so there is a middle bar.
-    var bars = 23
-    var height: CGFloat = 22
-    var color = Theme.teal
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    static let pitch: CGFloat = 4.5
-    static let barWidth: CGFloat = 2.5
-
-    var body: some View {
-        TimelineView(.animation(minimumInterval: VoiceMeter.frame)) { timeline in
-            let now = timeline.date.timeIntervalSinceReferenceDate
-            Canvas { ctx, size in
-                let middle = bars / 2
-                for i in 0..<bars {
-                    let away = Double(abs(i - middle))
-                    let reach = 1 - 0.55 * away / Double(max(middle, 1))
-                    // Reduced motion: one level for all bars, no running wave.
-                    let level = VoiceMeter.shared.drawn(at: now, ago: reduceMotion ? 0 : away * 0.045) * reach
-                    let breath = reduceMotion ? 0 : 0.8 * (1 + sin(now * 2.6 - away * 0.55))
-                    let h = min(size.height, Self.barWidth + breath + level * (size.height - Self.barWidth))
-                    let r = CGRect(x: CGFloat(i) * Self.pitch, y: (size.height - h) / 2, width: Self.barWidth, height: h)
-                    ctx.fill(Path(roundedRect: r, cornerRadius: Self.barWidth / 2), with: .color(color.opacity(0.45 + 0.55 * min(1, level * 1.6))))
-                }
-            }
-        }
-        .frame(width: CGFloat(bars - 1) * Self.pitch + Self.barWidth, height: height)
-        .accessibilityHidden(true)
-    }
-}
-
-/// The bar's outline while it listens: brighter and wider with the voice.
-struct VoiceEdge: View {
-    var body: some View {
-        TimelineView(.animation(minimumInterval: VoiceMeter.frame)) { timeline in
-            let level = VoiceMeter.shared.drawn(at: timeline.date.timeIntervalSinceReferenceDate)
-            // Circular like the glass under it; the default continuous curve
-            // leaves the edge at the ends.
-            Capsule(style: .circular)
-                .strokeBorder(Theme.teal.opacity(0.45 + 0.5 * level), lineWidth: 1 + 1.2 * level)
-                .shadow(color: Theme.teal.opacity(0.25 + 0.5 * level), radius: 3 + 8 * level)
-        }
-        .allowsHitTesting(false)
-        .accessibilityHidden(true)
     }
 }

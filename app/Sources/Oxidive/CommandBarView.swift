@@ -26,9 +26,11 @@ struct CommandBarView: View {
     /// Open the heard sentence for typing, and what came of it (nil: nothing).
     var correct: () -> Void = {}
     var corrected: (String?) -> Void = { _ in }
+    var undoHeard: () -> Void = {}
     @FocusState private var focused: Bool
     @AppStorage("voice") private var voiceOn = true
     @AppStorage("handsFree") private var handsFree = false
+    @AppStorage("gameChoice") private var gameChoice = "auto"
     /// The microphone is open but nothing has come from it for a while.
     @State private var noSound = false
 
@@ -109,13 +111,14 @@ struct CommandBarView: View {
         HStack(spacing: 8) {
             Button { setCompact(false) } label: {
                 HStack(spacing: 8) {
-                    BarMark(phase: store.phase, voice: store.voice, ok: true).scaleEffect(0.85)
+                    BarMark(phase: store.phase, voice: store.voice, ok: true, scale: 0.85)
                     if hearing {
                         VoiceWave(bars: 15, height: 16)
                     } else {
                         Text(L(store.voice == .notHeard ? "Didn't catch that" : store.status))
                             .font(.system(size: 12, weight: .medium)).foregroundStyle(.white).lineLimit(1)
                             .frame(maxWidth: 150, alignment: .leading)
+                        if store.gameActive { gameMark }
                         Text("\(store.step)").font(.system(size: 11).monospacedDigit()).foregroundStyle(Theme.dim)
                     }
                 }
@@ -155,6 +158,8 @@ struct CommandBarView: View {
             }
             if store.correcting {
                 HeardEditor(heard: store.heardText, adds: store.heardAdds && store.phase.working, relayout: relayout, finish: corrected)
+            } else if let words = store.undoAsk {
+                UndoLine(text: words, undo: undoHeard)
             } else if showsHeard {
                 HeardLine(text: store.heardText, command: store.heardCommand, leftBehind: store.leftBehind, correct: store.canCorrect ? correct : nil)
             }
@@ -203,6 +208,9 @@ struct CommandBarView: View {
         let t = store.draft.trimmingCharacters(in: .whitespacesAndNewlines)
         if !t.isEmpty {
             submit(t)
+        } else if store.hold != nil {
+            // Return in the empty box says yes; QuestionGuard has let it by.
+            answer(true)
         } else if store.phase == .paused {
             // Return in the empty box goes on with a paused task.
             pauseOrResume()
@@ -267,8 +275,9 @@ struct CommandBarView: View {
         }
     }
 
-    /// Hands-free listens by itself; without voice there is nothing to press.
-    private var showsMic: Bool { voiceOn && !handsFree }
+    /// Without voice there is nothing to press. Hands-free listens by itself,
+    /// and the button takes a request that has long pauses in it.
+    private var showsMic: Bool { voiceOn }
 
     private func micButton(fill: Color?) -> some View {
         BarButton(icon: "mic.fill", label: L("Talk: click, speak, click again to send") + " (⌘D)", glyph: 12, tint: .white.opacity(0.9), fill: fill, action: talk)
@@ -299,9 +308,12 @@ struct CommandBarView: View {
                 .font(.system(size: 11))
                 .foregroundStyle(.white.opacity(0.85))
                 .onSubmit(send)
+                .focused($focused)
+                .onChange(of: store.hold) { _, h in if h != nil { focused = true } }
                 .accessibilityLabel(L("Add to the task"))
         }
         Spacer(minLength: 4)
+        if store.gameActive { gameMark }
         Text("\(store.step) · \(Self.clock(store.elapsedMs))")
             .font(.system(size: 11).monospacedDigit()).foregroundStyle(.white.opacity(0.6))
             .help("Step \(store.step)")
@@ -356,7 +368,10 @@ struct CommandBarView: View {
             // How to speak, until there is something typed.
             Text(handsFree ? L("Just speak") : L("Hold right ⌥ to talk"))
                 .font(.system(size: 11)).foregroundStyle(.white.opacity(0.55)).lineLimit(1).fixedSize()
+                .help(L(VoiceMode.hint(handsFree ? "hands" : "push", tap: VoiceMode.tapKey, off: VoiceMode.offKey)))
         }
+        // Always on, not only for the next game: worth seeing.
+        if gameChoice == "on" { gameMark }
         // One small mode button: click (or Tab) to change. Act is
         // just an icon; Guide and Dry run show their name in amber.
         Button(action: cycleMode) {
@@ -380,6 +395,12 @@ struct CommandBarView: View {
         } else if showsMic {
             micButton(fill: .white.opacity(0.14))
         }
+    }
+
+    /// Game mode is on.
+    private var gameMark: some View {
+        Image(systemName: "gamecontroller.fill").font(.system(size: 11)).foregroundStyle(Theme.teal)
+            .help(L("Game mode is on")).accessibilityLabel(L("Game mode is on"))
     }
 
     private var askHint: String {
@@ -468,6 +489,32 @@ struct HeardLine: View {
             Image(systemName: "arrow.right").font(.system(size: 9, weight: .semibold)).foregroundStyle(.white.opacity(0.5))
             Text(command).foregroundStyle(Theme.teal).lineLimit(1)
         }
+    }
+}
+
+/// "Hoàn tất" was heard: was it "hoàn tác"? One click undoes, waiting does
+/// nothing. Looks like the heard sentence.
+struct UndoLine: View {
+    var text: String
+    var undo: () -> Void
+    @State private var hover = false
+
+    var body: some View {
+        Button(action: undo) {
+            HStack(spacing: 6) {
+                Image(systemName: "waveform").font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.teal)
+                Text("“\(text)”").foregroundStyle(.white.opacity(0.9)).lineLimit(1)
+                Image(systemName: "arrow.uturn.backward").font(.system(size: 11, weight: .semibold)).foregroundStyle(.white.opacity(hover ? 0.95 : 0.6))
+                Text(L("Did you mean undo?")).foregroundStyle(Theme.teal)
+            }
+            .font(.system(size: 12))
+            .padding(.horizontal, 12).padding(.vertical, 6)
+            .barGlass(radius: 13)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hover = $0 }
+        .transition(.opacity)
     }
 }
 
@@ -571,11 +618,14 @@ struct HoldCard: View {
             }
             Spacer()
             Button(needsYou ? L("Stop") : L("Cancel")) { answer(false) }.keyboardShortcut(.cancelAction)
-            Button { answer(true) } label: {
+            // No default button: Return belongs to the box, where words may
+            // be waiting that say something else.
+            Button {
+                if QuestionGuard.shared.clickCounts(at: ProcessInfo.processInfo.systemUptime, byMouse: NSApp.currentEvent?.type == .leftMouseUp) { answer(true) }
+            } label: {
                 Text(needsYou ? L("Continue") : left > 0 ? L("Go now") : L("Go")).foregroundStyle(.black)
             }
             .buttonStyle(GoButton(fill: needsYou ? Theme.teal : Theme.amber))
-            .keyboardShortcut(.defaultAction)
         }
         .padding(14)
         .barGlass(radius: 16, edge: Theme.amber)

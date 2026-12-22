@@ -44,10 +44,18 @@ unsafe extern "C" {
 /// Turns the wheel in points, like a trackpad.
 /// In background mode too: a wheel posted straight to a browser's process
 /// is dropped, so it always goes to the window under the pointer.
-struct MacWheel;
+struct MacWheel {
+    guard: crate::guard::Guard,
+    at: (f64, f64),
+    screen: (f64, f64),
+}
 
 impl Wheel for MacWheel {
     fn by(&mut self, dy: i32) {
+        let to = crate::guard::To::Point(self.at.0, self.at.1);
+        if self.guard.check(to, &super::receiver(to, self.screen)).is_err() {
+            return;
+        }
         // kCGScrollEventUnitPixel = 0; a positive wheel goes up.
         unsafe {
             let e = CGEventCreateScrollWheelEvent2(std::ptr::null(), 0, 1, -dy, 0, 0);
@@ -309,7 +317,8 @@ impl MacDesktop {
             let (px, py) = clear.unwrap_or((mid.x, mid.y));
             self.move_to(px as i32, py as i32).ok()?;
         }
-        Some(Box::new(MacWheel))
+        let at = self.pointer().unwrap_or((mid.x, mid.y));
+        Some(Box::new(MacWheel { guard: self.guard.clone(), at, screen: self.points() }))
     }
 
     pub(super) fn nav_headings(&mut self, _name: &str) -> Vec<Part> {

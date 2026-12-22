@@ -113,6 +113,10 @@ pub struct TaskConfig {
     /// words come as `voice_partial` and `voice_final`.
     #[serde(default)]
     pub local_words: bool,
+    /// The user was just asked "Bạn muốn hoàn tác?", and holds the talk key
+    /// for this turn: "ừ" is the answer.
+    #[serde(default)]
+    pub undo_asked: bool,
     /// Play the model's voice; the transcript is shown either way.
     #[serde(default)]
     pub speak: bool,
@@ -142,6 +146,12 @@ pub struct TaskConfig {
     /// planner can set ("when something enters this box, press space").
     #[serde(default)]
     pub game: bool,
+    /// The Game mode setting behind `game`, once the task has begun.
+    #[serde(skip)]
+    pub game_choice: Option<crate::game::Choice>,
+    /// The local player the first look chose, with its key.
+    #[serde(skip)]
+    pub game_player: Option<(String, String)>,
     /// Reasoning effort for OpenAI-style planners (none, low, medium, high);
     /// empty keeps the default.
     #[serde(default)]
@@ -274,6 +284,15 @@ pub enum Command {
     /// The Mac's recognizer finished a spoken task: its last words. They come
     /// before `voice_end` or shortly after it.
     VoiceFinal { text: String },
+    /// A short sentence as the Mac's English recognizer hears it, when the
+    /// user's language is another one: asked only when the words in their
+    /// language are no command. Sent empty when that begins, and with `done`
+    /// when the words are in.
+    VoiceAlso {
+        text: String,
+        #[serde(default)]
+        done: bool,
+    },
     /// What the Mac's own recognizer has heard so far of a spoken task, as
     /// the user speaks (the whole text so far, not only the new words).
     VoicePartial { text: String },
@@ -379,6 +398,12 @@ pub enum Event {
     /// The model's spoken reply, base64 PCM16 mono 24 kHz, sent only when
     /// spoken replies are on.
     Speech { data: String },
+    /// The words so far (`voice_partial`) are a whole command that runs on
+    /// this Mac: a short pause ends the turn.
+    Whole { text: String },
+    /// "Hoàn tất" was heard, perhaps for "hoàn tác": nothing was done, and
+    /// the app asks which.
+    MaybeUndo { text: String },
     /// What the user said, all of it so far; `done` when no more comes. Empty
     /// and done: nothing clear was heard. `command`: the words were carried
     /// out here as this command, without the planner.
@@ -401,6 +426,9 @@ pub enum Event {
         #[serde(skip_serializing_if = "Option::is_none")]
         next: Option<String>,
     },
+    /// Game mode: whether it is on for this task now, and the setting;
+    /// `changed`: the user's words just changed the setting.
+    GameMode { active: bool, choice: crate::game::Choice, changed: bool },
     /// A navigation request was carried out here, without the planner.
     Navigated { what: String },
 }

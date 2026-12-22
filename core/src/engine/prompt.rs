@@ -34,6 +34,8 @@ The Mac then presses the key every time something enters the box, much faster th
 If the player died, call reflex again with start_key set to the key that restarts the game (never restart with a separate key press first: the game would run while you think), adjusting: raise ahead if it died with presses too late, lower it if too early. \
 Your last reflex box is drawn in magenta on later screenshots: check it sits where obstacles pass, just ahead of the player and not over the ground line, and correct it. \
 Use hold_key to hold a key down for a time (to move or steer). Keep calling reflex until the user's goal is reached or the user stops you. \
+The words this game, or no name at all, name the game in front: start with its tool, open no app and no page. \
+First tell from the picture what kind of game it is, before any tool: a character that floats in mid-air with nothing under it, or walls with gaps, is flyer; lanes with a row of targets and letters is tapper; a character with its feet on a flat ground line is runner; ledges and spikes are platformer. Choose the tool, box, player and keys afresh for the game that is on the screen now; nothing carries over from another game. If the user asked for one round or did not say, call done with the score when the game is over. If they asked to keep playing, set games to the number they gave, or 10, and say in done that you stopped after that many. If the user names another game, bring its window or tab to the front first, then play it. \
 For an endless runner, where the character you control runs toward obstacles on a ground line and jumps them (Chrome's Dino game and its kind), call runner instead of reflex: bring the game's window to the front, then call runner once with start_key (space for Dino) and jump_key (space). It finds the player, measures the game's speed and the jump by itself, and plays until game over; it needs no box and no colour. \
 For a game where the character falls and one key lifts it through gaps in walls coming at it (Flappy Bird and its kind), call flyer with key (the key that lifts, usually space); it starts the game with that key itself, so do not start the game first. \
 For a platform runner (Geometry Dash and its kind), where the character runs by itself through a level of blocks to land on and spikes to avoid, one key jumps, and a hit restarts the level by itself, call platformer with key (the key that jumps, usually space) once the level is running; choose runner instead when the ground is flat and the game only gets faster until game over. \
@@ -52,7 +54,18 @@ pub fn declarations_for(game: bool) -> Value {
             d["parameters"]["properties"]["expect"] = json!({"type": "STRING", "description": "Optional: a short text that should show after this action (a window title, a control's name). The next action in the same reply runs only if it shows."});
         }
     }
+    // A game met on the way: the planner asks for the game tools itself.
+    if let Some(a) = v.as_array_mut() {
+        a.push(json!({"name": "game_mode", "behavior": "BLOCKING",
+            "description": if game { "Leave Game mode (on=false) when the game is over and the rest of the request is ordinary work. Not needed before done." } else { "Only for a real-time action game that the user wants played and that is on the screen now (jump, dodge, fly, tap in time): on=true gives you tools that press keys within milliseconds. Never for anything else, and not for turn-based games." },
+            "parameters": {"type": "OBJECT", "properties": {"on": {"type": "BOOLEAN"}}, "required": ["on"]}}));
+    }
     if game {
+        // A game's picture comes after every step: a screenshot FILE is
+        // never what a game needs.
+        if let Some(a) = v.as_array_mut() {
+            a.retain(|d| d["name"] != "save_screenshot");
+        }
         let (i, s) = (json!({"type": "INTEGER"}), json!({"type": "STRING"}));
         let f = |name: &str, desc: &str, props: Value, req: &[&str]| {
             json!({"name": name, "description": desc, "behavior": "BLOCKING", "parameters": {"type": "OBJECT", "properties": props, "required": req}})
@@ -159,9 +172,9 @@ pub(super) fn base_declarations() -> Value {
         f("wait", "Wait for the screen to change. Give label (a control's name) or text to wait until it appears instead, up to seconds (default 30, at most 120): a download finishing, a page loading, a result showing.", json!({"why": s, "label": s, "text": s, "seconds": i}), &[]),
         if super::evidence_on() {
             f("done", "The request is complete, or cannot be completed. Back it with evidence: one {label, expect} per part the user asked for (each value, name, setting, file and answer), label being the control or area where that part shows now (as in visible_controls) and expect the text it reads there, such as 69104 or Dark. Cite the result itself, not the button you pressed to get it. Oxidive reads each part back: if all match, the task ends at once with no extra check; if one does not, you get what it really reads. x, y aim at each place.",
-              json!({"summary": s, "evidence": {"type": "ARRAY", "items": {"type": "OBJECT", "properties": {"label": s, "expect": s, "x": i, "y": i}, "required": ["label", "expect"]}}}), &["summary"])
+              json!({"summary": s, "nothing_asked": {"type": "BOOLEAN"}, "evidence": {"type": "ARRAY", "items": {"type": "OBJECT", "properties": {"label": s, "expect": s, "x": i, "y": i}, "required": ["label", "expect"]}}}), &["summary"])
         } else {
-            f("done", "The request is complete, or cannot be completed. When the result shows on screen as text (a number, a name, a title, a status), also give check_label (the control or area where it shows, as in visible_controls) and expect (the text it should read, such as 69104): Oxidive reads it itself and ends the task at once if it matches, so no extra check is needed. x, y aim at that place.", json!({"summary": s, "check_label": s, "expect": s, "x": i, "y": i}), &["summary"])
+            f("done", "The request is complete, or cannot be completed. When the result shows on screen as text (a number, a name, a title, a status), also give check_label (the control or area where it shows, as in visible_controls) and expect (the text it should read, such as 69104): Oxidive reads it itself and ends the task at once if it matches, so no extra check is needed. x, y aim at that place.", json!({"summary": s, "nothing_asked": {"type": "BOOLEAN"}, "check_label": s, "expect": s, "x": i, "y": i}), &["summary"])
         },
     ])
 }
@@ -250,7 +263,10 @@ pub(super) fn opening(cfg: &TaskConfig) -> String {
     let mut s = if cfg.spoken {
         "The user is saying the task out loud right now. Listen, then do it without asking them to repeat it. \
          The microphone also picks up other talk: when what was said asks nothing of this computer (people chatting, a piece of a sentence, \
-         \"stop\" with nothing going on), act on nothing, do not guess a task from it, and call done with a summary that says you heard no request. \
+         \"stop\" with nothing going on), act on nothing, do not guess a task from it, and call done with nothing_asked true and a summary that says you heard no request. \
+         That holds too when the words are for a person in the room (they call someone, as in \"anh ơi\", \"em\", \"mọi người\", \"honey\", ask that person something, \
+         ask them to do something around the house) or only tell what someone did or will do, even when they name an app, a website or a file. \
+         A question or a polite request that calls nobody is for you. \
          A short command is still a request: \"undo\", \"go back\", \"close this\", or just the name of an app to open.".to_string()
     } else {
         format!("Task: {}", cfg.task.trim())

@@ -129,7 +129,14 @@ final class Store: ObservableObject {
     /// The words of the last turn, as far as they are known; kept until the
     /// next turn or task. Never a guess: empty when nothing was understood.
     @Published private(set) var heardText = ""
+    /// The words the core last called a whole local command.
+    private var wholeText = ""
+    var heardWhole: Bool { !wholeText.isEmpty && wholeText == heardText }
     @Published private(set) var heardFinal = false
+    /// The turn was opened by a sound, not by a key or the button.
+    var handsFreeTurn = false
+    /// That sound had no words in it.
+    private(set) var ignored = false
     /// The local command the words became ("Cuộn xuống"), if they did.
     @Published private(set) var heardCommand: String?
     /// The words were said to a task that was running already, so they are
@@ -152,6 +159,7 @@ final class Store: ObservableObject {
     private var turnCount = 0
 
     func voiceStarted() {
+        ignored = false
         turnCount += 1
         heardText = ""
         heardFinal = false
@@ -203,7 +211,10 @@ final class Store: ObservableObject {
         heardFinal = true
         heardCommand = command
         if taskSpoken && !heardAdds { task = t.isEmpty ? L("(not heard clearly)") : t }
-        voice = t.isEmpty ? .notHeard : .heard
+        // Hands-free, a sound that was no request is of no interest: nobody
+        // pressed anything, so nothing is said about it.
+        ignored = t.isEmpty && !heardAdds && handsFreeTurn
+        voice = ignored ? .off : t.isEmpty ? .notHeard : .heard
         guard t.isEmpty else { return }
         let turn = turnCount
         DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
@@ -228,9 +239,13 @@ final class Store: ObservableObject {
     @Published var ink: [Ink] = []
     @Published var heardDone = false
     @Published var showReceipt = false
+    /// "Hoàn tất" was heard, perhaps for "hoàn tác": the bar asks which.
+    @Published var undoAsk: String?
     /// This task was only a move on the page (scroll, slide, jump, find):
     /// the page shows the result, so no receipt card and no spoken reply.
     private(set) var navigated = false
+    /// The running task plays in Game mode.
+    @Published var gameActive = false
     /// The bar shrunk to a small pill in a corner while a task runs.
     @Published var compact = false
     /// A short note over the idle bar (why voice did not start, what to do).
@@ -256,6 +271,13 @@ final class Store: ObservableObject {
             elapsedMs = e["elapsed_ms"] as? Int ?? elapsedMs
             if phase != .holding { hold = nil }
             if phase == .paused || phase == .done { aim = nil }
+            if !phase.working { gameActive = false }
+        case "game_mode":
+            gameActive = e["active"] as? Bool ?? false
+            // Changed by a command: the same setting as the menu's.
+            if e["changed"] as? Bool == true, let c = (e["choice"] as? String).flatMap(GameChoice.init) {
+                Prefs.save(c.rawValue, "gameChoice")
+            }
         case "aim":
             let r = CGRect(x: num(e["x"]), y: num(e["y"]), width: num(e["w"]), height: num(e["h"]))
             aim = Aim(kind: e["kind"] as? String ?? "click", caption: e["caption"] as? String ?? "", rect: r)
@@ -283,7 +305,7 @@ final class Store: ObservableObject {
         case "done":
             receipt = Receipt(
                 outcome: e["outcome"] as? String ?? "done",
-                summary: e["summary"] as? String ?? "",
+                summary: L(e["summary"] as? String ?? ""),
                 looks: e["looks"] as? Int ?? 0,
                 actions: e["actions"] as? Int ?? 0,
                 secs: num(e["secs"]),
@@ -292,7 +314,7 @@ final class Store: ObservableObject {
                 planners: planners.map { $0.name.isEmpty ? $0.model : $0.name }
             )
             // Nothing heard, nothing done: the bar says so already.
-            showReceipt = !navigated && !(voice == .notHeard && receipt?.actions == 0)
+            showReceipt = !navigated && !((voice == .notHeard || ignored) && receipt?.actions == 0)
             if voice == .recognising && taskSpoken { voice = .off }
             phase = .done
             hold = nil
@@ -305,6 +327,7 @@ final class Store: ObservableObject {
             if e["clear"] as? Bool == true { ink.removeAll() }
             let r = CGRect(x: num(e["x"]), y: num(e["y"]), width: num(e["w"]), height: num(e["h"]))
             ink.append(Ink(shape: e["shape"] as? String ?? "circle", note: e["note"] as? String ?? "", rect: r))
+        case "whole": wholeText = e["text"] as? String ?? ""
         case "heard":
             let words = e["text"] as? String ?? "", done = e["done"] as? Bool ?? false
             // A running task's own words are only shown: `heardDone` hands a
@@ -370,6 +393,7 @@ final class Store: ObservableObject {
         case "open_url": detail = args["url"] as? String ?? ""
         case "done": detail = args["summary"] as? String ?? ""
         case "navigate": detail = args["what"] as? String ?? ""
+        case "first_look": detail = args["player"] as? String ?? ""
         case "local_words": detail = args["words"] as? String ?? ""
         case "listen":
             detail = [args["seconds"].map { "\($0) s" }, args["level"].map { "level \(Int((num($0) * 100).rounded()))%" }, args["language"] as? String].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
@@ -426,6 +450,7 @@ extension Store.Step {
         case "done": verb = L("Done")
         case "navigate": verb = L("Navigate")
         case "local_words": verb = L("Heard on this Mac")
+        case "first_look": verb = L("Recognized the game")
         case "user_adds": verb = L("You added")
         default:
             let a = action.hasPrefix("mcp__") ? (action.split(separator: "_").last.map(String.init) ?? action) : action.replacingOccurrences(of: "_", with: " ")

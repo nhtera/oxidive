@@ -12,12 +12,19 @@ final class MacListener {
         var task: SFSpeechRecognitionTask?
         var latest = ""
         var finish: ((String) -> Void)?
+        /// What was said, kept until the words are in. It comes on the
+        /// microphone's thread and is taken on the main one.
+        private var sound: [AVAudioPCMBuffer] = []
+        private let lock = NSLock()
+        func keep(_ b: AVAudioPCMBuffer) { lock.lock(); sound.append(b); lock.unlock() }
+        func takeSound() -> [AVAudioPCMBuffer] { lock.lock(); defer { sound = []; lock.unlock() }; return sound }
     }
     private var turn: Turn?
     /// Why the last recognition ended without words, for the voice test.
     var lastError = ""
 
     static func authorize() {
+        guard Fence.open("speech recognizer") else { return }
         if SFSpeechRecognizer.authorizationStatus() == .notDetermined {
             SFSpeechRecognizer.requestAuthorization { _ in }
         }
@@ -42,8 +49,8 @@ final class MacListener {
             : ["stop", "stop scrolling", "faster", "slower", "slow down", "speed up", "scroll up", "scroll down", "go back up", "reverse", "that's enough"]
         if steering { return steer }
         return steer + (vi
-            ? ["cuộn xuống một chút", "cuộn lên một chút", "cuộn liên tục", "cuộn lên liên tục", "tự cuộn", "bắt đầu cuộn", "kéo xuống", "kéo lên", "nữa", "tiếp", "tiếp theo", "đầu trang", "cuối trang", "giữa trang", "lên đầu trang", "xuống cuối trang", "slide tiếp theo", "slide trước", "trang tiếp theo", "trang trước", "đến slide", "slide cuối", "slide đầu tiên", "nhảy đến phần", "tới mục", "tìm chữ", "kết quả tiếp theo", "kết quả trước", "scroll down", "scroll up", "next slide"]
-            : ["start scrolling", "start scrolling down", "keep scrolling", "scroll down a little", "scroll up a little", "more", "again", "next slide", "previous slide", "go to slide", "first slide", "last slide", "go to the top", "go to the bottom", "jump to the section", "find on this page", "next match", "previous match"])
+            ? ["cuộn xuống một chút", "cuộn lên một chút", "cuộn liên tục", "cuộn lên liên tục", "tự cuộn", "bắt đầu cuộn", "kéo xuống", "kéo lên", "nữa", "tiếp", "tiếp tục", "làm tiếp", "tiếp theo", "đầu trang", "cuối trang", "giữa trang", "lên đầu trang", "xuống cuối trang", "slide tiếp theo", "slide trước", "trang tiếp theo", "trang trước", "đến slide", "slide cuối", "slide đầu tiên", "nhảy đến phần", "tới mục", "tìm chữ", "kết quả tiếp theo", "kết quả trước", "scroll down", "scroll up", "next slide", "hoàn tác", "tab tiếp", "tab trước", "quay lại", "tải lại", "phóng to", "thu nhỏ", "sao chép", "dán", "chọn tất cả", "bật game mode", "tắt game mode", "game mode", "bật chế độ game", "tắt chế độ game", "chế độ game tự động", "chơi trò này đi", "ván nữa"]
+            : ["start scrolling", "start scrolling down", "keep scrolling", "scroll down a little", "scroll up a little", "more", "again", "continue", "resume", "next slide", "previous slide", "go to slide", "first slide", "last slide", "go to the top", "go to the bottom", "jump to the section", "find on this page", "next match", "previous match", "undo", "redo", "next tab", "previous tab", "go back", "go forward", "reload", "zoom in", "zoom out", "copy", "paste", "select all", "turn on game mode", "turn off game mode", "turn game mode on", "turn game mode off", "play this game", "play again"])
     }
 
     func start(locale: String, steering: Bool = false, onPartial: @escaping (String) -> Void) {
@@ -77,8 +84,9 @@ final class MacListener {
 
     /// Load the recognizer once at launch: the first recognition after
     /// launch came back empty while the on-device model was still loading.
-    func warmUp(locale: String) {
-        guard SFSpeechRecognizer.authorizationStatus() == .authorized,
+    /// `then`: a second language to load after it.
+    func warmUp(locale: String, then next: String? = nil) {
+        guard Fence.open("speech recognizer"), SFSpeechRecognizer.authorizationStatus() == .authorized,
               let rec = SFSpeechRecognizer(locale: Locale(identifier: locale)), rec.isAvailable,
               let fmt = AVAudioFormat(standardFormatWithSampleRate: 16000, channels: 1),
               let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: 8000) else { return }
@@ -87,19 +95,43 @@ final class MacListener {
         req.requiresOnDeviceRecognition = rec.supportsOnDeviceRecognition
         req.append(buf)
         req.endAudio()
-        warm = rec.recognitionTask(with: req) { [weak self] _, _ in self?.warm = nil }
+        warm = rec.recognitionTask(with: req) { [weak self] r, e in
+            guard r?.isFinal == true || e != nil else { return }
+            DispatchQueue.main.async {
+                self?.warm = nil
+                if let next { self?.warmUp(locale: next) }
+            }
+        }
     }
     private var warm: SFSpeechRecognitionTask?
 
     func append(_ buf: AVAudioPCMBuffer) {
         turn?.request.append(buf)
+        turn?.keep(buf)
     }
+
+    /// What was said in the turn that just ended, heard once more in another
+    /// language: macOS runs one recognition at a time, so it is done after
+    /// the first, on the kept sound (about 0.15 s for a short command).
+    func again(_ locale: String, _ done: @escaping (String) -> Void) {
+        let sound = last
+        last = []
+        guard !sound.isEmpty else { done(""); return }
+        start(locale: locale) { _ in }
+        sound.forEach(append)
+        end(done)
+        last = []
+    }
+    private var last: [AVAudioPCMBuffer] = []
+    /// Seconds of the turn that just ended.
+    var lastSeconds: Double { last.reduce(0) { $0 + Double($1.frameLength) / $1.format.sampleRate } }
 
     /// The talk key came up: wait for the final words (at most 2 s).
     func end(_ done: @escaping (String) -> Void) {
         guard let t = turn else { done(""); return }
         t.finish = done
         t.request.endAudio()
+        last = t.takeSound()
         turn = nil
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
             guard let f = t.finish else { return }
@@ -123,6 +155,7 @@ final class MacVoice {
         synth.stopSpeaking(at: .immediate)
         synth.speak(u)
         // About 14 characters a second, plus a margin.
+        Talking.unknown = true
         Talking.until = Date().addingTimeInterval(Double(t.count) / 14 + 1)
     }
 

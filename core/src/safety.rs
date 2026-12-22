@@ -69,6 +69,17 @@ pub fn system_prompt_owner(app: &str) -> bool {
     matches!(app, "UserNotificationCenter" | "CoreServicesUIAgent" | "SecurityAgent" | "universalAccessAuthWarn" | "tccd" | "System Settings" | "System Preferences") || app.ends_with("ViewService")
 }
 
+/// Of those, the ones that are nothing but a dialog: with one in front, a
+/// key press answers it (space and return press its button).
+pub fn system_dialog(app: &str) -> bool {
+    matches!(app, "UserNotificationCenter" | "CoreServicesUIAgent" | "SecurityAgent" | "universalAccessAuthWarn" | "tccd" | "coreautha" | "coreauthd" | "authorizationhost" | "LocalAuthenticationRemoteService" | "AuthenticationServicesAgent")
+}
+
+/// A permission of Oxidive or of Claude: always the user's own to give.
+pub fn own_permission(text: &str) -> bool {
+    text.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| w == "oxidive" || w == "claude")
+}
+
 /// Whether `words` holds `phrase` (space-separated) as consecutive words.
 fn has_phrase(words: &[impl AsRef<str>], phrase: &str) -> bool {
     let want: Vec<&str> = phrase.split(' ').collect();
@@ -205,6 +216,29 @@ pub fn type_verdict(focused_role: &str, text: &str) -> Verdict {
         return Verdict::Hold(format!("Type “{}” and press Return", text.trim_end()));
     }
     Verdict::Free
+}
+
+/// A button that sends what is in the field beside it.
+pub fn sends(label: &str) -> bool {
+    let l = label.to_lowercase();
+    l.split(|c: char| !c.is_alphanumeric()).any(|w| matches!(w, "send" | "gửi"))
+}
+
+/// An app, or a web page by its title, where Return sends a message.
+pub fn messenger(name: &str) -> bool {
+    const APPS: [&str; 15] = [
+        "messages", "tin nhắn", "slack", "zalo", "telegram", "whatsapp", "messenger", "discord", "microsoft teams", "signal", "viber", "line", "wechat", "skype", "google chat",
+    ];
+    let l = name.to_lowercase();
+    let words: Vec<&str> = l.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    APPS.iter().any(|a| if matches!(*a, "line" | "signal" | "messages") { words == [*a] } else { has_phrase(&words, a) })
+}
+
+/// A field that says it takes a message ("Message #general", "Nhập tin nhắn").
+pub fn message_box(name: &str) -> bool {
+    let l = name.to_lowercase();
+    let words: Vec<&str> = l.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    words.len() <= 8 && ["message", "imessage", "chat", "tin nhắn", "nhắn tin"].iter().any(|p| has_phrase(&words, p))
 }
 
 pub fn key_verdict(combo: &str) -> Verdict {
