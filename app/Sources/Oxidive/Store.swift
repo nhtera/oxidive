@@ -86,6 +86,12 @@ final class Store: ObservableObject {
     @Published var task = ""
     @Published var mode: Mode = .act
     @Published var step = 0
+    /// Nothing asks for the user: only the bar's mark is on screen.
+    @Published var resting = false
+    /// The user opened the bar to ask: its field shows under a result or a question too.
+    @Published var asking = false
+    /// The user opened the bar during this task: all its controls show.
+    @Published var opened = false
     @Published var elapsedMs = 0
     @Published var hold: String?
     /// "confirm" (Go or Cancel) or "needs_you" (Continue or Stop).
@@ -256,6 +262,18 @@ final class Store: ObservableObject {
     /// Position while stepping through earlier tasks with the arrow keys.
     var historyIndex = -1
 
+    /// macOS's own names for controls are not words for people: "Click
+    /// AXScrollArea" is "Click scroll area".
+    static func plain(_ s: String) -> String {
+        guard s.contains("AX") else { return s }
+        var out = s
+        while let r = out.range(of: "\\bAX(?:[A-Z][a-z]+)+\\b", options: .regularExpression) {
+            let words = out[r].dropFirst(2).replacingOccurrences(of: "([a-z])([A-Z])", with: "$1 $2", options: .regularExpression)
+            out.replaceSubrange(r, with: words.lowercased())
+        }
+        return out
+    }
+
     /// Apply one event line from the core.
     func apply(_ e: [String: Any]) {
         switch e["ev"] as? String {
@@ -266,7 +284,7 @@ final class Store: ObservableObject {
             screenRecording = e["screen_recording"] as? Bool ?? false
         case "state":
             phase = Phase(rawValue: e["state"] as? String ?? "") ?? .idle
-            status = e["text"] as? String ?? ""
+            status = Store.plain(e["text"] as? String ?? "")
             step = e["step"] as? Int ?? step
             elapsedMs = e["elapsed_ms"] as? Int ?? elapsedMs
             if phase != .holding { hold = nil }
@@ -280,7 +298,7 @@ final class Store: ObservableObject {
             }
         case "aim":
             let r = CGRect(x: num(e["x"]), y: num(e["y"]), width: num(e["w"]), height: num(e["h"]))
-            aim = Aim(kind: e["kind"] as? String ?? "click", caption: e["caption"] as? String ?? "", rect: r)
+            aim = Aim(kind: e["kind"] as? String ?? "click", caption: Store.plain(e["caption"] as? String ?? ""), rect: r)
             // Drawings explain one step; once Oxidive acts on the next one
             // they are stale and would sit over the new target.
             if mode != .guide && (aim?.kind ?? "") != "guide" { ink.removeAll() }
@@ -318,6 +336,7 @@ final class Store: ObservableObject {
             if voice == .recognising && taskSpoken { voice = .off }
             phase = .done
             hold = nil
+            asking = false
             aim = nil
             sharing = false
         case "navigated":
@@ -367,6 +386,7 @@ final class Store: ObservableObject {
         self.said = ""
         receipt = nil
         showReceipt = false
+        asking = false
         navigated = false
         ink = []
         recorder = []

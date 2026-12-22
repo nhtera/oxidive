@@ -1,9 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.12.28, 2026-12-23
 
+- A smaller bar. It is as wide as what it has to say: a short one to ask or to follow a task, the wide one when you type, answer or open it. After six seconds without use, or once you had time to read the answer, it folds to its mark; a click, the bar's key or your voice opens it. Folding never takes the keyboard from the app you are using. It starts to fold only after your first request. "Keep the bar small when it isn't needed" in Settings turns that off.
+- One thing at a time. A question stands alone with "Go" and "Cancel", and after a task only its answer stays. The bar's key, the "Ask something else" button or your voice bring the bar back.
+- Less on the screen while it works: the glow around the screen shows only when Oxidive waits for you, large areas get no outline, and captions say "scroll area" instead of the system's own names.
 - See the exact model behind Claude Code and Codex. The model list in Settings > Planner now comes from Claude Code itself and names versions ("Claude Sonnet 5.6" instead of "Sonnet (latest)"), and a line under the field says what your choice runs now, with its full id. For Codex, the default is the one your own Codex settings use.
-- The result line names the model that planned the task, as the CLI reported it, and the Flight Recorder shows its full id. When a stronger model took over, both are shown.
+- The mark on the result names, under the pointer, the model that planned the task, as the CLI reported it, and the Flight Recorder shows its full id. When a stronger model took over, both are shown.
 - Tasks planned with Codex no longer leave screenshots on the disk. Earlier versions kept up to four per task in `~/Library/Application Support/Oxidive/cli-work`; those files are not removed for you, and you can delete them.
 
 ## 0.12.27, 2026-12-23

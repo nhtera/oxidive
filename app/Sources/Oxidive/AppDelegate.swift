@@ -131,7 +131,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             saveRecipe: { [weak self] in self?.saveRecipe() },
             hide: { [weak self] in self?.hideBar() },
             setCompact: { [weak self] in self?.userSetCompact($0) },
+            wake: { [weak self] in self?.showBar(focus: true) },
             relayout: { [weak self] in self?.resizeBar() },
+            drawn: { [weak self] in
+                self?.pieces = $0
+                self?.sendOwnRects()
+            },
             talk: { [weak self] in self?.voice.button() },
             cancelTalk: { [weak self] in self?.voice.cancel() },
             correct: { [weak self] in self?.startCorrecting() },
@@ -328,6 +333,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         store.$phase.removeDuplicates().sink { [weak self] p in self?.phaseChanged(p) }.store(in: &subs)
         store.$hold.removeDuplicates().sink { [weak self] h in
             if h == nil { QuestionGuard.shared.end() } else { QuestionGuard.shared.show(at: ProcessInfo.processInfo.systemUptime) }
+            // Each question stands alone until the shortcut asks for the box.
+            if h != nil { self?.store.asking = false }
             #if DEBUG
             if MicCapture.hidden { return }
             #endif
@@ -351,8 +358,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             store.$correcting.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
             store.$draft.map(\.isEmpty).removeDuplicates().map { _ in () }.eraseToAnyPublisher()
         )
-        .sink { [weak self] in DispatchQueue.main.async { self?.planShrink() } }
+        .sink { [weak self] in DispatchQueue.main.async { self?.planShrink(); self?.planRest() } }
         .store(in: &subs)
+        // And when it may fold to its mark (see planRest).
+        Publishers.MergeMany(
+            store.$showReceipt.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
+            store.$notice.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
+            store.$undoAsk.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
+            store.$mode.removeDuplicates().map { _ in () }.eraseToAnyPublisher()
+        )
+        .sink { [weak self] in DispatchQueue.main.async { self?.planRest() } }
+        .store(in: &subs)
+        for name in [NSWindow.didResignKeyNotification, NSWindow.didBecomeKeyNotification] {
+            NotificationCenter.default.addObserver(forName: name, object: bar, queue: .main) { [weak self] _ in self?.planRest() }
+        }
         store.$correcting.combineLatest(store.$leftBehind, store.$undoAsk).dropFirst()
             .sink { [weak self] _ in DispatchQueue.main.async { self?.resizeBar() } }
             .store(in: &subs)
@@ -701,9 +720,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func barSize() -> NSSize {
         let host = bar.contentViewController as? NSHostingController<AnyView>
-        let s = host?.sizeThatFits(in: NSSize(width: 460 + 2 * CommandBarView.margin, height: 2000)) ?? .zero
+        let s = host?.sizeThatFits(in: NSSize(width: CommandBarView.widest + 2 * CommandBarView.margin, height: 2000)) ?? .zero
         if store.compact && store.phase.working { return NSSize(width: s.width, height: max(s.height, 58)) }
-        return NSSize(width: max(s.width, 460 + 2 * CommandBarView.margin), height: max(s.height, CommandBarView.height + 2 * CommandBarView.margin))
+        return NSSize(width: max(s.width, CommandBarView.widest + 2 * CommandBarView.margin), height: max(s.height, CommandBarView.height + 2 * CommandBarView.margin))
     }
 
     /// The small pill sits in the bottom-right corner of the bar's screen.
@@ -768,7 +787,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         store.selection = nil
         store.historyIndex = -1
         store.showReceipt = false
+        store.asking = false
         bar.orderOut(nil)
+        sendOwnRects()
     }
 
     /// Shrink the bar to the corner pill during a task, or bring it back.
@@ -792,6 +813,79 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    // MARK: at rest
+
+    private var restWork: DispatchWorkItem?
+
+    /// Nothing in the bar needs the user or is unread. A task that ended
+    /// early keeps its card.
+    static func mayRest(_ s: Store) -> Bool {
+        !s.phase.working && s.phase != .listening && s.hold == nil && s.notice == nil && s.undoAsk == nil
+            && (s.voice == .off || s.voice == .heard) && !s.correcting && s.draft.isEmpty && s.mode == .act
+            && (!s.showReceipt || s.receipt == nil || s.receipt?.outcome == "done")
+    }
+
+    /// Six seconds, or as long as the answer takes to read.
+    static func restDelay(_ s: Store) -> TimeInterval {
+        guard s.showReceipt, let r = s.receipt else { return 6 }
+        let words = r.summary.split(whereSeparator: \.isWhitespace).count
+        return min(30, max(8, 4 + Double(words) * 0.35))
+    }
+
+    /// Fold the bar to its mark once nobody needs it, or open it when
+    /// something in it does.
+    private func planRest() {
+        restWork?.cancel()
+        restWork = nil
+        guard UserDefaults.standard.bool(forKey: "autoShrink"), AppDelegate.mayRest(store) else { return setResting(false) }
+        // The open bar says how to speak: it stays until the first request.
+        guard UserDefaults.standard.bool(forKey: "hasAsked") else { return }
+        // While it has the keyboard the user is in it.
+        guard !store.resting, !bar.isKeyWindow else { return }
+        restIn(AppDelegate.restDelay(store))
+    }
+
+    private func restIn(_ delay: TimeInterval) {
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.bar.isVisible, !self.bar.isKeyWindow, AppDelegate.mayRest(self.store) else { return }
+            let mouse = NSEvent.mouseLocation, top = NSScreen.screens.first?.frame.height ?? 0
+            if self.drawnBar().contains(where: { $0.contains(CGPoint(x: mouse.x, y: top - mouse.y)) }) { return self.restIn(1.5) }
+            self.setResting(true)
+        }
+        restWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func setResting(_ on: Bool) {
+        guard on != store.resting else { return }
+        let shown = bar.isVisible && bar.alphaValue > 0
+        if shown { bar.alphaValue = 0 }
+        store.resting = on
+        // Text selected back then is not what the next task is about.
+        if on {
+            store.selection = nil
+            store.asking = false
+        }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.resizeBar()
+            guard shown else { return }
+            NSAnimationContext.runAnimationGroup { c in
+                c.duration = 0.16
+                self.bar.animator().alphaValue = 1
+            }
+        }
+    }
+
+    /// The glass pieces of the bar, as the view last measured them.
+    private var pieces: [CGRect] = []
+
+    /// Where the bar is drawn on the screen, from its top left.
+    private func drawnBar() -> [CGRect] {
+        guard bar.isVisible, let screen = NSScreen.screens.first else { return [] }
+        return DrawnPieces.onScreen(pieces, window: bar.frame, screenHeight: screen.frame.height)
+    }
+
     // MARK: out of the way while it works
 
     /// The bar opened from the pill and still has to go to its own place.
@@ -806,6 +900,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// The user's own click or shortcut; it holds for the rest of the task.
     private func userSetCompact(_ on: Bool) {
         keptOpen = !on
+        store.opened = !on
         foldAgain = false
         // The click took the keyboard; the running task needs it back.
         yieldKeyboard()
@@ -932,6 +1027,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // brings the bar back (focus = the user asked for it).
         if selfHidden && !focus { return }
         selfHidden = false
+        setResting(false)
+        // Under a question too: its answer can be typed.
+        if focus && (!store.phase.working || store.hold != nil) { store.asking = true }
+        defer { planRest() }
         if focus && !store.phase.working { captureSelection() }
         if !bar.isVisible { placeBar() }
         if focus && !store.phase.working { prewarm() }
@@ -959,7 +1058,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // The way to a question by keyboard.
             showBar(focus: true)
         } else if store.phase.working && bar.isVisible {
-            userSetCompact(!store.compact)
+            // The short bar opens first, then shrinks to the pill.
+            userSetCompact(!store.compact && CommandBarView.expanded(store))
         } else if bar.isVisible && bar.isKeyWindow {
             hideBar()
         } else {
@@ -976,21 +1076,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// The bar's frame in top-left screen points, for the core to refuse.
     private func sendOwnRects() {
-        guard let screen = NSScreen.screens.first else { return }
         // Only what is drawn: clicks pass through the clear room around it.
-        let clear: CGFloat = store.compact && store.phase.working ? 8 : CommandBarView.margin - 4
-        // A window still smaller than that room has nothing drawn; its inset is
-        // the null rectangle, whose infinite origin JSON cannot carry.
-        let f = bar.frame.insetBy(dx: clear, dy: clear)
-        let top = screen.frame.height - f.maxY
-        core.send(["cmd": "own_rects", "rects": bar.isVisible && !f.isNull && !f.isEmpty ? [[f.minX, top, f.width, f.height]] : []])
+        core.send(["cmd": "own_rects", "rects": drawnBar().map { [$0.minX, $0.minY, $0.width, $0.height] }])
     }
 
     private func phaseChanged(_ p: Store.Phase) {
+        if p.working && !UserDefaults.standard.bool(forKey: "hasAsked") { Prefs.save(true, "hasAsked") }
         if !p.working {
             liveSpoken = false
             keptOpen = false
             foldAgain = false
+            store.opened = false
         }
         setIcon(p)
         if p.working || !store.ink.isEmpty {
