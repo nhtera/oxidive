@@ -1415,6 +1415,17 @@ impl Run<'_> {
                 // A row number from visible_controls names the control
                 // exactly: no guess at a point, no name to match.
                 let row = a["row"].as_u64().and_then(|n| self.rows.get((n as usize).checked_sub(1)?)).cloned();
+                // A row whose name is not the label the planner gave (row
+                // numbers shift when a board or list changes: "c3" sent with
+                // the row of b3) is not trusted: the label is.
+                let row = row.filter(|e| {
+                    let (l, n) = (label.trim().to_lowercase(), e.name.trim().to_lowercase());
+                    let fits = l.is_empty() || l == n || if l.chars().count() <= 3 { n.split(|c: char| !c.is_alphanumeric()).any(|w| w == l) } else { n.contains(&l) || l.contains(&n) || match_score(&label, &e.name) > 0 };
+                    if !fits {
+                        entry["row_mismatch"] = json!(e.name);
+                    }
+                    fits
+                });
                 let label = match &row {
                     Some(e) if label.trim().is_empty() => e.name.clone(),
                     _ => label,

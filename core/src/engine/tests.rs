@@ -1399,3 +1399,17 @@ fn a_web_game_is_played_in_its_canvas() {
     assert_eq!(super::canvas_in(&[logo.clone(), canvas], win), Some((239.0, 245.0, 1035.0, 582.0)));
     assert_eq!(super::canvas_in(&[logo], win), None, "no big picture: the window");
 }
+
+#[test]
+fn a_row_that_names_another_square_is_not_clicked() {
+    let mut d = FakeDesktop::new();
+    d.elements = vec![
+        crate::target::Element { role: "AXGroup".into(), name: "b3".into(), x: 100.0, y: 500.0, w: 50.0, h: 50.0, ..Default::default() },
+        crate::target::Element { role: "AXGroup".into(), name: "c3".into(), x: 150.0, y: 500.0, w: 50.0, h: 50.0, ..Default::default() },
+    ];
+    // The first look lists b3 as row 1 and c3 as row 2; the planner sends c3 with row 1.
+    let script = vec![calls(&[("wait", json!({"seconds": 0}))]), calls(&[("click", json!({"label": "c3", "row": 1}))]), calls(&[("done", json!({"summary": "ok"}))])];
+    let (_, _, _) = run(script, Mode::Act, &mut d, nothing);
+    let hit: Vec<_> = d.clicks.iter().chain(d.ax_presses.iter()).collect();
+    assert!(hit.iter().all(|(x, _)| *x >= 150), "clicked c3, not b3: {hit:?}");
+}

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.12.23, 2026-12-22
+
+- Clicks on boards and lists that change as you play are more accurate: when the planner names one square or item but points at the numbered row of another (the numbers shift after each move), Oxidive goes by the name. In a board game test, 3 of 13 clicks landed on the wrong square before; after the fix, 20 of 20 landed right.
+- Full test of this build: 30 of 35 ordinary scenarios on the first pass, and 4 of the 5 that failed passed 2 of 2 on a rerun (two had been blocked by a system dialog). No ordinary task turned Game mode on. Game mode turned on by itself for the dinosaur runner (300 seconds, about 300 obstacles) and a platform level (84 seconds), and stayed off for 2048 (reached 256) and chess.
+
 ## 0.12.22, 2026-12-22
 
 - Game mode is now a choice in Settings: Auto (the default: on for a task that plays a real-time game, off otherwise), Always on, or Off. Every install starts on Auto.
