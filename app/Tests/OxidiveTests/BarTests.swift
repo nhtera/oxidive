@@ -86,6 +86,47 @@ final class LangTests: XCTestCase {
 /// (The blur needs a real screen; here only its dark tint is seen.)
 @MainActor
 final class BarShots: XCTestCase {
+    @MainActor
+    func testDrawTheVoiceModes() throws {
+        guard let dir = ProcessInfo.processInfo.environment["OXIDIVE_BAR_SHOTS"] else { throw XCTSkip("set OXIDIVE_BAR_SHOTS to a folder") }
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        UserDefaults.standard.set(ProcessInfo.processInfo.environment["OXIDIVE_BAR_LANG"] ?? "system", forKey: "uiLanguage")
+        defer { UserDefaults.standard.removeObject(forKey: "uiLanguage") }
+        Prefs.register()
+        defer { for k in ["voiceTapKey", "voiceOffKey"] { UserDefaults.standard.removeObject(forKey: k) } }
+        for (i, mode) in (VoiceModeModel.modes + VoiceModeModel.modes).map(\.id).enumerated() {
+            // 34 to 36: the same with both keys switched off in Settings.
+            for k in ["voiceTapKey", "voiceOffKey"] { UserDefaults.standard.set(i < 3, forKey: k) }
+            let host = NSHostingView(rootView: VoiceModeView(model: VoiceModeModel(mode)).background(Color(white: 0.75)))
+            host.frame = NSRect(origin: .zero, size: host.fittingSize)
+            let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = host
+            host.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+            let rep = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: rep)
+            try XCTUnwrap(rep.representation(using: .png, properties: [:])).write(to: URL(fileURLWithPath: "\(dir)/\(31 + i)-mode-\(mode)\(i < 3 ? "" : "-keys-off").png"))
+        }
+    }
+
+    /// The line under "Open the bar with", with no Settings window (that would
+    /// read the saved key).
+    func testDrawTheKeyMacOSKeeps() throws {
+        guard let dir = ProcessInfo.processInfo.environment["OXIDIVE_BAR_SHOTS"] else { throw XCTSkip("set OXIDIVE_BAR_SHOTS to a folder") }
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        defer { UserDefaults.standard.removeObject(forKey: "uiLanguage") }
+        for lang in ["en", "vi"] {
+            UserDefaults.standard.set(lang, forKey: "uiLanguage")
+            let view = NSHostingView(rootView: BarKeyTaken(shortcut: "control_space").frame(width: 460).padding(12).background(Color.white))
+            view.frame = NSRect(origin: .zero, size: view.fittingSize)
+            view.layoutSubtreeIfNeeded()
+            let rep = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+            view.cacheDisplay(in: view.bounds, to: rep)
+            try XCTUnwrap(rep.representation(using: .png, properties: [:])).write(to: URL(fileURLWithPath: "\(dir)/40-control-space-\(lang).png"))
+        }
+    }
+
     func testDrawEveryState() throws {
         guard let dir = ProcessInfo.processInfo.environment["OXIDIVE_BAR_SHOTS"] else { throw XCTSkip("set OXIDIVE_BAR_SHOTS to a folder") }
         try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
@@ -119,6 +160,7 @@ final class BarShots: XCTestCase {
             ("24-correcting", { $0.beginTask(said); $0.showVoice(.heard, text: said, final: true); $0.phase = .paused; $0.status = "Paused"; $0.correcting = true }),
             ("25-correcting-long-done", { $0.showVoice(.heard, text: long, final: true); $0.phase = .done; $0.receipt = .init(outcome: "done", summary: "Đã mở trang vé.", looks: 4, actions: 6, secs: 9.1); $0.showReceipt = true; $0.correcting = true }),
             ("26-corrected", { $0.beginTask(said); $0.showVoice(.heard, text: said, final: true); $0.leftBehind = 3; $0.step = 1 }),
+            ("37-undo-question", { $0.undoAsk = "Hoàn tất" }),
             ("27-not-heard-working", { $0.beginTask(said); $0.showVoice(.notHeard) }),
             ("28-paused", { $0.beginTask(said); $0.showVoice(.heard, text: said, final: true); $0.phase = .paused; $0.status = "Paused"; $0.step = 12; $0.elapsedMs = 124_200 }),
             ("29-mode-guide", { $0.mode = .guide }),

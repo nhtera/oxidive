@@ -20,11 +20,13 @@ use crate::target::{Element, Resolved, match_score, resolve};
 use crate::vision;
 
 pub mod early;
+mod game;
 mod grid;
 mod names;
 pub mod nav;
 mod prompt;
 mod web;
+pub use game::{Hands, Watch};
 use names::*;
 use prompt::*;
 pub use prompt::{declarations, declarations_for};
@@ -44,6 +46,9 @@ pub struct Control {
     partial: Mutex<String>,
     /// The recognizer's final words of a spoken task.
     last_words: Mutex<Option<String>>,
+    /// What the English recognizer made of the same speech, once it was
+    /// asked, and whether the words are in.
+    also: Mutex<Option<(String, bool)>>,
     /// The page scrolls by itself now (engine/nav.rs), what the user is
     /// saying meanwhile, and whether that keeps it still.
     gliding: AtomicBool,
@@ -56,7 +61,7 @@ pub struct Control {
 
 impl Control {
     pub fn new(own_rects: Arc<Mutex<Vec<[f64; 4]>>>) -> Self {
-        Self { stop: AtomicBool::new(false), over: AtomicBool::new(false), pause: AtomicBool::new(false), hold: Mutex::new(None), said: Mutex::new(Vec::new()), audio: Mutex::new((Vec::new(), false)), partial: Mutex::new(String::new()), last_words: Mutex::new(None), gliding: AtomicBool::new(false), talk: Mutex::new(nav::Talk::default()), talk_hold: AtomicBool::new(false), hands_free: AtomicBool::new(false), own_rects }
+        Self { stop: AtomicBool::new(false), over: AtomicBool::new(false), pause: AtomicBool::new(false), hold: Mutex::new(None), said: Mutex::new(Vec::new()), audio: Mutex::new((Vec::new(), false)), partial: Mutex::new(String::new()), last_words: Mutex::new(None), also: Mutex::new(None), gliding: AtomicBool::new(false), talk: Mutex::new(nav::Talk::default()), talk_hold: AtomicBool::new(false), hands_free: AtomicBool::new(false), own_rects }
     }
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
@@ -284,6 +289,13 @@ struct Run<'a> {
     ctl: &'a Control,
     emit: &'a dyn Fn(Event),
     policy: Policy,
+    /// Game mode is on now, and the waits of the other mode.
+    game: bool,
+    other_policy: Policy,
+    /// The Game mode setting; words can change it during the task.
+    choice: crate::game::Choice,
+    /// The Chrome link may be used (outside Game mode).
+    web_ok: bool,
     /// From the last action to the first change on screen (for idea I's "too early" rate).
     last_reaction: Option<f64>,
     points: (f64, f64),
@@ -431,11 +443,17 @@ struct Run<'a> {
     heard: String,
     /// The words are final; a late piece of the transcript only adds to them.
     heard_all: bool,
+    /// They came from another recognizer than the planner's own.
+    heard_whole: bool,
     /// A spoken task's audio, for a second look when the planner wrote
     /// nothing down. Only in memory, for this task.
     voice: Vec<String>,
     /// What the planner sent while the user was still speaking.
     early: Vec<live::Event>,
+    /// The local player the first look chose, with its key.
+    player: Option<(String, String)>,
+    /// That player found nothing to play: what the planner should know.
+    game_miss: Option<String>,
     t: Totals,
     start: Instant,
 }
@@ -555,7 +573,7 @@ impl Run<'_> {
         let before = self.d.grab()?;
         // Game mode: what moves on its own in the next 30 ms (the game's
         // world) is not the answer to this action, so it is masked.
-        let ambient = if self.cfg.game {
+        let ambient = if self.game {
             std::thread::sleep(Duration::from_millis(30));
             Some(vision::changed_tiles(&before, &self.d.grab()?))
         } else if !self.opening && std::env::var("OXIDIVE_SETTLE_REGION").map_or(true, |v| v != "0") {
@@ -593,7 +611,7 @@ impl Run<'_> {
         };
         // Idea I (MuseDive, OXIDIVE_SETTLE3=1): up to 0.6 s for the first
         // change, 0.25 s of quiet is settled, 2.5 s at most.
-        let policy = if settle3_on() && !self.cfg.game {
+        let policy = if settle3_on() && !self.game {
             Policy { react: Duration::from_millis(600), quiet: Duration::from_millis(250), timeout: Duration::from_millis(2500), patience: policy.patience.min(Duration::from_millis(600)), ..policy }
         } else {
             policy
@@ -1134,6 +1152,34 @@ impl Run<'_> {
     }
 
     fn execute(&mut self, call: &FnCall, think_ms: f64) -> Result<Next> {
+        // Answering a system dialog is the user's. Only a click meant for its
+        // Allow opens the way, under bypass (see "click"); the desktop asks
+        // right before it sends.
+        if let Some(g) = self.d.guard() {
+            g.dialogs_ok = false;
+            g.refused = None;
+        }
+        if let Some(g) = self.d.guard() {
+            let _ = g.check_tool(&call.name);
+        }
+        let barred = self.d.guard().is_some_and(|g| g.refused.is_some());
+        let r = if barred { Ok(Next::Failed(json!({"ok": false}))) } else { self.execute_call(call, think_ms) };
+        let refused = self.d.guard().and_then(|g| {
+            g.dialogs_ok = false;
+            g.refused.take()
+        });
+        Ok(match refused {
+            None => return r,
+            Some(crate::guard::Refused::Dialog(who)) => {
+                self.state(State::Acting, self.tell("macOS đang hỏi bạn một điều: bạn trả lời nhé", "macOS is asking you something: please answer it"));
+                Next::Failed(json!({"ok": false, "error": format!("not done: a macOS dialog ({who}) is on the screen, and only the user answers it. Call ask_user and ask them to answer it, then go on")}))
+            }
+            Some(crate::guard::Refused::LeftGame(who)) => Next::Failed(json!({"ok": false, "error": format!("play stopped: {who} came to the front, not the game's window. The keys are up")})),
+            Some(crate::guard::Refused::Outside(who)) => Next::End(Outcome::Stopped, format!("Stopped: this test copy may act only on its test window ({who})")),
+        })
+    }
+
+    fn execute_call(&mut self, call: &FnCall, think_ms: f64) -> Result<Next> {
         self.opening = false;
         // type_text with a label: click that field first, then type. One
         // call instead of two for every field of a form.
@@ -1301,7 +1347,7 @@ impl Run<'_> {
             // Arrow keys in a key-played game (2048) repeat on purpose; a move
             // that did nothing gets a hint instead of ending the game.
             let arrow = call.name == "key" && is_move_key(a["combo"].as_str().unwrap_or(""));
-            if !self.cfg.game && !arrow && !matches!(call.name.as_str(), "wait" | "read_text" | "draw" | "ask_user") {
+            if !self.game && !arrow && !matches!(call.name.as_str(), "wait" | "read_text" | "draw" | "ask_user") {
                 let sig = format!("{}{}", call.name, a);
                 // "Nothing changed" is judged inside the app's own windows:
                 // another app animating (a video, a chat streaming) must not
@@ -1675,11 +1721,34 @@ impl Run<'_> {
                         let owner = self.d.owner_at(x, y).unwrap_or_default();
                         let grants = safety::grants_access(&label) || safety::grants_access(&name) || (link_prompt && (low(&label) == "allow" || low(&name) == "allow"));
                         let prompt = (safety::system_prompt_owner(&owner) && owner != self.d.front_app().unwrap_or_default()) || (grants && !safety::task_grants(&self.cfg.task));
-                        if prompt && self.bypass() {
+                        let system = safety::system_dialog(&owner);
+                        // Bypass presses Allow on purpose, and nothing else on
+                        // a system dialog; never when it is about Oxidive or
+                        // Claude, or when what it is about cannot be read.
+                        let mine = |t: &str| safety::own_permission(t);
+                        let theirs = system && {
+                            let near = self.d.elements_near(x, y);
+                            let text: Vec<&str> = near.iter().filter(|e| e.role != "AXButton").map(|e| e.name.trim()).filter(|n| !n.is_empty()).collect();
+                            !grants || text.is_empty() || near.iter().any(|e| mine(&e.name))
+                        };
+                        // Their switches in the privacy settings, too.
+                        let switch = safety::system_prompt_owner(&owner) && matches!(role.as_str(), "AXCheckBox" | "AXSwitch") && (mine(&label) || mine(&name));
+                        if prompt && self.bypass() && !theirs && !switch {
+                            if system && let Some(g) = self.d.guard() {
+                                g.dialogs_ok = true;
+                            }
                             let who = if owner.is_empty() { "the app".to_string() } else { owner.clone() };
                             entry["permission_prompt"] = json!({"owner": who, "button": shown, "answered": "auto-allowed (bypass is on)"});
                             self.t.held += 1;
                             self.state(State::Acting, format!("Allowing a permission prompt of {who}: “{shown}” (bypass is on)"));
+                        } else if system || switch {
+                            // Not even with a card: the user's own click there
+                            // is as quick, and it is theirs.
+                            entry["permission_prompt"] = json!({"owner": owner, "button": shown, "answered": "left to the user"});
+                            if let Some(g) = self.d.guard() {
+                                g.refused = Some(crate::guard::Refused::Dialog(owner));
+                            }
+                            return Ok(Next::Failed(json!({"ok": false})));
                         } else if prompt {
                             entry["permission_prompt"] = json!({"owner": if owner.is_empty() { "the app".to_string() } else { owner.clone() }, "button": shown, "answered": "asked the user"});
                             let text = format!("A permission prompt asks for access. Click “{shown}”?");
@@ -1983,6 +2052,25 @@ impl Run<'_> {
                     focused = self.d.focused();
                 }
                 let mut verdict = if typing { safety::type_verdict(focused.as_ref().map_or("", |e| e.role.as_str()), &v) } else { safety::key_verdict(&v) };
+                // A key can press a button too: the one with the focus, or
+                // the one Return stands for in its form or window. It asks
+                // what a click on that button asks.
+                let t = Instant::now();
+                let button = self.key_button(&v, typing, focused.as_ref(), entry);
+                entry["key_check_ms"] = json!(round1(ms(t.elapsed())));
+                if let (Some(b), false) = (&button, matches!(verdict, Verdict::Refuse(_))) {
+                    let shown = safety::short(&b.name).to_string();
+                    entry["presses"] = json!(shown);
+                    verdict = Verdict::Hold(if b.role == UNSEEN { format!("Press {shown}") } else { format!("Click “{shown}”") });
+                    if mode == Mode::Act && self.cfg.injection_guard && self.injected && safety::risky(&b.name) {
+                        let text = format!("The screen had instructions written for an AI. Click “{shown}”? Check that this is what you asked for.");
+                        match self.wait_card("injection", &text, [b.x, b.y, b.w, b.h]) {
+                            Some(true) => verdict = Verdict::Free,
+                            Some(false) => return Ok(Next::Failed(json!({"ok": false, "error": "the user said no: this may have come from text on screen, not from the user"}))),
+                            None => return Ok(Next::End(Outcome::Stopped, "Stopped".into())),
+                        }
+                    }
+                }
                 if self.cfg.confirm_all && verdict == Verdict::Free {
                     verdict = Verdict::Hold(if typing { format!("Type “{}”", v.trim_end()) } else { format!("Press {v}") });
                 }
@@ -1991,7 +2079,7 @@ impl Run<'_> {
                     return Ok(self.refuse(&label, format!("I won't type there: {why}"), format!("not typed: {why}")));
                 }
                 let caption = if typing { format!("Type “{}”", v.trim_end()) } else { format!("Press {v}") };
-                let r = match (&focused, typing) {
+                let r = match (button.as_ref().or(focused.as_ref()), typing || button.is_some()) {
                     (Some(e), true) => [e.x, e.y, e.w, e.h],
                     _ => [-1.0, -1.0, 0.0, 0.0],
                 };
@@ -2755,6 +2843,10 @@ impl Run<'_> {
                 if let Verdict::Refuse(why) | Verdict::Hold(why) = safety::key_verdict(&combo) {
                     return Ok(Next::Failed(json!({"ok": false, "error": format!("not held: {why}")})));
                 }
+                let focused = self.d.focused();
+                if let Some(b) = self.key_button(&combo, false, focused.as_ref(), entry) {
+                    return Ok(Next::Failed(json!({"ok": false, "error": format!("not held: it would press “{}”; click that button instead, so the user can be asked", safety::short(&b.name))})));
+                }
                 (self.emit)(Event::Aim { kind: "key".into(), caption: format!("Hold {combo}"), x: -1.0, y: -1.0, w: 0.0, h: 0.0 });
                 if mode != Mode::Act {
                     return Ok(Next::Ok(json!({"ok": true, "dry_run": true})));
@@ -2768,10 +2860,20 @@ impl Run<'_> {
                         entry["reaction_ms"] = json!(self.last_reaction.map(|r| r.round()));
                 Ok(Next::Ok(json!({"ok": true, "screen_changed_percent": round1(changed)})))
             }
-            "runner" if self.cfg.game => {
+            "game_mode" => {
+                let on = a["on"].as_bool().unwrap_or(true);
+                if on && self.choice == crate::game::Choice::Off {
+                    return Ok(Next::Failed(json!({"ok": false, "error": "the user has turned Game mode off: call done and say that \"turn game mode on\" allows it"})));
+                }
+                if mode == Mode::Act {
+                    self.set_game(on);
+                }
+                Ok(Next::Ok(json!({"ok": true, "game_mode": on, "note": if on { "you have the game tools now: they start the game themselves, so press no key first" } else { "back to ordinary work" }})))
+            }
+            "runner" if self.game => {
                 // An endless runner (Chrome's Dino): track each obstacle and
                 // jump by time to contact; see `runner.rs`.
-                let key_of = |k: &str, d: Option<&str>| a[k].as_str().filter(|v| !v.is_empty()).or(d).map(str::to_string);
+                let key_of = |k: &str, d: Option<&str>| a[k].as_str().filter(|v| !v.is_empty()).or(d).map(game_key);
                 let cfg = crate::runner::Config {
                     jump_key: key_of("jump_key", Some("space")).unwrap_or_default(),
                     drop_key: key_of("drop_key", None),
@@ -2785,9 +2887,8 @@ impl Run<'_> {
                         return Ok(Next::Failed(json!({"ok": false, "error": format!("not in game mode: {why}")})));
                     }
                 }
-                let (pw, ph) = self.points;
                 let front = self.d.front_app().unwrap_or_default();
-                let area = self.d.app_windows(&front).first().map(|w| (w[0].max(0.0), w[1].max(0.0), w[2].min(pw), w[3].min(ph))).unwrap_or((0.0, 0.0, pw, ph));
+                let area = self.game_window(&front);
                 let caption = "Playing: jumping each obstacle as it comes".to_string();
                 (self.emit)(Event::Aim { kind: "guide".into(), caption: caption.clone(), x: area.0, y: area.1, w: area.2, h: area.3 });
                 if mode != Mode::Act {
@@ -2795,23 +2896,31 @@ impl Run<'_> {
                 }
                 self.state(State::Acting, caption);
                 let ctl = self.ctl;
-                let mut host = crate::runner::DesktopHost { d: &mut *self.d, start: Instant::now() };
-                let games = match crate::runner::run(&mut host, &cfg, area, &|| ctl.stopped()) {
+                let mut host = crate::runner::DesktopHost::new(&mut *self.d);
+                let hands = host.hands();
+                let leave = || ctl.stopped() || ctl.has_said() || hands.get() != game::Hands::Off;
+                let games = match crate::runner::run(&mut host, &cfg, area, &leave) {
                     Ok(g) => g,
                     Err(e) => return Ok(Next::Failed(json!({"ok": false, "error": format!("{e:#}")}))),
                 };
                 let list: Vec<Value> = games.iter().map(|g| json!({"seconds_survived": round1(g.secs), "obstacles_passed": g.jumps, "ended": g.ended, "looked_every_ms": round1(g.tick_ms), "key_lag_ms": round1(g.lag_ms)})).collect();
                 entry["runner"] = json!(list);
+                drop(host);
                 let _ = self.act((-9999, -9999), self.policy, |_| Ok(()));
                 if games.last().is_some_and(|g| g.ended == "stopped") {
-                    return Ok(Next::End(Outcome::Stopped, "Stopped".into()));
+                    // "Dừng", then "ván nữa": the same game again.
+                    if games.iter().any(|g| g.secs > 0.0) && hands.get() != game::Hands::Front {
+                        self.remember_game(call);
+                    }
+                    return Ok(self.game_left(hands.get(), json!(list)));
                 }
+                self.remember_game(call);
                 Ok(Next::Ok(json!({"ok": true, "games": list, "note": "the score is on screen: read it from the next look"})))
             }
-            "flyer" | "tapper" | "platformer" if self.cfg.game => {
+            "flyer" | "tapper" | "platformer" if self.game => {
                 // Fly through gaps (`flyer.rs`), press notes in time (`tapper.rs`)
                 // or plan each jump over the path ahead (`platformer.rs`).
-                let text = |k: &str| a[k].as_str().filter(|v| !v.is_empty()).map(str::to_string);
+                let text = |k: &str| a[k].as_str().filter(|v| !v.is_empty()).map(game_key);
                 let keys: Vec<String> = match &a["keys"] {
                     Value::Array(v) => v.iter().filter_map(|k| k.as_str()).map(str::to_string).collect(),
                     Value::String(v) => v.split([',', ' ']).filter(|k| !k.is_empty()).map(str::to_string).collect(),
@@ -2825,9 +2934,8 @@ impl Run<'_> {
                     }
                 }
                 let secs = a["seconds"].as_f64().unwrap_or(600.0).clamp(5.0, 1800.0);
-                let (pw, ph) = self.points;
                 let front = self.d.front_app().unwrap_or_default();
-                let window = self.d.app_windows(&front).first().map(|w| (w[0].max(0.0), w[1].max(0.0), w[2].min(pw), w[3].min(ph))).unwrap_or((0.0, 0.0, pw, ph));
+                let window = self.game_window(&front);
                 // A game in a web page: its canvas, not the page around it
                 // (headers, footers and bars read as part of the level).
                 let elements = self.d.elements();
@@ -2839,34 +2947,42 @@ impl Run<'_> {
                 }
                 self.state(State::Acting, caption);
                 let ctl = self.ctl;
-                let mut host = crate::runner::DesktopHost { d: &mut *self.d, start: Instant::now() };
+                let mut host = crate::runner::DesktopHost::new(&mut *self.d);
+                let hands = host.hands();
+                let leave = || ctl.stopped() || ctl.has_said() || hands.get() != game::Hands::Off;
                 let (result, stopped) = if call.name == "flyer" {
                     let cfg = crate::flyer::Config { key, start_key: start, games: a["games"].as_u64().unwrap_or(1).clamp(1, 10) as usize, max_secs: secs, ..Default::default() };
-                    match crate::flyer::run(&mut host, &cfg, area, &|| ctl.stopped()) {
+                    match crate::flyer::run(&mut host, &cfg, area, &leave) {
                         Ok(g) => (json!(g.iter().map(|g| json!({"seconds_survived": round1(g.secs), "gates_passed": g.gates, "ended": g.ended, "looked_every_ms": round1(g.tick_ms)})).collect::<Vec<_>>()), g.last().is_some_and(|g| g.ended == "stopped")),
                         Err(e) => return Ok(Next::Failed(json!({"ok": false, "error": format!("{e:#}")}))),
                     }
                 } else if call.name == "platformer" {
                     let cfg = crate::platformer::Config { key, games: a["games"].as_u64().unwrap_or(1).clamp(1, 10) as usize, max_secs: secs, ..Default::default() };
-                    match crate::platformer::run(&mut host, &cfg, area, &|| ctl.stopped()) {
+                    match crate::platformer::run(&mut host, &cfg, area, &leave) {
                         Ok(g) => (json!(g.iter().map(|g| json!({"seconds_survived": round1(g.secs), "jumps": g.jumps, "ended": g.ended, "looked_every_ms": round1(g.look_ms), "key_lag_ms": round1(g.lag_ms)})).collect::<Vec<_>>()), g.last().is_some_and(|g| g.ended == "stopped")),
                         Err(e) => return Ok(Next::Failed(json!({"ok": false, "error": format!("{e:#}")}))),
                     }
                 } else {
                     let cfg = crate::tapper::Config { keys, start_key: start, max_secs: secs, ..Default::default() };
-                    match crate::tapper::run(&mut host, &cfg, area, &|| ctl.stopped()) {
+                    match crate::tapper::run(&mut host, &cfg, area, &leave) {
                         Ok(g) => (json!({"seconds": round1(g.secs), "notes_pressed": g.presses, "ended": g.ended, "looked_every_ms": round1(g.tick_ms), "key_lag_ms": round1(g.lag_ms)}), g.ended == "stopped"),
                         Err(e) => return Ok(Next::Failed(json!({"ok": false, "error": format!("{e:#}")}))),
                     }
                 };
+                drop(host);
                 entry[call.name.as_str()] = result.clone();
                 let _ = self.act((-9999, -9999), self.policy, |_| Ok(()));
                 if stopped {
-                    return Ok(Next::End(Outcome::Stopped, "Stopped".into()));
+                    let secs = |v: &Value| v["seconds_survived"].as_f64().or_else(|| v["seconds"].as_f64()).unwrap_or(0.0);
+                    if (secs(&result) > 0.0 || result.as_array().is_some_and(|l| l.iter().any(|g| secs(g) > 0.0))) && hands.get() != game::Hands::Front {
+                        self.remember_game(call);
+                    }
+                    return Ok(self.game_left(hands.get(), result));
                 }
+                self.remember_game(call);
                 Ok(Next::Ok(json!({"ok": true, "result": result, "note": "the score is on screen: read it from the next look"})))
             }
-            "reflex" if self.cfg.game => {
+            "reflex" if self.game => {
                 let g = |k: &str, d: f64| a[k].as_f64().unwrap_or(d);
                 let (pw, ph) = self.points;
                 let mut alive = None;
@@ -2934,7 +3050,21 @@ impl Run<'_> {
                 }
                 self.state(State::Acting, caption);
                 let ctl = self.ctl;
-                let st = match crate::reflex::run(&mut *self.d, &rule, &|| ctl.stopped()) {
+                let watch = std::cell::RefCell::new(game::Watch::new(&mut *self.d));
+                let to = self.d.receiver(crate::guard::To::Keys);
+                if let Some(g) = self.d.guard() {
+                    g.game = Some((to.pid, to.window));
+                }
+                let hands = watch.borrow().state.clone();
+                let st = crate::reflex::run(&mut *self.d, &rule, &mut |d, pressed| {
+                    let mut w = watch.borrow_mut();
+                    if pressed { w.own_key() } else { w.look(d) }
+                    ctl.stopped() || ctl.has_said() || hands.get() != game::Hands::Off
+                });
+                if let Some(g) = self.d.guard() {
+                    g.game = None;
+                }
+                let st = match st {
                     Ok(s) => s,
                     Err(e) => return Ok(Next::Failed(json!({"ok": false, "error": format!("{e:#}")}))),
                 };
@@ -2946,7 +3076,10 @@ impl Run<'_> {
                     r["note"] = json!(if st.max_fill < rule.fill { "nothing ever entered the box: move it to where obstacles pass, or lower fill" } else { "nothing pressed" });
                 }
                 if st.ended == "stopped" {
-                    return Ok(Next::End(Outcome::Stopped, "Stopped".into()));
+                    return Ok(self.game_left(hands.get(), r));
+                }
+                if st.presses > 0 {
+                    self.remember_game(call);
                 }
                 Ok(Next::Ok(r))
             }
@@ -3006,6 +3139,90 @@ impl Run<'_> {
     /// Whether a click on a plain button ("OK", "Continue") commits
     /// something, judged by Gemini Decision 2 from the text nearest to it.
     /// Any error (no key, no network) leaves the click as it was.
+    /// The button that this key, or this typed text, would press and that a
+    /// click would ask about. A game's keys only look at the focused button,
+    /// which has been read already.
+    fn key_button(&mut self, keys: &str, typing: bool, focused: Option<&Element>, entry: &mut Value) -> Option<Element> {
+        let (mut ret, mut space, mut sends, mut line) = (false, false, false, false);
+        if typing {
+            (ret, space) = (keys.contains(['\n', '\r']), keys.contains(' '));
+        } else {
+            for combo in keys.to_lowercase().split(',') {
+                let parts: Vec<&str> = combo.split('+').map(str::trim).collect();
+                let command = parts.iter().any(|p| matches!(*p, "cmd" | "command" | "meta" | "super" | "ctrl" | "control"));
+                match parts.last() {
+                    Some(&"return" | &"enter") => {
+                        ret = true;
+                        sends |= command;
+                        line |= !command && parts.contains(&"shift");
+                    }
+                    Some(&"space") => space |= !command,
+                    _ => {}
+                }
+            }
+        }
+        if !ret && !space {
+            return None;
+        }
+        // A browser says nothing about its page for the first second or two
+        // that anyone asks: wait for it, or a form would be sent unasked.
+        let late;
+        let mut focused = focused;
+        if focused.is_none() && (ret || !typing) && !self.game && is_browser(&self.d.front_app().unwrap_or_default()) {
+            let until = Instant::now() + Duration::from_secs(3);
+            let mut seen = None;
+            while seen.is_none() && Instant::now() < until && !self.ctl.stopped() {
+                std::thread::sleep(Duration::from_millis(50));
+                seen = self.d.focused();
+            }
+            late = seen;
+            focused = late.as_ref();
+            if focused.is_none() && ret {
+                return Some(Element { role: UNSEEN.into(), name: keys.into(), x: -1.0, y: -1.0, ..Default::default() });
+            }
+        }
+        let pressable = |e: &Element| matches!(e.role.as_str(), "AXButton" | "AXLink" | "AXMenuItem" | "AXMenuButton" | "AXPopUpButton" | "AXCheckBox" | "AXRadioButton" | "AXSwitch");
+        let mut hits: Vec<Element> = focused.filter(|e| pressable(e)).cloned().into_iter().collect();
+        if ret && !self.game {
+            let name = focused.map(|e| e.name.trim().to_lowercase()).unwrap_or_default();
+            let search = focused.is_some_and(|e| e.role == "AXSearchField" || crate::target::editable(e) && ["search", "find", "tìm", "address and search", "smart search"].iter().any(|w| name.starts_with(w)));
+            let text = focused.is_some_and(|e| e.role == "AXTextArea");
+            // Return is a new line in a text area; Command+Return sends.
+            if sends {
+                hits.extend(self.d.window_elements().into_iter().filter(|e| e.role == "AXButton" && safety::risky(&e.name)));
+            }
+            if !search && (!text || sends) {
+                hits.extend(self.d.return_buttons());
+            } else if text && !line && self.hands_free() {
+                // Hands-free always asks before sending: Return in a chat box
+                // sends, though it is a text area like a document.
+                hits.extend(self.d.return_buttons().into_iter().filter(|e| safety::sends(&e.name)));
+            }
+            if !search && !line && self.hands_free() && !hits.iter().any(|e| safety::risky(&e.name)) {
+                let app = self.d.front_app().unwrap_or_default();
+                let field = focused.filter(|e| crate::target::editable(e));
+                let chat = if is_browser(&app) {
+                    field.is_some_and(|e| safety::message_box(&e.name)) || field.is_some() && safety::messenger(&self.d.window_title().unwrap_or_default())
+                } else {
+                    safety::messenger(&app) || field.is_some_and(|e| safety::message_box(&e.name))
+                };
+                if chat {
+                    let at = focused.cloned().unwrap_or(Element { x: -1.0, y: -1.0, ..Default::default() });
+                    hits.push(Element { role: "AXButton".into(), name: "Send".into(), value: String::new(), ..at });
+                }
+            }
+        }
+        if let Some(e) = hits.iter().find(|e| safety::risky(&e.name)) {
+            return Some(e.clone());
+        }
+        let ok = hits.into_iter().find(|e| safety::plain_commit(&e.name))?;
+        if !self.cfg.check_risky || self.bypass() {
+            return None;
+        }
+        let all = self.d.window_elements();
+        self.risky_click(&ok.name, ok.center(), &all, entry).then_some(ok)
+    }
+
     fn risky_click(&mut self, button: &str, at: (f64, f64), all: &[Element], entry: &mut Value) -> bool {
         if !self.cfg.check_risky || self.bypass() {
             return false;
@@ -3208,7 +3425,7 @@ The assistant reports: {summary}", self.cfg.task.trim());
     fn fast_picks(&mut self) -> Vec<String> {
         let mut done: Vec<String> = Vec::new();
         let mode = std::env::var("OXIDIVE_FAST_PICK").unwrap_or_default();
-        if !(mode == "1" || mode == "2") || self.cfg.mode != Mode::Act || self.cfg.spoken || self.cfg.game {
+        if !(mode == "1" || mode == "2") || self.cfg.mode != Mode::Act || self.cfg.spoken || self.game {
             return done;
         }
         let Some(key) = self.cfg.decision_key.clone().or_else(|| self.cfg.key.clone()).or_else(|| std::env::var("GEMINI_API_KEY").ok()).filter(|k| !k.is_empty()) else { return done };
@@ -3395,7 +3612,7 @@ The assistant reports: {summary}", self.cfg.task.trim());
 
     /// Oxidive's tools, then the tools of the user's MCP servers.
     fn declarations(&self) -> Value {
-        let mut v = tools_with(self.cfg.game, self.web_on).1;
+        let mut v = tools_with(self.game, self.web_on).1;
         if let Some(a) = v.as_array_mut() {
             a.extend(self.mcp.declarations().iter().cloned());
         }
@@ -3403,7 +3620,7 @@ The assistant reports: {summary}", self.cfg.task.trim());
     }
 
     fn system(&self) -> String {
-        tools_with(self.cfg.game, self.web_on).0
+        tools_with(self.game, self.web_on).0
     }
 
     /// The planner session: Gemini Live for a ws:// address, an
@@ -3412,13 +3629,14 @@ The assistant reports: {summary}", self.cfg.task.trim());
         // A prewarmed session has the ordinary tools (with the Chrome
         // link's when it was ready then), not the game ones.
         let decls = self.declarations();
-        if handle.is_none() && !self.cfg.game && self.mcp.is_empty() {
+        if handle.is_none() && !self.game && self.mcp.is_empty() {
             if let Some(s) = take_prewarmed(&self.planner.url, &self.cfg.model, self.web_on, &self.cfg.language) {
                 return Ok(s);
             }
         }
         if crate::cli_planner::parse(&self.planner.url).is_some() {
-            return Ok(Box::new(crate::cli_planner::CliSession::new(&self.planner.url, &self.system(), &decls)?));
+            let s = crate::cli_planner::CliSession::new(&self.planner.url, &self.system(), &decls);
+            return Ok(Box::new(s.map_err(|e| live::needs_the_user(&format!("{e:#}")).map_or(e, |m| anyhow::anyhow!(m)))?));
         }
         if self.planner.url.starts_with("http://") || self.planner.url.starts_with("https://") {
             let reasoning = Some(self.cfg.reasoning.clone()).filter(|r| !r.is_empty());
@@ -3613,7 +3831,7 @@ The assistant reports: {summary}", self.cfg.task.trim());
                 live.end_audio()?;
                 let level = f64::from(top) / 32768.0;
                 (self.emit)(Event::Step { entry: json!({"action": "listen", "args": {"seconds": (bytes as f64 / 3200.0).round() / 10.0, "level": (level * 1000.0).round() / 1000.0, "language": self.cfg.language}, "result": {"ok": sent > 0, "audio_chunks": sent, "loud_windows": loud_windows, "ms": ms(start.elapsed()).round()}}) });
-                self.state(State::Thinking, "Looking at the screen");
+                self.state(State::Thinking, self.looking());
                 // A quiet voice is for the transcripts to judge; only a
                 // microphone with nothing in it is not worth asking about.
                 return Ok(if top >= STILL { Spoken::Voice } else { Spoken::Silence });
@@ -3680,6 +3898,11 @@ The assistant reports: {summary}", self.cfg.task.trim());
     /// The planner's transcript of the user's voice comes in pieces; what is
     /// shown is all of it so far.
     fn heard_piece(&mut self, piece: &str) {
+        // Another recognizer wrote the whole sentence down already: the late
+        // pieces are the same words again.
+        if self.heard_whole {
+            return;
+        }
         self.heard.push_str(piece);
         (self.emit)(Event::Heard { text: self.heard.trim().to_string(), done: self.heard_all, command: None, task: true });
     }
@@ -3778,6 +4001,7 @@ The assistant reports: {summary}", self.cfg.task.trim());
 
     fn words_known(&mut self, by: &str, up: Instant) {
         self.heard_all = true;
+        self.heard_whole = by != "planner";
         let text = self.heard.trim().to_string();
         (self.emit)(Event::Heard { text: text.clone(), done: true, command: None, task: true });
         (self.emit)(Event::Step { entry: json!({"action": "heard", "args": {"text": text}, "result": {"ok": true, "by": by, "ms_after_key_up": ms(up.elapsed()).round()}}) });
@@ -3788,13 +4012,13 @@ The assistant reports: {summary}", self.cfg.task.trim());
     /// moment after the key: worth a short wait when what it heard so far is
     /// such a request, or when it has said nothing yet about a short one.
     fn spoken_nav(&mut self) -> Result<Option<(Outcome, String)>> {
-        if !self.cfg.local_words || self.nav_tried || self.cfg.game {
+        if !self.cfg.local_words || self.nav_tried || self.game {
             return Ok(None);
         }
         self.nav_tried = true;
         let t = Instant::now();
         let partial = self.ctl.partial();
-        let wait = if crate::nav::parse(&partial).is_some() {
+        let wait = if crate::nav::parse(&partial).is_some() || crate::instant::spoken(&partial).is_some() {
             700
         } else if partial.trim().is_empty() {
             400
@@ -3804,10 +4028,36 @@ The assistant reports: {summary}", self.cfg.task.trim());
             0
         };
         let words = nav::spoken_words(self.ctl, Duration::from_millis(wait));
+        if let Some(r) = self.spoken_game(&words)? {
+            self.t.local = true;
+            return Ok(Some(r));
+        }
+        if let Some(r) = self.undo_question(&words)? {
+            self.t.local = true;
+            return Ok(Some(r));
+        }
+        let mut words = words;
+        // No command in the user's language: perhaps one said in English.
+        if crate::nav::parse(&words).is_none()
+            && crate::instant::spoken(&words).is_none()
+            && let Some(w) = nav::also_words(self.ctl, &words)
+        {
+            words = w;
+            if let Some(r) = self.spoken_game(&words)? {
+                self.t.local = true;
+                return Ok(Some(r));
+            }
+        }
         let parsed = crate::nav::parse(&words);
         let waited = ms(t.elapsed()).round();
         (self.emit)(Event::Step { entry: json!({"action": "local_words", "args": {"words": &words}, "result": {"ok": parsed.is_some(), "waited_ms": waited}}) });
-        let Some(n) = parsed else { return Ok(None) };
+        let Some(n) = parsed else {
+            let Some(combo) = crate::instant::spoken(&words) else { return Ok(None) };
+            self.heard = words;
+            let r = self.spoken_shortcut(combo)?;
+            self.t.local = true;
+            return Ok(Some(r));
+        };
         self.heard = words;
         let r = self.run_nav(&n)?;
         self.t.local |= r.is_some();
@@ -3818,7 +4068,7 @@ The assistant reports: {summary}", self.cfg.task.trim());
     /// while that is made in the background, the words may already be in and
     /// be a navigation request.
     fn before_connecting(&mut self) -> Result<Option<(Outcome, String)>> {
-        if !self.cfg.spoken || !self.cfg.local_words || self.cfg.game || !self.mcp.is_empty() || !self.planner.url.starts_with("ws") {
+        if !self.cfg.spoken || !self.cfg.local_words || self.game || !self.mcp.is_empty() || !self.planner.url.starts_with("ws") {
             return Ok(None);
         }
         let (url, key, model, web, language) = (self.planner.url.clone(), self.planner.key.clone(), self.cfg.model.clone(), self.web_on, self.cfg.language.clone());
@@ -3844,7 +4094,7 @@ The assistant reports: {summary}", self.cfg.task.trim());
         }
         let mut live = self.connect(None)?;
         (self.emit)(Event::Sharing { on: true });
-        self.state(State::Thinking, "Looking at the screen");
+        self.state(State::Thinking, self.looking());
         // The free lane starts at once when the front window shows a grid:
         // its first turn has the screen and the task, and a reply that is not
         // keys hands the task to the planner as usual. The planner's first
@@ -3903,6 +4153,9 @@ The assistant reports: {summary}", self.cfg.task.trim());
         if !picked.is_empty() {
             self.note(&mut live, &format!("Already done for this task before this look (clicked by a quick picker; check the screen): {}", picked.join(", then ")))?;
         }
+        if let Some(line) = self.game_miss.take() {
+            self.note(&mut live, &line)?;
+        }
         if let Some(line) = lean_first.filter(|l| !l.is_empty()) {
             self.note(&mut live, &format!("Already done for this task before this look: {line}"))?;
         }
@@ -3926,6 +4179,34 @@ The assistant reports: {summary}", self.cfg.task.trim());
                 };
                 return Ok((Outcome::NeedsYou, msg.into()));
             }
+            let words = self.heard.clone();
+            let asked = self.undo_question(&words)?;
+            if let Some(r) = if asked.is_some() { asked } else { self.spoken_game(&words)? } {
+                live.close();
+                return Ok(r);
+            }
+            // What the planner answered so far was chosen without the game's
+            // tools and has not been carried out: it starts afresh with them.
+            if self.game_wanted(&words) {
+                self.set_game(true);
+                if let Some(r) = self.play_seen(&words)? {
+                    live.close();
+                    (self.emit)(Event::Heard { text: words.trim().into(), done: true, command: None, task: true });
+                    return Ok(r);
+                }
+                first = None;
+                let old = std::mem::replace(&mut live, self.connect(None)?);
+                old.close();
+                let jpeg = self.look()?;
+                let mut c = self.cfg.clone();
+                (c.spoken, c.task) = (false, words);
+                // In one message, picture and words: sent apart, the planner
+                // answered the words before it saw the picture, and asked for
+                // a screenshot instead of a game tool.
+                let miss = self.game_miss.take().map(|m| format!("\n{m}")).unwrap_or_default();
+                live.send_context("The screen now:", Some(&jpeg))?;
+                live.send_text(&format!("{}\nThe frontmost app is {}.{miss}", opening(&c), self.d.front_app().unwrap_or_default()))?;
+            }
         }
         let mut waiting_since = Instant::now();
         let mut said = String::new();
@@ -3943,11 +4224,16 @@ The assistant reports: {summary}", self.cfg.task.trim());
             };
             let events = match next {
                 Ok(ev) => ev,
-                Err(e) if !e.to_string().contains("refused the API key") && !e.to_string().contains("quota") => {
-                    eprintln!("planner: {e:#}; reconnecting");
+                Err(e) => {
+                    let why = format!("{e:#}");
+                    // Signed out, or a limit used up: said at once.
+                    if let Some(m) = live::needs_the_user(&why) {
+                        eprintln!("planner: {why}");
+                        anyhow::bail!(m);
+                    }
+                    eprintln!("planner: {why}; reconnecting");
                     vec![live::Event::Closed]
                 }
-                Err(e) => return Err(e),
             };
             let mut acted = false;
             for ev in events {
@@ -3969,12 +4255,17 @@ The assistant reports: {summary}", self.cfg.task.trim());
                     live::Event::GoAway => renew = true,
                     live::Event::Closed => {
                         reconnects += 1;
-                        if reconnects > 8 {
-                            anyhow::bail!("the planner connection kept closing");
+                        // A task that has not begun has nothing to lose: it
+                        // says so within seconds. One under way is worth
+                        // a couple of minutes.
+                        let most = if self.t.looks == 0 { 2 } else { 8 };
+                        if reconnects > most {
+                            anyhow::bail!(live::NO_CONNECTION);
                         }
                         let pause = Duration::from_secs((1u64 << (reconnects - 1).min(5)).min(30));
                         if reconnects > 1 {
-                            self.state(State::Thinking, format!("Planner connection lost; trying again in {} s", pause.as_secs()));
+                            let again = pause.as_secs();
+                            self.state(State::Thinking, if self.cfg.language.starts_with("vi") { format!("Mất kết nối, thử lại sau {again} giây") } else { format!("Connection lost, trying again in {again} s") });
                             let t = Instant::now();
                             while t.elapsed() < pause {
                                 if self.ctl.stopped() {
@@ -3985,7 +4276,10 @@ The assistant reports: {summary}", self.cfg.task.trim());
                         }
                         if let Err(e) = self.reconnect(&mut live, "") {
                             eprintln!("reconnect: {e:#}");
-                            if reconnects >= 8 {
+                            if let Some(m) = live::needs_the_user(&format!("{e:#}")) {
+                                anyhow::bail!(m);
+                            }
+                            if reconnects >= most {
                                 return Err(e);
                             }
                         }
@@ -4025,6 +4319,7 @@ The assistant reports: {summary}", self.cfg.task.trim());
                         let settle_before = self.t.settle;
                         let keys_in_reply: usize = calls.iter().filter(|c| c.name == "key").map(|c| c.args["combo"].as_str().unwrap_or("").split(',').filter(|k| !k.trim().is_empty()).count()).sum();
                         let keys_only = calls.iter().all(|c| c.name == "key");
+                        let game_then = self.game;
                         let mut results: Vec<(FnCall, Value)> = Vec::new();
                         let mut finished = None;
                         let mut paused = false;
@@ -4137,6 +4432,13 @@ The assistant reports: {summary}", self.cfg.task.trim());
                                         break;
                                     }
                                 }
+                                // The game tools come with the next connection: a key
+                                // pressed now starts a round nobody plays.
+                                Next::Ok(v) if call.name == "game_mode" && self.game => {
+                                    results.push((call.clone(), v));
+                                    results.extend(calls[i + 1..].iter().map(|c| (c.clone(), skipped("you have the game tools only from now on: let the game's own tool start it"))));
+                                    break;
+                                }
                                 Next::Ok(v) => results.push((call.clone(), v)),
                                 Next::Failed(v) => {
                                     results.push((call.clone(), v));
@@ -4170,7 +4472,11 @@ The assistant reports: {summary}", self.cfg.task.trim());
                         if self.text_lane {
                             turn_trace(&json!({"think_ms": think.round(), "look_ms": self.turn_look_ms.round(), "fast": self.turn_fast, "keys": keys_in_reply, "calls": calls.len(), "settle_ms": (self.t.settle - settle_before).round()}));
                         }
-                        self.state(State::Thinking, "Looking at the screen");
+                        self.state(State::Thinking, self.looking());
+                        if let Some(r) = self.game_said()? {
+                            live.close();
+                            return Ok(r);
+                        }
                         let more = self.added();
                         // The text lane: after a reply of keys only, with the grid
                         // known and its lattice settled, the next keys come from
@@ -4222,8 +4528,11 @@ The assistant reports: {summary}", self.cfg.task.trim());
                                 first.1["note"] = json!("The user paused the run and may have changed the screen. Look again before acting.");
                             }
                         }
-                        if renew {
+                        if renew || self.game != game_then {
                             renew = false;
+                            if !more.is_empty() {
+                                results.push((FnCall { id: String::new(), name: "user_adds".into(), args: Value::Null }, json!({"user_adds": more.join(" "), "note": "The user said this just now: it comes before your earlier plan."})));
+                            }
                             let note = format!("Results of your last actions: {}", Value::Array(results.iter().map(|(c, r)| json!({"action": c.name, "result": r})).collect()));
                             self.reconnect(&mut live, &note)?;
                         } else {
@@ -4387,6 +4696,8 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
     let points = d.points();
     let scale = d.grab().map(|f| f.w as f64 / points.0.max(1.0)).unwrap_or(1.0);
     let own_page = d.web_page().is_some();
+    let ordinary = Policy { near: (150.0 * scale) as i32, first_change: cfg.settle_first, ..policy };
+    let web_ok = own_page || web_ready(cfg.web_link);
     let mut run = Run {
         cfg,
         planner,
@@ -4394,7 +4705,11 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         ctl,
         emit,
         last_reaction: None,
-        policy: if cfg.game { Policy::game() } else { Policy { near: (150.0 * scale) as i32, first_change: cfg.settle_first, ..policy } },
+        policy: if cfg.game { Policy::game() } else { ordinary },
+        other_policy: if cfg.game { ordinary } else { Policy::game() },
+        game: cfg.game,
+        choice: cfg.game_choice.unwrap_or(if cfg.game { crate::game::Choice::On } else if cfg.auto_game { crate::game::Choice::Auto } else { crate::game::Choice::Off }),
+        web_ok,
         points,
         scale,
         pointer: None,
@@ -4444,7 +4759,7 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         mcp: crate::mcp_client::McpClients::default(),
         web_sent: String::new(),
         web_error: String::new(),
-        web_on: !cfg.game && (own_page || web_ready(cfg.web_link)),
+        web_on: !cfg.game && web_ok,
         last_after: None,
         prev_after: None,
         text_lane: text_lane(),
@@ -4458,10 +4773,40 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         turn_look_ms: 0.0,
         turn_fast: false,
         moves_sent: 0,
-        nav_tried: false, heard: String::new(), heard_all: false, voice: Vec::new(), early: Vec::new(),
+        nav_tried: false, heard: String::new(), heard_all: false, heard_whole: false, voice: Vec::new(), early: Vec::new(), player: cfg.game_player.clone(), game_miss: None,
         t: Totals::default(),
         start: Instant::now(),
     };
+    // Game mode's own switch, and another round of the game just played.
+    if !cfg.spoken {
+        if let Some(c) = crate::game::command(&cfg.task) {
+            let s = run.game_command(c);
+            run.t.local = true;
+            return (Outcome::Done, s, run.t);
+        }
+        if crate::game::unclear(&cfg.task) {
+            run.t.local = true;
+            return (Outcome::NeedsYou, run.which_game(), run.t);
+        }
+        match run.play_again(&cfg.task) {
+            Ok(None) => {}
+            Ok(Some((o, s))) => {
+                run.t.local = true;
+                return (o, s, run.t);
+            }
+            Err(e) => return (Outcome::Failed, format!("{e:#}"), run.t),
+        }
+    }
+    if cfg.game && !cfg.spoken {
+        match run.play_seen(&cfg.task) {
+            Ok(None) => {}
+            Ok(Some((o, s))) => {
+                run.t.local = true;
+                return (o, s, run.t);
+            }
+            Err(e) => return (Outcome::Failed, format!("{e:#}"), run.t),
+        }
+    }
     // Voice navigation: here and at once, or handed over when unsure.
     if let Some(n) = crate::nav::parse(&cfg.task).filter(|_| !cfg.spoken && !cfg.game) {
         match run.run_nav(&n) {
@@ -4496,7 +4841,12 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         },
         None => run.drive(),
     };
-    let (outcome, summary) = result.unwrap_or_else(|e| (Outcome::Failed, format!("{e:#}")));
+    let (outcome, summary) = match result {
+        Ok(r) => r,
+        // Stopped by the user while something was failing: that is a stop.
+        Err(_) if run.ctl.stopped() => (Outcome::Stopped, "Stopped".into()),
+        Err(e) => (Outcome::Failed, format!("{e:#}")),
+    };
     (outcome, summary, run.t)
 }
 
@@ -4586,7 +4936,7 @@ fn strong_check(cfg: &TaskConfig, d: &mut dyn Desktop, summary: &str) -> Option<
 /// up, failed), so a stronger planner should take over from the screen as it is.
 fn went_nowhere(outcome: &Outcome, summary: &str) -> bool {
     match outcome {
-        Outcome::Failed => !summary.contains("API key") && !summary.contains("quota"),
+        Outcome::Failed => summary != live::NO_CONNECTION && live::needs_the_user(summary).is_none() && !summary.contains("is not signed in") && !summary.contains("is used up"),
         Outcome::NeedsYou => {
             summary.starts_with("I tried ") || summary.starts_with("I repeated ") || summary.starts_with("The planner stopped") || summary.contains("nothing changed") || summary.starts_with("Stopped at the limit")
         }
@@ -4603,16 +4953,24 @@ pub fn run_task(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &
     }
     crate::pointer::warm(&cfg.pointer_cmd);
     let start = Instant::now();
-    let game_cfg;
-    let game = if crate::nav::parse(&cfg.task).is_some() { None } else { auto_game(cfg, d) };
-    let cfg = match game {
-        Some(c) => {
-            emit(Event::State { state: State::Thinking, text: "A real-time game: Game mode for this task".into(), step: 0, elapsed_ms: start.elapsed().as_millis() as u64 });
-            game_cfg = c;
-            &game_cfg
-        }
-        None => cfg,
-    };
+    // Game mode for a typed request to play. A spoken one is looked at once
+    // its words are known; every other task is an ordinary one, whatever the
+    // setting, until the planner meets a game.
+    let mut game_cfg = cfg.clone();
+    use crate::game::{Choice, may_be_play};
+    let choice = if cfg.game { Choice::On } else if cfg.auto_game { Choice::Auto } else { Choice::Off };
+    game_cfg.game_choice = Some(choice);
+    if !cfg.spoken && cfg.mode != Mode::Guide && choice != Choice::Off && crate::nav::parse(&cfg.task).is_none() && may_be_play(&cfg.task) {
+        let seen = if cfg.mode == Mode::Act && !game::known(d, &cfg.task) { game::game_seen(cfg, d, &cfg.task) } else { Default::default() };
+        game_cfg.game = choice == Choice::On || seen.game >= 0.5;
+        game_cfg.game_player = seen.player;
+    } else {
+        game_cfg.game = false;
+    }
+    if game_cfg.game {
+        emit(Event::GameMode { active: true, choice, changed: false });
+    }
+    let cfg = &game_cfg;
     let (mut outcome, mut summary, mut t) = run_once(cfg, planner, d, ctl, policy, emit);
     // Escalation: Gemini Live goes first; only if it gets nowhere does the
     // stronger planner take over, from the screen as it is now.
@@ -4696,6 +5054,9 @@ pub fn run_task(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &
 mod tests;
 
 
+/// The role of what a key would press when the browser does not say.
+const UNSEEN: &str = "unseen";
+
 /// A web browser, by the name the Mac shows in front ("Chrome", "Safari").
 pub(crate) fn is_browser(app: &str) -> bool {
     let a = app.to_lowercase();
@@ -4778,29 +5139,4 @@ pub(crate) fn canvas_in(elements: &[crate::target::Element], window: (f64, f64, 
         })
         .filter(|r| r.2 > 0.0 && r.3 > 0.0)
         .max_by(|a, b| (a.2 * a.3).total_cmp(&(b.2 * b.3)))
-}
-
-/// Game mode for this task only, when it asks to play a real-time game on the
-/// screen (Gemini Decision 2 on the task and the first screen, about 0.5 s,
-/// asked only when the task has a word like play, game or chơi). The saved
-/// setting is not changed. OXIDIVE_AUTO_GAME=0 turns it off.
-fn auto_game(cfg: &TaskConfig, d: &mut dyn Desktop) -> Option<TaskConfig> {
-    if cfg.game || !cfg.auto_game || cfg.mode != Mode::Act || std::env::var("OXIDIVE_AUTO_GAME").is_ok_and(|v| v.trim() == "0") || !crate::decision::may_be_play(&cfg.task) {
-        return None;
-    }
-    let key = cfg.decision_key.clone().or_else(|| cfg.key.clone()).or_else(|| std::env::var("GEMINI_API_KEY").ok()).filter(|k| !k.is_empty())?;
-    let url = std::env::var("OXIDIVE_DECISION_URL").unwrap_or_else(|_| crate::decision::URL.to_string());
-    let jpeg = vision::encode_jpeg(&d.grab().ok()?, None, 1024, 70).ok()?;
-    match crate::decision::realtime_game(&url, &key, &jpeg, &cfg.task) {
-        Ok(p) if p >= 0.5 => {
-            let mut c = cfg.clone();
-            c.game = true;
-            Some(c)
-        }
-        Ok(_) => None,
-        Err(e) => {
-            eprintln!("game check: {e:#}");
-            None
-        }
-    }
 }

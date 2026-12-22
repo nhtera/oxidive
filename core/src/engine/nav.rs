@@ -53,6 +53,8 @@ pub(super) struct Talk {
     pub hands_free: bool,
     pub words: String,
     pub words_at: Option<Instant>,
+    /// The same speech as the English recognizer hears it.
+    pub also: Option<(String, bool)>,
     /// When the speech ended, its words, and whether another transcript comes.
     pub ended: Option<(Instant, String, bool)>,
 }
@@ -97,6 +99,15 @@ impl Talk {
             let said = self.said();
             if let Some(s) = nav::steer(said) {
                 return Do::Steer(s);
+            }
+            // "Stop", "faster" said in English in another language's turn.
+            if let Some((also, done)) = self.also.as_ref().filter(|_| short(said)) {
+                if let Some(s) = nav::steer(also) {
+                    return Do::Steer(s);
+                }
+                if !done && now.duration_since(*at) < ALSO {
+                    return Do::Hold;
+                }
             }
             return match (self.hands_free, *more && now.duration_since(*at) < LATE) {
                 (true, true) => Do::Run,
@@ -160,6 +171,20 @@ impl Control {
             *f = Some(text.to_string());
         }
     }
+    /// The English recognizer's words for the same speech.
+    pub fn set_also(&self, text: &str, done: bool) {
+        if let Ok(mut a) = self.also.lock() {
+            *a = Some((text.to_string(), done));
+        }
+        if let Ok(mut t) = self.talk.lock()
+            && t.since.is_some()
+        {
+            t.also = Some((text.to_string(), done));
+        }
+    }
+    pub(super) fn also(&self) -> Option<(String, bool)> {
+        self.also.lock().ok().and_then(|a| a.clone())
+    }
     pub(super) fn final_words(&self) -> Option<String> {
         self.last_words.lock().ok().and_then(|f| f.clone())
     }
@@ -205,7 +230,7 @@ impl Run<'_> {
     fn vi(&self) -> bool {
         self.cfg.language.starts_with("vi")
     }
-    fn tell(&self, vi: &str, en: &str) -> String {
+    pub(super) fn tell(&self, vi: &str, en: &str) -> String {
         if self.vi() { vi.into() } else { en.into() }
     }
 
@@ -265,6 +290,51 @@ impl Run<'_> {
         Ok(done)
     }
 
+    /// "Hoàn tất" may be a misheard "hoàn tác": ask, and take "ừ" for yes.
+    pub(super) fn undo_question(&mut self, words: &str) -> Result<Option<(Outcome, String)>> {
+        if self.cfg.undo_asked && !self.hands_free() && crate::instant::yes(words) {
+            self.heard = words.into();
+            return self.spoken_shortcut("cmd+z").map(Some);
+        }
+        if !crate::instant::maybe_undo(words) {
+            return Ok(None);
+        }
+        (self.emit)(Event::Heard { text: words.trim().into(), done: true, command: None, task: true });
+        (self.emit)(Event::MaybeUndo { text: words.trim().into() });
+        Ok(Some((Outcome::Stopped, String::new())))
+    }
+
+    /// "Hoàn tác", "undo": one key press in the app in front, behind the same
+    /// gates as any other action. Pressed once: twice would undo two things.
+    pub(super) fn spoken_shortcut(&mut self, combo: &str) -> Result<(Outcome, String)> {
+        let t = Instant::now();
+        while self.d.front_app().as_deref() == Some("Oxidive") && t.elapsed() < Duration::from_millis(600) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let app = self.d.front_app().unwrap_or_default();
+        let what = self.heard.trim().trim_end_matches(['.', '!', '?']).to_string();
+        (self.emit)(Event::Heard { text: self.heard.clone(), done: true, command: Some(what.clone()), task: true });
+        if let Some(no) = self.nav_refused(&app) {
+            self.t.refused += 1;
+            (self.emit)(Event::Refused { text: no.clone() });
+            return Ok((Outcome::Failed, no));
+        }
+        // "Quay lại" while presenting is the slide before, not a page.
+        if combo == "cmd+[" && self.slide_app(&app) && let Some(r) = self.run_nav(&Nav::Slide(Slide::Prev))? {
+            return Ok(r);
+        }
+        self.work_app = Some(app.clone());
+        self.expect_app = Some(app);
+        self.state(State::Acting, what.clone());
+        let call = FnCall { id: "spoken-key".into(), name: "key".into(), args: json!({"combo": combo}) };
+        self.t.actions += 1;
+        Ok(match self.execute(&call, 0.0)? {
+            Next::Ok(_) | Next::Done(_) => (Outcome::Done, what),
+            Next::Failed(v) => (Outcome::Failed, v["error"].as_str().unwrap_or("not done").to_string()),
+            Next::End(o, s) => (o, s),
+        })
+    }
+
     /// "nữa" after a scroll by a number goes on in its direction.
     pub(super) fn note_scroll(&mut self, list: &[(String, serde_json::Value)]) {
         if let [(name, a)] = list
@@ -303,6 +373,9 @@ impl Run<'_> {
     fn nav_refused(&mut self, app: &str) -> Option<String> {
         if safety::is_excluded(app, &self.cfg.excluded_apps) {
             return Some(self.tell(&format!("{app} nằm trong danh sách loại trừ"), &format!("{app} is on your excluded list")));
+        }
+        if safety::system_dialog(app) {
+            return Some(self.tell("Đang có hộp thoại của macOS ở trước: bạn trả lời nó trước nhé", "A macOS dialog is in front: please answer it first"));
         }
         if let Some(p) = self.private().filter(|p| !p.eq_ignore_ascii_case(app)) {
             return Some(self.tell(&format!("Chế độ riêng tư chỉ dùng {p}, mà {app} đang ở trước"), &format!("Private mode shares only {p}, and {app} is in front")));
@@ -938,6 +1011,28 @@ pub(super) fn spoken_words(ctl: &Control, wait: Duration) -> String {
         std::thread::sleep(Duration::from_millis(5));
     }
 }
+
+/// Words few enough to be a command heard wrongly.
+fn short(words: &str) -> bool {
+    words.split_whitespace().count() <= 6
+}
+
+/// The English recognizer's words, when they are a command and the words in
+/// the user's language (`main`) are none.
+pub(super) fn also_words(ctl: &Control, main: &str) -> Option<String> {
+    let t = Instant::now();
+    while short(main) && !ctl.stopped() && t.elapsed() < ALSO {
+        let (words, done) = ctl.also()?;
+        if done {
+            return Some(words).filter(|w| nav::parse(w).is_some() || crate::instant::spoken(w).is_some() || crate::game::command(w).is_some());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    None
+}
+/// How long the English recognizer is waited for, after a short sentence that
+/// is no command in the user's language.
+const ALSO: Duration = Duration::from_millis(400);
 
 /// The speeds, to check a measured one against.
 #[cfg(test)]

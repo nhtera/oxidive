@@ -282,6 +282,8 @@ pub struct Tracker {
     feet_hist: Vec<(f64, f64)>,
     /// How long the picture had stood still when the game over was seen.
     pub over_wait: f64,
+    /// How much of the lower body showed where the player stands, last look.
+    low: f64,
     pub stats: GameStats,
     trace: bool,
 }
@@ -323,6 +325,7 @@ impl Tracker {
             feet0: y + h,
             feet_hist: Vec::new(),
             over_wait: 0.45,
+            low: 1.0,
             stats: GameStats::default(),
             trace: std::env::var_os("OXIDIVE_RUNNER_TRACE").is_some(),
         }
@@ -701,6 +704,7 @@ impl Tracker {
         if self.trace && (self.stats.ticks % 6 == 0 || std::env::var_os("OXIDIVE_RUNNER_TRACE").is_some_and(|v| v == "all")) {
             eprintln!("t={t:.3} feet={:?}/{:.0} low={low:.2} cref={cref} thr={thr} obs={:?} {:?}", self.feet_hist.last().map(|v| v.1), self.feet0, self.obs.iter().map(|o| (o.front as i32, o.width as i32, o.v as i32)).collect::<Vec<_>>(), self.player);
         }
+        self.low = low;
         let hidden = !seen_by_colour && self.obs.iter().any(|o| o.front < self.px1 + 0.15 * self.w && o.front + o.width > self.px0 - 0.15 * self.w);
         let more_ahead = self.obs.iter().any(|o| !o.jumped && o.front > self.px1);
 
@@ -849,6 +853,86 @@ impl Tracker {
     }
 }
 
+type Standing = Vec<(usize, usize, usize, usize)>;
+
+/// Where the player stands, once it is sure; None when stopped.
+fn find_player(host: &mut dyn Host, cfg: &Config, area: Rect, cancel: &dyn Fn() -> bool, looks: &mut Vec<Standing>) -> Result<Option<Rect>> {
+    // The player must stand in one place for a third of a second. That
+    // also waits out an opening scene (Dino's first hop and slide into
+    // place) without making a game with no such scene wait for nothing;
+    // `intro_secs` is only the longest such a scene may last.
+    let need = if cfg.start_key.is_some() && cfg.intro_secs > 0.0 { 5 } else { 1 };
+    // On a dense screen the box wobbles by a few pixels up and down from
+    // look to look; sideways it must not move at all (Dino slides in).
+    let tol = |p: (usize, usize, usize, usize)| (p.3 / 8).max(2);
+    let give_up = host.now() + cfg.intro_secs.max(0.0) + 2.0;
+    let mut found: Option<Rect> = None;
+    // `looks`: every look's standing things. A whole window also shows icons
+    // standing on a toolbar's edge; they never leave their place. The
+    // player does: it hops (or slides in) when a key is pressed.
+    let near = |p: &(usize, usize, usize, usize), l: &(usize, usize, usize, usize)| p.0.abs_diff(l.0) <= 2 && p.1.abs_diff(l.1) <= tol(*p) && p.3.abs_diff(l.3) <= tol(*p);
+    let began = host.now();
+    let mut hopped: Option<f64> = None;
+    while host.now() < give_up {
+        // Stopped while still looking for the player: no key after that.
+        if cancel() {
+            return Ok(None);
+        }
+        let f = host.grab(area)?;
+        let k = f.w as f64 / area.2.max(1.0);
+        // Specks (a trail, sparks) are not the player.
+        looks.push(standing(&f).into_iter().filter(|p| p.3 * 40 >= f.h).collect());
+        let n = looks.len();
+        // Seen to hop, it has only to be back on its feet: every look more
+        // is time the first obstacle uses to arrive.
+        let need = if hopped.is_some() { need.min(2) } else { need };
+        let steady: Vec<(usize, usize, usize, usize)> = if n > need { looks[n - 1].iter().filter(|p| looks[n - 1 - need..n - 1].iter().all(|l| l.iter().any(|q| near(p, q)))).copied().collect() } else { Vec::new() };
+        let away = |p: &(usize, usize, usize, usize)| looks.iter().filter(|l| !l.iter().any(|q| near(p, q))).count() >= 2;
+        let alone = n > need && looks[n - 1 - need..].iter().all(|l| l.len() == 1);
+        // Alone on the screen, it needs no proof.
+        let pick = if alone { steady.first().copied() } else { steady.iter().find(|p| away(p)).copied() };
+        if let Some(p) = pick {
+            found = Some((area.0 + p.0 as f64 / k, area.1 + p.1 as f64 / k, p.2 as f64 / k, p.3 as f64 / k));
+            break;
+        }
+        match hopped {
+            // Several things stand still and none has moved: a hop shows
+            // which of them the key moves.
+            None if looks[n - 1].len() > 1 && !looks[n - 1].iter().any(away) && host.now() - began > 0.35 => {
+                host.tap(&cfg.jump_key)?;
+                hopped = Some(host.now());
+            }
+            // The key moved nothing that stands on a line: another kind
+            // of game.
+            Some(t) if host.now() - t > 1.5 && !looks.iter().flatten().any(away) => break,
+            _ => {}
+        }
+        host.sleep(0.06);
+    }
+    let Some(player) = found else {
+        bail!("no player found: the game must be visible, with the player standing on its ground line. Does the character float or fly with no ground under it? Then call flyer. Notes in lanes? Then tapper. (If the game is in plain view: the page needs keyboard focus, and the app running this needs Screen Recording permission, System Settings > Privacy & Security)");
+    };
+    Ok(Some(player))
+}
+
+/// A tracker for a player standing there, and the strip to watch: from just
+/// behind it to the right edge, from well above a jump's peak down to a little
+/// under the ground line. The ground's own texture often scrolls there, and it
+/// is what shows the game is still running while no obstacle is in sight.
+fn watch_player(host: &mut dyn Host, cfg: &Config, area: Rect, player: Rect) -> Result<(Tracker, Rect)> {
+    let (px, py, pw, ph) = player;
+    let sx = (px - 0.25 * pw).max(area.0);
+    let sy = (py - 2.7 * ph).max(area.1);
+    let strip = (sx, sy, area.0 + area.2 - sx, (py + 1.7 * ph - sy).min(area.1 + area.3 - sy));
+    let f = host.grab(strip)?;
+    let k = f.w as f64 / strip.2.max(1.0);
+    let tr = Tracker::new(((px - sx) * k, (py - sy) * k, pw * k, ph * k), cfg);
+    if tr.trace {
+        eprintln!("player={player:?} strip={strip:?} frame={}x{} k={k}", f.w, f.h);
+    }
+    Ok((tr, strip))
+}
+
 /// Play: start the game, find the player, then track and press until the
 /// game is over, for `cfg.games` games. `area` is where the game is, in
 /// points (the browser window will do).
@@ -859,7 +943,9 @@ pub fn run(host: &mut dyn Host, cfg: &Config, area: Rect, cancel: &dyn Fn() -> b
     // the player where it was: keep the tracker and what it measured.
     let mut kept: Option<(Tracker, Rect)> = None;
     for n in 0..cfg.games.max(1) {
-        let (mut tr, strip) = if let Some((mut tr, strip)) = kept.take() {
+        // The looks that found the player, for a second search.
+        let mut fresh: Option<Vec<Standing>> = None;
+        let (mut tr, mut strip) = if let Some((mut tr, strip)) = kept.take() {
             tr.restart();
             (tr, strip)
         } else {
@@ -869,67 +955,17 @@ pub fn run(host: &mut dyn Host, cfg: &Config, area: Rect, cancel: &dyn Fn() -> b
             }
             host.tap(k)?;
         }
-        // The player must stand in one place for a third of a second. That
-        // also waits out an opening scene (Dino's first hop and slide into
-        // place) without making a game with no such scene wait for nothing;
-        // `intro_secs` is only the longest such a scene may last.
-        let need = if cfg.start_key.is_some() && cfg.intro_secs > 0.0 { 5 } else { 1 };
-        // On a dense screen the box wobbles by a few pixels up and down from
-        // look to look; sideways it must not move at all (Dino slides in).
-        let tol = |p: (usize, usize, usize, usize)| (p.3 / 8).max(2);
-        let give_up = host.now() + cfg.intro_secs.max(0.0) + 2.0;
-        let mut found: Option<(Rect, f64)> = None;
-        // Every look's standing things. A whole window also shows icons
-        // standing on a toolbar's edge; they never leave their place. The
-        // player does: it hops (or slides in) when a key is pressed.
-        let mut looks: Vec<Vec<(usize, usize, usize, usize)>> = Vec::new();
-        let near = |p: &(usize, usize, usize, usize), l: &(usize, usize, usize, usize)| p.0.abs_diff(l.0) <= 2 && p.1.abs_diff(l.1) <= tol(*p) && p.3.abs_diff(l.3) <= tol(*p);
-        let began = host.now();
-        let mut hopped = false;
-        while host.now() < give_up {
-            let f = host.grab(area)?;
-            let k = f.w as f64 / area.2.max(1.0);
-            // Specks (a trail, sparks) are not the player.
-            looks.push(standing(&f).into_iter().filter(|p| p.3 * 40 >= f.h).collect());
-            let n = looks.len();
-            let steady: Vec<(usize, usize, usize, usize)> = if n > need { looks[n - 1].iter().filter(|p| looks[n - 1 - need..n - 1].iter().all(|l| l.iter().any(|q| near(p, q)))).copied().collect() } else { Vec::new() };
-            let away = |p: &(usize, usize, usize, usize)| looks.iter().filter(|l| !l.iter().any(|q| near(p, q))).count() >= 2;
-            let alone = n > need && looks[n - 1 - need..].iter().all(|l| l.len() == 1);
-            // Alone on the screen, it needs no proof.
-            let pick = if alone { steady.first().copied() } else { steady.iter().find(|p| away(p)).copied() };
-            if let Some(p) = pick {
-                found = Some(((area.0 + p.0 as f64 / k, area.1 + p.1 as f64 / k, p.2 as f64 / k, p.3 as f64 / k), k));
-                break;
-            }
-            if !steady.is_empty() && !hopped && host.now() - began > 1.2 {
-                // Several things stand still and none has moved: a hop shows
-                // which of them the key moves.
-                host.tap(&cfg.jump_key)?;
-                hopped = true;
-            }
-            host.sleep(0.06);
-        }
-        let Some((player, _)) = found else {
-            bail!("no player found: the game must be visible, with the player standing on its ground line (if the game is in plain view: the page needs keyboard focus, and the app running this needs Screen Recording permission, System Settings > Privacy & Security)");
+        let mut looks = Vec::new();
+        let Some(player) = find_player(host, cfg, area, cancel, &mut looks)? else {
+            games.push(GameStats { ended: "stopped".into(), ..Default::default() });
+            return Ok(games);
         };
-        // The strip to watch: from just behind the player to the right edge,
-        // from well above a jump's peak down to a little under the ground
-        // line: the ground's own texture often scrolls there, and it is what
-        // shows the game is still running while no obstacle is in sight.
-        let (px, py, pw, ph) = player;
-        let sx = (px - 0.25 * pw).max(area.0);
-        let sy = (py - 2.7 * ph).max(area.1);
-        let strip = (sx, sy, area.0 + area.2 - sx, (py + 1.7 * ph - sy).min(area.1 + area.3 - sy));
-        let f = host.grab(strip)?;
-        let k = f.w as f64 / strip.2.max(1.0);
-        let tr = Tracker::new(((px - sx) * k, (py - sy) * k, pw * k, ph * k), cfg);
-        if tr.trace {
-            eprintln!("player={player:?} strip={strip:?} frame={}x{} k={k}", f.w, f.h);
-        }
-        (tr, strip)
+        fresh = Some(looks);
+        watch_player(host, cfg, area, player)?
         };
-        let t0 = host.now();
+        let mut t0 = host.now();
         let mut ended = "time up";
+        let mut gone = 0;
         let mut held = false;
         let mut jump_held = false;
         'game: loop {
@@ -943,7 +979,33 @@ pub fn run(host: &mut dyn Host, cfg: &Config, area: Rect, cancel: &dyn Fn() -> b
             }
             let f = host.grab(strip)?;
             let t = host.now();
-            for a in tr.step(&f, t) {
+            let acts = tr.step(&f, t);
+            // Some games grow or move right after they start (Dino does, half
+            // a second after its first hop): nothing stands where the player
+            // was found, and everything read there is wrong. Look again, once.
+            let over = acts.contains(&Act::Over);
+            gone = if tr.low < 0.3 && (over || tr.player == Player::Ground) { gone + 1 } else { 0 };
+            if t - t0 < 2.5 && gone >= if over { 1 } else { 3 } && let Some(mut looks) = fresh.take() {
+                if jump_held {
+                    host.key_up(&cfg.jump_key)?;
+                    jump_held = false;
+                }
+                match find_player(host, cfg, area, cancel, &mut looks) {
+                    Ok(Some(player)) => (tr, strip) = watch_player(host, cfg, area, player)?,
+                    Ok(None) => {
+                        ended = "stopped";
+                        break;
+                    }
+                    Err(_) if over => {
+                        ended = "game over";
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                }
+                (gone, t0) = (0, host.now());
+                continue;
+            }
+            for a in acts {
                 match a {
                     Act::Jump => {
                         host.key_down(&cfg.jump_key)?;
@@ -994,23 +1056,62 @@ pub fn run(host: &mut dyn Host, cfg: &Config, area: Rect, cancel: &dyn Fn() -> b
 }
 
 /// The real machine as a `Host`.
+/// Whatever ends it, no key stays down.
 pub struct DesktopHost<'a> {
     pub d: &'a mut dyn crate::desktop::Desktop,
     pub start: std::time::Instant,
+    watch: crate::engine::Watch,
+    down: Vec<String>,
+}
+
+impl<'a> DesktopHost<'a> {
+    pub fn new(d: &'a mut dyn crate::desktop::Desktop) -> Self {
+        let watch = crate::engine::Watch::new(d);
+        // The keys belong to the window in front now, and to no other.
+        let r = d.receiver(crate::guard::To::Keys);
+        if let Some(g) = d.guard() {
+            g.game = Some((r.pid, r.window));
+        }
+        Self { d, start: std::time::Instant::now(), watch, down: Vec::new() }
+    }
+    /// Says when the user's own hands are at the keys or the mouse.
+    pub fn hands(&self) -> std::rc::Rc<std::cell::Cell<crate::engine::Hands>> {
+        self.watch.state.clone()
+    }
+}
+
+impl Drop for DesktopHost<'_> {
+    fn drop(&mut self) {
+        for k in std::mem::take(&mut self.down) {
+            let _ = self.d.key_up(&k);
+        }
+        if let Some(g) = self.d.guard() {
+            g.game = None;
+        }
+    }
 }
 
 impl Host for DesktopHost<'_> {
     fn grab(&mut self, r: Rect) -> Result<Frame> {
+        self.watch.look(&mut *self.d);
         self.d.grab_region(r.0, r.1, r.2, r.3)
     }
     fn tap(&mut self, key: &str) -> Result<()> {
-        self.d.key(key)
+        let r = self.d.key(key);
+        self.watch.own_key();
+        r
     }
     fn key_down(&mut self, key: &str) -> Result<()> {
-        self.d.key_down(key)
+        self.down.push(key.to_string());
+        let r = self.d.key_down(key);
+        self.watch.own_key();
+        r
     }
     fn key_up(&mut self, key: &str) -> Result<()> {
-        self.d.key_up(key)
+        self.down.retain(|k| k != key);
+        let r = self.d.key_up(key);
+        self.watch.own_key();
+        r
     }
     fn now(&mut self) -> f64 {
         self.start.elapsed().as_secs_f64()
@@ -1042,6 +1143,7 @@ mod tests {
         passed: usize,
         seed: u64,
         night: bool,
+        icons: bool,
     }
 
     const W: usize = 640;
@@ -1051,7 +1153,7 @@ mod tests {
 
     impl Game {
         fn new() -> Self {
-            Self { t: 0.0, speed: 330.0, y: 0.0, vy: 0.0, air: false, drop: false, blocks: Vec::new(), next_gap: 900.0, keys: Vec::new(), old: None, hits: 0, passed: 0, seed: 7, night: false }
+            Self { t: 0.0, speed: 330.0, y: 0.0, vy: 0.0, air: false, drop: false, blocks: Vec::new(), next_gap: 900.0, keys: Vec::new(), old: None, hits: 0, passed: 0, seed: 7, night: false, icons: false }
         }
         fn rand(&mut self) -> f64 {
             self.seed = self.seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -1110,6 +1212,12 @@ mod tests {
                     }
                 }
             };
+            if self.icons {
+                // A toolbar's edge with two buttons on it.
+                rect(0.0, 30.0, W as f64, 32.0);
+                rect(300.0, 12.0, 318.0, 30.0);
+                rect(420.0, 12.0, 438.0, 30.0);
+            }
             rect(0.0, GROUND, W as f64, GROUND + 2.0);
             rect(50.0, GROUND - 44.0 - self.y, 90.0, GROUND - self.y);
             for b in &self.blocks {
@@ -1156,6 +1264,102 @@ mod tests {
         let g = Game::new();
         let p = locate(&g.draw()).unwrap();
         assert!(p.0.abs_diff(50) <= 1 && p.1.abs_diff(126) <= 1 && p.2.abs_diff(40) <= 2 && p.3.abs_diff(44) <= 3, "{p:?}");
+    }
+
+    #[test]
+    fn a_whole_window_with_icons_costs_little_time() {
+        let mut g = Game::new();
+        g.icons = true;
+        let cfg = Config { start_key: Some("space".into()), max_secs: 0.05, ..Default::default() };
+        let s = run(&mut g, &cfg, (0.0, 0.0, W as f64, H as f64), &|| false).unwrap().remove(0);
+        assert!(g.t < 1.9, "watching after {:.2} s: {s:?}", g.t);
+    }
+
+    /// Nothing to find, and every key counted.
+    struct Blank(f64, usize);
+    impl Host for Blank {
+        fn grab(&mut self, r: Rect) -> Result<Frame> {
+            self.0 += DT;
+            let (w, h) = (r.2 as usize, r.3 as usize);
+            Ok(Frame { w, h, data: vec![200; w * h * 4], bgra: false })
+        }
+        fn tap(&mut self, _: &str) -> Result<()> {
+            self.1 += 1;
+            Ok(())
+        }
+        fn key_down(&mut self, _: &str) -> Result<()> {
+            self.1 += 1;
+            Ok(())
+        }
+        fn key_up(&mut self, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn now(&mut self) -> f64 {
+            self.0
+        }
+        fn sleep(&mut self, secs: f64) {
+            self.0 += secs;
+        }
+    }
+
+    #[test]
+    fn a_stop_while_the_player_is_looked_for_ends_it_at_once() {
+        let area = (0.0, 0.0, 64.0, 64.0);
+        let (mut a, mut b, mut c, mut d) = (Blank(0.0, 0), Blank(0.0, 0), Blank(0.0, 0), Blank(0.0, 0));
+        let stop = || true;
+        assert_eq!(run(&mut a, &Config::default(), area, &stop).unwrap()[0].ended, "stopped");
+        assert_eq!(crate::flyer::run(&mut b, &Default::default(), area, &stop).unwrap()[0].ended, "stopped");
+        assert_eq!(crate::platformer::run(&mut c, &Default::default(), area, &stop).unwrap()[0].ended, "stopped");
+        let keys = crate::tapper::Config { keys: vec!["d".into()], ..Default::default() };
+        assert_eq!(crate::tapper::run(&mut d, &keys, area, &stop).unwrap().ended, "stopped");
+        for h in [a, b, c, d] {
+            assert!(h.0 < 0.1 && h.1 == 0, "{} s, {} keys", h.0, h.1);
+        }
+    }
+
+    /// The game drawn small until `at`, then at its full size, as Dino's page
+    /// does a moment after the first hop.
+    struct Zoom(Game, f64);
+    impl Host for Zoom {
+        fn grab(&mut self, r: Rect) -> Result<Frame> {
+            self.0.tick();
+            let full = self.0.draw();
+            let mut f = Frame { w: W, h: H, data: full.data.clone(), bgra: false };
+            if self.0.t < self.1 {
+                for y in 0..H {
+                    for x in 0..W {
+                        let from = if x < W / 2 && y < H / 2 { (y * 2 * W + x * 2) * 4 } else { 0 };
+                        f.data[(y * W + x) * 4..(y * W + x) * 4 + 4].copy_from_slice(&full.data[from..from + 4]);
+                    }
+                }
+            }
+            Ok(crate::reflex::crop(&f, (r.0 as usize, r.1 as usize, r.2 as usize, r.3 as usize)))
+        }
+        fn tap(&mut self, key: &str) -> Result<()> {
+            self.0.tap(key)
+        }
+        fn key_down(&mut self, key: &str) -> Result<()> {
+            self.0.key_down(key)
+        }
+        fn key_up(&mut self, key: &str) -> Result<()> {
+            self.0.key_up(key)
+        }
+        fn now(&mut self) -> f64 {
+            self.0.t
+        }
+        fn sleep(&mut self, secs: f64) {
+            self.0.sleep(secs)
+        }
+    }
+
+    #[test]
+    fn a_game_that_grows_after_it_starts_is_found_again() {
+        for at in [1.5, 1.8, 2.1] {
+            let mut g = Zoom(Game::new(), at);
+            let cfg = Config { start_key: Some("space".into()), max_secs: 20.0, ..Default::default() };
+            let s = run(&mut g, &cfg, (0.0, 0.0, W as f64, H as f64), &|| false).unwrap().remove(0);
+            assert!(s.ended == "time up" && g.0.passed > 8 && g.0.hits == 0, "grown at {at}: passed {} hits {} {s:?}", g.0.passed, g.0.hits);
+        }
     }
 
     fn play(drop: bool) -> (Game, GameStats) {

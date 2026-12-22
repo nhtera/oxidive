@@ -387,11 +387,40 @@ fn decision_stand_in(yes: f64) -> String {
                     break;
                 }
             }
-            let body = json!({"answers": {"q": {"type": "noul", "noul": yes, "confidence": yes.max(1.0 - yes)}}}).to_string();
+            let body = json!({"answers": {
+                "q": {"type": "noul", "noul": yes, "confidence": yes.max(1.0 - yes)},
+                "game": {"type": "noul", "noul": yes},
+                "kind": {"type": "choice", "choice": "runner", "confidence": yes},
+                "key": {"type": "choice", "choice": "space", "confidence": yes},
+            }}).to_string();
             let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}", body.len(), body);
         }
     });
     url
+}
+
+#[test]
+fn the_first_look_starts_the_player_and_the_planner_takes_over_when_it_finds_nothing() {
+    let _turn = DECISION_ENV.lock().unwrap_or_else(|e| e.into_inner());
+    for (task, sure, tried) in [("chơi trò này đi", 0.95, true), ("chơi trò này đi", 0.6, false), ("chơi trò này đến 20 điểm", 0.95, false)] {
+        let url = decision_stand_in(sure);
+        // SAFETY: tests that read this variable take turns (DECISION_ENV).
+        unsafe { std::env::set_var("OXIDIVE_DECISION_URL", &url) };
+        let mut d = FakeDesktop::new();
+        let m = mock_server(vec![calls(&[("done", json!({"summary": "the planner chose"}))])], Duration::from_millis(1)).unwrap();
+        let mut c = cfg(Mode::Act);
+        (c.task, c.auto_game, c.decision_key) = (task.into(), true, Some("test".into()));
+        let ctl = Control::new(Arc::new(Mutex::new(Vec::new())));
+        let steps = Mutex::new(Vec::new());
+        // The pretend screen stands still: the player finds no game.
+        let r = run_task(&c, &Planner { url: m.url.clone(), key: None }, &mut d, &ctl, fast(), &|e| if let Event::Step { entry } = e { steps.lock().unwrap().push(entry) });
+        unsafe { std::env::remove_var("OXIDIVE_DECISION_URL") };
+        let first = steps.lock().unwrap().iter().any(|s| s["action"] == "first_look");
+        assert_eq!(first, tried, "{task} {sure}");
+        assert_eq!(r.summary, "the planner chose", "{task} {sure}");
+        let told = m.received.lock().unwrap().iter().any(|v| v.to_string().contains("was tried with"));
+        assert_eq!(told, tried, "{task} {sure}: the planner knows what was tried");
+    }
 }
 
 #[test]
@@ -1101,6 +1130,7 @@ fn fence_matrix() {
 fn game_cfg(mode: Mode) -> TaskConfig {
     let mut c = cfg(mode);
     c.game = true;
+    c.task = "Play this game".into();
     c
 }
 
@@ -1130,6 +1160,22 @@ fn the_platformer_tool_shows_its_guide_and_presses_nothing_in_a_dry_run() {
     assert_eq!(r.outcome, Outcome::Done);
     assert!(d.keys.is_empty() && d.clicks.is_empty(), "{:?}", d.keys);
     assert!(ev.iter().any(|e| matches!(e, Event::Aim { kind, caption, .. } if kind == "guide" && caption.contains("planning each jump"))), "the bar says what it is doing");
+}
+
+#[test]
+fn a_local_player_looks_only_at_the_window_its_keys_go_to() {
+    for (front, want) in [(Some([100.0, 60.0, 600.0, 400.0]), [100.0, 60.0, 600.0, 400.0]), (Some([-50.0, 60.0, 600.0, 400.0]), [0.0, 60.0, 550.0, 400.0])] {
+        let mut d = FakeDesktop::new();
+        d.in_front = front;
+        // The name finds nothing: another copy of the same app has it.
+        d.front = "Another copy".into();
+        let (_, ev, _) = run_cfg(vec![calls(&[("tapper", json!({"keys": "d,f,j,k"}))])], game_cfg(Mode::DryRun), &mut d, nothing);
+        let got = ev.iter().find_map(|e| match e {
+            Event::Aim { kind, x, y, w, h, .. } if kind == "guide" => Some([*x, *y, *w, *h]),
+            _ => None,
+        });
+        assert_eq!(got, Some(want));
+    }
 }
 
 #[test]
@@ -1182,7 +1228,30 @@ fn with_allow(owner: Option<&str>) -> FakeDesktop {
     let mut d = FakeDesktop::new();
     d.elements.push(crate::target::Element { role: "AXButton".into(), name: "Allow".into(), x: 560.0, y: 285.0, w: 80.0, h: 30.0, ..Default::default() });
     d.owner = owner.map(str::to_string);
+    d.elements.push(crate::target::Element { role: "AXStaticText".into(), name: "“Terminal” would like to access files in your Documents folder.".into(), x: 400.0, y: 200.0, w: 300.0, h: 40.0, ..Default::default() });
     d
+}
+
+#[test]
+fn bypass_presses_allow_on_purpose_and_nothing_else_on_a_system_dialog() {
+    // What it is about decides: never Oxidive's own permission, nor Claude's,
+    // nor one that cannot be read.
+    for (text, pressed) in [("“Terminal” would like to access your Documents folder.", 1), ("“Oxidive” is requesting to bypass the system private window picker and directly access your screen.", 0), ("“Claude” would like to control this computer.", 0), ("“Claude Code” would like to access your files.", 0), ("", 0)] {
+        let mut d = with_allow(Some("UserNotificationCenter"));
+        d.elements.retain(|e| e.role == "AXButton" || e.role == "AXStaticText");
+        d.elements.last_mut().unwrap().name = text.into();
+        run_allow(&mut d, "Play this chess game in Chrome", true, true);
+        assert_eq!(d.clicks.len() + d.ax_presses.len(), pressed, "{text}");
+    }
+    // Any other way to reach it is stray, and is not sent.
+    for call in [("key", json!({"combo": "return"})), ("key", json!({"combo": "space"})), ("type_text", json!({"text": "hello"})), ("hold_key", json!({"combo": "space", "ms": 50})), ("scroll", json!({"direction": "down", "amount": 3, "x": 600, "y": 500})), ("hover", json!({"label": "Allow", "x": 600, "y": 500})), ("runner", json!({"start_key": "space", "jump_key": "space"}))] {
+        let mut d = with_allow(Some("UserNotificationCenter"));
+        d.front = "UserNotificationCenter".into();
+        let mut c = game_cfg(Mode::Act);
+        c.bypass = true;
+        run_cfg(vec![calls(&[call.clone()]), calls(&[("done", json!({"summary": "ok"}))])], c, &mut d, nothing);
+        assert!(d.keys.is_empty() && d.typed.is_empty() && d.ax_inserted.is_empty() && d.scrolls.is_empty() && d.extra.is_empty(), "{call:?}");
+    }
 }
 
 fn run_allow(d: &mut FakeDesktop, task: &str, bypass: bool, answer: bool) -> (Receipt, Vec<String>, Vec<String>) {
@@ -1212,9 +1281,9 @@ fn run_allow(d: &mut FakeDesktop, task: &str, bypass: bool, answer: bool) -> (Re
 fn without_bypass_a_privacy_prompt_is_the_user_s_to_answer() {
     let mut d = with_allow(Some("UserNotificationCenter"));
     let (_, kinds, log) = run_allow(&mut d, "Play this chess game in Chrome", false, false);
-    assert_eq!(kinds, vec!["permission".to_string()], "the user was asked");
-    assert!(d.clicks.is_empty() && d.ax_presses.is_empty(), "the user said no, so Allow was not clicked");
-    assert!(log[0].contains("asked the user") && log[0].contains("UserNotificationCenter"), "{log:?}");
+    assert!(kinds.is_empty(), "no card either: the dialog itself is the question");
+    assert!(d.clicks.is_empty() && d.ax_presses.is_empty());
+    assert!(log[0].contains("left to the user") && log[0].contains("UserNotificationCenter"), "{log:?}");
     // An Allow in the app itself that the task did not ask for: asked too.
     let mut d = with_allow(None);
     let (_, kinds, _) = run_allow(&mut d, "Open Appearance", false, true);
@@ -1301,8 +1370,8 @@ fn a_hands_free_task_leaves_privacy_prompts_to_the_user_even_with_bypass() {
     let mut c = cfg(Mode::Act);
     c.bypass = true;
     c.hands_free = true;
-    let (_, ev, _) = run_cfg(script, c, &mut d, |e, ctl| if matches!(e, Event::Hold { .. }) { ctl.answer_hold(false) });
-    assert!(ev.iter().any(|e| matches!(e, Event::Hold { kind, .. } if kind == "permission")));
+    let (_, _, got) = run_cfg(script, c, &mut d, |e, ctl| if matches!(e, Event::Hold { .. }) { ctl.answer_hold(true) });
+    assert!(got.iter().any(|m| m.to_string().contains("only the user answers it")));
     assert!(d.clicks.is_empty() && d.ax_presses.is_empty());
 }
 
@@ -1559,5 +1628,304 @@ fn clear_words_run_whoever_wrote_them_down() {
         assert_eq!((r.outcome, r.summary.as_str()), (Outcome::Done, "ok"), "{first:?} {second}");
         assert_eq!(d.clicks, vec![(50, 110)]);
         assert_eq!(last_heard(&ev).as_deref(), Some(want));
+    }
+}
+
+#[test]
+fn a_system_dialog_gets_no_input_of_any_kind() {
+    // Space once pressed the button of a privacy prompt that had just opened.
+    let p = at(600.0, 300.0);
+    let with = |mut v: Value| {
+        v["x"] = json!(p.0);
+        v["y"] = json!(p.1);
+        v
+    };
+    for call in [
+        ("key", json!({"combo": "space"})),
+        ("key", json!({"combo": "return"})),
+        ("key", json!({"combo": "down, down"})),
+        ("type_text", json!({"text": "hello"})),
+        ("hold_key", json!({"combo": "space", "ms": 50})),
+        ("scroll", with(json!({"direction": "down", "amount": 3}))),
+        ("hover", with(json!({"label": "Allow"}))),
+        ("set_value", with(json!({"label": "Allow", "value": 1}))),
+        ("drag", json!({"label": "Allow", "to_label": "Allow", "x": p.0, "y": p.1, "to_x": 10, "to_y": 10})),
+        click("Allow", at(600.0, 300.0)),
+        ("runner", json!({"start_key": "space", "jump_key": "space"})),
+        ("reflex", json!({"x": 100, "y": 100, "w": 50, "h": 50, "key": "space", "seconds": 1})),
+    ] {
+        for (background, dialog) in [(false, true), (true, true), (false, false)] {
+            let mut d = with_allow(dialog.then_some("UserNotificationCenter"));
+            if dialog {
+                d.front = "UserNotificationCenter".into();
+            }
+            let script = vec![calls(&[call.clone()]), calls(&[("done", json!({"summary": "ok"}))])];
+            let mut c = game_cfg(Mode::Act);
+            c.background = background;
+            run_cfg(script, c, &mut d, |e, ctl| if matches!(e, Event::Hold { .. }) { ctl.answer_hold(true) });
+            let sent = (d.keys.len() + d.typed.len() + d.ax_inserted.len(), d.clicks.len() + d.fancy_clicks.len() + d.ax_presses.len(), d.scrolls.len() + d.drags.len() + d.set_values.len() + d.extra.len());
+            if dialog {
+                assert_eq!(sent, (0, 0, 0), "{call:?} background {background}: {:?} {:?}", d.keys, d.extra);
+            } else if !matches!(call.0, "runner" | "reflex") {
+                // The same call does send something without the dialog. (The
+                // players need a picture of a game; guard.rs covers them.)
+                assert_ne!(sent, (0, 0, 0), "{call:?} proves nothing");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_dialog_that_opens_in_the_middle_ends_the_keys() {
+    // It is on the screen, though the page still counts as in front.
+    let mut d = FakeDesktop::new();
+    d.windows = vec![crate::desktop::WindowInfo { owner: "SecurityAgent".into(), layer: 8, front: false, rect: [300.0, 200.0, 300.0, 200.0] }, crate::desktop::WindowInfo { owner: "System Settings".into(), layer: 0, front: true, rect: [0.0, 30.0, 990.0, 560.0] }];
+    let script = vec![calls(&[("key", json!({"combo": "space"}))]), calls(&[("done", json!({"summary": "ok"}))])];
+    let (_, ev, got) = run_cfg(script, cfg(Mode::Act), &mut d, nothing);
+    assert!(d.keys.is_empty());
+    assert!(got.iter().any(|m| m.to_string().contains("only the user answers it")), "the planner is told");
+    assert!(!ev.iter().any(|e| matches!(e, Event::Hold { .. })), "no card offers to press it");
+}
+
+#[test]
+fn a_test_copy_ends_when_anything_but_its_window_would_get_the_input() {
+    let page = crate::fake::pid_of("System Settings");
+    let mine = crate::desktop::WindowInfo { owner: "System Settings".into(), layer: 0, front: true, rect: [0.0, 30.0, 990.0, 560.0] };
+    let dialog = crate::desktop::WindowInfo { owner: "UserNotificationCenter".into(), layer: 8, front: false, rect: [300.0, 200.0, 300.0, 200.0] };
+    let step = ("key", json!({"combo": "space"}));
+    type Setup = Box<dyn Fn(&mut FakeDesktop)>;
+    let cases: Vec<(&str, (&str, Value), Setup, bool)> = vec![
+        ("its own window", step.clone(), Box::new(|_| {}), true),
+        ("another app in front", step.clone(), Box::new(|d| d.front = "Google Chrome".into()), false),
+        ("another window of the same app", step.clone(), Box::new(|d| d.window = 2), false),
+        ("a dialog on the screen", step.clone(), Box::new(move |d| d.windows = vec![dialog.clone(), mine.clone()]), false),
+        ("opening a page", ("open_url", json!({"url": "http://127.0.0.1/"})), Box::new(|_| {}), false),
+        ("the clipboard", ("clipboard", json!({"action": "copy", "text": "x"})), Box::new(|_| {}), false),
+        ("the Chrome link", ("web_click", json!({"label": "Send"})), Box::new(|_| {}), false),
+        ("a tool nobody listed", ("some_new_tool", json!({})), Box::new(|_| {}), false),
+        ("opening an app", ("open_app", json!({"name": "Google Chrome"})), Box::new(|_| {}), false),
+    ];
+    for (name, call, setup, fine) in cases {
+        let mut d = FakeDesktop::new();
+        d.guard.only = Some((page, Some(1)));
+        setup(&mut d);
+        let script = vec![calls(&[call]), calls(&[("key", json!({"combo": "a"}))]), calls(&[("done", json!({"summary": "ok"}))])];
+        let mut c = cfg(Mode::Act);
+        c.bypass = true;
+        let (r, _, _) = run_cfg(script, c, &mut d, nothing);
+        if fine {
+            assert_eq!((r.outcome, d.keys.len()), (Outcome::Done, 2), "{name}");
+        } else {
+            assert_eq!(r.outcome, Outcome::Stopped, "{name}: {}", r.summary);
+            assert!(d.keys.is_empty() && d.opened.is_empty() && d.extra.is_empty(), "{name}: {:?} {:?}", d.keys, d.opened);
+        }
+    }
+}
+
+#[test]
+fn an_unclear_game_request_is_asked_about_and_opens_nothing() {
+    let mut d = FakeDesktop::new();
+    let mut c = cfg(Mode::Act);
+    c.task = "Mở game lên".into();
+    c.language = "vi-VN".into();
+    let (r, _, got) = run_cfg(vec![], c, &mut d, nothing);
+    assert_eq!(r.outcome, Outcome::NeedsYou);
+    assert!(r.summary.contains("chế độ game") && got.is_empty() && d.opened.is_empty() && d.keys.is_empty());
+}
+
+#[test]
+fn another_round_asked_for_while_the_planner_reads_the_score_starts_at_once() {
+    let mut d = FakeDesktop::new();
+    let app = d.front_app().unwrap_or_default();
+    let title: String = d.window_title().unwrap_or_default().chars().filter(|c| c.is_alphabetic()).collect();
+    super::game::seed_last(&format!("{app}|{title}"), FnCall { id: "1".into(), name: "reflex".into(), args: json!({"x": 700, "y": 700, "w": 20, "h": 20, "key": "space", "seconds": 1}) });
+    let script = vec![calls(&[click("Appearance", at(50.0, 110.0))]), calls(&[("done", json!({"summary": "Score 3"}))])];
+    let (r, ev, _) = run_cfg(script, game_cfg(Mode::Act), &mut d, |e, c| {
+        if matches!(e, Event::Step { entry } if entry["action"] == "click") {
+            c.say("ván nữa");
+        }
+    });
+    assert!(ev.iter().any(|e| matches!(e, Event::Step { entry } if entry["action"] == "reflex")), "{} {ev:?}", r.summary);
+    assert_ne!(r.summary, "Score 3", "the planner was not asked");
+}
+
+#[test]
+fn game_mode_is_switched_by_words_without_the_planner() {
+    use crate::game::Choice;
+    for (t, c) in [("bật game mode", Choice::On), ("Bật game", Choice::On), ("Tác chế độ game", Choice::Off), ("turn game mode off", Choice::Off), ("game mode tự động", Choice::Auto)] {
+        let mut d = FakeDesktop::new();
+        let mut k = cfg(Mode::Act);
+        k.task = t.into();
+        let (r, ev, got) = run_cfg(vec![], k, &mut d, nothing);
+        assert_eq!(r.outcome, Outcome::Done);
+        assert!(got.is_empty() && d.keys.is_empty() && d.clicks.is_empty(), "{t}: no model, no key");
+        assert!(ev.iter().any(|e| matches!(e, Event::GameMode { choice, changed: true, .. } if *choice == c)), "{t}");
+    }
+}
+
+#[test]
+fn always_on_leaves_an_ordinary_task_ordinary() {
+    let mut d = FakeDesktop::new();
+    let mut c = cfg(Mode::Act);
+    c.game = true;
+    c.task = "Open Appearance".into();
+    let (_, ev, got) = run_cfg(vec![calls(&[("done", json!({"summary": "ok"}))])], c, &mut d, nothing);
+    assert!(!ev.iter().any(|e| matches!(e, Event::GameMode { active: true, .. })));
+    assert!(!got[0].to_string().contains("GAME MODE"));
+}
+
+#[test]
+fn the_planner_can_enter_and_leave_game_mode_in_the_middle_of_a_task() {
+    let mut d = FakeDesktop::new();
+    let mut c = cfg(Mode::Act);
+    c.auto_game = true;
+    let script = vec![calls(&[("game_mode", json!({"on": true})), ("key", json!({"combo": "space"}))]), calls(&[("game_mode", json!({"on": false}))]), calls(&[("done", json!({"summary": "ok"}))])];
+    let (r, ev, got) = run_cfg(script, c, &mut d, nothing);
+    assert_eq!(r.outcome, Outcome::Done);
+    let on: Vec<bool> = ev.iter().filter_map(|e| if let Event::GameMode { active, .. } = e { Some(*active) } else { None }).collect();
+    assert_eq!(on, [true, false]);
+    assert!(d.keys.is_empty(), "no key starts a round before the game tools are there: {:?}", d.keys);
+    let setups: Vec<bool> = got.iter().filter(|m| m["setup"].is_object()).map(|m| m.to_string().contains("GAME MODE")).collect();
+    assert_eq!(setups, [false, true, false], "each switch is a new connection with the other tools");
+    assert!(got.iter().filter(|m| m["setup"].is_object()).nth(1).unwrap()["setup"]["sessionResumption"]["handle"].is_string(), "the conversation goes on");
+}
+
+#[test]
+fn turning_game_mode_off_while_playing_ends_the_task() {
+    let mut d = FakeDesktop::new();
+    let script = vec![calls(&[("wait", json!({"ms": 50}))]), calls(&[("done", json!({"summary": "ok"}))])];
+    let said = std::cell::Cell::new(false);
+    let (r, ev, _) = run_cfg(script, game_cfg(Mode::Act), &mut d, |e, ctl| {
+        if matches!(e, Event::Sharing { on: true }) && !said.replace(true) {
+            ctl.say("tắt game mode");
+        }
+    });
+    assert!(r.summary.contains("off") || r.summary.contains("tắt"), "{}", r.summary);
+    assert!(ev.iter().any(|e| matches!(e, Event::GameMode { active: false, choice: crate::game::Choice::Off, changed: true })));
+}
+
+/// A focused button, or a window's default one, gets the card its click gets.
+#[test]
+fn return_in_a_browser_that_does_not_say_what_has_the_focus_waits_then_asks() {
+    let el = |name: &str, role: &str| Element { role: role.into(), name: name.into(), value: String::new(), x: 500.0, y: 400.0, w: 80.0, h: 24.0 };
+    // How late the page answers, the form's button, and what is asked.
+    for (late, button, want) in [(300, "Pay now", vec!["Click “Pay now”"]), (300, "Search", vec![]), (60_000, "Search", vec!["Press return"])] {
+        let mut d = FakeDesktop::new();
+        d.front = "Google Chrome".into();
+        d.elements = vec![el("Amount", "AXTextField"), el(button, "AXButton")];
+        d.focused_role = "AXTextField".into();
+        d.default_button = Some(el(button, "AXButton"));
+        d.focus_from = Some(Instant::now() + Duration::from_millis(late));
+        let script = vec![calls(&[("key", json!({"combo": "return"}))]), calls(&[("done", json!({"summary": "ok"}))])];
+        let (_, ev, _) = run_cfg(script, cfg(Mode::Act), &mut d, |e, ctl| if matches!(e, Event::Hold { .. }) { ctl.answer_hold(false) });
+        let asked: Vec<&str> = ev.iter().filter_map(|e| if let Event::Hold { text, .. } = e { Some(text.as_str()) } else { None }).collect();
+        assert_eq!(asked, want, "{late} ms, {button}");
+        assert_eq!(d.keys.is_empty(), !want.is_empty(), "{late} ms, {button}: {:?}", d.keys);
+    }
+}
+
+#[test]
+fn a_key_that_presses_a_risky_button_asks_as_its_click_does() {
+    let b = |name: &str, role: &str| Element { role: role.into(), name: name.into(), value: String::new(), x: 500.0, y: 400.0, w: 80.0, h: 24.0 };
+    let go = |call: (&str, Value), focused: &str, name: &str, default: Option<&str>, hands_free: bool| {
+        let mut d = FakeDesktop::new();
+        d.elements = vec![b(name, focused)];
+        d.focused_role = focused.into();
+        d.default_button = default.map(|n| b(n, "AXButton"));
+        if let Some(n) = default {
+            d.elements.push(b(n, "AXButton"));
+        }
+        let mut c = cfg(Mode::Act);
+        c.hands_free = hands_free;
+        c.bypass = hands_free;
+        let (_, ev, _) = run_cfg(vec![calls(&[call]), calls(&[("done", json!({"summary": "ok"}))])], c, &mut d, |e, ctl| if matches!(e, Event::Hold { .. }) { ctl.answer_hold(false) });
+        (ev.iter().filter(|e| matches!(e, Event::Hold { .. })).count(), d.keys.len() + d.typed.len() + d.extra.len())
+    };
+    let key = |k: &str| ("key", json!({"combo": k}));
+    for name in ["Pay now", "Buy", "Send", "Delete", "Gửi", "Xóa", "Thanh toán"] {
+        for hands_free in if name == "Send" { vec![false, true] } else { vec![true] } {
+            for k in ["return", "space", "enter", "Return"] {
+                assert_eq!(go(key(k), "AXButton", name, None, hands_free), (1, 0), "{k} on {name}, hands-free {hands_free}");
+            }
+            // A list goes key by key: Tab is pressed, Return asks.
+            assert_eq!(go(key("tab, return"), "AXButton", name, None, hands_free), (1, 1), "tab, return on {name}");
+            for k in ["return", "enter"] {
+                assert_eq!(go(key(k), "AXTextField", "Amount", Some(name), hands_free), (1, 0), "{k} in a form with {name}");
+            }
+            assert_eq!(go(("type_text", json!({"text": "50\n"})), "AXTextField", "Amount", Some(name), hands_free), (1, 0), "typed Return, {name}");
+            assert_eq!(go(("type_text", json!({"text": "50\n60"})), "AXTextField", "Amount", Some(name), hands_free), (1, 0), "Return within the text, {name}");
+            assert_eq!(go(("type_text", json!({"text": " "})), "AXButton", name, None, hands_free), (1, 0), "a typed space on {name}");
+        }
+        assert_eq!(go(("hold_key", json!({"combo": "return", "ms": 20})), "AXButton", name, None, true).1, 0, "held on {name}");
+        assert_eq!(go(key("cmd+return"), "AXTextArea", "Message", Some(name), true), (1, 0), "Cmd+Return with {name}");
+    }
+    // What asks nothing: text, search, addresses, harmless buttons, games.
+    for (k, role, name, default) in [
+        ("return", "AXTextArea", "Notes", Some("Delete")),
+        ("return", "AXSearchField", "Search", Some("Delete")),
+        ("return", "AXTextField", "Search mail", Some("Send")),
+        ("return", "AXTextField", "Address and search bar", Some("Send")),
+        ("return", "AXTextField", "Name", Some("Find")),
+        ("space", "AXTextField", "Name", Some("Delete")),
+        ("return", "AXButton", "Open", None),
+        ("space", "AXButton", "Play", None),
+        ("space", "AXWebArea", "Game", None),
+        ("down", "AXButton", "Delete", None),
+    ] {
+        assert_eq!(go(key(k), role, name, default, true).0, 0, "{k} in {name}");
+        assert!(go(key(k), role, name, default, true).1 > 0, "{k} in {name} is pressed");
+    }
+}
+
+/// Hands-free always asks before sending: Return in a chat box sends too.
+#[test]
+fn return_that_sends_a_chat_message_asks_when_hands_free() {
+    let go = |call: (&str, Value), app: &str, title: &str, role: &str, field: &str, near: Option<&str>, hands_free: bool| {
+        let el = |role: &str, name: &str| Element { role: role.into(), name: name.into(), value: String::new(), x: 400.0, y: 400.0, w: 200.0, h: 24.0 };
+        let mut d = FakeDesktop::new();
+        d.front = app.into();
+        d.title = title.into();
+        d.elements = vec![el(role, field)];
+        d.focused_role = role.into();
+        d.default_button = near.map(|n| el("AXButton", n));
+        let mut c = cfg(Mode::Act);
+        c.hands_free = hands_free;
+        let (_, ev, _) = run_cfg(vec![calls(&[call]), calls(&[("done", json!({"summary": "ok"}))])], c, &mut d, |e, ctl| if matches!(e, Event::Hold { .. }) { ctl.answer_hold(false) });
+        (ev.iter().filter(|e| matches!(e, Event::Hold { .. })).count(), d.keys.len() + d.typed.len() + d.ax_inserted.len())
+    };
+    let ret = || ("key", json!({"combo": "return"}));
+    for (app, title, role, field, near) in [
+        ("Slack", "", "AXTextArea", "", None),
+        ("Zalo", "", "AXGroup", "", None),
+        ("Telegram", "", "AXTextArea", "", None),
+        ("Messages", "", "AXTextField", "", None),
+        ("Tin nhắn", "", "AXTextField", "", None),
+        ("Discord", "", "AXTextArea", "Message #general", None),
+        ("Google Chrome", "Messenger", "AXTextArea", "Aa", None),
+        ("Google Chrome", "(2) WhatsApp", "AXTextArea", "", None),
+        ("Google Chrome", "Shop", "AXTextArea", "Nhập tin nhắn", None),
+        ("Google Chrome", "Shop", "AXTextArea", "Ask", Some("Gửi")),
+        ("Google Chrome", "Shop", "AXTextArea", "Ask", Some("Send message")),
+    ] {
+        let what = format!("{app} {title} {field} {near:?}");
+        assert_eq!(go(ret(), app, title, role, field, near, true), (1, 0), "{what}");
+        assert_eq!(go(("type_text", json!({"text": "hi\nthere"})), app, title, role, field, near, true), (1, 0), "typed, {what}");
+        assert_eq!(go(("key", json!({"combo": "shift+return"})), app, title, role, field, near, true), (0, 1), "Shift+Return, {what}");
+        if role == "AXTextArea" {
+            assert_eq!(go(ret(), app, title, role, field, near, false), (0, 1), "with a key held, {what}");
+        }
+    }
+    for (app, title, role, field, near) in [
+        ("TextEdit", "Slack notes", "AXTextArea", "", None),
+        ("Notes", "", "AXTextArea", "", None),
+        ("Code", "main.rs", "AXTextArea", "", None),
+        ("Terminal", "", "AXTextArea", "shell", None),
+        ("Google Chrome", "Report - Google Docs", "AXTextArea", "Document content", None),
+        ("Google Chrome", "Shop", "AXTextArea", "Notes", Some("Delete")),
+        ("Slack", "", "AXSearchField", "Search", None),
+        ("Google Chrome", "Messenger", "AXTextField", "Search Messenger", None),
+        ("Google Chrome", "Messenger", "AXTextField", "Address and search bar", None),
+    ] {
+        assert_eq!(go(ret(), app, title, role, field, near, true), (0, 1), "{app} {title} {field}");
     }
 }

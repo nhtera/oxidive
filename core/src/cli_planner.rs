@@ -348,6 +348,11 @@ impl CliSession {
         let id = self.rpc("initialize", json!({"clientInfo": {"name": "oxidive", "title": "Oxidive", "version": env!("CARGO_PKG_VERSION")}, "capabilities": null}))?;
         wait(id)?;
         writeln!(self.stdin.lock().unwrap(), "{}", json!({"jsonrpc": "2.0", "method": "initialized"}))?;
+        // Signed out, a turn would fail only after 15 s of its own retries.
+        let id = self.rpc("account/read", json!({"refreshToken": false}))?;
+        if wait(id).is_ok_and(|a| a["account"].is_null() && a["requiresOpenaiAuth"] == true) {
+            bail!("Codex: not logged in");
+        }
         let id = self.rpc(
             "thread/start",
             json!({"cwd": self.dir, "approvalPolicy": "never", "sandbox": "read-only", "ephemeral": true, "baseInstructions": text, "model": self.model}),

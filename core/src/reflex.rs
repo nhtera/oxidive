@@ -171,7 +171,8 @@ pub fn crop(f: &Frame, r: (usize, usize, usize, usize)) -> Frame {
 
 /// Apply `rule` until its time is up, `cancel` says stop, or (with
 /// `rule.alive`) the game stops moving: a game over freezes the picture.
-pub fn run(d: &mut dyn Desktop, rule: &Rule, cancel: &dyn Fn() -> bool) -> Result<Stats> {
+/// `cancel` is asked at every look (false) and told of every press (true).
+pub fn run(d: &mut dyn Desktop, rule: &Rule, cancel: &mut dyn FnMut(&mut dyn Desktop, bool) -> bool) -> Result<Stats> {
     let start = Instant::now();
     let mut s = Stats { ended: "time up", ..Default::default() };
     let mut quiet_until = start;
@@ -188,7 +189,7 @@ pub fn run(d: &mut dyn Desktop, rule: &Rule, cancel: &dyn Fn() -> bool) -> Resul
     let mut prev: Option<Frame> = None;
     let mut still_since = Instant::now();
     while start.elapsed() < rule.run_for {
-        if cancel() {
+        if cancel(d, false) {
             s.ended = "stopped";
             break;
         }
@@ -205,6 +206,7 @@ pub fn run(d: &mut dyn Desktop, rule: &Rule, cancel: &dyn Fn() -> bool) -> Resul
             } else {
                 d.key(&rule.key)?;
             }
+            cancel(d, true);
             s.presses += 1;
             s.press_at.push((now - start).as_secs_f64());
             quiet_until = Instant::now() + rule.cooldown;

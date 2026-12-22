@@ -247,14 +247,33 @@ fn loose<'a, 'b>(mut w: &'a [&'b str]) -> &'a [&'b str] {
 }
 
 /// Lower case, without the punctuation a transcriber puts at the ends.
-fn clean(text: &str) -> String {
+pub(crate) fn clean(text: &str) -> String {
     let s = text.trim().trim_end_matches(['.', '!', '?', '…', ',']).trim().to_lowercase();
+    // "Scroll down, please": the comma parts no second request.
+    let s = s.strip_suffix(", please").map(|r| format!("{r} please")).unwrap_or(s);
+    // "Slide", as the Vietnamese recognizer spells it.
+    let s = ["su lai", "sờ lai", "sơ lai", "xờ lai"].iter().fold(format!(" {s} "), |s, x| s.replace(&format!(" {x} "), " slide ")).trim().to_string();
+    let s = ["ok, ", "okay, ", "please, "].iter().find_map(|p| s.strip_prefix(p)).unwrap_or(&s).to_string();
+    // Half English, half Vietnamese: "scroll xuống cuối trang", "jump đến phần
+    // giá", "back lại slide trước".
+    for (en, vi, next) in [("scroll", "cuộn", &["xuống", "lên", "đến", "tới", "về", "tiếp", "nhanh", "chậm", "từ"][..]), ("jump", "nhảy", &["đến", "tới", "xuống", "lên", "về", "sang"][..]), ("back", "quay", &["lại", "về"][..])] {
+        if let Some(rest) = s.strip_prefix(en).and_then(|r| r.strip_prefix(' ')).filter(|r| r.split(' ').next().is_some_and(|w| next.contains(&w))) {
+            return format!("{vi} {rest}");
+        }
+    }
     // "cuộn" is misheard as "của", "cuốn" or "cuộc"; before these words it
     // can only be "cuộn".
     match s.split_once(' ') {
         Some(("của" | "cuốn" | "cuộc" | "cuộn", rest)) if ["liên tục", "xuống", "lên", "tiếp", "trang"].iter().any(|p| rest.starts_with(p)) => format!("cuộn {rest}"),
         _ => s,
     }
+}
+
+/// The request without its polite words and end punctuation.
+pub fn bare(text: &str) -> String {
+    let s = clean(text);
+    let all: Vec<&str> = s.split_whitespace().collect();
+    loose(strip(&all)).join(" ")
 }
 
 fn word_number(w: &[&str]) -> Option<u32> {
@@ -287,6 +306,18 @@ fn word_number(w: &[&str]) -> Option<u32> {
 /// None when they ask for something else (a number, a place).
 fn scroll(w: &[&str]) -> Option<Nav> {
     let w = loose(w);
+    // "go down" alone may be about anything; "a bit" makes it the page.
+    const BIT: [&str; 5] = ["a bit", "a little", "a little bit", "a bit more", "a little more"];
+    if after(w, &["go down", "move down"]).is_some_and(|r| is(r, &BIT)) {
+        return Some(Nav::Page { down: true, little: true });
+    }
+    if after(w, &["go up", "go back up", "move up"]).is_some_and(|r| is(r, &BIT)) {
+        return Some(Nav::Page { down: false, little: true });
+    }
+    // "Scroll xuống một chút" reaches here without its English word.
+    if w.len() > 1 && (same(w[0], "xuống") || same(w[0], "lên")) && is(&w[1..], &["một chút", "một tí", "một xíu", "chút nữa", "một chút nữa", "tí nữa"]) {
+        return Some(Nav::Page { down: same(w[0], "xuống"), little: true });
+    }
     const VERB: [&str; 14] = [
         "cuộn trang", "cuộn màn hình", "cuộn", "kéo trang", "kéo màn hình", "kéo", "lướt", "scroll the page", "scroll this page", "scroll", "scrolling", "autoscroll", "auto-scroll", "auto scroll",
     ];
@@ -303,8 +334,8 @@ fn scroll(w: &[&str]) -> Option<Nav> {
     while !r.is_empty() {
         let mut best: Option<(&[&str], u8)> = None;
         let table: [(&[&str], u8); 8] = [
-            (&["xuống", "xuống dưới", "xuống phía dưới", "down", "downwards"], 0),
-            (&["lên", "lên trên", "lên phía trên", "up", "upwards"], 1),
+            (&["xuống", "xuống dưới", "xuống phía dưới", "down", "downwards", "back down"], 0),
+            (&["lên", "lên trên", "lên phía trên", "up", "upwards", "back up"], 1),
             (
                 &[
                     "liên tục", "mãi", "mãi mãi", "đều đều", "đều", "không dừng", "continuously", "steadily", "nonstop", "non-stop", "đến khi tôi bảo dừng", "đến khi tôi nói dừng", "cho đến khi tôi bảo dừng", "cho đến khi tôi nói dừng",
@@ -412,6 +443,12 @@ fn slide(w: &[&str]) -> Option<Nav> {
 
 fn jump(w: &[&str]) -> Option<Nav> {
     let w = loose(w);
+    if is(w, &["scroll all the way down", "go all the way down", "all the way down"]) {
+        return Some(Nav::Jump(Edge::Bottom));
+    }
+    if is(w, &["scroll all the way up", "scroll all the way back up", "go all the way up", "all the way up"]) {
+        return Some(Nav::Jump(Edge::Top));
+    }
     let r = after(
         w,
         &[
@@ -460,7 +497,7 @@ fn section(w: &[&str]) -> Option<Nav> {
         "nhảy đến", "nhảy tới", "nhảy xuống", "nhảy lên", "nhảy về", "đi đến", "đi tới", "đi xuống", "đi lên", "di chuyển đến", "di chuyển tới", "di chuyển xuống", "di chuyển lên", "chuyển đến", "chuyển tới", "chuyển xuống", "chuyển lên",
         "cuộn đến", "cuộn tới", "cuộn xuống", "cuộn xuống đến", "cuộn xuống tới", "cuộn lên", "cuộn lên đến", "cuộn lên tới", "kéo đến", "kéo tới", "kéo xuống", "kéo xuống đến", "kéo xuống tới", "kéo lên", "kéo lên đến", "kéo lên tới", "lướt đến",
         "lướt tới", "lướt xuống", "lướt lên", "quay lại", "quay về", "trở lại", "trở về", "đến", "tới", "xuống", "lên", "về", "go to the", "go to", "go back to the", "go back to", "go down to the", "go up to the", "jump to the", "jump to",
-        "skip to the", "skip to", "scroll to the", "scroll to", "scroll down to the", "scroll down to", "scroll up to the", "scroll up to", "take me to the",
+        "skip to the", "skip to", "scroll to the", "scroll to", "scroll down to the", "scroll down to", "scroll up to the", "scroll up to", "take me to the", "take me to", "show me the", "show me",
     ];
     // These say "somewhere on this page" without a word for a part.
     let sure = [
@@ -503,6 +540,10 @@ fn find(w: &[&str]) -> Option<Nav> {
         "trong trang này", "trong trang web này", "trong trang web", "trong trang", "trên trang này", "trên trang web này", "trên trang web", "trên trang", "ở trang này", "ở trong trang này", "ở trong trang", "trong bài này", "trong bài viết này",
         "trong bài viết", "trong bài", "trong tài liệu này", "trong tài liệu", "on this page", "on the page", "in this page", "in the page", "on page", "in this document", "in the document", "in this article", "on this website", "on this webpage",
     ];
+    // "Where does it say warranty": words to look for, when they are few.
+    if let Some(q) = after(w, &["where does it say", "where does it mention"]).filter(|q| one_name(q, 3)) {
+        return Some(Nav::Find(q.join(" ").trim_matches(['"', '“', '”', '\'']).to_string()));
+    }
     let r = after(w, &["tìm kiếm", "tìm", "tìm cho tôi", "tìm giúp tôi", "tìm giúp mình", "kiếm", "find me", "find", "search for", "search", "look for", "locate"])?;
     let (q, on_page) = match before(r, &here) {
         Some(q) => (q, true),
@@ -553,6 +594,26 @@ fn find(w: &[&str]) -> Option<Nav> {
 
 /// The navigation request a whole utterance stands for, or None.
 pub fn parse(text: &str) -> Option<Nav> {
+    parse_once(text).or_else(|| parse_once(&without_stutter(text)?))
+}
+
+/// "Cu cuộn xuống xuống cuối trang": how the Mac's recognizer sometimes writes
+/// the first sounds of a sentence, a part of the word and then the word, or a
+/// word twice. None when nothing is said twice.
+fn without_stutter(text: &str) -> Option<String> {
+    let all: Vec<&str> = text.split_whitespace().collect();
+    if all.len() < 3 || all.len() > 9 {
+        return None;
+    }
+    let low: Vec<String> = all.iter().map(|w| fold(w)).collect();
+    let kept: Vec<&str> = (0..all.len())
+        .filter(|&i| low.get(i + 1).is_none_or(|next| *next != low[i] && !(i == 0 && next.starts_with(&low[0]))))
+        .map(|i| all[i])
+        .collect();
+    (kept.len() < all.len()).then(|| kept.join(" "))
+}
+
+fn parse_once(text: &str) -> Option<Nav> {
     // Text selected in the front app comes with a typed request; a move on
     // the page is about the page.
     let text = text.split("\n\nThe text selected in ").next().unwrap_or(text);
@@ -566,7 +627,7 @@ pub fn parse(text: &str) -> Option<Nav> {
     if w.iter().rev().skip(1).any(|x| x.ends_with([',', ';']) || (x.ends_with(['.', '!', '?']) && !x.trim_end_matches('.').chars().all(|c| c.is_ascii_digit() || c == '.'))) {
         return None;
     }
-    if is(loose(w), &["nữa", "tiếp", "tiếp nữa", "thêm nữa", "nữa nữa", "một lần nữa", "lần nữa", "thêm lần nữa", "tiếp tục", "more", "again", "once more", "one more time", "some more", "more more", "continue", "keep going"]) {
+    if is(loose(w), &["nữa", "tiếp", "tiếp nữa", "thêm nữa", "nữa nữa", "một lần nữa", "lần nữa", "thêm lần nữa", "tiếp tục", "more", "again", "once more", "one more time", "some more", "more more", "bit more", "a bit more", "little more", "a little more", "little bit more", "a little bit more", "continue", "keep going"]) {
         return Some(Nav::More);
     }
     if is(loose(w), &["tiếp theo", "kế tiếp", "next", "next one", "qua tiếp"]) {
@@ -586,6 +647,12 @@ pub fn parse(text: &str) -> Option<Nav> {
     slide(w).or_else(|| sheet(w)).or_else(|| jump(w)).or_else(|| scroll(w)).or_else(|| section(w)).or_else(|| find(w))
 }
 
+/// Whether these words are a whole command that needs no planner and no
+/// more words. Names that run on ("find …", "go to section …") are not.
+pub fn whole_command(text: &str) -> bool {
+    parse(text).is_some_and(|n| !matches!(n, Nav::Find(_) | Nav::Section { .. })) || matches!(steer(text), Some(Steer::Stop)) || crate::instant::spoken(text).is_some() || crate::game::command(text).is_some() || crate::game::again(text)
+}
+
 /// Whether a clause of a longer request goes to a place: the one-jump scroll
 /// must not run for it ("cuộn xuống cuối trang" moved five steps).
 pub fn has_destination(text: &str) -> bool {
@@ -602,7 +669,8 @@ pub fn steer(text: &str) -> Option<Steer> {
     let w = strip(&all);
     let l = loose(w);
     // "dùng", "đừng", "đứng" and "rừng" alone are what "dừng" is misheard as.
-    const STOP: [&str; 42] = [
+    const STOP: [&str; 43] = [
+        "stop lại",
         "rừng", "rừng lại",
         "dừng", "dừng lại", "dừng cuộn", "dừng ở đây", "dừng lại ở đây", "dừng đây", "ngừng", "ngừng lại", "ngưng", "ngưng lại", "đứng", "đứng lại", "đứng yên", "dùng lại", "dùng", "đừng", "thôi", "đủ rồi", "được rồi", "khoan", "khoan đã", "chờ đã",
         "ở đây", "đây rồi", "tới đây thôi", "đến đây thôi", "hết", "stop", "stop it", "stop here", "stop there", "stop scrolling", "stop now", "halt", "pause", "wait", "hold on", "enough", "that's enough", "tạm dừng",
@@ -651,6 +719,16 @@ pub fn may_steer(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn whole_commands_end_a_turn_early_and_nothing_else_does() {
+        for t in ["cuộn xuống", "Scroll down", "dừng", "hoàn tác", "lên đầu trang", "slide tiếp theo", "bật game mode", "ván nữa"] {
+            assert!(whole_command(t), "{t}");
+        }
+        for t in ["mở ghi chú", "tìm chữ bảo hành", "đến phần bảng giá", "gửi thư này đi", "", "viết danh sách mua sắm", "open notes"] {
+            assert!(!whole_command(t), "{t}");
+        }
+    }
 
     fn sec(t: &str) -> Option<String> {
         match parse(t) {
@@ -916,6 +994,51 @@ mod tests {
         }
         for t in ["của tôi", "cuốn sách này", "cuộc họp chiều nay", "của xe này"] {
             assert_eq!(parse(t), None);
+        }
+    }
+
+    #[test]
+    fn english_as_people_say_it() {
+        assert_eq!(parse("Scroll back up."), Some(Nav::Page { down: false, little: false }));
+        assert_eq!(parse("Can you scroll down, please?"), Some(Nav::Page { down: true, little: false }));
+        assert_eq!(parse("Go down a bit"), Some(Nav::Page { down: true, little: true }));
+        assert_eq!(parse("Go up a little"), Some(Nav::Page { down: false, little: true }));
+        assert_eq!(parse("Scroll all the way down."), Some(Nav::Jump(Edge::Bottom)));
+        assert_eq!(parse("scroll all the way up"), Some(Nav::Jump(Edge::Top)));
+        assert_eq!(parse("A bit more."), Some(Nav::More));
+        assert_eq!(sec("Show me the pricing section").as_deref(), Some("pricing"));
+        assert_eq!(fnd("Where does it say warranty?").as_deref(), Some("warranty"));
+        for t in ["go down", "show me the cheapest flight", "show me the next section", "where does it say how much I have to pay for this", "scroll down, then open the menu", "go down to the store", "ok, open the menu"] {
+            assert_eq!(parse(t), None, "{t}");
+        }
+    }
+
+    #[test]
+    fn a_stuttered_first_word_is_forgiven() {
+        assert_eq!(parse("Cu cuộn xuống xuống cuối trang"), Some(Nav::Jump(Edge::Bottom)));
+        assert_eq!(parse("Cuộn xuống xuống cuối trang."), Some(Nav::Jump(Edge::Bottom)));
+        assert_eq!(parse("Cu cuộn lên một chút"), Some(Nav::Page { down: false, little: true }));
+        for t in ["ba ba bốn", "từ từ rồi tính", "go go go", "mua mua sắm đi"] {
+            assert_eq!(parse(t), None, "{t}");
+        }
+    }
+
+    #[test]
+    fn half_english_half_vietnamese() {
+        assert_eq!(parse("Scroll xuống cuối trang"), Some(Nav::Jump(Edge::Bottom)));
+        assert_eq!(parse("scroll lên đầu trang"), Some(Nav::Jump(Edge::Top)));
+        assert_eq!(parse("Scroll xuống một chút"), Some(Nav::Page { down: true, little: true }));
+        assert_eq!(sec("scroll xuống phần pricing").as_deref(), Some("pricing"));
+        assert_eq!(sec("Jump đến phần kết luận").as_deref(), Some("kết luận"));
+        assert_eq!(parse("back lại slide trước"), Some(Nav::Slide(Slide::Prev)));
+        assert_eq!(parse("Quay lại su lai trước"), Some(Nav::Slide(Slide::Prev)));
+        assert_eq!(parse("Xuống một chút."), Some(Nav::Page { down: true, little: true }));
+        assert_eq!(parse("lên một chút"), Some(Nav::Page { down: false, little: true }));
+        assert_eq!(steer("stop lại"), Some(Steer::Stop));
+        assert_eq!(steer("scroll nhanh hơn"), Some(Steer::Faster));
+        assert_eq!(steer("scroll chậm lại"), Some(Steer::Slower));
+        for t in ["back lại cho khách hàng số tiền", "jump sang dự án khác", "scroll điện thoại cả buổi tối", "xuống một chút rồi mở menu", "lên một chút âm lượng"] {
+            assert_eq!(parse(t), None, "{t}");
         }
     }
 

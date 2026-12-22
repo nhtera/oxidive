@@ -63,7 +63,7 @@ final class Scheduler {
 
     static var lastRuns: [String: Date] {
         get { (UserDefaults.standard.dictionary(forKey: "scheduleLastRuns") as? [String: Date]) ?? [:] }
-        set { UserDefaults.standard.set(newValue, forKey: "scheduleLastRuns") }
+        set { Prefs.save(newValue, "scheduleLastRuns") }
     }
 
     /// New lines start counting from now: a daily time already past today

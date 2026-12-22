@@ -23,20 +23,13 @@ pub enum VoiceMsg {
 }
 
 pub fn setup(smart: bool, language: &str) -> Value {
-    let mut transcription = json!({});
-    if smart {
-        transcription["mode"] = json!("SMART");
-    }
     // The language the user speaks, as a hint (with English, for commands
     // and names said in English). Without it the language is guessed, and a
     // headset microphone's narrower sound made Vietnamese come out as
     // English words ("One swan, nine swans").
-    if !language.is_empty() {
-        let mut codes = vec![language.to_string()];
-        if !language.starts_with("en") {
-            codes.push("en-US".into());
-        }
-        transcription["languageCodes"] = json!(codes);
+    let mut transcription = crate::live::hint(language);
+    if smart {
+        transcription["mode"] = json!("SMART");
     }
     json!({"setup": {
         "model": format!("models/{MODEL}"),

@@ -1446,6 +1446,10 @@ pub fn run(host: &mut dyn Host, cfg: &Config, area: Rect, cancel: &dyn Fn() -> b
         let mut looks: Vec<Vec<(usize, usize, usize, usize)>> = Vec::new();
         let mut found: Option<Rect> = None;
         while host.now() - begin < 10.0 {
+            // Stopped while still looking for the player: no key after that.
+            if cancel() {
+                return Ok(vec![GameStats { ended: "stopped".into(), ..Default::default() }]);
+            }
             let f = host.grab(area)?;
             let k = f.w as f64 / area.2.max(1.0);
             looks.push(standing(&f).into_iter().filter(|p| p.3 * 40 >= f.h).collect());

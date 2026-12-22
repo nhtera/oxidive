@@ -307,9 +307,15 @@ impl Desktop for BrowserDesktop {
     }
 
     fn focused(&mut self) -> Option<Element> {
-        let v = self.eval("(() => { const e = document.activeElement; if (!e || e === document.body) return null; const r = e.getBoundingClientRect(); return [e.type === 'password' ? 'AXSecureTextField' : e.tagName === 'TEXTAREA' ? 'AXTextArea' : 'AXTextField', e.getAttribute('aria-label') || e.name || '', r.left, r.top, r.width, r.height]; })()").ok()?;
+        let v = self.eval("(() => { const e = document.activeElement; if (!e || e === document.body) return null; const r = e.getBoundingClientRect(); return [e.type === 'password' ? 'AXSecureTextField' : e.tagName === 'TEXTAREA' ? 'AXTextArea' : (e.tagName === 'BUTTON' || e.getAttribute('role') === 'button' || ['submit', 'button', 'image', 'reset'].includes(e.type)) ? 'AXButton' : e.tagName === 'A' ? 'AXLink' : 'AXTextField', e.getAttribute('aria-label') || (['BUTTON', 'A'].includes(e.tagName) || e.getAttribute('role') === 'button' ? e.innerText : ['submit', 'button', 'reset'].includes(e.type) ? e.value : '') || e.name || '', r.left, r.top, r.width, r.height]; })()").ok()?;
         let a = v.as_array()?;
         Some(Element { role: a[0].as_str()?.into(), name: a[1].as_str()?.into(), x: a[2].as_f64()?, y: a[3].as_f64()?, w: a[4].as_f64()?, h: a[5].as_f64()?, ..Default::default() })
+    }
+
+    fn return_buttons(&mut self) -> Vec<Element> {
+        let js = "(() => { const f = document.activeElement && document.activeElement.form; const b = f && [...f.elements].find(x => x.type === 'submit' || x.type === 'image'); if (!b) return null; const r = b.getBoundingClientRect(); return [b.getAttribute('aria-label') || b.innerText || b.value || b.alt || 'Submit', r.left, r.top, r.width, r.height]; })()";
+        let read = |a: &Vec<Value>| Some(Element { role: "AXButton".into(), name: a.first()?.as_str()?.trim().into(), x: a.get(1)?.as_f64()?, y: a.get(2)?.as_f64()?, w: a.get(3)?.as_f64()?, h: a.get(4)?.as_f64()?, ..Default::default() });
+        self.eval(js).ok().and_then(|v| v.as_array().and_then(read)).into_iter().collect()
     }
 
     fn focused_value(&mut self) -> Option<String> {

@@ -26,6 +26,10 @@ pub struct WindowInfo {
     pub rect: [f64; 4],
 }
 
+/// The mouse pointer is at times a window of its own, right over what it
+/// points at. It covers nothing.
+pub const POINTER_LAYER: i64 = 2147483630;
+
 /// The window a click at (x, y) reaches first, from a front-to-back list
 /// (Oxidive's own windows already left out). The Dock is passed over: once
 /// shown its window spans the screen, though it takes clicks only on its
@@ -36,7 +40,7 @@ pub fn top_window_in(list: &[WindowInfo], x: f64, y: f64, screen: (f64, f64)) ->
     let mut skipped = Vec::new();
     for w in list {
         let [bx, by, bw, bh] = w.rect;
-        if !(x >= bx && x < bx + bw && y >= by && y < by + bh) || w.owner == "Dock" {
+        if !(x >= bx && x < bx + bw && y >= by && y < by + bh) || w.owner == "Dock" || w.layer >= POINTER_LAYER {
             continue;
         }
         if !w.front && bx <= 0.5 && by <= 0.5 && bx + bw >= screen.0 - 0.5 && by + bh >= screen.1 - 0.5 {
@@ -72,6 +76,40 @@ pub struct Inputs {
 }
 
 pub trait Desktop {
+    /// The last look before input is sent. None for a desktop that is only a
+    /// page of its own (no system input).
+    fn guard(&mut self) -> Option<&mut crate::guard::Guard> {
+        None
+    }
+    /// Who would get an input sent now.
+    fn receiver(&mut self, _to: crate::guard::To) -> crate::guard::Receiver {
+        Default::default()
+    }
+    /// The window the keys would go to, in points, by the window server: by
+    /// name alone, two running copies of one app are mixed up.
+    fn front_window(&mut self) -> Option<[f64; 4]> {
+        None
+    }
+    /// Asked right before every input. An error means it was not sent.
+    fn gate(&mut self, to: crate::guard::To) -> Result<()> {
+        if self.guard().is_none() {
+            return Ok(());
+        }
+        let began = std::time::Instant::now();
+        let r = self.receiver(to);
+        self.guard().map_or(Ok(()), |g| {
+            let said = g.check(to, &r);
+            if g.only.is_some() {
+                // A test copy also measures what the look costs.
+                eprintln!("gate {:.2} ms", began.elapsed().as_secs_f64() * 1000.0);
+            }
+            said
+        })
+    }
+    /// Asked before an app or a page is opened, or a window placed.
+    fn gate_open(&mut self, what: &str) -> Result<()> {
+        self.guard().map_or(Ok(()), |g| g.check_open(what))
+    }
     /// The largest scrolling part of the front app's focused window.
     fn scroll_area(&mut self) -> Option<Area> {
         None
@@ -163,6 +201,12 @@ pub trait Desktop {
     }
     /// The element that has keyboard focus.
     fn focused(&mut self) -> Option<Element>;
+    /// The buttons Return may press while `focused` has the focus: the default
+    /// button of its window or sheet and, on a web page, those of the form
+    /// around a one-line field.
+    fn return_buttons(&mut self) -> Vec<Element> {
+        Vec::new()
+    }
     /// The text in the focused field (never a password field).
     fn focused_value(&mut self) -> Option<String> {
         None

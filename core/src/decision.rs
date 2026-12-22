@@ -132,6 +132,18 @@ pub const GAME_Q: &str = "Does the user want to play a real-time game that is on
 pub const GAME_T: &str = "A real-time action game: a platform runner like Geometry Dash, an endless runner like the dinosaur game, a flappy-bird game, a rhythm game, an arcade game, and the task is to play it.";
 pub const GAME_F: &str = "Anything else: a turn-based game (chess, cards, 2048, sudoku, puzzles, word games), a game the user only wants opened, installed, read about or set up, or an ordinary task.";
 
+const KIND_Q: &str = "What kind of game does the front window show? Judge by the picture: is the character on a flat ground line, in mid-air with nothing under it, or in a level of blocks and spikes?";
+const KEY_Q: &str = "Which key makes the character of this game jump or fly, and starts the game?";
+
+/// A real-time game on the screen, as far as the picture tells.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct GameSeen {
+    /// How likely the task is to play a real-time game that is on the screen.
+    pub game: f64,
+    /// The local player for it and its key, when both are clear.
+    pub player: Option<(String, String)>,
+}
+
 pub fn game_body(jpeg: &[u8], task: &str) -> Value {
     json!({
         "model": MODEL,
@@ -139,22 +151,33 @@ pub fn game_body(jpeg: &[u8], task: &str) -> Value {
             {"type": "text", "text": format!("A screenshot of a Mac. The user asked an assistant: {task}")},
             {"type": "image", "data": base64::engine::general_purpose::STANDARD.encode(jpeg), "mime_type": "image/jpeg", "resolution": "low"},
         ],
-        "questions": {"game": {"type": "noul", "instructions": GAME_Q, "criteria": {"true_description": GAME_T, "false_description": GAME_F}}},
+        "questions": {
+            "game": {"type": "noul", "instructions": GAME_Q, "criteria": {"true_description": GAME_T, "false_description": GAME_F}},
+            "kind": {"type": "choice", "instructions": KIND_Q, "criteria": {
+                "runner": "An endless runner: the character stands or runs with its feet on one flat ground line and jumps obstacles that come at it, such as Chrome's dinosaur game.",
+                "flyer": "A flying game: the character floats or falls in the air with nothing under it, and a key lifts it through gaps in walls or pipes, such as Flappy Bird.",
+                "platformer": "A platform level: the character runs by itself over blocks and ledges at several heights, past spikes and pits, such as Geometry Dash.",
+                "other": "Anything else: notes in lanes, a shooter, a racing game, a board game, no game, or the picture does not tell which kind it is.",
+            }},
+            "key": {"type": "choice", "instructions": KEY_Q, "criteria": {
+                "space": "The space key, a click or a tap, or nothing on the screen names a key.",
+                "up": "The up arrow key, and the space key is not named.",
+                "other": "Another key, or several keys.",
+            }},
+        },
     })
 }
 
 /// How likely the task is to play a real-time game on the screen: Game mode
 /// is then turned on for this task (its reflexes need it).
-pub fn realtime_game(url: &str, key: &str, jpeg: &[u8], task: &str) -> Result<f64> {
+pub fn realtime_game(url: &str, key: &str, jpeg: &[u8], task: &str) -> Result<GameSeen> {
     let v = post(url, key, &game_body(jpeg, task), 4)?;
-    v["answers"]["game"]["noul"].as_f64().ok_or_else(|| anyhow!("decision reply without an answer"))
-}
-
-/// Words that may ask to play a game, in English and Vietnamese: only such a
-/// task pays for the check.
-pub fn may_be_play(task: &str) -> bool {
-    let t = task.to_lowercase();
-    ["play", "game", "chơi", "trò", "level", "màn", "jump", "nhảy", "geometry", "dino", "flappy"].iter().any(|w| t.contains(w))
+    let game = v["answers"]["game"]["noul"].as_f64().ok_or_else(|| anyhow!("decision reply without an answer"))?;
+    let sure = |q: &str| {
+        let a = &v["answers"][q];
+        a["choice"].as_str().filter(|c| *c != "other" && a["confidence"].as_f64().unwrap_or(0.0) >= 0.7).map(str::to_string)
+    };
+    Ok(GameSeen { game, player: sure("kind").zip(sure("key")) })
 }
 
 fn post(url: &str, key: &str, body: &Value, secs: u64) -> Result<Value> {
@@ -261,19 +284,5 @@ mod task_kind_tests {
         let url = stand_in(0.98, 0.01);
         let k = task_kind(&url, "test", b"jpeg", "Play chess").unwrap();
         assert_eq!(k, TaskKind { lookahead: 0.98, tile_game: 0.01 });
-    }
-}
-
-#[cfg(test)]
-mod game_check_tests {
-    #[test]
-    fn only_tasks_that_may_play_pay_for_the_check() {
-        for t in ["Chơi game Geometry Dash", "Play this game", "chơi tiếp đi", "Play the dino game"] {
-            assert!(super::may_be_play(t), "{t}");
-        }
-        for t in ["Open Calculator and add 2 and 3", "Mở Finder", "Search the web for the population of Iceland"] {
-            assert!(!super::may_be_play(t), "{t}");
-        }
-        assert_eq!(super::game_body(b"jpeg", "Play")["questions"]["game"]["type"], "noul");
     }
 }

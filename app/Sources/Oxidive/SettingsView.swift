@@ -32,6 +32,9 @@ struct SettingsView: View {
     @AppStorage("autoUpdate") private var autoUpdate = true
     @AppStorage("updateChannel") private var updateChannel = "stable"
     @AppStorage("barShortcut") private var barShortcut = "both"
+    @AppStorage("voiceTapKey") private var voiceTapKey = true
+    @AppStorage("voiceOffKey") private var voiceOffKey = true
+    @ObservedObject private var keys = KeyStatus.shared
     @AppStorage("uiLanguage") private var uiLanguage = "system"
     @AppStorage("hardModel") private var hardModel = "gemini-3.8-flash"
     @AppStorage("pointerCmd") private var pointerCmd = ""
@@ -233,9 +236,9 @@ struct SettingsView: View {
                     Toggle(L("Work in the background: act through Accessibility, your pointer stays free"), isOn: $background)
                     Toggle(L("Show the watch overlay"), isOn: $overlay)
                     Toggle(L("Shrink the bar to the corner while a task runs"), isOn: $autoShrink)
-                    Picker(L("Game mode: react to real-time games on the Mac itself (holds keys, presses as things arrive)"), selection: $gameChoice) {
+                    Picker(L("Game mode: react to real-time games on the Mac itself (holds keys, presses as things arrive)"), selection: Binding(get: { gameChoice }, set: { GameChoice(rawValue: $0).map(GameChoice.set) })) {
                         Text(L("Auto: when a task plays a real-time game")).tag("auto")
-                        Text(L("Always on")).tag("on")
+                        Text(L("On for every request to play")).tag("on")
                         Text(L("Off")).tag("off")
                     }
                 }
@@ -305,9 +308,14 @@ struct SettingsView: View {
                         Text("Control+Space").tag("control_space")
                     }
                     .onChange(of: barShortcut) { _, _ in NotificationCenter.default.post(name: Notification.Name("barShortcutChanged"), object: nil) }
-                    if barShortcut == "control_space" {
-                        Text(L("macOS also uses Control+Space to switch the input language. If the bar does not open, turn that off in System Settings > Keyboard > Keyboard Shortcuts > Input Sources."))
-                            .font(.caption).foregroundStyle(.secondary)
+                    if keys.barTaken {
+                        BarKeyTaken(shortcut: barShortcut)
+                    }
+                    Toggle(L("Double-tap Right Option switches hands free on and off"), isOn: $voiceTapKey)
+                    Toggle(L("Option+Shift+Space turns voice off, and on again"), isOn: $voiceOffKey)
+                        .onChange(of: voiceOffKey) { _, _ in NotificationCenter.default.post(name: Notification.Name("voiceKeysChanged"), object: nil) }
+                    if keys.offTaken {
+                        Text(L("Another app or macOS already uses Option+Shift+Space.")).font(.caption).foregroundStyle(.orange)
                     }
                     Text(L("Hold Right Option to speak a task, or press Command+D in the bar and again to send; Esc drops it. Esc twice stops a running task, Return continues a paused one. Esc hides the bar; during a task the same shortcut shrinks it to a corner pill. Up and Down recall earlier tasks. Text you have selected goes with the task."))
                         .font(.caption).foregroundStyle(.secondary)
@@ -321,11 +329,12 @@ struct SettingsView: View {
                 }
                 Section(L("Permissions")) {
                     permission("Accessibility", ok: AXIsProcessTrusted(), core: store.accessibility, pane: "Privacy_Accessibility") {
+                        guard Fence.open("permission prompt") else { return }
                         let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
                         _ = AXIsProcessTrustedWithOptions(opts)
                     }
                     permission("Screen Recording", ok: CGPreflightScreenCaptureAccess(), core: store.screenRecording, pane: "Privacy_ScreenCapture") {
-                        _ = CGRequestScreenCaptureAccess()
+                        if Fence.open("permission prompt") { _ = CGRequestScreenCaptureAccess() }
                     }
                     Button(L("Check again"), action: recheck)
                 }
@@ -642,6 +651,8 @@ struct VoiceModePicker: View {
     @Binding var voice: Bool
     @AppStorage("handsFree") private var handsFree = false
 
+    @ObservedObject private var mic = MicStatus.shared
+
     private var mode: String { !voice ? "off" : handsFree ? "hands" : "push" }
 
     var body: some View {
@@ -650,6 +661,10 @@ struct VoiceModePicker: View {
             row("push", L("Push to talk"), L("Hold Right Option to speak, let go to send. Or click the microphone on the bar, and click again to send."))
             Divider().padding(.leading, 28)
             row("hands", L("Hands free"), L("Just speak; a short pause sends it. Best in quiet places: in a noisy room, other voices can be taken for a request."))
+            if mode == "hands", mic.lost {
+                Text(L("Hands free hears nothing now: the microphone gives no sound. Oxidive keeps trying."))
+                    .font(.caption).foregroundStyle(.orange).padding(.leading, 28).padding(.bottom, 7)
+            }
             Divider().padding(.leading, 28)
             row("off", L("Off"), L("No voice input. Type in the bar instead."))
         }
@@ -657,9 +672,7 @@ struct VoiceModePicker: View {
 
     private func row(_ id: String, _ title: String, _ detail: String) -> some View {
         Button {
-            voice = id != "off"
-            handsFree = id == "hands"
-            NotificationCenter.default.post(name: Notification.Name("handsFreeChanged"), object: nil)
+            VoiceMode(rawValue: id).map(VoiceMode.set)
         } label: {
             HStack(alignment: .top, spacing: 10) {
                 Image(systemName: "checkmark").font(.system(size: 12, weight: .semibold))
@@ -679,3 +692,16 @@ struct VoiceModePicker: View {
     }
 }
 
+/// The key chosen for the bar does not arrive: who has it, and where to free it.
+struct BarKeyTaken: View {
+    let shortcut: String
+
+    var body: some View {
+        HStack {
+            Text(L(shortcut == "control_space" ? "macOS uses Control+Space to switch the input language, so it cannot open the bar yet. The key from before still works. To free it, turn it off under Keyboard Shortcuts > Input Sources." : "Another app or macOS already uses this key, so it cannot open the bar yet. The key from before still works."))
+                .font(.caption).foregroundStyle(.orange)
+            Spacer()
+            Button(L("Open Keyboard Shortcuts…")) { SystemKeys.openSettings() }
+        }
+    }
+}

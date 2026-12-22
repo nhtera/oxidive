@@ -112,6 +112,11 @@ pub fn setup_message(model: &str, system: &str, declarations: Value, resume: Opt
 /// Transcription settings with the user's language, and English for the
 /// commands and names said in it.
 pub fn hint(language: &str) -> Value {
+    // To compare settings on the same recordings; not in release builds.
+    #[cfg(debug_assertions)]
+    if let Ok(c) = std::env::var("OXIDIVE_LANGUAGE_CODES") {
+        return if c == "none" { json!({}) } else { json!({"languageCodes": c.split(',').collect::<Vec<_>>()}) };
+    }
     if language.is_empty() {
         return json!({});
     }
@@ -305,6 +310,78 @@ impl Session for Live {
     }
 }
 
+/// How long an address may take to answer, and the server to shake hands.
+/// Without a bound a network that takes connections and says nothing (a
+/// sign-in page, a router that lost its line) held hands-free voice for good.
+const OPEN: Duration = Duration::from_secs(6);
+
+#[cfg(target_os = "macos")]
+pub(crate) fn open(req: impl tungstenite::client::IntoClientRequest) -> Result<(WebSocket<MaybeTlsStream<TcpStream>>, tungstenite::handshake::client::Response)> {
+    use std::net::ToSocketAddrs;
+    let req = req.into_client_request()?;
+    let host = req.uri().host().unwrap_or("").trim_matches(['[', ']']).to_string();
+    let port = req.uri().port_u16().unwrap_or(if req.uri().scheme_str() == Some("wss") { 443 } else { 80 });
+    let start = Instant::now();
+    let mut tcp = None;
+    let mut why = "no address".to_string();
+    for a in (host.as_str(), port).to_socket_addrs()? {
+        let left = OPEN.saturating_sub(start.elapsed());
+        if left.is_zero() {
+            break;
+        }
+        match TcpStream::connect_timeout(&a, left.min(OPEN / 2)) {
+            Ok(t) => {
+                tcp = Some(t);
+                break;
+            }
+            Err(e) => why = e.to_string(),
+        }
+    }
+    let Some(tcp) = tcp else { bail!("{why}") };
+    let _ = tcp.set_nodelay(true);
+    let _ = tcp.set_read_timeout(Some(OPEN));
+    let _ = tcp.set_write_timeout(Some(OPEN));
+    let bounds = tcp.try_clone()?;
+    let ws = tungstenite::client_tls(req, tcp).map_err(|e| match e {
+        tungstenite::HandshakeError::Failure(f) => anyhow!("{f}"),
+        tungstenite::HandshakeError::Interrupted(_) => anyhow!("timed out"),
+    })?;
+    // From here on the caller says how long a read may take.
+    let _ = bounds.set_read_timeout(None);
+    let _ = bounds.set_write_timeout(None);
+    Ok(ws)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn open(req: impl tungstenite::client::IntoClientRequest) -> Result<(WebSocket<MaybeTlsStream<TcpStream>>, tungstenite::handshake::client::Response)> {
+    Ok(tungstenite::connect(req)?)
+}
+
+/// The internet or the planner's server cannot be reached.
+pub const NO_CONNECTION: &str = "No connection to the planner. Check the internet, then try again.";
+
+/// What to tell the user when the planner failed in a way that trying again
+/// cannot mend: signed out, a refused key, a limit used up. None for a
+/// failure that may pass by itself.
+pub fn needs_the_user(error: &str) -> Option<String> {
+    let t = error.to_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| t.contains(w));
+    let cli = if t.contains("codex") { Some(("Codex", "codex login")) } else if t.contains("claude code") { Some(("Claude Code", "claude")) } else { None };
+    if let Some((name, _)) = cli.filter(|_| has(&["usage limit", "hit your limit", "limit reached", "rate limit", "quota", "credit balance"])) {
+        return Some(format!("The limit of your {name} plan is used up. Try again later, or choose another planner in Settings."));
+    }
+    if let Some((name, run)) = cli.filter(|_| has(&["401", "unauthorized", "not logged in", "/login", "authenticat", "invalid api key", "token has expired"])) {
+        return Some(format!("{name} is not signed in. Run {run} in Terminal and sign in, then try again."));
+    }
+    if has(&["is not installed", "not your claude plan", "refused the api key"]) {
+        return Some(error.to_string());
+    }
+    if has(&["spending cap", "spend cap", "quota", "billing", "resource_exhausted"]) {
+        return Some(if t.contains("quota is used up") { error.to_string() } else { "The planner's quota or spending cap is used up. Raise it with your provider, or choose another planner in Settings.".into() });
+    }
+    None
+}
+
 impl Live {
     /// Connect and finish setup. `url` is `GOOGLE_WS` or a local `ws://` stand-in.
     /// Connect, trying again after 1 s and 2 s when the network or the
@@ -325,13 +402,22 @@ impl Live {
                     if t.to_lowercase().contains("api key") {
                         bail!("The planner refused the API key. Check the key in Settings > Planner.");
                     }
+                    // Nobody answers: asking twice more only doubles the wait.
+                    let slow = t.contains("timed out") || t.contains("temporarily unavailable");
                     last = Some(e);
+                    if slow {
+                        break;
+                    }
                 }
             }
         }
         let e = last.unwrap();
         if e.to_string().contains("429") {
             bail!("The planner's rate limit or quota is used up (429). Try again in a minute, or check your plan's quota.");
+        }
+        if e.to_string().starts_with("connect to the planner") {
+            eprintln!("{e:#}");
+            bail!(NO_CONNECTION);
         }
         Err(e)
     }
@@ -346,7 +432,7 @@ impl Live {
             Some(k) if !k.is_empty() => e.replace(k, "<key>"),
             _ => e,
         };
-        let (ws, _) = tungstenite::connect(&full).map_err(|e| anyhow!("connect to the planner: {}", hide(e.to_string())))?;
+        let (ws, _) = open(&full).map_err(|e| anyhow!("connect to the planner: {}", hide(e.to_string())))?;
         set_read_timeout(ws.get_ref(), POLL);
         let mut live = Self { ws, handle: None };
         live.send(setup)?;
@@ -424,6 +510,10 @@ impl Live {
             }
             let Some(v) = self.read_json()? else { continue };
             if v.get("__closed").is_some() {
+                // A used-up spending cap closes the session with its reason.
+                if let Some(m) = v["reason"].as_str().and_then(needs_the_user) {
+                    bail!(m);
+                }
                 return Ok(vec![Event::Closed]);
             }
             if let Some(h) = parse_handle(&v) {
@@ -637,6 +727,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn what_only_the_user_can_mend_is_told_apart() {
+        for (error, says) in [
+            ("Codex: unexpected status 401 Unauthorized: Missing bearer", "codex login"),
+            ("Claude Code: Not logged in · Please run /login", "Run claude in"),
+            ("Codex: You've hit your usage limit", "Codex plan is used up"),
+            ("closed during setup: 1011 Your project has exceeded its monthly spending cap", "spending cap is used up"),
+            ("The planner refused the API key (401/403). Check the key in Settings > Planner.", "Check the key"),
+        ] {
+            assert!(needs_the_user(error).is_some_and(|m| m.contains(says)), "{error}");
+        }
+        for error in ["Codex: stream disconnected", "Claude Code sent nothing for 45 s", NO_CONNECTION, "closed during setup: 1011 internal error"] {
+            assert_eq!(needs_the_user(error), None, "{error}");
+        }
+    }
+
+    #[test]
     fn replay_keeps_only_the_steps_that_worked() {
         let log = r#"{"ev":"task","task":"Open Wi-Fi"}
 {"ev":"step","entry":{"action":"click","args":{"label":"Nope"},"refused":"x","result":{"ok":false}}}
@@ -710,6 +816,17 @@ mod tests {
         assert_eq!(c[0].name, "done");
         live.send_results(&[(c[0].clone(), json!({}))], None).unwrap();
         assert_eq!(live.next_events(Duration::from_secs(5), NEVER).unwrap(), vec![Event::TurnComplete]);
+    }
+
+    /// A network that takes the connection and never answers.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_silent_network_is_given_up_on() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let t = Instant::now();
+        let e = Live::connect(&format!("ws://{}", l.local_addr().unwrap()), None, &json!({})).err().unwrap();
+        assert!(t.elapsed() < Duration::from_secs(9), "{:?}", t.elapsed());
+        assert!(e.to_string().contains("Check the internet"), "{e}");
     }
 
     #[test]

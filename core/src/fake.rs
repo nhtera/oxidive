@@ -47,6 +47,12 @@ impl crate::desktop::Wheel for FakeWheel {
 }
 
 pub struct FakeDesktop {
+    /// The screen's picture, from a file, for the checks that look at it.
+    pub shot: Option<String>,
+    /// The window in front, when it is not the app's first one.
+    pub in_front: Option<[f64; 4]>,
+    /// The app says nothing about its focus until this time.
+    pub focus_from: Option<std::time::Instant>,
     /// A page that scrolls, if set.
     pub page: Option<std::sync::Arc<std::sync::Mutex<FakePage>>>,
     /// Another app comes to the front at this time.
@@ -65,6 +71,8 @@ pub struct FakeDesktop {
     pub elements: Vec<Element>,
     pub front: String,
     pub focused_role: String,
+    /// The front window's default button.
+    pub default_button: Option<Element>,
     pub clicks: Vec<(i32, i32)>,
     /// Right clicks and double clicks: (x, y, right, count).
     pub fancy_clicks: Vec<(i32, i32, bool, u32)>,
@@ -106,6 +114,14 @@ pub struct FakeDesktop {
     presses: u64,
     version: u8,
     cursor: Option<(i32, i32)>,
+    pub guard: crate::guard::Guard,
+    /// The front app's window number.
+    pub window: u32,
+}
+
+/// A pretend process id for an app's name.
+pub fn pid_of(app: &str) -> i32 {
+    app.bytes().fold(7i32, |a, b| a.wrapping_mul(31).wrapping_add(b as i32)) & 0xffff
 }
 
 impl FakeDesktop {
@@ -113,6 +129,9 @@ impl FakeDesktop {
     pub fn new() -> Self {
         let el = |role: &str, name: &str, x: f64, y: f64| Element { role: role.into(), name: name.into(), x, y, w: 120.0, h: 30.0, ..Default::default() };
         Self {
+            shot: None,
+            in_front: None,
+            focus_from: None,
             page: None,
             front_at: None,
             headings: Vec::new(),
@@ -132,6 +151,7 @@ impl FakeDesktop {
             ],
             front: "System Settings".into(),
             focused_role: "AXTextField".into(),
+            default_button: None,
             clicks: Vec::new(),
             fancy_clicks: Vec::new(),
             extra: Vec::new(),
@@ -159,6 +179,8 @@ impl FakeDesktop {
             presses: 0,
             version: 0,
             cursor: None,
+            guard: Default::default(),
+            window: 1,
         }
     }
 
@@ -183,6 +205,18 @@ impl Default for FakeDesktop {
 }
 
 impl Desktop for FakeDesktop {
+    fn guard(&mut self) -> Option<&mut crate::guard::Guard> {
+        Some(&mut self.guard)
+    }
+    fn receiver(&mut self, to: crate::guard::To) -> crate::guard::Receiver {
+        let app = match to {
+            crate::guard::To::Keys => self.front_app(),
+            crate::guard::To::Point(x, y) => self.owner.clone().or_else(|| self.top_window_at(x, y).map(|w| w.owner)),
+        }
+        .unwrap_or_default();
+        let dialog = self.windows.iter().map(|w| w.owner.clone()).find(|o| crate::safety::system_dialog(o));
+        crate::guard::Receiver { pid: pid_of(&app), app, window: self.window, dialog }
+    }
     fn owner_at(&mut self, _x: f64, _y: f64) -> Option<String> {
         self.owner.clone()
     }
@@ -192,6 +226,10 @@ impl Desktop for FakeDesktop {
         if self.user_moves_on_look == Some(self.grabs) {
             std::thread::sleep(std::time::Duration::from_millis(5));
             self.user_moved_at = Some(std::time::Instant::now());
+        }
+        if let Some(i) = self.shot.as_ref().and_then(|p| image::open(p).ok()) {
+            let i = i.to_rgba8();
+            return Ok(Frame { w: i.width() as usize, h: i.height() as usize, data: i.into_raw(), bgra: false });
         }
         let (w, h) = self.size;
         let at = self.page.as_ref().and_then(|p| p.lock().ok().map(|p| (p.pos as i64 % 251) as u8)).unwrap_or(0);
@@ -208,6 +246,9 @@ impl Desktop for FakeDesktop {
         self.elements.iter().find(|e| x >= e.x && y >= e.y && x <= e.x + e.w && y <= e.y + e.h).cloned()
     }
     fn focused(&mut self) -> Option<Element> {
+        if self.focus_from.is_some_and(|t| std::time::Instant::now() < t) {
+            return None;
+        }
         let role = self.focused_role.clone();
         self.elements.iter().find(|e| e.role == role).cloned()
     }
@@ -230,6 +271,9 @@ impl Desktop for FakeDesktop {
         (p.bar && p.max() > 0.0).then(|| p.pos / p.max())
     }
     fn set_scroll_pos(&mut self, to: f64) -> bool {
+        if self.gate(crate::guard::To::Keys).is_err() {
+            return false;
+        }
         let Some(mut p) = self.page.as_ref().and_then(|p| p.lock().ok()) else { return false };
         if p.bar {
             p.pos = p.max() * to;
@@ -246,6 +290,7 @@ impl Desktop for FakeDesktop {
         self.headings.clone()
     }
     fn show_heading(&mut self, i: usize) -> Option<f64> {
+        self.gate(crate::guard::To::Keys).ok()?;
         self.shown.push(i);
         self.headings.get(i).map(|_| 10.0)
     }
@@ -256,22 +301,28 @@ impl Desktop for FakeDesktop {
     fn slideshow(&mut self) -> Option<bool> {
         self.slideshow
     }
+    fn return_buttons(&mut self) -> Vec<Element> {
+        self.default_button.clone().into_iter().collect()
+    }
     fn focused_value(&mut self) -> Option<String> {
         Some(format!("{}{}", self.typed.concat(), self.ax_inserted.concat()))
     }
     fn click(&mut self, x: i32, y: i32) -> Result<()> {
+        self.gate(crate::guard::To::Point(x as f64, y as f64))?;
         self.clicks.push((x, y));
         self.cursor = Some((x, y));
         self.changed();
         Ok(())
     }
     fn click_with(&mut self, x: i32, y: i32, right: bool, count: u32) -> Result<()> {
+        self.gate(crate::guard::To::Point(x as f64, y as f64))?;
         self.fancy_clicks.push((x, y, right, count));
         self.cursor = Some((x, y));
         self.changed();
         Ok(())
     }
     fn click_full(&mut self, x: i32, y: i32, button: &str, count: u32, mods: &[String]) -> Result<()> {
+        self.gate(crate::guard::To::Point(x as f64, y as f64))?;
         self.extra.push(format!("click {button} x{count} [{}] at {x},{y}", mods.join("+")));
         self.cursor = Some((x, y));
         self.changed();
@@ -289,33 +340,41 @@ impl Desktop for FakeDesktop {
         Ok(format!("{to} (pretend)"))
     }
     fn place_window(&mut self, app: &str, place: &str) -> Result<String> {
+        self.gate_open(app)?;
         self.extra.push(format!("window {app} {place}"));
         Ok(place.into())
     }
     fn hover(&mut self, x: i32, y: i32) -> Result<()> {
+        self.gate(crate::guard::To::Point(x as f64, y as f64))?;
         self.extra.push(format!("hover {x},{y}"));
         self.cursor = Some((x, y));
         self.changed();
         Ok(())
     }
     fn scroll_x(&mut self, x: i32, y: i32, dx: i32) -> Result<()> {
+        self.gate(crate::guard::To::Point(x as f64, y as f64))?;
         self.extra.push(format!("scroll_x {dx} at {x},{y}"));
         self.changed();
         Ok(())
     }
     fn mouse_button(&mut self, x: i32, y: i32, down: bool) -> Result<()> {
+        if down {
+            self.gate(crate::guard::To::Point(x as f64, y as f64))?;
+        }
         self.extra.push(format!("mouse {} at {x},{y}", if down { "down" } else { "up" }));
         self.cursor = Some((x, y));
         self.changed();
         Ok(())
     }
     fn drag(&mut self, from: (i32, i32), to: (i32, i32)) -> Result<()> {
+        self.gate(crate::guard::To::Point(from.0 as f64, from.1 as f64))?;
         self.drags.push((from, to));
         self.cursor = Some(to);
         self.changed();
         Ok(())
     }
     fn set_value(&mut self, x: f64, y: f64, value: f64) -> Result<Option<f64>> {
+        self.gate(crate::guard::To::Point(x, y))?;
         self.set_values.push((x as i32, y as i32, value));
         self.changed();
         Ok(Some(value))
@@ -324,6 +383,7 @@ impl Desktop for FakeDesktop {
         !self.quit.iter().any(|q| q == app)
     }
     fn type_text(&mut self, text: &str) -> Result<()> {
+        self.gate(crate::guard::To::Keys)?;
         self.typed.push(text.into());
         if let Some((n, app)) = self.quit_after_types.clone() {
             if self.typed.len() == n {
@@ -334,6 +394,7 @@ impl Desktop for FakeDesktop {
         Ok(())
     }
     fn key(&mut self, combo: &str) -> Result<()> {
+        self.gate(crate::guard::To::Keys)?;
         self.keys.push(combo.into());
         if combo == "cmd+f"
             && let Some(r) = self.find_role.clone()
@@ -343,11 +404,15 @@ impl Desktop for FakeDesktop {
         self.changed();
         Ok(())
     }
+    fn front_window(&mut self) -> Option<[f64; 4]> {
+        self.in_front
+    }
     fn app_windows(&mut self, app: &str) -> Vec<[f64; 4]> {
         // The pretend app has one window over the left half of the screen.
         if app.eq_ignore_ascii_case(&self.front) { vec![[0.0, 0.0, self.size.0 as f64 / 2.0, self.size.1 as f64]] } else { Vec::new() }
     }
     fn ax_press(&mut self, x: f64, y: f64) -> Result<bool> {
+        self.gate(crate::guard::To::Point(x, y))?;
         if self.element_at(x, y).is_none() {
             return Ok(false);
         }
@@ -356,22 +421,26 @@ impl Desktop for FakeDesktop {
         Ok(true)
     }
     fn ax_insert(&mut self, text: &str) -> Result<bool> {
+        self.gate(crate::guard::To::Keys)?;
         self.ax_inserted.push(text.into());
         self.changed();
         Ok(true)
     }
     fn scroll(&mut self, x: i32, y: i32, dy: i32) -> Result<()> {
+        self.gate(crate::guard::To::Point(x as f64, y as f64))?;
         self.scrolls.push((x, y, dy));
         self.changed();
         Ok(())
     }
     fn open_app(&mut self, name: &str) -> Result<()> {
+        self.gate_open(name)?;
         self.opened.push(name.into());
         self.front = name.into();
         self.changed();
         Ok(())
     }
     fn open_url(&mut self, url: &str) -> Result<()> {
+        self.gate_open(url)?;
         self.opened.push(url.into());
         self.changed();
         Ok(())

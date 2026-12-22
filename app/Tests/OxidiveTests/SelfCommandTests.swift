@@ -41,6 +41,12 @@ final class SelfCommandTests: XCTestCase {
         XCTAssertEqual(fn, [], "self-commands missed")
     }
 
+    /// "Dừng" over Oxidive's own voice comes with a little of that voice.
+    func testAStopAtTheEndOfItsOwnWords() {
+        for t in ["Bài viết nó dừng", "Giới thiệu sản phẩm rừng", "sản phẩm dừng lại", "dừng", "the page has stop"] { XCTAssertTrue(AppDelegate.endsInStop(t), t) }
+        for t in ["Bài viết nó mở Safari", "sản phẩm cuộn xuống", ""] { XCTAssertFalse(AppDelegate.endsInStop(t), t) }
+    }
+
     /// Before: nothing is a self-command, so each goes to the planner, and
     /// while a task runs the stop words turn some into Stop instead.
     func testBeforeStopWordsMisroute() {

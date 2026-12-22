@@ -7,7 +7,9 @@ import SwiftUI
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let store = Store()
     let core = Core()
-    private var statusItem: NSStatusItem!
+    /// None in a test copy: macOS saves whether it shows under the bundle id,
+    /// which the user's own Oxidive shares.
+    private var statusItem: NSStatusItem?
     private var sharedItem: NSMenuItem!
     private var recentItem: NSMenuItem!
     private var recipesItem: NSMenuItem!
@@ -17,18 +19,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var settings: NSWindow?
     private var recorderWindow: NSWindow?
     private var hotKey: HotKey?
+    private var barModifier = 0
+    private var barKeyTimer: Timer?
+    private var offKey: HotKey?
+    private var voiceModeItem: NSMenuItem!
+    private var gameModeItem: NSMenuItem!
     private var escape: DoubleEscape?
     private var doubleOption: DoubleOption?
     private let voice = Voice()
-    private lazy var handsFree = HandsFree(voice: voice)
+    private lazy var handsFree: HandsFree = {
+        let h = HandsFree(voice: voice)
+        h.whole = { [weak self] in
+            guard let s = self?.store else { return false }
+            // Words said to a running task: "dừng" and "tiếp tục" must not
+            // wait, and most recognizers write nothing down before the end.
+            return s.heardWhole || (s.heardAdds && (s.heardText.isEmpty || AppDelegate.meansStop(s.heardText) || AppDelegate.meansResume(s.heardText)))
+        }
+        h.busy = { [weak self] in self?.store.phase.working ?? false }
+        h.words = { [weak self] in self?.held != nil ? self?.heldWords ?? "" : self?.store.voice == .listening ? self?.store.heardText ?? "" : "" }
+        return h
+    }()
     private let speaker = Speaker()
     private let listener = MacListener()
+    /// A short sentence in another language may still be an English command
+    /// ("scroll down", "stop"): heard once more in English, which the core
+    /// asks only when the words in the user's language are no command.
+    /// `tell` sends those words, between the two.
+    private func alsoInEnglish(_ words: String, then tell: () -> Void) {
+        let wanted = !Prefs.voiceLanguage.hasPrefix("en") && MacListener.ready("en-US")
+            && listener.lastSeconds < 4 && words.split(separator: " ").count <= 6
+        if wanted { core.send(["cmd": "voice_also", "text": ""]) }
+        tell()
+        if wanted {
+            listener.again("en-US") { [weak self] t in self?.core.send(["cmd": "voice_also", "text": t, "done": true]) }
+        }
+    }
     private let macVoice = MacVoice()
     private let geminiVoice = GeminiVoice()
     private let updater = Updater()
     private var updateItem: NSMenuItem!
     /// True while the Settings voice test runs: the words are shown, not run.
     private var voiceTesting = false
+    private var micRetry: DispatchWorkItem?
     /// Loudest sample seen during the voice test (0...1), to tell a silent mic from a recognizer problem.
     private var testPeak: Float = 0
     /// The phase before the talk key went down, to return to.
@@ -58,10 +90,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         applyHandsFree()
         #if DEBUG
-        if let path = ProcessInfo.processInfo.environment["OXIDIVE_MIC_SCRIPT"] { MicCapture.readTest(path) }
+        if let path = ProcessInfo.processInfo.environment["OXIDIVE_MIC_SCRIPT"] {
+            MicCapture.testAsk = { [weak self] in self?.showBar(focus: true) }
+            MicCapture.testSubmit = { [weak self] t in self?.submit(t) }
+            MicCapture.readTest(path)
+        }
         if let path = ProcessInfo.processInfo.environment["OXIDIVE_HEAR"] { HearTest.run(path) }
         #endif
-        NotificationCenter.default.addObserver(forName: Notification.Name("handsFreeChanged"), object: nil, queue: .main) { _ in applyHandsFree() }
+        NotificationCenter.default.addObserver(forName: VoiceMode.changed, object: nil, queue: .main) { [weak self] _ in
+            // What was being said when the mode changed is not a request.
+            self?.voice.cancel()
+            applyHandsFree()
+            self?.showVoiceMode()
+        }
+        NotificationCenter.default.addObserver(forName: GameChoice.changed, object: nil, queue: .main) { [weak self] _ in
+            guard let self, self.store.phase.working else { return }
+            self.core.send(["cmd": "say", "text": GameChoice.current.command, "hands_free": false])
+        }
         scheduler = Scheduler { [weak self] task in
             guard let self, !self.store.phase.working, self.store.hold == nil else { return false }
             self.showBar(focus: false)
@@ -69,7 +114,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return true
         }
         if Prefs.voiceEngine == "mac" && UserDefaults.standard.bool(forKey: "voice") {
-            listener.warmUp(locale: Prefs.voiceLanguage)
+            listener.warmUp(locale: Prefs.voiceLanguage, then: Prefs.voiceLanguage.hasPrefix("en") || !MacListener.ready("en-US") ? nil : "en-US")
         }
         // OXIDIVE_DOCK=1 shows a Dock icon, so testing tools that only see
         // regular apps can reach Oxidive.
@@ -90,8 +135,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             talk: { [weak self] in self?.voice.button() },
             cancelTalk: { [weak self] in self?.voice.cancel() },
             correct: { [weak self] in self?.startCorrecting() },
-            corrected: { [weak self] in self?.endCorrecting($0) }
+            corrected: { [weak self] in self?.endCorrecting($0) },
+            undoHeard: { [weak self] in self?.undoHeard() }
         ))
+        bar.yes = { [weak self] in self?.answerHold(true) }
         overlay = Windows.overlay(OverlayView(store: store))
         #if DEBUG
         // A test copy is not seen or heard: someone may be using the screen.
@@ -100,7 +147,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 w?.alphaValue = 0
                 w?.ignoresMouseEvents = true
             }
-            statusItem.isVisible = false
         }
         #endif
         core.onEvent = { [weak self] e in
@@ -111,6 +157,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             if self.dropped(e) { return }
             self.store.apply(e)
+            if self.store.ignored { self.quietThisTask = true }
+            self.maybeTalk(e)
+            if e["ev"] as? String == "maybe_undo" {
+                self.quietThisTask = true
+                self.dropDone = true
+                self.askUndo(e["text"] as? String ?? "")
+            }
             self.afterStopped(e)
             // Words said over a page scrolling by itself that were a request
             // of their own: they start once the scroll's task is over (the
@@ -177,10 +230,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if keys { listenForKeys() }
         voice.onStart = { [weak self] in self?.talkStarted() }
         voice.onCancel = { [weak self] in self?.talkCancelled() }
+        voice.onDoubleTap = { [weak self] in
+            switch VoiceMode.current {
+            case .push: VoiceMode.set(.hands)
+            case .hands: VoiceMode.set(.push)
+            // Off stays off: only say so, and which key turns it on.
+            case .off: self?.showVoiceMode()
+            }
+        }
         voice.onButton = { [weak self] on in self?.buttonTalk(on) }
         voice.onProblem = { [weak self] text in
             self?.store.voiceOff()
             self?.voiceProblem(text)
+        }
+        voice.onLost = { [weak self] lost in
+            MicStatus.shared.lost = lost
+            guard let self, !lost, VoiceMode.current == .hands, !self.store.phase.working else { return }
+            self.notify(L("The microphone is back. Hands free is listening."))
+        }
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            // Devices need a moment after sleep.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { self?.voice.tryNow() }
+        }
+        Microphones.watch()
+        NotificationCenter.default.addObserver(forName: Microphones.changed, object: nil, queue: .main) { [weak self] _ in
+            // Several of these come together: once they are over.
+            self?.micRetry?.cancel()
+            let work = DispatchWorkItem { self?.voice.tryNow() }
+            self?.micRetry = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: work)
         }
         voice.onAllowed = { [weak self] in
             guard let self, !self.store.phase.working else { return }
@@ -189,6 +267,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         voice.onChunk = { [weak self] data in
             guard Prefs.voiceEngine != "mac", self?.glide.turn != .local else { return }
+            if self?.held != nil { self?.held?.append(data); return }
             self?.core.send(["cmd": "voice_audio", "data": data])
         }
         voice.onBuffer = { [weak self] buf in
@@ -202,9 +281,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         voice.onEnd = { [weak self] in
             guard let self else { return }
+            self.letThrough()
             self.store.voiceEnded()
             if self.glide.turn == .local {
-                self.listener.end { [weak self] text in self?.glideSaid(text) }
+                self.listener.end { [weak self] text in self?.alsoInEnglish(text) { self?.glideSaid(text) } }
                 return
             }
             if self.glide.turn == .cloud, self.glide.gliding {
@@ -216,7 +296,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.listener.end { [weak self] text in
                     guard let self, self.spokenTurn == turn else { return }
                     self.store.heardSoFar(text)
-                    self.core.send(["cmd": "voice_final", "text": text])
+                    // "Dừng" over Oxidive's own voice, which stopped already:
+                    // a word or two of that voice before it is no request.
+                    if self.handsFree.overOwn, self.handsFreeTurn, AppDelegate.endsInStop(text) {
+                        self.quietThisTask = true
+                        self.stop()
+                        return
+                    }
+                    self.alsoInEnglish(text) { self.core.send(["cmd": "voice_final", "text": text]) }
                 }
             }
             if Prefs.voiceEngine == "mac" {
@@ -240,10 +327,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         store.$phase.removeDuplicates().sink { [weak self] p in self?.phaseChanged(p) }.store(in: &subs)
         store.$hold.removeDuplicates().sink { [weak self] h in
+            if h == nil { QuestionGuard.shared.end() } else { QuestionGuard.shared.show(at: ProcessInfo.processInfo.systemUptime) }
             #if DEBUG
             if MicCapture.hidden { return }
             #endif
-            if h != nil { self?.selfHidden = false; self?.bar.makeKeyAndOrderFront(nil) }
+            guard let self, h != nil else { return }
+            self.selfHidden = false
+            // The user may be typing somewhere else. Only a question that
+            // waits for words takes the keyboard; the bar's own shortcut
+            // brings it to the others.
+            if self.store.holdKind == "needs_you" { self.bar.makeKeyAndOrderFront(nil) } else { self.bar.orderFrontRegardless() }
         }.store(in: &subs)
         Publishers.Merge4(store.$phase.map { _ in () }, store.$hold.map { _ in () }, store.$receipt.map { _ in () }, Publishers.Merge4(store.$showReceipt.map { _ in () }, store.$notice.map { _ in () }, store.$voice.map { _ in () }, store.$heardText.map { _ in () }))
             .receive(on: RunLoop.main)
@@ -260,7 +353,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         )
         .sink { [weak self] in DispatchQueue.main.async { self?.planShrink() } }
         .store(in: &subs)
-        store.$correcting.combineLatest(store.$leftBehind).dropFirst()
+        store.$correcting.combineLatest(store.$leftBehind, store.$undoAsk).dropFirst()
             .sink { [weak self] _ in DispatchQueue.main.async { self?.resizeBar() } }
             .store(in: &subs)
         // Speech opens the pill: its words need the room.
@@ -284,8 +377,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.sendOwnRects()
             // Remember where the full bar was dragged to (not the corner pill).
             if !self.store.compact && !self.needsPlace {
-                UserDefaults.standard.set(Double(self.bar.frame.midX), forKey: "barMidX")
-                UserDefaults.standard.set(Double(self.bar.frame.minY), forKey: "barMinY")
+                Prefs.save(Double(self.bar.frame.midX), "barMidX")
+                Prefs.save(Double(self.bar.frame.minY), "barMinY")
             }
         }
         // A question always opens the whole bar; so does the end of a task.
@@ -337,6 +430,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let main = NSMenu()
         let appItem = NSMenuItem()
         let appMenu = NSMenu()
+        // The menu bar menu's own shortcut works only while that menu is open.
+        let settings = appMenu.addItem(withTitle: L("Settings…"), action: #selector(menuSettings), keyEquivalent: ",")
+        settings.target = self
         appMenu.addItem(withTitle: L("Quit Oxidive"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appItem.submenu = appMenu
         main.addItem(appItem)
@@ -362,7 +458,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: menu bar
 
     private func buildMenu() {
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        #if DEBUG
+        let shown = !MicCapture.testing
+        #else
+        let shown = true
+        #endif
+        if shown {
+            statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+            // A saved "hidden" would leave no way to the menu or Settings.
+            statusItem?.isVisible = true
+        }
         setIcon(.idle)
         let menu = NSMenu()
         // Most used first; maintenance at the bottom, just above Quit.
@@ -383,6 +488,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         sharedItem = NSMenuItem(title: L("Screen shared with the planner"), action: nil, keyEquivalent: "")
         sharedItem.isHidden = true
         menu.addItem(sharedItem)
+        menu.addItem(.separator())
+        voiceModeItem = NSMenuItem(title: L("Voice mode"), action: nil, keyEquivalent: "")
+        gameModeItem = NSMenuItem(title: L("Game mode"), action: nil, keyEquivalent: "")
+        for item in [voiceModeItem!, gameModeItem!] {
+            let sub = NSMenu()
+            sub.delegate = self
+            item.submenu = sub
+            menu.addItem(item)
+        }
         menu.addItem(.separator())
         let s = NSMenuItem(title: L("Settings…"), action: #selector(menuSettings), keyEquivalent: ",")
         s.target = self
@@ -405,7 +519,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(updateItem)
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: L("Quit Oxidive"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
-        statusItem.menu = menu
+        statusItem?.menu = menu
     }
 
     private func setIcon(_ p: Store.Phase) {
@@ -418,10 +532,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         let img = NSImage(systemSymbolName: name, accessibilityDescription: "Oxidive, \(p.rawValue)")
         img?.isTemplate = true
-        statusItem.button?.image = img
+        statusItem?.button?.image = img
     }
 
     @objc private func menuAsk() { showBar(focus: true) }
+    @objc private func menuVoiceMode(_ i: NSMenuItem) {
+        if let m = (i.representedObject as? String).flatMap(VoiceMode.init) { VoiceMode.set(m) }
+    }
+    @objc private func menuGameMode(_ i: NSMenuItem) {
+        if let c = (i.representedObject as? String).flatMap(GameChoice.init) { GameChoice.set(c) }
+    }
     @objc private func menuSettings() { openSettings() }
     @objc private func menuUpdate() {
         if updater.available != nil { updater.installWhenIdle() } else { updater.check(manual: true) }
@@ -447,6 +567,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let open = NSMenuItem(title: L("Rename or Delete in Finder…"), action: #selector(menuRecipesFolder), keyEquivalent: "")
             open.target = self
             menu.addItem(open)
+            return
+        }
+        if menu == voiceModeItem.submenu {
+            menu.removeAllItems()
+            for m in VoiceMode.allCases {
+                let deaf = m == .hands && m == VoiceMode.current && MicStatus.shared.lost
+                let item = NSMenuItem(title: L(m.title) + (deaf ? " (" + L("no sound from the microphone") + ")" : ""), action: #selector(menuVoiceMode(_:)), keyEquivalent: "")
+                item.representedObject = m.rawValue
+                item.state = m == VoiceMode.current ? .on : .off
+                item.target = self
+                menu.addItem(item)
+            }
+            return
+        }
+        if menu == gameModeItem.submenu {
+            menu.removeAllItems()
+            for c in GameChoice.allCases {
+                let item = NSMenuItem(title: L(c.title), action: #selector(menuGameMode(_:)), keyEquivalent: "")
+                item.representedObject = c.rawValue
+                item.state = c == GameChoice.current ? .on : .off
+                item.target = self
+                menu.addItem(item)
+            }
             return
         }
         guard menu == recentItem.submenu else { return }
@@ -715,25 +858,67 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
-    /// Only the chosen key is taken from other apps.
+    /// Only the chosen key is taken from other apps. While macOS or another
+    /// app has it, the key from before goes on opening the bar.
     private func registerBarKey() {
-        hotKey = nil
+        barKeyTimer?.invalidate()
         let modifier: Int
         switch Prefs.barShortcut {
-        case "double_option": return
+        case "double_option":
+            hotKey = nil
+            KeyStatus.shared.barTaken = false
+            return
         case "control_space": modifier = controlKey
         default: modifier = optionKey
         }
-        hotKey = HotKey(id: 1, keyCode: UInt32(kVK_Space), modifiers: UInt32(modifier)) { [weak self] in self?.toggleBar() }
+        let take = { [weak self] (m: Int) -> Bool in
+            if self?.hotKey != nil && self?.barModifier == m { return true }
+            guard !SystemKeys.taken(kVK_Space, m) else { return false }
+            let k = HotKey(id: 1, keyCode: UInt32(kVK_Space), modifiers: UInt32(m)) { [weak self] in self?.toggleBar() }
+            guard k.registered else { return false }
+            self?.hotKey = k
+            self?.barModifier = m
+            return true
+        }
+        let ok = take(modifier)
+        KeyStatus.shared.barTaken = !ok
+        guard !ok else { return }
+        if hotKey == nil { _ = take(optionKey) }
+        // It may be freed in System Settings any moment.
+        barKeyTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] t in
+            if take(modifier) { t.invalidate(); KeyStatus.shared.barTaken = false } else if self == nil { t.invalidate() }
+        }
+    }
+
+    /// Option+Shift+Space: voice off, and back to what it was.
+    private func registerOffKey() {
+        guard VoiceMode.offKey else { offKey = nil; KeyStatus.shared.offTaken = false; return }
+        guard offKey == nil else { return }
+        let k = SystemKeys.taken(kVK_Space, optionKey | shiftKey) ? nil : HotKey(id: 4, keyCode: UInt32(kVK_Space), modifiers: UInt32(optionKey | shiftKey)) {
+            VoiceMode.set(VoiceMode.current == .off ? VoiceMode.before : .off)
+        }
+        offKey = k?.registered == true ? k : nil
+        KeyStatus.shared.offTaken = offKey == nil
+    }
+
+    private func showVoiceMode() {
+        let at = bar.isVisible ? bar.frame : nil
+        MainActor.assumeIsolated { VoiceModeNotice.show(VoiceMode.current.rawValue, near: at) }
     }
 
     private func listenForKeys() {
         registerBarKey()
+        registerOffKey()
+        NotificationCenter.default.addObserver(forName: Notification.Name("voiceKeysChanged"), object: nil, queue: .main) { [weak self] _ in self?.registerOffKey() }
         NotificationCenter.default.addObserver(forName: Notification.Name("barShortcutChanged"), object: nil, queue: .main) { [weak self] _ in self?.registerBarKey() }
         doubleOption = DoubleOption { [weak self] in
             if ["both", "double_option"].contains(Prefs.barShortcut) { self?.toggleBar() }
         }
-        escape = DoubleEscape { [weak self] in
+        escape = DoubleEscape(once: { [weak self] at in
+            // No to a question is one Esc, wherever the keyboard is.
+            guard let self, self.store.hold != nil, self.store.holdKind != "needs_you", QuestionGuard.shared.came(before: at) else { return }
+            self.answerHold(false)
+        }) { [weak self] in
             // A turn the button started is dropped; nothing was asked yet.
             if self?.voice.byButton == true { self?.voice.cancel() } else { self?.stop() }
         }
@@ -770,7 +955,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func toggleBar() {
-        if store.phase.working && bar.isVisible {
+        if store.hold != nil {
+            // The way to a question by keyboard.
+            showBar(focus: true)
+        } else if store.phase.working && bar.isVisible {
             userSetCompact(!store.compact)
         } else if bar.isVisible && bar.isKeyWindow {
             hideBar()
@@ -871,6 +1059,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return t.contains { words.contains($0) }
     }
 
+    /// The last word or two mean stop, whatever came before.
+    static func endsInStop(_ text: String) -> Bool {
+        // "Rừng" and the like are what a lone "dừng" is misheard as.
+        let last = text.lowercased().split(separator: " ").suffix(2).map { $0.trimmingCharacters(in: .punctuationCharacters) }
+        return meansStop(last.joined(separator: " ")) || ["rừng", "giừng", "zừng"].contains(last.last ?? "")
+    }
+
+    /// "Tiếp tục", "làm tiếp đi", "continue", "keep going": a whole short
+    /// phrase that sends a waiting task on. "Tiếp tục viết báo cáo" asks for
+    /// more than that and is added to the task as before.
+    static func meansResume(_ text: String) -> Bool {
+        let around: Set<String> = ["oxidive", "oi", "di", "nhe", "nha", "nao", "roi", "thoi", "giup", "toi", "minh", "em", "ban", "nua", "hay", "cu", "ok", "okay", "please", "now", "yes", "you", "can"]
+        let words = SelfCommand.fold(text)
+        guard !words.isEmpty, words.count <= 6 else { return false }
+        return ["tiep tuc", "tiep", "lam tiep", "tiep tuc lam", "chay tiep", "tiep tuc chay", "lam viec tiep", "tiep tuc cong viec", "tiep tuc viec do", "choi tiep", "tiep tuc choi",
+                "resume", "continue", "go on", "go ahead", "keep going", "carry on", "proceed", "resume the task", "continue the task", "continue working", "keep playing", "continue playing"]
+            .contains(words.filter { !around.contains($0) }.joined(separator: " "))
+    }
+
+    /// What words said or typed during a task do: one of the control words,
+    /// or "say" to add them to the task. `hold`: the kind of card that is up.
+    static func duringTask(_ text: String, paused: Bool, hold: String?) -> String {
+        // "Tiếp tục" is what the buttons of a paused task and of "do this
+        // step yourself" say. It answers no card that asks for approval.
+        if meansResume(text) {
+            if hold == nil && paused { return "resume" }
+            if hold == "needs_you" { return "go" }
+        }
+        if hold == nil && meansStop(text) { return "stop" }
+        let word = text.lowercased().trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
+        return ["stop", "cancel", "pause", "resume", "go"].contains(word) ? word : "say"
+    }
+
     /// Whether the word "go" answers the card. From the open microphone it
     /// does not: whoever was overheard asking could be overheard agreeing.
     /// "Go on" after the user did a step themselves approves nothing.
@@ -887,16 +1108,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var scheduler: Scheduler?
     private var resumedOnce = false
 
+    /// "Bạn muốn hoàn tác?" for 8 s, or until the next turn.
+    private func askUndo(_ heard: String) {
+        store.undoAsk = heard
+        showBar(focus: false)
+        undoGone?.cancel()
+        let gone = DispatchWorkItem { [weak self] in self?.store.undoAsk = nil }
+        undoGone = gone
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8, execute: gone)
+    }
+    private var undoGone: DispatchWorkItem?
+
+    private func undoHeard() {
+        store.undoAsk = nil
+        guard !store.phase.working else { return }
+        submit("hoàn tác")
+    }
+
+    static func meansMaybeUndo(_ text: String) -> Bool {
+        text.precomposedStringWithCanonicalMapping.lowercased().trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters)) == "hoàn tất"
+    }
+
+    static func meansYes(_ text: String) -> Bool {
+        ["ừ", "ừm", "ờ", "đúng", "đúng rồi", "phải", "có", "vâng", "yes", "yeah", "ok", "okay"].contains(text.precomposedStringWithCanonicalMapping.lowercased().trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters)))
+    }
+
     private func submit(_ text: String, replay: String? = nil, spoken: Bool = false, said: Bool = false, resuming: Bool = false, handsFree: Bool = false) {
         if SelfCommand.enabled, replay == nil, store.hold == nil, let cmd = SelfCommand.classify(text) {
             store.draft = ""
             selfCommand(cmd)
             return
         }
-        var word = text.lowercased().trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
-        if store.phase.working && store.hold == nil && AppDelegate.meansStop(text) { word = "stop" }
         if store.phase.working {
-            switch word {
+            switch AppDelegate.duringTask(text, paused: store.phase == .paused, hold: store.hold == nil ? nil : store.holdKind) {
             case "stop", "cancel" where store.hold == nil: stop()
             case "pause": core.send(["cmd": "pause"])
             case "resume": core.send(["cmd": "resume"])
@@ -908,6 +1152,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             store.draft = ""
             return
         }
+        // The question is over with whatever comes next; "ừ" answers it,
+        // unless it came from the open microphone.
+        let undoAsked = store.undoAsk != nil
+        store.undoAsk = nil
+        if said && Self.meansMaybeUndo(text) { store.draft = ""; askUndo(text); return }
+        var text = undoAsked && !spoken && !handsFree && Self.meansYes(text) ? "hoàn tác" : text
         if !acceptPrivacyOnce() { return }
         let provider = Provider.current
         let key = Keychain.read(provider.id)
@@ -927,7 +1177,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // "Im lặng" lasts for the task it was said in.
         quietThisTask = false
         dropDone = false
-        var text = text
         if replay == nil, let sel = store.selection {
             text += "\n\nThe text selected in \(store.selectionApp) when I asked:\n\"\"\"\n\(sel)\n\"\"\""
         }
@@ -979,6 +1228,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             "recipe_fallback": recipe != nil,
             "spoken": spoken,
             "hands_free": handsFree,
+            "undo_asked": undoAsked && !handsFree,
             "local_words": spoken && listensEarly && MacListener.ready(Prefs.voiceLanguage),
             // 0 means no limit; Stop, double Escape and "stop" still end a run.
             "max_actions": { let m = UserDefaults.standard.object(forKey: "maxActions") as? Int ?? 0; return m == 0 ? 100_000 : m }(),
@@ -1020,7 +1270,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         a.addButton(withTitle: "Cancel")
         NSApp.activate(ignoringOtherApps: true)
         let ok = a.runModal() == .alertFirstButtonReturn
-        if ok { UserDefaults.standard.set(true, forKey: "privacyAccepted") }
+        if ok { Prefs.save(true, "privacyAccepted") }
         return ok
     }
 
@@ -1056,12 +1306,103 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// words are in, so nothing planned before them runs meanwhile.
     private var pausedForTalk = false
 
-    private func talkStarted() {
+    /// The sound of a quiet voice in hands-free mode, which may be a
+    /// television: it stays here, and nothing shows, until its words (heard
+    /// on this Mac) ask for something or it ends.
+    private var held: [String]?
+    private var heldWords = ""
+    /// A quiet voice's words asked for nothing that is known here: when the
+    /// planner finds nothing in them either, nothing is said about it.
+    private var maybeNothing = false
+
+    /// Whether the turn is held back.
+    private func holdBack() -> Bool {
+        guard handsFree.faint, !voice.keyDown, !voiceTesting, !glide.gliding, Prefs.voiceEngine == "live",
+              Provider.current.id == "gemini", MacListener.ready(Prefs.voiceLanguage) else { return false }
+        held = []
+        heldWords = ""
+        earlyListen = true
+        listener.start(locale: Prefs.voiceLanguage) { [weak self] partial in
+            guard let self, self.earlyListen else { return }
+            guard self.held != nil else {
+                self.store.heardSoFar(partial)
+                self.core.send(["cmd": "voice_partial", "text": partial])
+                return
+            }
+            self.heldWords = partial
+            if Asks.asks(partial) || self.voice.keyDown { self.letThrough() } else if Asks.isTalk(partial) { self.voice.cancel() }
+        }
+        return true
+    }
+
+    /// The held turn is a turn like any other from here on.
+    private func letThrough() {
+        guard let sound = held else { return }
+        held = nil
+        let working = store.phase.working
+        if working || !listensEarly {
+            earlyListen = false
+            listener.end { _ in }
+        }
+        talkStarted(heard: true)
+        // A task has begun with it, or runs: `submit` cleared this.
+        maybeNothing = !working && !Asks.asks(heldWords)
+        sound.forEach { core.send(["cmd": "voice_audio", "data": $0]) }
+        if earlyListen, !heldWords.isEmpty {
+            store.heardSoFar(heldWords)
+            core.send(["cmd": "voice_partial", "text": heldWords])
+        }
+    }
+
+    private var nothingAsked = false
+
+    private func maybeTalk(_ e: [String: Any]) {
+        // Heard with no key held, and the planner found nothing asked of it:
+        // people talking to each other. Nothing is shown or said for it.
+        if handsFreeTurn {
+            let entry = e["entry"] as? [String: Any]
+            switch e["ev"] as? String {
+            case "step": nothingAsked = entry?["action"] as? String == "done" && (entry?["args"] as? [String: Any])?["nothing_asked"] as? Bool == true
+            case "done" where nothingAsked:
+                nothingAsked = false
+                if e["actions"] as? Int == 0 {
+                    maybeNothing = false
+                    quietThisTask = true
+                    dropDone = true
+                    return
+                }
+            default: break
+            }
+        }
+        guard maybeNothing else { return }
+        switch e["ev"] as? String {
+        case "step":
+            let action = (e["entry"] as? [String: Any])?["action"] as? String ?? ""
+            if !["listen", "heard", "local_words", "done", "fast_plan", "fast_pick", "fence"].contains(action) { maybeNothing = false }
+        case "hold": maybeNothing = false
+        case "done":
+            maybeNothing = false
+            quietThisTask = true
+            dropDone = true
+            if Asks.count(heldWords) > 3 { handsFree.wasTalk() }
+        default: break
+        }
+    }
+
+    /// `heard`: the turn was held back until now.
+    private func talkStarted(heard: Bool = false) {
+        if !heard && holdBack() { return }
+        maybeNothing = false
         store.heardDone = false
         selfHidden = false
         dropHeard = false
         liveTurn = false
         handsFreeTurn = !voice.keyDown
+        store.handsFreeTurn = handsFreeTurn
+        // Someone speaks: Oxidive stops talking and listens.
+        speaker.hush()
+        macVoice.hush()
+        geminiVoice.hush()
         if store.correcting {
             // Saying it again takes the place of correcting it by hand.
             store.correcting = false
@@ -1123,6 +1464,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // can start before the key comes up.
             if listensEarly {
                 earlyListen = true
+                if heard { return }
                 listener.start(locale: Prefs.voiceLanguage) { [weak self] partial in
                     guard let self, self.earlyListen else { return }
                     self.store.heardSoFar(partial)
@@ -1283,6 +1625,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// The turn was dropped: nothing it said is used, a task it started ends,
     /// and a task it paused goes on.
     private func talkCancelled() {
+        if held != nil {
+            // Nothing began, and nothing was sent.
+            held = nil
+            earlyListen = false
+            listener.end { _ in }
+            handsFree.wasTalk()
+            return
+        }
         store.voiceDropped()
         store.heard = ""
         if glide.turn != .none {
@@ -1540,7 +1890,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self?.showBar(focus: false)
                 self?.submit(t)
             }, finish: { [weak self] in
-                UserDefaults.standard.set(true, forKey: "onboarded")
+                Prefs.save(true, "onboarded")
                 self?.core.send(["cmd": "status"])
                 self?.onboarding?.close()
             }))

@@ -89,11 +89,13 @@ struct BarButton: View {
 struct BarMark: View {
     enum Look: Equatable { case idle, listening, busy, holding, paused, unheard, done, trouble }
     var look: Look
+    var scale: CGFloat = 1
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     init(look: Look) { self.look = look }
 
-    init(phase: Store.Phase, voice: Store.VoiceState, ok: Bool) {
+    init(phase: Store.Phase, voice: Store.VoiceState, ok: Bool, scale: CGFloat = 1) {
+        self.scale = scale
         switch (voice, phase) {
         case (_, .holding): look = .holding
         case (.listening, _): look = .listening
@@ -108,16 +110,13 @@ struct BarMark: View {
     }
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: VoiceMeter.frame, paused: look != .listening && (look != .busy || reduceMotion))) { timeline in
-            let now = timeline.date.timeIntervalSinceReferenceDate
-            let level = look == .listening ? VoiceMeter.shared.drawn(at: now) : 0
-            ZStack {
-                Circle().fill(color.opacity(0.10 + 0.25 * level)).frame(width: 22, height: 22).scaleEffect(1 + 0.45 * level)
-                    .opacity(look == .listening ? 1 : 0)
-                ring(turn: look == .busy && !reduceMotion ? now.truncatingRemainder(dividingBy: 1.1) / 1.1 * 360 : 0)
-                    .scaleEffect(1 + 0.14 * level)
-                sign
+        ZStack {
+            switch look {
+            case .listening: MarkRing(move: .voice, scale: scale).transition(.opacity)
+            case .busy where !reduceMotion: MarkRing(move: .turn, scale: scale).transition(.opacity)
+            default: ring.scaleEffect(scale).transition(.opacity)
             }
+            sign.scaleEffect(scale)
         }
         .frame(width: 24, height: 24)
         .animation(.easeOut(duration: 0.18), value: look)
@@ -125,13 +124,13 @@ struct BarMark: View {
         .accessibilityLabel(L(name))
     }
 
-    private func ring(turn: Double) -> some View {
+    private var ring: some View {
         let open: Bool = look == .idle || look == .listening || look == .busy
         return Circle().trim(from: 0, to: open ? 0.80 : 1)
             .stroke(color, style: StrokeStyle(lineWidth: open ? 3 : 1.6, lineCap: .round))
             .frame(width: open ? 14 : 19, height: open ? 14 : 19)
             // The gap sits at the lower right, where the pointer is.
-            .rotationEffect(.degrees(81 + turn))
+            .rotationEffect(.degrees(81))
     }
 
     @ViewBuilder private var sign: some View {

@@ -72,8 +72,18 @@ fn open_desktop(fake: bool) -> Result<Box<dyn Desktop>> {
         #[allow(unused_mut)]
         let mut d = FakeDesktop::new();
         #[cfg(debug_assertions)]
+        {
+            d.shot = std::env::var("OXIDIVE_FAKE_SHOT").ok();
+        }
+        #[cfg(debug_assertions)]
         if let Ok(path) = std::env::var("OXIDIVE_FAKE_PAGE") {
             d.page = Some(fake_page(path));
+            // Its titles, "Pricing|Bảng giá", and three matches for any search.
+            if let Ok(list) = std::env::var("OXIDIVE_FAKE_HEADINGS") {
+                d.headings = list.split('|').enumerate().map(|(i, t)| oxidive_core::nav::Part { text: t.into(), kind: "heading".into(), y: 900.0 * (i + 1) as f64 }).collect();
+                d.find_count = Some((1, 3));
+                d.focused_role = "AXTextField".into();
+            }
             if let Ok(app) = std::env::var("OXIDIVE_FAKE_FRONT") {
                 d.slideshow = Some(app == "Keynote");
                 d.front = app;
@@ -105,7 +115,9 @@ fn route(cfg: &mut TaskConfig) -> Option<String> {
     cfg.key = Some(key.clone());
     // "Scroll down" needs no judging; if it is handed over after all, the
     // stronger model still stands by.
-    if nav {
+    // Nor does "play this game": a plan made without seeing the screen went
+    // looking for a browser and left the game that was in front.
+    if nav || oxidive_core::game::in_front(&cfg.task) {
         cfg.escalate_model = model;
         return None;
     }
@@ -394,12 +406,20 @@ fn serve(fake: bool) -> Result<()> {
                 }
             },
             Command::VoicePartial { text } => {
+                if oxidive_core::nav::whole_command(&text) {
+                    emit(Event::Whole { text: text.clone() });
+                }
                 if let Some(c) = running.as_ref() {
                     if c.gliding() {
                         c.talk_words(&text);
                     } else if spoken_task {
                         c.set_partial(&text);
                     }
+                }
+            }
+            Command::VoiceAlso { text, done } => {
+                if let Some(c) = running.as_ref() {
+                    c.set_also(&text, done);
                 }
             }
             Command::VoiceFinal { text } => {
@@ -733,7 +753,7 @@ fn reflex(args: &[String], fake: bool) -> Result<()> {
     if args.iter().any(|x| x == "--press-first") {
         d.key(&rule.key)?;
     }
-    let s = oxidive_core::reflex::run(&mut *d, &rule, &|| false)?;
+    let s = oxidive_core::reflex::run(&mut *d, &rule, &mut |_, _| false)?;
     println!("{}", json!({"presses": s.presses, "ticks": s.ticks, "tick_ms": (s.tick_ms * 10.0).round() / 10.0, "max_fill": (s.max_fill * 1000.0).round() / 1000.0, "ended": s.ended}));
     Ok(())
 }
@@ -762,7 +782,7 @@ fn runner(args: &[String], fake: bool) -> Result<()> {
     } else {
         let mut d = open_desktop(fake)?;
         let area = game_area(args, &mut *d)?;
-        let mut host = runner::DesktopHost { d: &mut *d, start: std::time::Instant::now() };
+        let mut host = runner::DesktopHost::new(&mut *d);
         let _ = host.now();
         runner::run(&mut host, &cfg, area, &|| false)?
     };
@@ -802,7 +822,7 @@ fn flyer(args: &[String], fake: bool) -> Result<()> {
     } else {
         let mut d = open_desktop(fake)?;
         let area = game_area(args, &mut *d)?;
-        let mut host = oxidive_core::runner::DesktopHost { d: &mut *d, start: std::time::Instant::now() };
+        let mut host = oxidive_core::runner::DesktopHost::new(&mut *d);
         flyer::run(&mut host, &cfg, area, &|| false)?
     };
     for g in &games {
@@ -831,7 +851,7 @@ fn platformer(args: &[String], fake: bool) -> Result<()> {
     } else {
         let mut d = open_desktop(fake)?;
         let area = game_area(args, &mut *d)?;
-        let mut host = oxidive_core::runner::DesktopHost { d: &mut *d, start: std::time::Instant::now() };
+        let mut host = oxidive_core::runner::DesktopHost::new(&mut *d);
         platformer::run(&mut host, &cfg, area, &|| false)?
     };
     for g in &games {
@@ -859,7 +879,7 @@ fn tapper(args: &[String], fake: bool) -> Result<()> {
     } else {
         let mut d = open_desktop(fake)?;
         let area = game_area(args, &mut *d)?;
-        let mut host = oxidive_core::runner::DesktopHost { d: &mut *d, start: std::time::Instant::now() };
+        let mut host = oxidive_core::runner::DesktopHost::new(&mut *d);
         tapper::run(&mut host, &cfg, area, &|| false)?
     };
     println!("{}", json!({"secs": (g.secs * 10.0).round() / 10.0, "presses": g.presses, "tick_ms": (g.tick_ms * 10.0).round() / 10.0, "lag_ms": g.lag_ms.round(), "speed_first": g.speed_first.round(), "speed_last": g.speed_last.round(), "ended": g.ended}));

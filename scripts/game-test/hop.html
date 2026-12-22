@@ -23,6 +23,15 @@ function jump() {
   if (s.y === 0) { s.vy = 15; s.jumps++; }
 }
 addEventListener('keydown', e => { if (e.code === 'Space' || e.code === 'ArrowUp') { e.preventDefault(); jump(); } });
+// Sixty steps a second, whatever the display's refresh rate.
+let due = 0;
+function frame(now) {
+  due = Math.min(due || now, now);
+  if (now - due > 100) due = now - 100;
+  for (; now - due >= 1000 / 60 - 1; due += 1000 / 60) step();
+  draw();
+  requestAnimationFrame(frame);
+}
 function step() {
   if (s && s.alive) {
     s.t++;
@@ -44,6 +53,8 @@ function step() {
     }
     document.title = `Hop ${s.score} (best ${best})`;
   }
+}
+function draw() {
   g.fillStyle = '#f4f4f4'; g.fillRect(0, 0, 900, 260);
   g.fillStyle = '#999'; g.fillRect(0, GROUND, 900, 2);
   // Ground texture that scrolls, so the screen is never still.
@@ -55,7 +66,6 @@ function step() {
     g.fillStyle = '#222'; for (const o of s.obs) g.fillRect(o.x, GROUND - o.h, o.w, o.h);
     g.fillStyle = '#333'; g.font = '22px -apple-system'; g.fillText(`Score ${s.score}`, 760, 30);
   }
-  requestAnimationFrame(step);
 }
-requestAnimationFrame(step);
+requestAnimationFrame(frame);
 </script></body></html>

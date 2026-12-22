@@ -12,6 +12,8 @@ pub mod desktop;
 pub mod engine;
 pub mod fake;
 pub mod flyer;
+pub mod game;
+pub mod guard;
 pub mod http_planner;
 pub mod responses_ws;
 pub mod heard;

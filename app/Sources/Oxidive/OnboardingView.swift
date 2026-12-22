@@ -36,10 +36,12 @@ struct OnboardingView: View {
             header
             card(1, L("Let Oxidive see and use the screen"), L("Turned on in System Settings, checked as you go."), state: permsDone ? .done : .needed) {
                 row("hand.point.up.left", L("Accessibility"), L("Find buttons by name and click them"), ok: ax) {
+                    guard Fence.open("permission prompt") else { return }
                     let o = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
                     if !AXIsProcessTrustedWithOptions(o) { open("Privacy_Accessibility") }
                 }
                 row("rectangle.dashed.badge.record", L("Screen Recording"), L("Look at the screen"), ok: screen) {
+                    guard Fence.open("permission prompt") else { return }
                     if !CGRequestScreenCaptureAccess() { open("Privacy_ScreenCapture") }
                 }
                 if !screen {
@@ -53,6 +55,7 @@ struct OnboardingView: View {
                 }
                 row("mic", L("Microphone and Speech"), L("Optional, for giving tasks by voice"), ok: mic == .authorized && speech == .authorized, optional: true) {
                     if mic == .denied || speech == .denied { open("Privacy_Microphone"); return }
+                    guard Fence.open("permission prompt") else { return }
                     AVCaptureDevice.requestAccess(for: .audio) { _ in }
                     SFSpeechRecognizer.requestAuthorization { _ in }
                 }

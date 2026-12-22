@@ -212,6 +212,9 @@ pub fn run(host: &mut dyn Host, cfg: &Config, area: Rect, cancel: &dyn Fn() -> b
     let mut targets: Vec<(usize, usize, usize, usize)> = Vec::new();
     let (mut lags, mut lits) = (Vec::new(), Vec::new());
     for key in &cfg.keys {
+        if cancel() {
+            return Ok(Stats { ended: "stopped".into(), ..Default::default() });
+        }
         // What is already different (a note coming in) is not this key's light.
         let before = host.grab(area)?;
         let skip: Vec<(usize, usize, usize, usize)> = changed_box(&before, &base, &[]).into_iter().collect();

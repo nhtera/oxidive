@@ -101,7 +101,7 @@ impl WsResponses {
         use tungstenite::client::IntoClientRequest;
         let mut req = url.into_client_request()?;
         req.headers_mut().insert("authorization", format!("Bearer {key}").parse()?);
-        let (ws, _) = tungstenite::connect(req).map_err(|e| anyhow!("connect to the planner: {}", e.to_string().replace(key, "<key>")))?;
+        let (ws, _) = crate::live::open(req).map_err(|e| anyhow!("connect to the planner: {}", e.to_string().replace(key, "<key>")))?;
         Ok(ws)
     }
 
