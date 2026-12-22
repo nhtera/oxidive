@@ -63,6 +63,20 @@ const ELEMENTS_JS: &str = r#"(() => {
   return out;
 })()"#;
 
+/// Run in every page of the background window, before the page's own
+/// scripts: a link, form or window.open that would open a new tab or window
+/// opens in this one, so Chrome never comes to the front.
+const SAME_TAB_JS: &str = r#"(() => {
+  if (window.__oxidiveSameTab) return;
+  window.__oxidiveSameTab = true;
+  const fix = (e) => { const t = e.target && e.target.closest && e.target.closest('a[target],area[target],form[target]'); if (!t) return;
+    if (t.target && t.target !== '_self') t.target = '_self';
+    if (t.href && (e.metaKey || e.ctrlKey || e.shiftKey || e.button === 1)) { e.preventDefault(); location.href = t.href; } };
+  for (const ev of ['click', 'auxclick', 'submit']) document.addEventListener(ev, fix, true);
+  const open = window.open;
+  window.open = function (url) { if (url) { location.href = url; return window; } return open.apply(this, arguments); };
+})()"#;
+
 impl BrowserDesktop {
     fn ws_endpoint(endpoint: &str) -> Result<String> {
         Ok(if endpoint.starts_with("http") {
@@ -145,6 +159,10 @@ impl BrowserDesktop {
         // A window behind others (or a headless page) still acts focused, so
         // pages that pause when they lose focus keep running.
         let _ = me.call("Emulation.setFocusEmulationEnabled", json!({"enabled": true}));
+        // Links and scripts that open a new tab or window would bring Chrome
+        // to the front: in this window they open in place instead.
+        me.call("Page.addScriptToEvaluateOnNewDocument", json!({"source": SAME_TAB_JS}))?;
+        let _ = me.eval(SAME_TAB_JS);
         Ok(me)
     }
 

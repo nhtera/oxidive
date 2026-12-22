@@ -4287,6 +4287,7 @@ pub fn run_task(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &
         t.add(&t2);
     }
     let run_t = t;
+    let summary = plain_text(&summary);
     emit(Event::Sharing { on: false });
     let t = &run_t;
     let receipt = Receipt {
@@ -4373,4 +4374,13 @@ pub(crate) fn goal_number(task: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Markdown a model may put in a reply (bold, code, headings) shown as
+/// plain text: the bar and the voice read it as written.
+pub(crate) fn plain_text(s: &str) -> String {
+    s.lines()
+        .map(|l| l.trim_start_matches(|c| c == '#').trim_start().replace("**", "").replace("__", "").replace('`', ""))
+        .collect::<Vec<_>>()
+        .join("\n")
 }

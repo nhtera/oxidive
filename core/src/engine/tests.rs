@@ -1382,3 +1382,10 @@ fn chromes_link_prompt_is_never_dismissed() {
     assert!(d.clicks.is_empty() && d.ax_presses.is_empty(), "Cancel was not clicked");
     assert!(r.refused >= 1);
 }
+
+#[test]
+fn replies_lose_their_markdown() {
+    assert_eq!(super::plain_text("The heading is **Example Domain** and `x`."), "The heading is Example Domain and x.");
+    assert_eq!(super::plain_text("## Result\nOslo"), "Result\nOslo");
+    assert_eq!(super::plain_text("snake_case stays"), "snake_case stays");
+}

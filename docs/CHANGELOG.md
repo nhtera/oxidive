@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.12.19, 2026-12-22
+
+- Background web window: links and buttons that would open a new tab or window (links set to open in a new tab, pop-ups, cmd- or middle-clicks) now open inside the background window, so Chrome no longer jumps to the front and your typing stays in your own app. Checked on a Mac with a page of such links: right answers, and the app in front stayed in front in every sample.
+- Replies come in the language the task is written in: an English task gets an English answer even when the voice language is Vietnamese; the voice language is used when the task's language is unclear.
+- Answers are plain text: no more stray ** or # marks in the bar.
+
 ## 0.12.18, 2026-12-22
 
 - Chrome link: a task no longer stops for up to a minute while Chrome asks to allow the link. The question is waited on in the background for up to an hour, the task goes on without the page tools meanwhile, and the link is made whenever Allow is answered, even late. Chrome shows one question at a time instead of one per task. Checked on a Mac: after one Allow, three web tasks in three separate runs went in the background window with no further question, and the app in front stayed in front the whole time.

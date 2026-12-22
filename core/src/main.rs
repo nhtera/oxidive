@@ -394,6 +394,7 @@ fn run(args: &[String], fake: bool) -> Result<()> {
         "game": args.iter().any(|a| a == "--game"),
         "web_link": args.iter().any(|a| a == "--web-link"),
         "bg_web": args.iter().any(|a| a == "--bg-web"),
+        "language": arg(args, "--language").unwrap_or_default(),
         // --mcp-config <file>: the user's MCP servers, as mcpServers JSON.
         "mcp_servers": arg(args, "--mcp-config").and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()).unwrap_or_default(),
         "settle_first": arg(args, "--settle").as_deref() == Some("first"),

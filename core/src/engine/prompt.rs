@@ -257,14 +257,16 @@ pub(super) fn opening(cfg: &TaskConfig) -> String {
     }
     if let Some(name) = language_name(&cfg.language) {
         s.push_str(&format!(
-            "\nThe user's language is {name}. Write every answer, summary, question and spoken reply in {name}. \
+            "\nThe user's language is {name}. Write every answer, summary, question and spoken reply in the language the task is written in: \
+             a task asked in {name} gets {name}, a task written in English gets English; when it is unclear, use {name}. \
              Search in the language the task is written in: the words you type into a search box and the query inside a search address \
              (a task asked in {name} searches in {name}, for example a Google search for weather in Hanoi in Vietnamese is google.com/search?q=thời+tiết+Hà+Nội+hôm+nay, not weather+Hanoi; \
              a task written in English searches in English). \
-             Messages and notes you write for the user are in {name}, unless the task asks for another language \
+             Messages and notes you type for the user follow the same rule, unless the task asks for another language \
              or the field needs a fixed value (an address, a file name, a command)."
         ));
     }
+    s.push_str("\nWrite answers and summaries as plain sentences, with no markdown (no **, # or backticks): they are shown and read aloud as written.");
     if cfg.mode == Mode::DryRun {
         s.push_str("\nThis is a dry run: call, in one reply, every step you can already see is needed.");
     }
