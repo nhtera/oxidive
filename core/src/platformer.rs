@@ -960,8 +960,14 @@ impl Brain {
         self.stats = GameStats::default();
     }
 
+    /// The measured physics, with the genre's usual values (in blocks: a
+    /// scroll of 10.4 a second, gravity 94, take-off 20.3, as measured on a
+    /// well-known level at normal speed) for what is not measured yet, so
+    /// the first spike of a level, which comes before the scroll can be
+    /// measured on a flat start, is jumped too.
     fn physics(&self) -> Option<Physics> {
-        Some(Physics { v: self.v?, g: self.g?, v0: self.v0? })
+        let b = self.eye.b;
+        Some(Physics { v: self.v.unwrap_or(10.4 * b), g: self.g.unwrap_or(94.0 * b), v0: self.v0.unwrap_or(20.3 * b) })
     }
 
     /// Scroll speed: how far the skyline moved since a look a little ago.
@@ -1496,7 +1502,13 @@ pub fn run(host: &mut dyn Host, cfg: &Config, area: Rect, cancel: &dyn Fn() -> b
     let shots = std::env::var_os("OXIDIVE_PLAT_FRAMES").map(std::path::PathBuf::from);
     let mut kept: VecDeque<(f64, Frame)> = VecDeque::new();
     let mut games = Vec::new();
-    'games: for n in 0..cfg.games.max(1) {
+    // A game that ends at once (joined mid-attempt, or the first jump came
+    // before the speed was known) is not counted: up to 3 more tries.
+    let mut short = 0;
+    'games: for n in 0..cfg.games.max(1) + 3 {
+        if games.len() - short >= cfg.games.max(1) {
+            break;
+        }
         if n > 0 {
             brain.restart();
             // Wait for the player to stand again.
@@ -1577,9 +1589,13 @@ pub fn run(host: &mut dyn Host, cfg: &Config, area: Rect, cancel: &dyn Fn() -> b
         s.secs = host.now() - t0 - if ended == "game over" { 0.2 } else { 0.0 };
         s.look_ms = (host.now() - t0) * 1e3 / s.looks.max(1) as f64;
         s.ended = ended.into();
+        let quick = ended == "game over" && s.secs < 2.5;
         games.push(s);
         if ended != "game over" {
             break;
+        }
+        if quick && short < 3 {
+            short += 1;
         }
     }
     Ok(games)

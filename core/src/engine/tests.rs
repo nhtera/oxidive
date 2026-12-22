@@ -1389,3 +1389,13 @@ fn replies_lose_their_markdown() {
     assert_eq!(super::plain_text("## Result\nOslo"), "Result\nOslo");
     assert_eq!(super::plain_text("snake_case stays"), "snake_case stays");
 }
+
+#[test]
+fn a_web_game_is_played_in_its_canvas() {
+    use crate::target::Element;
+    let win = (0.0, 38.0, 1512.0, 944.0);
+    let canvas = Element { role: "AXImage".into(), name: "unnamed picture area".into(), x: 239.0, y: 245.0, w: 1035.0, h: 582.0, ..Default::default() };
+    let logo = Element { role: "AXImage".into(), name: "RobTop".into(), x: 60.0, y: 160.0, w: 90.0, h: 30.0, ..Default::default() };
+    assert_eq!(super::canvas_in(&[logo.clone(), canvas], win), Some((239.0, 245.0, 1035.0, 582.0)));
+    assert_eq!(super::canvas_in(&[logo], win), None, "no big picture: the window");
+}

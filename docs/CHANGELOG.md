@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.12.20, 2026-12-22
+
+- Game mode plays a game embedded in a web page within the game itself, not the whole browser window: the page's header, footer and bars are no longer read as part of the level.
+- Platform runners: until the game's speed and jump are measured, Oxidive uses the usual values for the genre, so the first obstacle of a level, which comes before anything can be measured, is jumped too. A death in the first moments of a try is not counted as a game. On a platform level in the browser, tries went from about 1 second to 48 to 59 seconds each.
+
 ## 0.12.19, 2026-12-22
 
 - Background web window: links and buttons that would open a new tab or window (links set to open in a new tab, pop-ups, cmd- or middle-clicks) now open inside the background window, so Chrome no longer jumps to the front and your typing stays in your own app. Checked on a Mac with a page of such links: right answers, and the app in front stayed in front in every sample.

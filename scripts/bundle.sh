@@ -29,8 +29,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleExecutable</key><string>Oxidive</string>
   <key>CFBundleIconFile</key><string>Oxidive</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>${OXIDIVE_VERSION:-0.12.19}</string>
-  <key>CFBundleVersion</key><string>${OXIDIVE_BUILD:-54}</string>
+  <key>CFBundleShortVersionString</key><string>${OXIDIVE_VERSION:-0.12.20}</string>
+  <key>CFBundleVersion</key><string>${OXIDIVE_BUILD:-55}</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>LSUIElement</key><true/>
   <key>CFBundleURLTypes</key><array><dict>

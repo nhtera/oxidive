@@ -2720,7 +2720,11 @@ impl Run<'_> {
                 let secs = a["seconds"].as_f64().unwrap_or(600.0).clamp(5.0, 1800.0);
                 let (pw, ph) = self.points;
                 let front = self.d.front_app().unwrap_or_default();
-                let area = self.d.app_windows(&front).first().map(|w| (w[0].max(0.0), w[1].max(0.0), w[2].min(pw), w[3].min(ph))).unwrap_or((0.0, 0.0, pw, ph));
+                let window = self.d.app_windows(&front).first().map(|w| (w[0].max(0.0), w[1].max(0.0), w[2].min(pw), w[3].min(ph))).unwrap_or((0.0, 0.0, pw, ph));
+                // A game in a web page: its canvas, not the page around it
+                // (headers, footers and bars read as part of the level).
+                let elements = self.d.elements();
+                let area = canvas_in(&elements, window).unwrap_or(window);
                 let caption = game_caption(&call.name).to_string();
                 (self.emit)(Event::Aim { kind: "guide".into(), caption: caption.clone(), x: area.0, y: area.1, w: area.2, h: area.3 });
                 if mode != Mode::Act {
@@ -4383,4 +4387,19 @@ pub(crate) fn plain_text(s: &str) -> String {
         .map(|l| l.trim_start_matches(|c| c == '#').trim_start().replace("**", "").replace("__", "").replace('`', ""))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// The largest picture (a canvas) inside `window` that covers a good part of
+/// it: where a web game draws. None when there is none.
+pub(crate) fn canvas_in(elements: &[crate::target::Element], window: (f64, f64, f64, f64)) -> Option<(f64, f64, f64, f64)> {
+    let (wx, wy, ww, wh) = window;
+    elements
+        .iter()
+        .filter(|e| e.role == "AXImage" && e.w * e.h >= 0.15 * ww * wh && e.w >= 200.0 && e.h >= 150.0)
+        .map(|e| {
+            let (x, y) = (e.x.max(wx), e.y.max(wy));
+            (x, y, (e.x + e.w).min(wx + ww) - x, (e.y + e.h).min(wy + wh) - y)
+        })
+        .filter(|r| r.2 > 0.0 && r.3 > 0.0)
+        .max_by(|a, b| (a.2 * a.3).total_cmp(&(b.2 * b.3)))
 }
