@@ -4418,7 +4418,7 @@ pub(crate) fn canvas_in(elements: &[crate::target::Element], window: (f64, f64, 
 /// asked only when the task has a word like play, game or chơi). The saved
 /// setting is not changed. OXIDIVE_AUTO_GAME=0 turns it off.
 fn auto_game(cfg: &TaskConfig, d: &mut dyn Desktop) -> Option<TaskConfig> {
-    if cfg.game || cfg.mode != Mode::Act || std::env::var("OXIDIVE_AUTO_GAME").is_ok_and(|v| v.trim() == "0") || !crate::decision::may_be_play(&cfg.task) {
+    if cfg.game || !cfg.auto_game || cfg.mode != Mode::Act || std::env::var("OXIDIVE_AUTO_GAME").is_ok_and(|v| v.trim() == "0") || !crate::decision::may_be_play(&cfg.task) {
         return None;
     }
     let key = cfg.decision_key.clone().or_else(|| cfg.key.clone()).or_else(|| std::env::var("GEMINI_API_KEY").ok()).filter(|k| !k.is_empty())?;

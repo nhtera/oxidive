@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.12.22, 2026-12-22
+
+- Game mode is now a choice in Settings: Auto (the default: on for a task that plays a real-time game, off otherwise), Always on, or Off. Every install starts on Auto.
+
 ## 0.12.21, 2026-12-22
 
 - Game mode turns on by itself when a task asks to play a real-time game that is on the screen (a platform runner, an endless runner, a flying or rhythm game), for that task only; the saved setting is not changed. The check looks at the request and the first screen in about 0.7 s, and only runs when the request has a word like play, game or chơi. On 45 test screens it was right every time: action games turned it on, while board games, 2048, puzzles and ordinary tasks did not. OXIDIVE_AUTO_GAME=0 turns it off.

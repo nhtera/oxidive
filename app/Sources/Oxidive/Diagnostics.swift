@@ -21,7 +21,7 @@ enum Diagnostics {
         out.append("Settings:")
         let d = UserDefaults.standard
         for k in ["voice", "voiceEngine", "voiceLanguage", "replyVoice", "provider", "routeHard", "hardModel", "barShortcut", "autoUpdate",
-                  "holdCountdown", "maxActions", "background", "gameMode", "verifyDone", "webLink", "bgWeb", "strict", "speed", "onboarded", "privacyAccepted"] {
+                  "holdCountdown", "maxActions", "background", "gameChoice", "verifyDone", "webLink", "bgWeb", "strict", "speed", "onboarded", "privacyAccepted"] {
             if let v = d.object(forKey: k) { out.append("  \(k) = \(v)") }
         }
         out.append("  gemini key saved = \(Keychain.read() != nil)")

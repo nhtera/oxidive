@@ -784,7 +784,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // Multi-step tasks (judged by Gemini Decision 2) plan with a
             // stronger Gemini model; simple ones stay on Gemini Live.
             "route": Provider.current.id == "gemini" && UserDefaults.standard.bool(forKey: "routeHard"),
-            "game": UserDefaults.standard.bool(forKey: "gameMode"),
+            "game": UserDefaults.standard.string(forKey: "gameChoice") == "on",
+            "auto_game": (UserDefaults.standard.string(forKey: "gameChoice") ?? "auto") == "auto",
             "web_link": UserDefaults.standard.bool(forKey: "webLink"),
             "bg_web": UserDefaults.standard.bool(forKey: "bgWeb"),
             "reasoning": UserDefaults.standard.string(forKey: "reasoningEffort") ?? "",

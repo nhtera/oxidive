@@ -56,6 +56,8 @@ enum Lang {
         "Finds controls that have no name (games, canvases, unlabeled icons). Runs on this Mac. About 1.7 GB of disk.": "Tìm các nút không có tên (game, canvas, icon không nhãn). Chạy ngay trên máy này. Chiếm khoảng 1,7 GB.",
         "Finish later": "Để sau",
         "Flight Recorder": "Nhật ký thao tác",
+        "Auto: when a task plays a real-time game": "Tự động: khi việc là chơi game thời gian thực",
+        "Always on": "Luôn bật",
         "Game mode: react to real-time games on the Mac itself (holds keys, presses as things arrive)": "Chế độ Game: phản xạ với game thời gian thực ngay trên máy (giữ phím, bấm khi vật cản tới)",
         "Gemini voice (natural)": "Giọng Gemini (tự nhiên)",
         "Gemini voice": "Giọng Gemini",

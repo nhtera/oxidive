@@ -165,6 +165,10 @@ pub struct TaskConfig {
     /// work, driven through the page itself, never the mouse or keyboard.
     #[serde(default)]
     pub bg_web: bool,
+    /// Game mode turns on by itself for a task that plays a real-time game
+    /// (the default; the user can choose Off or Always on instead).
+    #[serde(default = "yes")]
+    pub auto_game: bool,
     /// The user's MCP servers (`mcpServers` JSON), offered as extra tools.
     #[serde(default)]
     pub mcp_servers: serde_json::Value,

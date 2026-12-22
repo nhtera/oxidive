@@ -24,7 +24,7 @@ struct SettingsView: View {
     @AppStorage("verifyDone") private var verifyDone = false
     @AppStorage("checkRisky") private var checkRisky = true
     @AppStorage("actWhileSpeaking") private var actWhileSpeaking = true
-    @AppStorage("gameMode") private var gameMode = false
+    @AppStorage("gameChoice") private var gameChoice = "auto"
     @AppStorage("webLink") private var webLink = false
     @AppStorage("bgWeb") private var bgWeb = false
     @AppStorage("maxActions") private var maxActions = 0
@@ -231,7 +231,11 @@ struct SettingsView: View {
                     TextField(L("Notes for one app, one per line (Mail: sign emails with Best, Alex)"), text: $appNotes, axis: .vertical).lineLimit(2...6)
                     Toggle(L("Work in the background: act through Accessibility, your pointer stays free"), isOn: $background)
                     Toggle(L("Show the watch overlay"), isOn: $overlay)
-                    Toggle(L("Game mode: react to real-time games on the Mac itself (holds keys, presses as things arrive)"), isOn: $gameMode)
+                    Picker(L("Game mode: react to real-time games on the Mac itself (holds keys, presses as things arrive)"), selection: $gameChoice) {
+                        Text(L("Auto: when a task plays a real-time game")).tag("auto")
+                        Text(L("Always on")).tag("on")
+                        Text(L("Off")).tag("off")
+                    }
                 }
                 Section(L("Safety")) {
                     Picker(L("When Oxidive asks before send, delete or pay"), selection: $holdCountdown) {
