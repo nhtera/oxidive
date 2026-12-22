@@ -126,6 +126,9 @@ impl BrowserDesktop {
         // wait on unseen. The first web task runs in front and makes the link.
         #[cfg(unix)]
         if std::env::var("OXIDIVE_LINK").as_deref() != Ok("direct") && !crate::chrome_hold::linked(&crate::chrome_hold::socket_path(), &ep) {
+            // Start the link now (no wait), so Chrome asks while this task
+            // runs in front and the next web task can go behind.
+            let _ = crate::chrome::open_link(&ep);
             return None;
         }
         let mut d = Self::space_via_link(app, 1280, 800).ok()?;

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.12.18, 2026-12-22
+
+- Chrome link: a task no longer stops for up to a minute while Chrome asks to allow the link. The question is waited on in the background for up to an hour, the task goes on without the page tools meanwhile, and the link is made whenever Allow is answered, even late. Chrome shows one question at a time instead of one per task. Checked on a Mac: after one Allow, three web tasks in three separate runs went in the background window with no further question, and the app in front stayed in front the whole time.
+
 ## 0.12.17, 2026-12-22
 
 - Chrome link: once Chrome allows the link, Oxidive keeps it for as long as Chrome runs, so Chrome asks once per Chrome session instead of again after a couple of hours unused. The Settings note now says so.

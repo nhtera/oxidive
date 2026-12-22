@@ -36,7 +36,7 @@ pub fn socket_path() -> PathBuf {
         return PathBuf::from(p);
     }
     let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-    if cfg!(target_os = "macos") { home.join("Library/Application Support/Oxidive/chrome-link-2.sock") } else { home.join(".local/state/oxidive/chrome-link-2.sock") }
+    if cfg!(target_os = "macos") { home.join("Library/Application Support/Oxidive/chrome-link-3.sock") } else { home.join(".local/state/oxidive/chrome-link-3.sock") }
 }
 
 /// Read a line with a short timeout, keeping partial lines.
@@ -81,7 +81,14 @@ enum Msg {
     Gone(u64),
     Chrome(String, Value),
     ChromeGone(String),
+    /// A link Chrome allowed (or the reason it did not).
+    Up(String, std::result::Result<WebSocket<MaybeTlsStream<TcpStream>>, String>),
 }
+
+/// How long one connection waits for the user to answer Chrome's prompt.
+/// It runs on its own thread: tasks never wait on it, and an Allow given
+/// late still makes the link.
+const ASK_WAIT: Duration = Duration::from_secs(60 * 60);
 
 struct Client {
     out: UnixStream,
@@ -98,7 +105,7 @@ fn send_line(s: &mut UnixStream, v: &Value) -> std::io::Result<()> {
 /// Connect to Chrome and start a thread that reads it. The returned
 /// socket writes to Chrome; reads come on the channel. Nothing polls.
 fn open_up(ep: &str, tx: &Sender<Msg>) -> Result<WebSocket<MaybeTlsStream<TcpStream>>> {
-    let ws = crate::chrome::open_ws(ep)?;
+    let ws = crate::chrome::open_ws_within(ep, ASK_WAIT)?;
     let MaybeTlsStream::Plain(tcp) = ws.get_ref() else { anyhow::bail!("not a plain socket") };
     let reader_tcp = tcp.try_clone()?;
     let _ = reader_tcp.set_read_timeout(None);
@@ -188,6 +195,9 @@ pub fn serve(listener: UnixListener, path: &Path, idle: Option<Duration>) -> Res
     }
     let mut clients: HashMap<u64, Client> = HashMap::new();
     let mut ups: HashMap<String, WebSocket<MaybeTlsStream<TcpStream>>> = HashMap::new();
+    // Endpoints whose connection waits for the user's Allow: one at a time,
+    // so Chrome shows one prompt, not one per task.
+    let mut asking: HashSet<String> = HashSet::new();
     // Holder id -> (client, the client's own id, was an attach).
     let mut pending: HashMap<u64, (u64, Value, bool)> = HashMap::new();
     let mut next_id = 1_000_000u64;
@@ -216,16 +226,17 @@ pub fn serve(listener: UnixListener, path: &Path, idle: Option<Duration>) -> Res
                 if let Some(h) = msg.get("hello") {
                     let ep = h["endpoint"].as_str().unwrap_or("").to_string();
                     if !ups.contains_key(&ep) {
-                        // The first connection waits for the user's Allow.
-                        match open_up(&ep, &tx) {
-                            Ok(w) => {
-                                ups.insert(ep.clone(), w);
-                            }
-                            Err(e) => {
-                                let _ = send_line(&mut c.out, &json!({"hello": "error", "error": format!("{e:#}")}));
-                                continue;
-                            }
+                        // The connection waits for the user's Allow on its
+                        // own thread; the client hears "pending" at once.
+                        if asking.insert(ep.clone()) {
+                            let (tx2, ep2) = (tx.clone(), ep.clone());
+                            std::thread::spawn(move || {
+                                let r = open_up(&ep2, &tx2).map_err(|e| format!("{e:#}"));
+                                let _ = tx2.send(Msg::Up(ep2, r));
+                            });
                         }
+                        let _ = send_line(&mut c.out, &json!({"hello": "pending"}));
+                        continue;
                     }
                     c.endpoint = Some(ep);
                     let _ = send_line(&mut c.out, &json!({"hello": "ok"}));
@@ -245,6 +256,12 @@ pub fn serve(listener: UnixListener, path: &Path, idle: Option<Duration>) -> Res
                     ups.remove(&ep);
                     let _ = send_line(&mut c.out, &json!({"id": msg["id"], "error": {"message": "Chrome link closed"}}));
                     gone.push(cid);
+                }
+            }
+            Ok(Msg::Up(ep, r)) => {
+                asking.remove(&ep);
+                if let Ok(w) = r {
+                    ups.insert(ep, w);
                 }
             }
             Ok(Msg::ChromeGone(ep)) => {
@@ -307,7 +324,7 @@ pub fn serve(listener: UnixListener, path: &Path, idle: Option<Duration>) -> Res
         }
         // A link Chrome allowed is kept while Chrome runs: a new one would
         // make Chrome ask the user again.
-        if !clients.is_empty() || !ups.is_empty() {
+        if !clients.is_empty() || !ups.is_empty() || !asking.is_empty() {
             last_used = Instant::now();
         }
         if let Some(idle) = idle

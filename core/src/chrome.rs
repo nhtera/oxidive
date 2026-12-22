@@ -159,6 +159,10 @@ pub struct Cdp {
 }
 
 const POLL: Duration = Duration::from_millis(50);
+/// What a client hears while Chrome's Allow prompt is still open: the task
+/// goes on without the page tools, and gets them once the user (or bypass)
+/// answers Allow.
+pub const PENDING: &str = "Chrome is asking to allow Oxidive's link (Allow remote debugging?): the page tools work once Allow is answered in Chrome; go on without them meanwhile";
 /// How long to wait for the user to answer Chrome's Allow prompt.
 const HANDSHAKE: Duration = Duration::from_secs(60);
 /// After a failed connection, how long before trying again (each try can
@@ -168,6 +172,11 @@ const RETRY_AFTER: Duration = Duration::from_secs(60);
 /// Open a DevTools WebSocket to Chrome. Chrome holds the handshake while
 /// it asks the user to allow the connection.
 pub(crate) fn open_ws(endpoint: &str) -> Result<WebSocket<MaybeTlsStream<TcpStream>>> {
+    open_ws_within(endpoint, HANDSHAKE)
+}
+
+/// `open_ws`, giving the user `wait` to answer Chrome's prompt.
+pub(crate) fn open_ws_within(endpoint: &str, wait: Duration) -> Result<WebSocket<MaybeTlsStream<TcpStream>>> {
     let hostport = endpoint.strip_prefix("ws://").and_then(|r| r.split('/').next()).context("Chrome's address must be ws://")?;
     let addr = std::net::ToSocketAddrs::to_socket_addrs(hostport)?.next().context("no address")?;
     let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).map_err(|e| anyhow!("Chrome's link is not open ({e}); allow remote debugging at chrome://inspect/#remote-debugging"))?;
@@ -178,13 +187,13 @@ pub(crate) fn open_ws(endpoint: &str) -> Result<WebSocket<MaybeTlsStream<TcpStre
     let _ = tcp.set_read_timeout(Some(Duration::from_secs(1)));
     let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
     let _ = tcp.set_nodelay(true);
-    let deadline = Instant::now() + HANDSHAKE;
+    let deadline = Instant::now() + wait;
     let mut step = tungstenite::client(endpoint, MaybeTlsStream::Plain(tcp));
     let ws = loop {
         match step {
             Ok((ws, _)) => break ws,
             Err(tungstenite::HandshakeError::Interrupted(mid)) if Instant::now() < deadline => step = mid.handshake(),
-            Err(tungstenite::HandshakeError::Interrupted(_)) => bail!("Chrome did not allow the link within {} s (answer Allow in Chrome)", HANDSHAKE.as_secs()),
+            Err(tungstenite::HandshakeError::Interrupted(_)) => bail!("Chrome did not allow the link within {} s (answer Allow in Chrome)", wait.as_secs()),
             Err(tungstenite::HandshakeError::Failure(e)) => bail!("Chrome did not allow the link (answer Allow in Chrome): {e}"),
         }
     };
@@ -218,6 +227,9 @@ impl Cdp {
             if let Some(v) = c.read(Duration::from_millis(200))? {
                 if v["hello"] == "ok" {
                     return Ok(Self::new(Conn::Holder(c), endpoint));
+                }
+                if v["hello"] == "pending" {
+                    bail!("{PENDING}");
                 }
                 bail!("{}", v["error"].as_str().unwrap_or("the Chrome link holder refused"));
             }
@@ -801,7 +813,10 @@ pub fn with_link<T>(app: &str, mut f: impl FnMut(&mut Cdp) -> Result<T>) -> Resu
             match open_link(&ep) {
                 Ok(c) => *g = Some(c),
                 Err(e) => {
-                    if let Ok(mut f) = FAILED_AT.lock() {
+                    // Still asking: the next call looks again (cheap).
+                    if !format!("{e:#}").contains(PENDING)
+                        && let Ok(mut f) = FAILED_AT.lock()
+                    {
                         *f = Some((Instant::now(), format!("{e:#}")));
                     }
                     return Err(e);
