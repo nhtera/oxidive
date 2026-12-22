@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.12.17, 2026-12-22
+
+- Chrome link: once Chrome allows the link, Oxidive keeps it for as long as Chrome runs, so Chrome asks once per Chrome session instead of again after a couple of hours unused. The Settings note now says so.
+- Background web tasks start only on a link Chrome has already allowed. Before that, the task runs in the front window, where Chrome's question can be seen and answered, instead of waiting on it unseen and then jumping to the front.
+- Chrome's question about allowing the link is never dismissed by the model. Its Allow button follows the permission rule: you are asked, or with bypass on it is allowed and written to the run log.
+- Searches use the language the task is written in: an English task searches in English even when replies are set to another language.
+
 ## 0.12.16, 2026-12-22
 
 - New setting, off by default: run web tasks in a background Chrome window (Settings, under Chrome link, which must be on). A task that names a web address or asks for a web search runs in a Chrome window of its own behind your work, driven through the page itself, so the mouse, the keyboard and the app you are using stay yours. Your Chrome's sign-ins are used; your tabs are not touched. Tasks that involve another app, a file, the clipboard or a page you already have open run as before, and so does any task when the window cannot be opened. In a test of 15 web tasks run 3 times each, the background window finished 41 of 45 with a median of 4.9 s and kept the app in front every time, against 34 of 45 at 6.1 s in the front window. Long sign-up forms and heavy pages are still slow.

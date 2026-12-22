@@ -265,11 +265,11 @@ struct SettingsView: View {
                 }
                 Section(L("Chrome link (beta)")) {
                     Toggle(L("In Chrome, use the web page's own tools (WebMCP) and click and fill pages by name"), isOn: $webLink)
-                    Text(L("Turn it on in Chrome too: open chrome://inspect/#remote-debugging and allow remote debugging. Chrome asks you once to allow the connection."))
+                    Text(L("Turn it on in Chrome too: open chrome://inspect/#remote-debugging and allow remote debugging. Chrome asks you to allow the connection the first time a task uses it, and again after Chrome restarts."))
                         .font(.caption).foregroundStyle(.secondary)
                     Toggle(L("Run web tasks in a background Chrome window"), isOn: $bgWeb)
                         .disabled(!webLink)
-                    Text(L("A task that only needs web pages runs in a Chrome window of its own behind your work, so you keep the mouse and keyboard. Other tasks run as usual."))
+                    Text(L("A task that only needs web pages runs in a Chrome window of its own behind your work, so you keep the mouse and keyboard. Other tasks run as usual, and so does every web task until Chrome has allowed the link."))
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Section(L("Recordings")) {

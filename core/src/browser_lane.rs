@@ -120,7 +120,14 @@ impl BrowserDesktop {
             return None;
         }
         let app = "Google Chrome";
-        crate::chrome::endpoint_for(app).ok()?;
+        let ep = crate::chrome::endpoint_for(app).ok()?;
+        // Only on a link Chrome already allowed: a new one makes Chrome ask
+        // (and come to the front), which a task behind the user's work would
+        // wait on unseen. The first web task runs in front and makes the link.
+        #[cfg(unix)]
+        if std::env::var("OXIDIVE_LINK").as_deref() != Ok("direct") && !crate::chrome_hold::linked(&crate::chrome_hold::socket_path(), &ep) {
+            return None;
+        }
         let mut d = Self::space_via_link(app, 1280, 800).ok()?;
         if let Some(url) = first_url(&cfg.task) {
             let _ = d.open_url(&url);

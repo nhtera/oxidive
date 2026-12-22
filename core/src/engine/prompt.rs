@@ -258,8 +258,9 @@ pub(super) fn opening(cfg: &TaskConfig) -> String {
     if let Some(name) = language_name(&cfg.language) {
         s.push_str(&format!(
             "\nThe user's language is {name}. Write every answer, summary, question and spoken reply in {name}. \
-             Search in {name} too: the words you type into a search box and the query inside a search address \
-             (for example a Google search for weather in Hanoi in Vietnamese is google.com/search?q=thời+tiết+Hà+Nội+hôm+nay, not weather+Hanoi). \
+             Search in the language the task is written in: the words you type into a search box and the query inside a search address \
+             (a task asked in {name} searches in {name}, for example a Google search for weather in Hanoi in Vietnamese is google.com/search?q=thời+tiết+Hà+Nội+hôm+nay, not weather+Hanoi; \
+             a task written in English searches in English). \
              Messages and notes you write for the user are in {name}, unless the task asks for another language \
              or the field needs a fixed value (an address, a file name, a command)."
         ));

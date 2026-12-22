@@ -1370,3 +1370,15 @@ fn evidence_matrix() {
     }
     unsafe { std::env::remove_var("OXIDIVE_EVIDENCE") };
 }
+
+#[test]
+fn chromes_link_prompt_is_never_dismissed() {
+    let mut d = FakeDesktop::new();
+    d.front = "Google Chrome".into();
+    d.elements.push(crate::target::Element { role: "AXStaticText".into(), name: "Allow remote debugging?".into(), x: 500.0, y: 240.0, w: 200.0, h: 20.0, ..Default::default() });
+    d.elements.push(crate::target::Element { role: "AXButton".into(), name: "Cancel".into(), x: 560.0, y: 285.0, w: 80.0, h: 30.0, ..Default::default() });
+    let script = vec![calls(&[click("Cancel", at(600.0, 300.0))]), calls(&[("done", json!({"summary": "ok"}))])];
+    let (r, _, _) = run(script, Mode::Act, &mut d, nothing);
+    assert!(d.clicks.is_empty() && d.ax_presses.is_empty(), "Cancel was not clicked");
+    assert!(r.refused >= 1);
+}

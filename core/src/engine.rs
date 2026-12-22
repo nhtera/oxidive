@@ -1553,8 +1553,20 @@ impl Run<'_> {
                         // is on (the user's choice: Tien, 2026-12-21). Every
                         // prompt answered under bypass is written to the run
                         // log with its owner and button, so it can be checked.
+                        // Chrome asking to allow Oxidive's own link: never
+                        // dismissed by the model (the page tools would be
+                        // lost for the whole Chrome session); Allow goes by
+                        // the permission rule below.
+                        let low = |t: &str| t.trim().trim_end_matches(['.', '?', '!']).to_lowercase();
+                        let dismiss = |t: &str| matches!(low(t).as_str(), "cancel" | "deny" | "dont allow" | "don't allow" | "block" | "not now" | "hủy" | "huỷ" | "không cho phép");
+                        let answers = dismiss(&label) || dismiss(&name) || low(&label) == "allow" || low(&name) == "allow";
+                        let says = |els: &[crate::target::Element]| els.iter().any(|e| e.name.to_lowercase().contains("remote debugging"));
+                        let link_prompt = answers && (says(&all) || says(&self.cached) || says(&self.d.elements()));
+                        if link_prompt && (dismiss(&label) || dismiss(&name)) {
+                            return Ok(self.refuse(&label, "Chrome's link prompt is the user's".into(), "not clicked: this is Chrome asking to allow Oxidive's own link (remote debugging). Never dismiss it: leave it to the user and go on with the task, or ask the user to answer it.".into()));
+                        }
                         let owner = self.d.owner_at(x, y).unwrap_or_default();
-                        let grants = safety::grants_access(&label) || safety::grants_access(&name);
+                        let grants = safety::grants_access(&label) || safety::grants_access(&name) || (link_prompt && (low(&label) == "allow" || low(&name) == "allow"));
                         let prompt = (safety::system_prompt_owner(&owner) && owner != self.d.front_app().unwrap_or_default()) || (grants && !safety::task_grants(&self.cfg.task));
                         if prompt && self.cfg.bypass {
                             let who = if owner.is_empty() { "the app".to_string() } else { owner.clone() };
