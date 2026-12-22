@@ -106,6 +106,7 @@ final class BarShots: XCTestCase {
             ("9-talk-while-working", { $0.beginTask(said); $0.showVoice(.listening) }),
             ("10-hold", { $0.beginTask(said); $0.showVoice(.heard, text: said, final: true); $0.phase = .holding; $0.hold = "Gửi email cho An?" }),
             ("11-done", { $0.showVoice(.heard, text: said, final: true); $0.phase = .done; $0.receipt = .init(outcome: "done", summary: "Đã mở trang vé tàu đi Huế.", looks: 4, actions: 6, secs: 9.1); $0.showReceipt = true }),
+            ("11b-done-model", { $0.showVoice(.heard, text: said, final: true); $0.phase = .done; $0.receipt = .init(outcome: "done", summary: "Đã mở trang vé tàu đi Huế.", looks: 4, actions: 6, secs: 9.1, undoSteps: 2, undoPartial: true, planners: ["gemini-3.8-live", "Claude Sonnet 5.6"]); $0.showReceipt = true }),
             ("12-pill", { $0.beginTask(said); $0.compact = true }),
             ("14-long-words", { $0.showVoice(.listening, text: long) }),
             ("15-long-working", { $0.beginTask(long); $0.showVoice(.heard, text: long, final: true); $0.step = 12; $0.elapsedMs = 124_200 }),

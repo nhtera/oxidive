@@ -418,6 +418,8 @@ struct Run<'a> {
     kind_rx: Option<(String, std::sync::mpsc::Receiver<Result<crate::decision::TaskKind>>)>,
     /// The planner's reasoning effort, when it was raised for this task.
     effort_raised: Option<String>,
+    /// The planner model the app was last told of.
+    planner_shown: String,
     /// Text-only turns since the last full look.
     fast_turns: u32,
     /// The look of the turn now being planned (ms) and whether it was a fast one.
@@ -3643,6 +3645,22 @@ The assistant reports: {summary}", self.cfg.task.trim());
         Ok(())
     }
 
+    /// Tell the app which model plans, once and again when it changes. A CLI
+    /// names its model itself, Claude Code only with its first answer; an
+    /// API uses the one it was asked for. A replay (ws://) has none.
+    fn show_planner(&mut self, live: &dyn Session) {
+        let cli = crate::cli_planner::parse(&self.planner.url);
+        let model = match cli {
+            Some(_) => live.model(),
+            None => Some(self.cfg.model.trim().to_string()).filter(|m| !m.is_empty() && !self.planner.url.starts_with("ws://")),
+        };
+        let Some(model) = model.filter(|m| *m != self.planner_shown) else { return };
+        let via = cli.map(|(k, _)| crate::cli_planner::label(k)).unwrap_or_default();
+        eprintln!("planner model: {model}{}", if via.is_empty() { String::new() } else { format!(" ({via})") });
+        (self.emit)(Event::Planner { model: model.clone(), name: crate::cli_planner::pretty(&model), via: via.into() });
+        self.planner_shown = model;
+    }
+
     /// Run an instant command's actions through the same gate as the
     /// planner's, then refresh what the receipt shows.
     fn run_instant(&mut self, list: Vec<(String, Value)>) -> Result<(Outcome, String)> {
@@ -3843,6 +3861,7 @@ The assistant reports: {summary}", self.cfg.task.trim());
             return Ok(r);
         }
         let mut live = self.connect(None)?;
+        self.show_planner(&*live);
         (self.emit)(Event::Sharing { on: true });
         self.state(State::Thinking, "Looking at the screen");
         // The free lane starts at once when the front window shows a grid:
@@ -3949,6 +3968,7 @@ The assistant reports: {summary}", self.cfg.task.trim());
                 }
                 Err(e) => return Err(e),
             };
+            self.show_planner(&*live);
             let mut acted = false;
             for ev in events {
                 match ev {
@@ -4454,6 +4474,7 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         tile_game: Default::default(),
         kind_rx: None,
         effort_raised: None,
+        planner_shown: String::new(),
         fast_turns: 0,
         turn_look_ms: 0.0,
         turn_fast: false,

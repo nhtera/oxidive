@@ -367,6 +367,9 @@ pub enum Event {
     Said { text: String },
     /// The plan a multi-step task follows, one short step per line.
     Plan { steps: Vec<String> },
+    /// The model that plans from here on: its exact id, that id as people
+    /// write it, and the CLI it runs through ("Claude Code"), or empty.
+    Planner { model: String, name: String, via: String },
     /// One action and its timings, for the flight recorder.
     Step { entry: serde_json::Value },
     Refused { text: String },

@@ -49,6 +49,8 @@ final class Store: ObservableObject {
         var secs: Double
         var undoSteps: Int = 0
         var undoPartial: Bool = false
+        /// The models that planned it, in order ("Claude Sonnet 5.6").
+        var planners: [String] = []
     }
 
     /// One row of the flight recorder.
@@ -96,6 +98,18 @@ final class Store: ObservableObject {
     @Published var screenRecording = false
     @Published var coreReady = false
     @Published var recorder: [Step] = []
+    /// The models that planned this task, in order; more than one when a
+    /// stronger model took over.
+    @Published private(set) var planners: [Planner] = []
+    struct Planner: Equatable {
+        /// The exact id ("claude-sonnet-5-6"), and the same as people write it.
+        var model: String
+        var name: String
+        /// "Claude Code" or "Codex"; empty for an API.
+        var via: String
+        /// "Claude Code · claude-sonnet-5-6"
+        var full: String { via.isEmpty ? model : "\(via) · \(model)" }
+    }
     /// The plan of a multi-step task, from the stronger model.
     @Published var plan: [String] = []
     /// What the microphone is doing for the user right now, whatever the
@@ -251,6 +265,9 @@ final class Store: ObservableObject {
         case "hold":
             holdKind = e["kind"] as? String ?? "confirm"
             hold = e["text"] as? String
+        case "planner":
+            let p = Planner(model: e["model"] as? String ?? "", name: e["name"] as? String ?? "", via: e["via"] as? String ?? "")
+            if !p.model.isEmpty && planners.last != p { planners.append(p) }
         case "plan":
             plan = (e["steps"] as? [String]) ?? []
         case "said":
@@ -271,7 +288,8 @@ final class Store: ObservableObject {
                 actions: e["actions"] as? Int ?? 0,
                 secs: num(e["secs"]),
                 undoSteps: (e["undo"] as? [Any])?.count ?? 0,
-                undoPartial: e["undo_partial"] as? Bool ?? false
+                undoPartial: e["undo_partial"] as? Bool ?? false,
+                planners: planners.map { $0.name.isEmpty ? $0.model : $0.name }
             )
             // Nothing heard, nothing done: the bar says so already.
             showReceipt = !navigated && !(voice == .notHeard && receipt?.actions == 0)
@@ -329,6 +347,7 @@ final class Store: ObservableObject {
         navigated = false
         ink = []
         recorder = []
+        planners = []
         plan = []
         step = 0
         elapsedMs = 0

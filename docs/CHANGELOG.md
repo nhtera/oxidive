@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- See the exact model behind Claude Code and Codex. The model list in Settings > Planner now comes from Claude Code itself and names versions ("Claude Sonnet 5.6" instead of "Sonnet (latest)"), and a line under the field says what your choice runs now, with its full id. For Codex, the default is the one your own Codex settings use.
+- The result line names the model that planned the task, as the CLI reported it, and the Flight Recorder shows its full id. When a stronger model took over, both are shown.
+
 ## 0.12.26, 2026-12-22
 
 - See what Oxidive heard. The sentence stays above the bar while the task runs and on its result. Click it to correct it: the task starts again with your words. The Flight Recorder keeps the sentence, which recognizer wrote it down, how loud the sound was, and a button to copy it.

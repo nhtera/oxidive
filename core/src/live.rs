@@ -231,6 +231,10 @@ pub trait Session: Send {
     fn arrived(&mut self) -> Result<Vec<Event>> {
         Ok(Vec::new())
     }
+    /// The exact model that answers, when the planner itself reports it.
+    fn model(&self) -> Option<String> {
+        None
+    }
     /// A token to resume the conversation on a new connection, if any.
     fn handle(&self) -> Option<String>;
     fn close(self: Box<Self>);

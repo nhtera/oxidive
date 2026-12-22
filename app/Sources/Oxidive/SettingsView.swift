@@ -399,16 +399,40 @@ struct CLIStatusRow: View {
 /// (asked from the CLI or the API's /models), or any name typed in.
 struct ModelField: View {
     enum Filter { case all, geminiLive, geminiText }
+    struct Offered {
+        var id: String
+        var name: String
+        /// The exact model `id` stands for today; empty when not known.
+        var exact: String
+        var isDefault: Bool
+    }
     let title: String
     let listURL: String
     let keyAccount: String
     let filter: Filter
     @Binding var model: String
-    @State private var models: [(id: String, name: String, isDefault: Bool)] = []
+    @State private var models: [Offered] = []
     @State private var loading = false
     @State private var problem = ""
 
+    /// "Claude Sonnet 5.6 (claude-sonnet-5-6)": what the choice runs today,
+    /// for Claude Code and Codex, whose choice can be an alias or empty.
+    static func runs(_ model: String, _ models: [Offered]) -> String? {
+        let m = model.trimmingCharacters(in: .whitespaces)
+        guard let o = models.first(where: { m.isEmpty ? $0.isDefault : $0.id == m || $0.exact == m }), !o.exact.isEmpty else { return nil }
+        return o.name == o.exact ? o.exact : "\(o.name) (\(o.exact))"
+    }
+
     var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            field
+            if listURL.hasPrefix("cli:"), let r = Self.runs(model, models) {
+                Text(L("Runs now: ") + r).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+            }
+        }
+    }
+
+    private var field: some View {
         HStack {
             TextField(title, text: $model, prompt: Text(models.first(where: { $0.isDefault }).map { "\($0.name) (\(L("default")))" } ?? L("Default")))
             Menu {
@@ -452,14 +476,14 @@ struct ModelField: View {
             let out = Pipe()
             p.standardOutput = out
             p.standardError = Pipe()
-            var list: [(id: String, name: String, isDefault: Bool)] = []
+            var list: [Offered] = []
             if (try? p.run()) != nil {
                 let data = out.fileHandleForReading.readDataToEndOfFile()
                 p.waitUntilExit()
                 if let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
                     list = arr.compactMap { d in
                         guard let id = d["id"] as? String else { return nil }
-                        return (id, (d["name"] as? String) ?? id, (d["default"] as? Bool) ?? false)
+                        return Offered(id: id, name: (d["name"] as? String) ?? id, exact: (d["exact"] as? String) ?? "", isDefault: (d["default"] as? Bool) ?? false)
                     }
                 }
             }
@@ -471,6 +495,8 @@ struct ModelField: View {
             }
             list.sort { a, b in a.isDefault != b.isDefault ? a.isDefault : (f == .all ? false : a.id > b.id) }
             DispatchQueue.main.async {
+                // Another provider was picked while this list loaded.
+                guard url == listURL else { return }
                 models = list
                 loading = false
                 if list.isEmpty { problem = L("Could not get the list (key or connection): type a model name") }
