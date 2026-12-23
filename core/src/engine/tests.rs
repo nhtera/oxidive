@@ -3099,7 +3099,7 @@ fn a_silent_page_is_clicked_by_the_picture_but_never_called_done() {
         for done in [json!({"summary": summary, "check_label": "Confirmation", "expect": expect, "x": 400, "y": 450}), json!({"summary": format!("“{summary}” shows")})] {
             let mut d = dialog_page(&[]);
             d.answer = Some((Duration::ZERO, None));
-            let (r, _, got) = run_cfg(book(done, 4), as_shipped(), &mut d, say_yes);
+            let (r, _, got) = run_cfg(book(done, 4), asking(), &mut d, say_yes);
             let text = format!("{got:?}");
             assert!(!text.contains("not clicked"), "{text}");
             assert!(text.contains("not confirmed: this page"), "looks again first: {text}");
@@ -3114,8 +3114,9 @@ fn a_silent_page_is_clicked_by_the_picture_but_never_called_done() {
     assert!(text.contains("not clicked") && text.contains("not done: you expected"), "{text}");
 }
 
-/// The settings of the app as it comes: strict mode is off there.
-fn as_shipped() -> TaskConfig {
+/// Strict mode off, as in the app, with "ask before send, delete or pay"
+/// chosen. The app as it comes never asks: `bypass`.
+fn asking() -> TaskConfig {
     let mut c = cfg(Mode::Act);
     c.strict = false;
     c
@@ -3147,7 +3148,7 @@ fn a_silent_page_asks_before_it_sends_deletes_or_orders() {
         d.focused_role = "AXWebArea".into();
         let held = std::sync::atomic::AtomicBool::new(false);
         let script = vec![calls(&[step.clone()]), calls(&[("done", json!({"summary": "ok"}))])];
-        run_cfg(script, as_shipped(), &mut d, |e, c| {
+        run_cfg(script, asking(), &mut d, |e, c| {
             if matches!(e, Event::Hold { .. }) {
                 held.store(true, Ordering::SeqCst);
                 c.answer_hold(false);
@@ -3166,12 +3167,15 @@ fn what_was_sent_or_deleted_on_a_silent_page_is_never_called_done() {
             t.extend((0..3).map(|_| calls(&[("done", json!({"summary": summary}))])));
             t
         };
-        // The picture changes, or nothing does.
-        for still in [false, true] {
+        // The picture changes, or nothing does; the user is asked, or never.
+        for (still, bypass) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut c = asking();
+            c.bypass = bypass;
             let mut d = dialog_page(&[]);
             d.static_screen = still;
             d.answer = (!still).then_some((Duration::ZERO, None));
-            let (r, _, _) = run_cfg(turns(), as_shipped(), &mut d, say_yes);
+            let (r, ev, _) = run_cfg(turns(), c, &mut d, say_yes);
+            assert_eq!(ev.iter().any(|e| matches!(e, Event::Hold { .. })), !bypass, "{label}");
             assert_eq!((d.clicks.len() + d.ax_presses.len(), r.outcome), (1, Outcome::NeedsYou), "{label} {still}: {}", r.summary);
             assert!(["couldn't confirm", "did not see the page change", "chưa xác nhận"].iter().any(|t| r.summary.contains(t)), "{label} {still}: {}", r.summary);
         }
@@ -3184,7 +3188,7 @@ fn a_page_silent_only_while_it_loads_is_checked_by_its_text() {
         let mut d = dialog_page(&[]);
         d.answer = Some((Duration::from_millis(600), Some(dialog_page(&["Confirmation", shows]).elements)));
         let done = json!({"summary": "Booked, confirmation 828806", "check_label": "Confirmation", "expect": "828806", "x": 400, "y": 450});
-        let (r, _, got) = run_cfg(book(done, 3), as_shipped(), &mut d, say_yes);
+        let (r, _, got) = run_cfg(book(done, 3), asking(), &mut d, say_yes);
         (r, format!("{got:?}"))
     };
     let (r, text) = go("828806");
@@ -3249,14 +3253,14 @@ fn a_call_without_its_arguments_does_nothing_and_goes_back() {
         // Once, with a step after it in the same reply that must not run.
         let mut d = FakeDesktop::new();
         let script = vec![first(), calls(&[(tool, json!({})), ("type_text", json!({"text": "after"}))]), calls(&[("done", json!({"summary": "all good"}))]), calls(&[("done", json!({"summary": "all good"}))])];
-        let (r, _, got) = run_cfg(script, as_shipped(), &mut d, say_yes);
+        let (r, _, got) = run_cfg(script, asking(), &mut d, say_yes);
         assert_eq!((r.outcome, r.summary.as_str(), acts(&d)), (Outcome::Done, "all good", (1, 0, 0, 0, 0, 0, 0, 0)), "{tool}");
         assert!(format!("{got:?}").contains(&format!("{tool} came without its arguments")), "{tool}: {got:?}");
         // Again and again: it ends, saying that it did not get there.
         let mut d = FakeDesktop::new();
         let mut script = vec![first()];
         script.extend((0..15).map(|_| calls(&[(tool, json!({}))])));
-        let (r, _, _) = run_cfg(script, as_shipped(), &mut d, say_yes);
+        let (r, _, _) = run_cfg(script, asking(), &mut d, say_yes);
         assert!(r.outcome == Outcome::NeedsYou && r.looks == 6 && r.summary.contains("five empty actions"), "{tool} {} {}", r.looks, r.summary);
         assert_eq!(acts(&d), (1, 0, 0, 0, 0, 0, 0, 0), "{tool}");
     }
@@ -3268,10 +3272,10 @@ fn a_call_without_its_arguments_does_nothing_and_goes_back() {
         script.push(calls(&[("type_text", json!({"text": format!("part {i}")}))]));
     }
     script.extend((0..2).map(|_| calls(&[("done", json!({"summary": "all good"}))])));
-    let (r, _, _) = run_cfg(script, as_shipped(), &mut d, say_yes);
+    let (r, _, _) = run_cfg(script, asking(), &mut d, say_yes);
     assert_eq!((r.outcome, d.typed.len(), d.clicks.len()), (Outcome::Done, 12, 0), "{}", r.summary);
     // A wait needs nothing, so an empty one is a short wait.
     let mut d = FakeDesktop::new();
-    let (r, _, got) = run_cfg(vec![first(), calls(&[("wait", json!({}))]), calls(&[("done", json!({"summary": "ok"}))])], as_shipped(), &mut d, say_yes);
+    let (r, _, got) = run_cfg(vec![first(), calls(&[("wait", json!({}))]), calls(&[("done", json!({"summary": "ok"}))])], asking(), &mut d, say_yes);
     assert!(r.outcome == Outcome::Done && !format!("{got:?}").contains("came without"), "{}", r.summary);
 }
