@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- A long task keeps what matters. Oxidive writes down what you say while it works, the texts it reads and the steps it has done, and gives them to the planner again whenever the older part of the conversation is cut or a connection is renewed. A correction you made early on used to be lost there. The same goes for a stronger planner that takes over. The notes are kept in memory only and go when the task ends.
+- Oxidive remembers your last five requests and their results for 30 minutes, so "now send it to Lan too" can be understood. In memory only, never in private mode. To turn it off: Settings > Actions & Safety > "Remember the last 5 requests for 30 minutes".
+- With planners over a chat API, lists of controls from earlier screens are no longer sent again with every step.
+- Known limit: a value the planner only saw in a picture, without reading it as text, is not written down.
+- Tested with stand-ins only: 40 steps with cuts and dropped connections. Not yet tested with a real planner, nor by hand in the app.
+
 ## 0.12.31, 2026-12-23
 
 - Speech written down by Gemini's transcription, as with an iPhone or while a page scrolls by itself, no longer gets lost when the connection to Gemini died while it waited for the next sentence. Oxidive keeps the sound of the sentence until its words are there, and sends all of it once more on a new connection when no answer comes. After sleep or a change of network it opens a new connection at once.

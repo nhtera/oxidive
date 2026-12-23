@@ -41,6 +41,7 @@ struct SettingsView: View {
     @AppStorage("speed") private var speed = "balanced"
     @AppStorage("excludedApps") private var excluded = Prefs.defaultExcluded
     @AppStorage("instructions") private var instructions = ""
+    @AppStorage("recentTasks") private var recentTasks = true
     @AppStorage("overlay") private var overlay = true
     @AppStorage("autoShrink") private var autoShrink = true
     @AppStorage("model") private var model = "gemini-3.8-live"
@@ -235,6 +236,9 @@ struct SettingsView: View {
                     }
                     TextField(L("Standing instructions"), text: $instructions, axis: .vertical).lineLimit(2...4)
                     TextField(L("Notes for one app, one per line (Mail: sign emails with Best, Alex)"), text: $appNotes, axis: .vertical).lineLimit(2...6)
+                    Toggle(L("Remember the last 5 requests for 30 minutes"), isOn: $recentTasks)
+                    Text(L("So you can say “now send it to Lan too”. They go to the planner with your next request. Kept in memory only, never in private mode, and gone when Oxidive quits."))
+                        .font(.caption).foregroundStyle(.secondary)
                     Toggle(L("Work in the background: act through Accessibility, your pointer stays free"), isOn: $background)
                     Toggle(L("Show the watch overlay"), isOn: $overlay)
                     Toggle(L("Keep the bar small when it isn't needed"), isOn: $autoShrink)

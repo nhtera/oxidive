@@ -637,6 +637,11 @@ fn read_codex(out: impl std::io::Read, stdin: Arc<Mutex<ChildStdin>>, tx: Sender
 }
 
 impl Session for CliSession {
+    /// The CLI shortens a long conversation by itself.
+    fn forgets_unseen(&self) -> bool {
+        true
+    }
+
     fn send_frame(&mut self, jpeg: &[u8]) -> Result<()> {
         self.frame = Some(jpeg.to_vec());
         if self.waiting_frame {

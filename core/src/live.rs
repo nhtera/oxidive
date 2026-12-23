@@ -219,6 +219,14 @@ pub trait Session: Send {
     fn end_audio(&mut self) -> Result<()> {
         Ok(())
     }
+    /// The task's notebook as it is now. Sessions that cut their own
+    /// history put it where the cut was.
+    fn set_notebook(&mut self, _text: &str) {}
+    /// Whether the other side drops or shortens old turns without saying
+    /// so: the notebook is then repeated now and then.
+    fn forgets_unseen(&self) -> bool {
+        false
+    }
     /// Think harder (or less) from the next turn on: a reasoning effort
     /// such as "high". Planners without an effort setting keep theirs and
     /// return false.
@@ -269,6 +277,10 @@ impl Session for Live {
     }
     fn end_audio(&mut self) -> Result<()> {
         Live::end_audio(self)
+    }
+    /// The server's sliding window.
+    fn forgets_unseen(&self) -> bool {
+        true
     }
     fn next_events(&mut self, limit: Duration, cancel: &dyn Fn() -> bool) -> Result<Vec<Event>> {
         Live::next_events(self, limit, cancel)

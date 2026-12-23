@@ -1357,6 +1357,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             "app_notes": Prefs.appNotes,
             "excluded_apps": Prefs.excludedApps,
             "instructions": Prefs.instructions,
+            "recent_tasks": UserDefaults.standard.bool(forKey: "recentTasks"),
             "language": Prefs.voiceLanguage,
             "model": Provider.model,
             "planner_url": (replay ?? recipe?.path).map { "replay:" + $0 } ?? Provider.url,

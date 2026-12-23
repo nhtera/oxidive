@@ -50,6 +50,8 @@ pub struct HttpSession {
     /// Tool results waiting for their screenshot before the next request.
     waiting_frame: bool,
     inflight: Option<Receiver<Result<Value>>>,
+    /// The task's notebook, for when old turns are left out.
+    notebook: String,
     /// Calls of the last reply, kept to write the assistant turn.
     last_calls: Vec<FnCall>,
     /// Reasoning effort to ask for, when set.
@@ -67,6 +69,7 @@ impl HttpSession {
             frame: None,
             waiting_frame: false,
             inflight: None,
+            notebook: String::new(),
             last_calls: Vec::new(),
             reasoning: None,
         }
@@ -80,10 +83,10 @@ impl HttpSession {
         self.messages.push(json!({"role": "user", "content": content}));
     }
 
-    /// Keep a long task's conversation small: screenshots only in the last
-    /// two user turns, and past 30 user turns only the system prompt, the
-    /// task and the last 20 turns. Cut at a user turn, so every tool result
-    /// keeps the assistant call it answers.
+    /// Keep a long task's conversation small: a screenshot and the list of
+    /// controls only from the newest look, and past 16 user turns only the
+    /// system prompt, the task, the notebook and the last 12 turns. Cut at a
+    /// user turn, so every tool result keeps the assistant call it answers.
     fn trim(&mut self) {
         let users: Vec<usize> = self.messages.iter().enumerate().filter(|(_, m)| m["role"] == "user").map(|(i, _)| i).collect();
         // Only the newest screenshot: every older picture made each turn
@@ -97,13 +100,28 @@ impl HttpSession {
                 }
             }
         }
+        // Nor the controls and the grid of a screen that is gone.
+        if let Some(&before) = users.iter().rev().nth(1) {
+            for m in self.messages[..before].iter_mut().filter(|m| m["role"] == "tool") {
+                let Some(text) = m["content"].as_str().filter(|t| t.contains("\"visible_controls\"") || t.contains("\"grid_text\"")) else { continue };
+                let Ok(Value::Object(mut r)) = serde_json::from_str::<Value>(text) else { continue };
+                r.remove("visible_controls");
+                r.remove("grid_text");
+                m["content"] = json!(Value::Object(r).to_string());
+            }
+        }
         if users.len() > 16 {
             let first_user = users[0];
             let keep_from = users[users.len() - 12];
             if keep_from > first_user + 1 {
                 self.messages.drain(first_user + 1..keep_from);
+                // The task's first message may hold an older notebook.
+                if let Some(t) = self.messages[first_user]["content"][0]["text"].as_str().map(crate::notebook::without) {
+                    self.messages[first_user]["content"][0]["text"] = json!(t);
+                }
                 if let Some(parts) = self.messages[first_user + 1]["content"].as_array_mut() {
-                    parts.insert(0, json!({"type": "text", "text": "(Earlier steps of this task were done and are left out here to keep this short.)"}));
+                    let notebook = if self.notebook.is_empty() { String::new() } else { format!("\n{}", self.notebook) };
+                    parts.insert(0, json!({"type": "text", "text": format!("(Earlier steps of this task were done and are left out here to keep this short.){notebook}")}));
                 }
             }
         }
@@ -277,6 +295,10 @@ pub fn parse_reply(v: &Value) -> (Vec<FnCall>, String) {
 }
 
 impl Session for HttpSession {
+    fn set_notebook(&mut self, text: &str) {
+        self.notebook = text.to_string();
+    }
+
     fn set_reasoning(&mut self, effort: &str) -> bool {
         self.reasoning = Some(effort.to_string());
         true

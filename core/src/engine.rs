@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 
 use crate::desktop::{Desktop, View};
 use crate::live::{self, FnCall, Live, Session};
+use crate::notebook::Notebook;
 use crate::protocol::{About, Event, Mode, Outcome, Receipt, State, TaskConfig, Typed, UndoStep};
 use crate::safety::{self, Verdict};
 use crate::settle::{Policy, ms, wait_settled_masked};
@@ -278,6 +279,8 @@ struct Totals {
     /// Files changed directly, which no screenshot has to show.
     files: Vec<String>,
     file_calls: usize,
+    /// What the task wrote down, for a planner that takes over.
+    notebook: Notebook,
 }
 
 impl Totals {
@@ -304,6 +307,8 @@ impl Totals {
         self.undo.splice(0..0, o.undo.iter().cloned());
         self.files.extend(o.files.iter().cloned());
         self.file_calls += o.file_calls;
+        // The later pass began with the earlier one's.
+        self.notebook = o.notebook.clone();
         self.undo_partial |= o.undo_partial;
         self.reconnects += o.reconnects;
     }
@@ -373,6 +378,8 @@ struct Run<'a> {
     /// Every text read_text returned this task: the evidence a result in
     /// "done" can be checked against.
     seen_text: String,
+    /// What must outlive the planner's conversation.
+    notebook: Notebook,
     quotes_checked: bool,
     /// Text typed this task that no field showed afterwards (the click
     /// before it missed the field): a done is sent back once while it is set.
@@ -2637,7 +2644,7 @@ impl Run<'_> {
                     Some(true) => {
                         // The user had the mouse: forget where we left it.
                         self.pointer = None;
-                        let reply = self.added().join(" ");
+                        let reply = self.added(&q).join(" ");
                         let mut r = json!({"ok": true, "note": "the user says they are done; look at the new screenshot before going on"});
                         if !reply.is_empty() {
                             r["user_says"] = json!(reply);
@@ -2858,7 +2865,7 @@ impl Run<'_> {
                 // text read on screen showed was made up (a model once read
                 // "1×56 = 56" and reported "1234 × 56 = 69104"). Ask once.
                 if !self.numbers_checked && !self.seen_text.trim().is_empty() {
-                    let unseen = made_up_numbers(&summary, &self.cfg.task, &self.seen_text);
+                    let unseen = made_up_numbers(&summary, &format!("{} {} {}", self.cfg.task, self.cfg.recent, self.notebook.known()), &self.seen_text);
                     if !unseen.is_empty() {
                         self.numbers_checked = true;
                         let recent: String = self.seen_text.split_whitespace().rev().take(25).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join(" ");
@@ -4178,7 +4185,9 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
             cfg.spoken = false;
             cfg.task = self.heard.clone();
         }
-        live.send_text(&format!("The connection was renewed. {}\n{note}\nContinue from the screen as it is now.", opening(&cfg)))?;
+        let notebook = self.notebook.text();
+        live.set_notebook(&notebook);
+        live.send_text(&format!("The connection was renewed. {}\n{notebook}\n{note}\nContinue from the screen as it is now.", opening(&cfg)))?;
         Ok(())
     }
 
@@ -4327,10 +4336,12 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
         }
     }
 
-    /// What the user said or typed to the running task, with a row for each.
-    fn added(&mut self) -> Vec<String> {
+    /// What the user said or typed to the running task, with a row for each;
+    /// `question` when they were asked one.
+    fn added(&mut self, question: &str) -> Vec<String> {
         let said = self.ctl.take_said();
         for t in &said {
+            self.notebook.user_said(t, question);
             (self.emit)(Event::Step { entry: json!({"action": "user_adds", "args": {"text": t}, "result": {"ok": true}}) });
         }
         said
@@ -4465,8 +4476,10 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
         }
         let ctx = self.context();
         self.start_kind_check(&jpeg);
+        // Only when another planner worked on this task before.
+        let before = if self.notebook.is_empty() { String::new() } else { format!("\n{}", self.notebook.text()) };
         let intro = format!(
-            "{}\nThe frontmost app is {}; use what is already open instead of launching it again.\nIts visible controls, by name: {}{}{}",
+            "{}{before}\nThe frontmost app is {}; use what is already open instead of launching it again.\nIts visible controls, by name: {}{}{}",
             opening(self.cfg),
             ctx["frontmost_app"].as_str().unwrap_or("unknown"),
             ctx["visible_controls"].as_str().unwrap_or(""),
@@ -4813,12 +4826,16 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
                         if self.text_lane {
                             turn_trace(&json!({"think_ms": think.round(), "look_ms": self.turn_look_ms.round(), "fast": self.turn_fast, "keys": keys_in_reply, "calls": calls.len(), "settle_ms": (self.t.settle - settle_before).round()}));
                         }
+                        let app = self.d.front_app().unwrap_or_default();
+                        for (c, r) in &results {
+                            self.notebook.acted(c, r, &app);
+                        }
                         self.state(State::Thinking, self.looking());
                         if let Some(r) = self.game_said()? {
                             live.close();
                             return Ok(r);
                         }
-                        let more = self.added();
+                        let more = self.added("");
                         // The text lane: after a reply of keys only, with the grid
                         // known and its lattice settled, the next keys come from
                         // lean, stateless text turns (lean.rs) until the model asks
@@ -4865,6 +4882,10 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
                                 first.1["user_adds"] = json!(more.join(" "));
                                 first.1["user_adds_note"] = json!("The user said this just now, while you were working. It comes before your earlier plan: follow it (a change of target, a correction, a new step) from the screen as it is now.");
                             }
+                            if live.forgets_unseen() && self.t.looks % NOTEBOOK_EVERY == 0 && !self.notebook.is_empty() {
+                                let task = if self.cfg.spoken { &self.heard } else { &self.cfg.task };
+                                first.1["notebook"] = json!(format!("The task is still: {}\n{}", task.trim(), self.notebook.text()));
+                            }
                             if paused {
                                 first.1["note"] = json!("The user paused the run and may have changed the screen. Look again before acting.");
                             }
@@ -4893,6 +4914,7 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
                                 eprintln!("slow: grabbing the screen took {:.1} s", phase.elapsed().as_secs_f64());
                             }
                             let phase = Instant::now();
+                            live.set_notebook(&self.notebook.text());
                             if self.cfg.frame_in_stream {
                                 live.send_results(&results, None)?;
                                 live.send_frame(&jpeg)?;
@@ -4911,6 +4933,11 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
         }
     }
 }
+
+/// Looks between two repeats of the notebook to a planner that forgets
+/// unseen: a look takes 1,000 to 2,000 tokens, and the least such a planner
+/// keeps is about 50,000.
+const NOTEBOOK_EVERY: usize = 12;
 
 /// The longest field text kept to undo typing, in bytes.
 const UNDO_TEXT: usize = 400_000;
@@ -5087,6 +5114,7 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         requirements_checked: false,
         read_since_change: false,
         seen_text: String::new(),
+        notebook: cfg.notebook.clone(),
         quotes_checked: false,
         typed_missing: None,
         commit: None,
@@ -5212,6 +5240,7 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         Err(e) => (Outcome::Failed, format!("{e:#}")),
     };
     let (outcome, summary) = run.end_commit(outcome, summary);
+    run.t.notebook = std::mem::take(&mut run.notebook);
     (outcome, summary, run.t)
 }
 
@@ -5276,6 +5305,11 @@ fn files_note(files: &[String]) -> String {
     if files.is_empty() { String::new() } else { format!("\nThese file changes are certain, whatever the screen shows: {}", files.join("; ")) }
 }
 
+/// The request, with the recent ones it may refer to.
+fn about_task(cfg: &TaskConfig) -> String {
+    if cfg.recent.is_empty() { cfg.task.clone() } else { format!("{}\n{}\n", cfg.task, cfg.recent) }
+}
+
 fn strong_check(cfg: &TaskConfig, d: &mut dyn Desktop, summary: &str, files: &[String]) -> Option<String> {
     use base64::Engine as _;
     let f = d.grab().ok()?;
@@ -5289,7 +5323,7 @@ fn strong_check(cfg: &TaskConfig, d: &mut dyn Desktop, summary: &str, files: &[S
             {"type": "text", "text": format!(
                 "A Mac assistant was asked: {}\nIt says it finished: {summary}{}\nLook at the screenshot of the Mac now. Is every part of the request visibly done, and is the answer it gave supported by what is on screen? \
                  Reply as JSON: {{\"complete\": true or false, \"missing\": \"what is not done or not supported, in a few words\"}}. Say complete only when the screen shows it.",
-                cfg.task, files_note(files))},
+                about_task(cfg), files_note(files))},
             {"type": "image_url", "image_url": {"url": img}}
         ]}]
     });
@@ -5352,6 +5386,7 @@ pub fn run_task(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &
         let mut live_cfg = cfg.clone();
         live_cfg.planner_url = String::new();
         live_cfg.recipe_fallback = false;
+        live_cfg.notebook = t.notebook.clone();
         live_cfg.task = format!(
             "{}\n\n(A saved recipe for this task stopped with: \"{summary}\". Some of it may already be done: check the screen and continue from it.)",
             cfg.task
@@ -5383,6 +5418,7 @@ pub fn run_task(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &
         strong.planner_url = if cli_escalate { cfg.escalate_model.clone() } else { ESCALATE_URL.into() };
         strong.model = if cli_escalate { String::new() } else { cfg.escalate_model.clone() };
         strong.escalate_model = String::new();
+        strong.notebook = t.notebook.clone();
         strong.task = format!(
             "{}\n\n(A faster assistant started this task and stopped with: \"{summary}\". Some of it may already be done: check the screen, continue from it as it is now, and do not redo finished parts.)",
             cfg.task

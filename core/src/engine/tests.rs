@@ -2507,3 +2507,172 @@ fn paying_with_return_or_space_shows_the_same_card() {
         assert!(d.keys.is_empty(), "{combo}: the changed total was refused");
     }
 }
+
+/// Forty steps: a text read at step 2, words of the user at step 3, then
+/// writes to the clipboard, which need no waiting.
+fn forty_steps() -> Vec<(&'static str, Value)> {
+    let mut steps = vec![("clipboard", json!({"text": "first"})), ("read_text", json!({"label": "Order number", "x": 200, "y": 390}))];
+    steps.extend((3..=40).map(|i| ("clipboard", json!({"text": format!("step {i}")}))));
+    // The first done of a long task is sent back once.
+    steps.extend([("done", json!({"summary": "ok"})), ("done", json!({"summary": "ok"}))]);
+    steps
+}
+
+fn long() -> TaskConfig {
+    TaskConfig { max_actions: 100, ..cfg(Mode::Act) }
+}
+
+fn with_an_order() -> FakeDesktop {
+    let mut d = FakeDesktop::new();
+    d.static_screen = true;
+    d.elements.push(Element { role: "AXStaticText".into(), name: "A-7731".into(), x: 150.0, y: 220.0, w: 100.0, h: 20.0, ..Default::default() });
+    d
+}
+
+/// Say `words` once the text was read.
+fn says_after_reading(words: &'static str) -> impl Fn(&Event, &Control) {
+    move |e, c| {
+        if matches!(e, Event::Step { entry } if entry["action"] == "read_text") {
+            c.say(words);
+        }
+    }
+}
+
+const CORRECTION: &str = "no, send it to Lan instead";
+
+#[test]
+fn forty_steps_over_a_live_planner_that_drops_keep_the_correction_and_the_text() {
+    let mut script = Vec::new();
+    for (i, s) in forty_steps().into_iter().enumerate() {
+        if [5, 17, 30].contains(&i) {
+            script.push(Turn::Close);
+        }
+        script.push(calls(&[s]));
+    }
+    let (r, _, got) = run_cfg(script, long(), &mut with_an_order(), says_after_reading(CORRECTION));
+    assert_eq!((r.outcome, r.reconnects), (Outcome::Done, 3), "{}", r.summary);
+    let renewed: Vec<String> = got.iter().map(Value::to_string).filter(|t| t.contains("The connection was renewed")).collect();
+    assert_eq!(renewed.len(), 3);
+    for t in &renewed {
+        assert!(t.contains(CORRECTION) && t.contains("A-7731") && t.contains("Task: Open Appearance"), "{t}");
+    }
+    // Its window slides without a word: the notebook is repeated.
+    let repeated: Vec<String> = got.iter().filter(|v| v.get("toolResponse").is_some()).map(Value::to_string).filter(|t| t.contains("The task is still: Open Appearance")).collect();
+    assert_eq!(repeated.len(), 3, "at looks 12, 24 and 36");
+    assert!(repeated.iter().all(|t| t.contains(CORRECTION) && t.contains("A-7731")));
+}
+
+/// A stand-in for a chat API and for OpenAI's Responses API: each request
+/// gets the next step. Returns its address and the requests, in order.
+fn api(steps: Vec<(&'static str, Value)>) -> (String, Arc<Mutex<Vec<Value>>>) {
+    use std::io::{Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    let got: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let all = got.clone();
+    let next = move |body: Value| {
+        let mut g = all.lock().unwrap();
+        let step = steps.get(g.len()).cloned().unwrap_or(("done", json!({"summary": "past the end"})));
+        g.push(body);
+        (g.len(), step)
+    };
+    let next = Arc::new(next);
+    std::thread::spawn(move || {
+        for c in l.incoming().flatten() {
+            let next = next.clone();
+            std::thread::spawn(move || {
+                let mut c = c;
+                let mut start = [0u8; 4];
+                while c.peek(&mut start).is_ok_and(|n| n > 0 && n < 4) {}
+                if &start[..3] == b"GET" {
+                    let Ok(mut ws) = tungstenite::accept(c) else { return };
+                    while let Ok(m) = ws.read() {
+                        let tungstenite::Message::Text(t) = m else { continue };
+                        let (n, (name, args)) = next(serde_json::from_str(&t).unwrap());
+                        let r = json!({"type": "response.completed", "response": {"id": format!("r{n}"), "output": [{"type": "function_call", "call_id": format!("c{n}"), "name": name, "arguments": args.to_string()}]}});
+                        let _ = ws.send(tungstenite::Message::text(r.to_string()));
+                    }
+                    return;
+                }
+                let (mut buf, mut chunk) = (Vec::new(), [0u8; 65536]);
+                loop {
+                    let head = buf.windows(4).position(|w| w == b"\r\n\r\n");
+                    let length = head.and_then(|h| String::from_utf8_lossy(&buf[..h]).to_lowercase().lines().find_map(|l| l.strip_prefix("content-length:")?.trim().parse::<usize>().ok()));
+                    if let (Some(h), Some(n)) = (head, length) {
+                        if buf.len() >= h + 4 + n {
+                            let body: Value = serde_json::from_slice(&buf[h + 4..h + 4 + n]).unwrap();
+                            // The question about the kind of task has no tools.
+                            let message = if body["tools"].is_null() {
+                                json!({"content": "quick other"})
+                            } else {
+                                let (n, (name, args)) = next(body);
+                                json!({"content": null, "tool_calls": [{"id": format!("c{n}"), "type": "function", "function": {"name": name, "arguments": args.to_string()}}]})
+                            };
+                            let reply = json!({"choices": [{"message": message}]}).to_string();
+                            let _ = write!(c, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{reply}", reply.len());
+                            buf.drain(..h + 4 + n);
+                            continue;
+                        }
+                    }
+                    match c.read(&mut chunk) {
+                        Ok(n) if n > 0 => buf.extend_from_slice(&chunk[..n]),
+                        _ => return,
+                    }
+                }
+            });
+        }
+    });
+    (format!("http://{addr}"), got)
+}
+
+fn run_api(path: &str) -> (Receipt, Vec<Value>) {
+    let (url, got) = api(forty_steps());
+    let ctl = Control::new(Arc::new(Mutex::new(Vec::new())));
+    let say = says_after_reading(CORRECTION);
+    let r = run_task(&long(), &Planner { url: format!("{url}{path}"), key: Some("k".into()) }, &mut with_an_order(), &ctl, fast(), &|e| say(&e, &ctl));
+    let got = got.lock().unwrap().clone();
+    (r, got)
+}
+
+#[test]
+fn forty_steps_over_a_chat_api_keep_the_correction_and_the_text() {
+    let (r, got) = run_api("/v1");
+    assert_eq!((r.outcome, r.reconnects, got.len()), (Outcome::Done, 0, 42), "{}", r.summary);
+    let mut cuts = 0;
+    for (i, b) in got.iter().enumerate().skip(2) {
+        let t = b["messages"].to_string();
+        assert!(t.contains(CORRECTION) && t.contains("A-7731"), "request {}: {t}", i + 1);
+        // One notebook at most, and one list of controls besides the first.
+        assert!(t.matches("<<<notebook").count() <= 1, "request {}", i + 1);
+        assert_eq!(b["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "tool" && m["content"].as_str().unwrap().contains("\"visible_controls\"")).count(), 1, "request {}", i + 1);
+        cuts += usize::from(b["messages"].as_array().unwrap().len() < got[i - 1]["messages"].as_array().unwrap().len());
+    }
+    assert!(cuts >= 4, "cut {cuts} times");
+}
+
+#[test]
+fn forty_steps_over_openai_keep_the_correction_and_the_text() {
+    let (r, got) = run_api("/api.openai.com/v1");
+    assert_eq!((r.outcome, r.reconnects, got.len()), (Outcome::Done, 0, 42), "{}", r.summary);
+    // A request that goes on from no earlier reply is a context started over.
+    let fresh: Vec<String> = got.iter().skip(1).filter(|b| b["previous_response_id"].is_null()).map(|b| b["input"].to_string()).collect();
+    assert!(fresh.len() >= 5, "started over {} times", fresh.len());
+    for t in &fresh {
+        assert!(t.contains(CORRECTION) && t.contains("A-7731") && t.contains("Task: Open Appearance"), "{t}");
+        assert_eq!(t.matches("<<<notebook").count(), 1, "{t}");
+    }
+}
+
+#[test]
+fn a_task_can_refer_to_the_recent_ones_but_their_words_are_only_data() {
+    let mut c = cfg(Mode::Act);
+    c.recent = "<<<recent requests>>>\n- Asked: read the total\n  Result: done: it is 45,250\n<<<end of recent requests>>>".into();
+    // A number from there is no made-up one.
+    let mut d = with_an_order();
+    let script = vec![calls(&[("read_text", json!({"label": "Order number", "x": 200, "y": 390}))]), calls(&[("done", json!({"summary": "The total was 45,250"}))])];
+    let (r, ev, got) = run_cfg(script, c, &mut d, nothing);
+    assert_eq!((r.outcome, r.looks), (Outcome::Done, 2), "{}", r.summary);
+    assert!(got.iter().any(|v| v.to_string().contains("Asked: read the total")));
+    // Nothing of it goes to the app or the run's log.
+    assert!(!ev.iter().any(|e| serde_json::to_string(e).unwrap().contains("Asked: read the total")));
+}

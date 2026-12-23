@@ -15,6 +15,7 @@ use oxidive_core::engine::{Control, Planner, run_task, run_undo};
 use oxidive_core::fake::FakeDesktop;
 use oxidive_core::live::{GOOGLE_WS, MockServer, Turn, calls, mock_server};
 use oxidive_core::protocol::{Command, Event, Mode, Outcome, Receipt, TaskConfig, UndoStep};
+use oxidive_core::recent::{Recent, Words};
 use oxidive_core::settle::Policy;
 
 type Emit = Arc<dyn Fn(Event) + Send + Sync>;
@@ -137,7 +138,7 @@ fn route(cfg: &mut TaskConfig) -> Option<String> {
         // if Live goes nowhere. OXIDIVE_PLAN_FIRST=0 plans every step with
         // the stronger model instead.
         if std::env::var("OXIDIVE_PLAN_FIRST").map(|v| v != "0").unwrap_or(true) {
-            if let Some(plan) = plan_once(&key, &model, &cfg.task, &cfg.language) {
+            if let Some(plan) = plan_once(&key, &model, &cfg.task, &cfg.recent, &cfg.language) {
                 cfg.task = format!("{}\n\nA plan for this task from a stronger model (follow it, adapt it to what the screen shows, and check the result before done):\n{plan}", cfg.task);
                 cfg.escalate_model = model.clone();
                 return Some(format!("A multi-step task: planned with {model}\n{plan}"));
@@ -152,7 +153,7 @@ fn route(cfg: &mut TaskConfig) -> Option<String> {
 }
 
 /// A short numbered plan of UI steps, from the stronger model, text only.
-fn plan_once(key: &str, model: &str, task: &str, language: &str) -> Option<String> {
+fn plan_once(key: &str, model: &str, task: &str, recent: &str, language: &str) -> Option<String> {
     let lang = if language.starts_with("vi") { " Write the steps in Vietnamese." } else { "" };
     let body = json!({
         "model": model,
@@ -160,7 +161,7 @@ fn plan_once(key: &str, model: &str, task: &str, language: &str) -> Option<Strin
         "max_tokens": 400,
         "messages": [
             {"role": "system", "content": format!("You plan tasks for an assistant that operates a Mac's apps with clicks, typing and keys. Reply with a numbered list of at most 8 short, concrete UI steps (which app, which control, what to type, which shortcut), and nothing else. Prefer keyboard shortcuts and direct addresses where they are reliable.{lang}")},
-            {"role": "user", "content": task},
+            {"role": "user", "content": if recent.is_empty() { task.to_string() } else { format!("{task}\n\n{recent}") }},
         ],
     });
     let v = oxidive_core::http_planner::post_with_retries(&format!("{GEMINI_OPENAI}/chat/completions"), Some(key), &body, &[800]).ok()?;
@@ -265,6 +266,8 @@ fn serve(fake: bool) -> Result<()> {
     // The last run's undo plan and when it ended, kept for an Undo from the
     // receipt card, or for "hoàn tác" right after work on files.
     let last_undo: Arc<Mutex<(Vec<UndoStep>, std::time::Instant)>> = Arc::new(Mutex::new((Vec::new(), std::time::Instant::now())));
+    // The last few requests and their results, for the next task to refer to.
+    let recent: Arc<Mutex<Recent>> = Arc::default();
     let mut current: Option<(Arc<Control>, std::thread::JoinHandle<()>)> = None;
     // Held by a task for as long as its thread lives, so two never act at once.
     let turn: Arc<Mutex<()>> = Arc::new(Mutex::new(()));
@@ -300,6 +303,7 @@ fn serve(fake: bool) -> Result<()> {
                 }
                 let ctl = Arc::new(Control::new(own_rects.clone()));
                 let (c2, emit2, undo2) = (ctl.clone(), emit.clone(), last_undo.clone());
+                let recent2 = recent.clone();
                 let mut cfg = cfg;
                 let turn = turn.clone();
                 let handle = std::thread::spawn(move || {
@@ -314,10 +318,24 @@ fn serve(fake: bool) -> Result<()> {
                         cfg.last_files = files_to_undo(&u.0);
                         cfg.last_files_old = u.1.elapsed().as_secs() >= 120;
                     }
+                    // Private mode neither uses nor adds to them; switched
+                    // off, those kept so far go too.
+                    let keep = cfg.recent_tasks && cfg.private_app.trim().is_empty();
+                    if let Ok(mut r) = recent2.lock() {
+                        if !cfg.recent_tasks {
+                            r.clear();
+                        }
+                        cfg.recent = if keep { r.text() } else { String::new() };
+                    }
+                    let words = Arc::new(Mutex::new(Words::of(&cfg.task)));
+                    let words2 = words.clone();
                     let rec = recorder(&cfg.task);
                     let emit3 = emit2.clone();
                     let c3 = c2.clone();
                     let log = move |e: Event| {
+                        if let Ok(mut w) = words2.lock() {
+                            w.see(&e);
+                        }
                         if matches!(e, Event::Done(_)) {
                             c3.over();
                         }
@@ -342,6 +360,9 @@ fn serve(fake: bool) -> Result<()> {
                     match started {
                         Ok((planner, _mock, mut d)) => {
                             let r = run_task(&cfg, &planner, d.as_mut(), &c2, Policy::default(), &log);
+                            if let (true, Ok(mut all), Ok(w)) = (keep, recent2.lock(), words.lock()) {
+                                all.add(&w, &r);
+                            }
                             if let Ok(mut u) = undo2.lock() {
                                 // "Hoàn tất" asked about, or nothing heard: the
                                 // task before is still the last one that did anything.
@@ -463,6 +484,9 @@ fn serve(fake: bool) -> Result<()> {
                 if steps.is_empty() {
                     emit(Event::Error { text: "nothing to undo".into() });
                     continue;
+                }
+                if let Ok(mut r) = recent.lock() {
+                    r.undone();
                 }
                 let emit2 = emit.clone();
                 let turn = turn.clone();
