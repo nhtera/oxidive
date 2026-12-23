@@ -1731,6 +1731,10 @@ impl Run<'_> {
             }
         }
         entry["result"] = result;
+        // What earlier screens said stays in memory.
+        if call.name == "recall" && let Some(n) = entry["result"]["lines"].as_array().map(Vec::len) {
+            entry["result"]["lines"] = json!(format!("({n} lines, not recorded)"));
+        }
         if let Some(seen) = seen {
             let app = entry["app"].as_str().unwrap_or("").to_string();
             if !safety::is_excluded(&app, &self.cfg.excluded_apps) {

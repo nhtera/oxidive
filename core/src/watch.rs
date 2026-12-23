@@ -19,6 +19,9 @@ const MOMENT: usize = 400;
 /// A clock or a counter shows a new text at every reading: the newest few of
 /// those that differ in their digits only are kept.
 const COUNTS: usize = 3;
+/// No look for this long: the task waits for the user or for a planner that
+/// is gone, and the watcher rests until the next look.
+const REST: Duration = Duration::from_secs(180);
 /// Texts held while the planner is silent for long.
 const HELD: usize = 400;
 
@@ -99,9 +102,15 @@ struct Seen {
     came: Vec<(Instant, Text, bool)>,
     /// On the screen at the last reading.
     here: Shown,
+    /// When the planner looked last.
+    looked_at: Option<Instant>,
 }
 
 impl Seen {
+    fn rests(&self, now: Instant) -> bool {
+        self.looked_at.is_some_and(|l| now.saturating_duration_since(l) > REST)
+    }
+
     fn read(&mut self, at: Instant, texts: Vec<Text>) {
         for t in &texts {
             if !self.known.iter().any(|k| k.has(t)) && !self.came.iter().any(|(_, c, _)| c.0 == t.0 || (c.1 && t.1 && same(&c.0, &t.0))) {
@@ -116,6 +125,7 @@ impl Seen {
     /// The planner looks now and sees `texts`: what it missed, as one line
     /// per moment, oldest first.
     fn looked(&mut self, texts: Vec<Text>) -> Vec<(Instant, String)> {
+        self.looked_at = Some(Instant::now());
         let now = Shown::of(texts);
         let mut here = std::mem::take(&mut self.here);
         // Not in the look, but there at the reading a moment before it: gone
@@ -194,12 +204,16 @@ pub struct Watcher {
 impl Watcher {
     /// `texts`: what the first look sees.
     pub fn start(mut read: Reader, texts: Vec<Text>) -> Self {
-        let seen = Arc::new(Mutex::new(Seen { known: [Shown::of(texts), Shown::default()], ..Default::default() }));
+        let seen = Arc::new(Mutex::new(Seen { known: [Shown::of(texts), Shown::default()], looked_at: Some(Instant::now()), ..Default::default() }));
         let stop = Arc::new(AtomicBool::new(false));
         let (s, end) = (seen.clone(), stop.clone());
         std::thread::spawn(move || {
             while !end.load(Ordering::SeqCst) {
                 let t = Instant::now();
+                if s.lock().is_ok_and(|s| s.rests(t)) {
+                    std::thread::sleep(EVERY);
+                    continue;
+                }
                 if let Some(texts) = read()
                     && let Ok(mut s) = s.lock()
                 {
@@ -280,6 +294,7 @@ mod tests {
         s.read(t + EVERY * 2, read("Đơn hàng cua Lan ở bàn 5"));
         s.read(t + EVERY * 3, Vec::new());
         assert_eq!(lines(&mut s, &["Shop"]), ["Đơn hàng của Lan ở bàn 5"]);
+        assert!(!s.rests(Instant::now()) && s.rests(Instant::now() + REST * 2));
         assert!(!same("Lan", "Lam") && !same("Gate A12", "Gate A13"));
     }
 
