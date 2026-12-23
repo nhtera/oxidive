@@ -629,6 +629,7 @@ impl Run<'_> {
 
     /// Wait while paused. False when the user stopped instead.
     fn wait_paused(&mut self) -> bool {
+        self.watch_off();
         // Paused by the app (Pause, or the talk key held to speak) or by the
         // user taking the pointer.
         self.state(State::Paused, "Paused");
@@ -742,6 +743,7 @@ impl Run<'_> {
     }
 
     fn wait_card_paying(&mut self, kind: &str, text: &str, r: [f64; 4], pay: Option<crate::pay::PayInfo>) -> Option<bool> {
+        self.watch_off();
         self.t.held += 1;
         let _ = self.ctl.take_hold();
         let mut kind = kind;
@@ -1559,7 +1561,7 @@ impl Run<'_> {
             return None;
         }
         let decls = self.declarations();
-        let needs: Vec<&str> = decls.as_array()?.iter().find(|d| d["name"] == call.name.as_str())?["parameters"]["required"].as_array()?.iter().filter_map(Value::as_str).collect();
+        let needs: Vec<&str> = decls.as_array()?.iter().find(|d| d["name"] == call.name.as_str())?["parameters"]["required"].as_array()?.iter().filter_map(Value::as_str).filter(|n| *n != "saw").collect();
         (!needs.is_empty()).then(|| format!("not done: {} came without its arguments, so nothing happened. Send it again with {}", call.name, needs.join(", ")))
     }
 
@@ -4183,6 +4185,19 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
             return;
         };
         let gone = w.looked(texts);
+        self.passed_by(gone);
+    }
+
+    /// The user has the screen now (a pause, a question): what shows until
+    /// the next look is theirs and is not read. What passed before is kept.
+    fn watch_off(&mut self) {
+        if let Some(w) = self.watcher.take() {
+            let gone = w.looked(Vec::new());
+            self.passed_by(gone);
+        }
+    }
+
+    fn passed_by(&self, gone: Vec<(Instant, String)>) {
         if let Ok(mut b) = self.ctl.between.lock() {
             for (at, t) in gone {
                 b.add_at(at, "screen", &t);

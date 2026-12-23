@@ -120,6 +120,49 @@ fn what_showed_only_while_the_planner_thought_is_told_with_the_next_look() {
 }
 
 #[test]
+fn a_wait_without_arguments_still_waits() {
+    for args in [json!({}), json!({"saw": "nothing new"})] {
+        let (_, ev, _) = run(vec![calls(&[("wait", args.clone())]), calls(&[("done", json!({"summary": "ok"}))])], Mode::Act, &mut FakeDesktop::new(), nothing);
+        let r = ev.iter().find_map(|e| if let Event::Step { entry } = e && entry["action"] == "wait" { Some(entry["result"].clone()) } else { None }).unwrap();
+        assert!(!r.to_string().contains("without its arguments"), "{args} {r}");
+    }
+    // One that needs them is told which, and the line about the screen is none.
+    let (_, _, got) = run(vec![calls(&[("open_app", json!({"saw": "a list"}))]), calls(&[("done", json!({"summary": "ok"}))])], Mode::Act, &mut FakeDesktop::new(), nothing);
+    let t = format!("{got:?}");
+    assert!(t.contains("Send it again with name") && !t.contains("Send it again with name, saw"), "{t}");
+}
+
+#[test]
+fn what_shows_while_the_task_is_paused_or_asks_is_not_told() {
+    let told = |c: TaskConfig, script: Vec<Turn>, hold: bool| {
+        let mut d = FakeDesktop::new();
+        d.passing = Some(vec![(300, 1500, "Private note to Lan".into())]);
+        let once = std::sync::atomic::AtomicBool::new(false);
+        let (_, ev, got) = run_cfg(script, c, &mut d, |e, c| match e {
+            Event::Step { .. } if !hold && !once.swap(true, Ordering::SeqCst) => c.pause(),
+            Event::State { state: State::Paused, .. } => {
+                std::thread::sleep(Duration::from_millis(2200));
+                c.resume();
+            }
+            Event::Hold { .. } => {
+                std::thread::sleep(Duration::from_millis(2200));
+                c.answer_hold(true);
+            }
+            _ => {}
+        });
+        let waited = ev.iter().any(|e| matches!(e, Event::State { state: State::Paused | State::Holding, .. }));
+        assert!(waited, "the user had the screen");
+        got.iter().any(|v| v.to_string().contains("Private note to Lan"))
+    };
+    let key = || ("key", json!({"combo": "down"}));
+    let ends = || calls(&[("done", json!({"summary": "ok"}))]);
+    assert!(!told(cfg(Mode::Act), vec![calls(&[key()]), calls(&[key()]), calls(&[key()]), ends(), ends()], false), "paused");
+    let mut c = cfg(Mode::Act);
+    c.confirm_all = true;
+    assert!(!told(c, vec![calls(&[click("Wi-Fi", at(100.0, 155.0))]), calls(&[("wait", json!({"seconds": 1}))]), ends(), ends()], true), "asking");
+}
+
+#[test]
 fn the_same_click_twice_in_a_reply_runs_once_when_the_page_changed() {
     for (still, clicks) in [(false, 1), (true, 3)] {
         let mut d = FakeDesktop::new();
