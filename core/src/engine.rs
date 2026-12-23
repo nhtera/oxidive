@@ -1,7 +1,7 @@
 //! One task, end to end: the model plans from a screenshot, the Mac finds
 //! and checks each named target, the safety gate decides, the action runs,
 //! the screen settles, and the model gets the result with a fresh look.
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -11,14 +11,15 @@ use crate::heard::Said;
 use anyhow::Result;
 use serde_json::{Value, json};
 
-use crate::desktop::Desktop;
+use crate::desktop::{Desktop, View};
 use crate::live::{self, FnCall, Live, Session};
-use crate::protocol::{Event, Mode, Outcome, Receipt, State, TaskConfig, UndoStep};
+use crate::protocol::{Event, Mode, Outcome, Receipt, State, TaskConfig, Typed, UndoStep};
 use crate::safety::{self, Verdict};
 use crate::settle::{Policy, ms, wait_settled_masked};
 use crate::target::{Element, Resolved, match_score, resolve};
 use crate::vision;
 
+mod commit;
 pub mod early;
 mod game;
 mod grid;
@@ -56,12 +57,16 @@ pub struct Control {
     talk_hold: AtomicBool,
     /// Words from the open microphone reached this run.
     hands_free: AtomicBool,
+    /// Files changed since the user was last asked about files; see
+    /// `ask_files`. Kept here, so that a new connection to the planner does
+    /// not start the count again.
+    files_unasked: AtomicUsize,
     pub own_rects: Arc<Mutex<Vec<[f64; 4]>>>,
 }
 
 impl Control {
     pub fn new(own_rects: Arc<Mutex<Vec<[f64; 4]>>>) -> Self {
-        Self { stop: AtomicBool::new(false), over: AtomicBool::new(false), pause: AtomicBool::new(false), hold: Mutex::new(None), said: Mutex::new(Vec::new()), audio: Mutex::new((Vec::new(), false)), partial: Mutex::new(String::new()), last_words: Mutex::new(None), also: Mutex::new(None), gliding: AtomicBool::new(false), talk: Mutex::new(nav::Talk::default()), talk_hold: AtomicBool::new(false), hands_free: AtomicBool::new(false), own_rects }
+        Self { stop: AtomicBool::new(false), over: AtomicBool::new(false), pause: AtomicBool::new(false), hold: Mutex::new(None), said: Mutex::new(Vec::new()), audio: Mutex::new((Vec::new(), false)), partial: Mutex::new(String::new()), last_words: Mutex::new(None), also: Mutex::new(None), gliding: AtomicBool::new(false), talk: Mutex::new(nav::Talk::default()), talk_hold: AtomicBool::new(false), hands_free: AtomicBool::new(false), files_unasked: AtomicUsize::new(0), own_rects }
     }
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
@@ -241,6 +246,11 @@ struct Totals {
     refused: usize,
     held: usize,
     unverified: usize,
+    /// The button that orders, pays, sends or deletes which was pressed
+    /// with no answer on the screen.
+    unsure: Option<String>,
+    /// One was pressed by its place only, and the screen changed.
+    unread: bool,
     undo: Vec<UndoStep>,
     undo_partial: bool,
     reconnects: usize,
@@ -257,6 +267,9 @@ struct Totals {
     /// A navigation request was carried out here: there is no planner's
     /// "done" to check.
     local: bool,
+    /// Files changed directly, which no screenshot has to show.
+    files: Vec<String>,
+    file_calls: usize,
 }
 
 impl Totals {
@@ -270,13 +283,19 @@ impl Totals {
         self.refused += o.refused;
         self.held += o.held;
         self.unverified += o.unverified;
+        self.unsure = self.unsure.take().or_else(|| o.unsure.clone());
+        self.unread |= o.unread;
         self.user_pauses += o.user_pauses;
         self.guard_stops += o.guard_stops;
         self.fence_drops += o.fence_drops;
         self.point_refusals += o.point_refusals;
         self.evidenced_dones += o.evidenced_dones;
         self.local |= o.local;
-        self.undo.extend(o.undo.iter().cloned());
+        // Newest first, across passes too: a file leaves a folder before the
+        // folder goes.
+        self.undo.splice(0..0, o.undo.iter().cloned());
+        self.files.extend(o.files.iter().cloned());
+        self.file_calls += o.file_calls;
         self.undo_partial |= o.undo_partial;
         self.reconnects += o.reconnects;
     }
@@ -306,6 +325,9 @@ struct Run<'a> {
     /// The frontmost app's controls from the last look, reused to resolve
     /// clicks when the control is still where it was.
     cached: Vec<crate::target::Element>,
+    /// Controls of exactly the last name looked for whose place is off the
+    /// screen: their list has scrolled them there.
+    off_view: Vec<crate::target::Element>,
     /// Controls read moments ago (by the instant click check), reused by
     /// the first look so the check costs no second read.
     fresh: Option<(Instant, Vec<crate::target::Element>)>,
@@ -347,6 +369,7 @@ struct Run<'a> {
     /// Text typed this task that no field showed afterwards (the click
     /// before it missed the field): a done is sent back once while it is set.
     typed_missing: Option<String>,
+    commit: Option<commit::Commit>,
     /// An open_app or open_url is running: its settle watches the whole screen.
     opening: bool,
     /// The controls of the last look, by their row number minus one.
@@ -554,10 +577,78 @@ impl Run<'_> {
         self.wait_card(if sure && !self.hands_free() { "confirm" } else { "confirm_unchecked" }, text, r)
     }
 
+    /// Before files are changed. Up to `files::UNASKED` files a task goes
+    /// ahead; the call that passes that number waits for the user, whatever
+    /// the settings say (bypass, hands-free, the countdown), because one
+    /// misheard sentence could move a whole folder. Small calls add up, and
+    /// after a no every further change in the task asks.
+    fn ask_files(&mut self, b: &crate::files::Bulk) -> Option<bool> {
+        let before = self.ctl.files_unasked.load(Ordering::SeqCst);
+        if before + b.files <= crate::files::UNASKED {
+            self.ctl.files_unasked.store(before + b.files, Ordering::SeqCst);
+            return Some(true);
+        }
+        let n = b.count();
+        let (from_vi, from_en) = if b.from.is_empty() { Default::default() } else { (format!(" từ {}", b.from), format!(" from {}", b.from)) };
+        let to = &b.to;
+        let (some, names) = (b.some(true), b.some(false));
+        let text = match b.op.as_str() {
+            "new_folder" => self.tell(&format!("Tạo {n} thư mục: {some}"), &format!("Make {n} folders: {names}")),
+            "copy" => self.tell(&format!("Chép {n} file{from_vi} vào {to}: {some}"), &format!("Copy {n} files{from_en} to {to}: {names}")),
+            "move" => self.tell(&format!("Chuyển {n} file{from_vi} vào {to}: {some}"), &format!("Move {n} files{from_en} to {to}: {names}")),
+            _ => self.tell(&format!("Đổi tên {some} thành {to}"), &format!("Rename {names} to {to}")),
+        };
+        // Small calls that add up: the card says what is done already.
+        let text = if b.files > crate::files::UNASKED { text } else { self.tell(&format!("{text} (việc này đã đổi nhiều file)"), &format!("{text} (this task changed many files already)")) };
+        let go = self.wait_card("confirm_unchecked", &text, [0.0; 4]);
+        // A yes covers this call; the next ones count from nothing again.
+        self.ctl.files_unasked.store(if go == Some(true) { 0 } else { crate::files::UNASKED }, Ordering::SeqCst);
+        go
+    }
+
+    /// `wait_hold` for a click. When the button spends money the card also
+    /// says how much and what pays, and a yes covers only that: if the page
+    /// shows another amount or method by the time the user says Go, a new
+    /// card asks again, and that one never goes ahead by itself.
+    fn wait_click(&mut self, text: &str, names: &[&str], r: [f64; 4], sure: bool) -> Option<bool> {
+        if self.bypass() {
+            return self.wait_hold(text, r, sure);
+        }
+        let at = (r[2] > 0.0).then(|| (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0));
+        let Some(mut pay) = crate::pay::read(names, at, &self.d.window_texts()) else {
+            return self.wait_hold(text, r, sure);
+        };
+        let mut kind = if sure && !self.hands_free() { "confirm" } else { "confirm_unchecked" };
+        let mut ask = text.to_string();
+        loop {
+            if !self.wait_card_paying(kind, &ask, r, Some(pay.clone()))? {
+                return Some(false);
+            }
+            // A page may redraw its total for a moment: one more reading
+            // before asking again.
+            let mut now = crate::pay::read(names, at, &self.d.window_texts()).unwrap_or_default();
+            if !pay.covers(&now) {
+                std::thread::sleep(Duration::from_millis(200));
+                now = crate::pay::read(names, at, &self.d.window_texts()).unwrap_or_default();
+            }
+            if pay.covers(&now) {
+                return Some(true);
+            }
+            kind = "confirm_unchecked";
+            ask = if pay.amount == now.amount { format!("The payment method changed. {text}") } else { format!("The amount changed. {text}") };
+            now.was = if pay.amount == now.amount { String::new() } else { std::mem::take(&mut pay.amount) };
+            pay = now;
+        }
+    }
+
     fn wait_card(&mut self, kind: &str, text: &str, r: [f64; 4]) -> Option<bool> {
+        self.wait_card_paying(kind, text, r, None)
+    }
+
+    fn wait_card_paying(&mut self, kind: &str, text: &str, r: [f64; 4], pay: Option<crate::pay::PayInfo>) -> Option<bool> {
         self.t.held += 1;
         let _ = self.ctl.take_hold();
-        (self.emit)(Event::Hold { kind: kind.to_string(), text: text.to_string(), x: r[0], y: r[1], w: r[2], h: r[3] });
+        (self.emit)(Event::Hold { kind: kind.to_string(), text: text.to_string(), x: r[0], y: r[1], w: r[2], h: r[3], pay });
         self.state(State::Holding, text);
         loop {
             if self.ctl.stopped() {
@@ -749,6 +840,7 @@ impl Run<'_> {
     /// look, then a fresh Accessibility search, then the local pointing model.
     /// Also returns the controls searched, for refusal hints.
     fn locate(&mut self, label: &str, aim: (f64, f64), entry: &mut Value) -> (Resolved, Vec<Element>) {
+        self.off_view.clear();
         let under = self.d.element_at(aim.0, aim.1);
         let on_target = under.as_ref().is_some_and(|u| match_score(label, &u.name) > 0);
         // Try the controls seen at the last look first, and keep the
@@ -770,11 +862,9 @@ impl Run<'_> {
                     all = self.d.elements_near(aim.0, aim.1);
                     // A control scrolled out of view has a frame off screen:
                     // clicking there would hit something else.
-                    let (sw, sh) = self.points;
-                    all.retain(|e| {
-                        let (cx, cy) = e.center();
-                        cx >= 0.0 && cy >= 0.0 && cx <= sw && cy <= sh
-                    });
+                    let (here, off): (Vec<_>, Vec<_>) = all.into_iter().partition(|e| self.on_screen(e.center()));
+                    all = here;
+                    self.off_view = off.into_iter().filter(|e| e.w > 0.0 && e.h > 0.0 && match_score(label, &e.name) == 2).collect();
                 }
                 resolve(label, aim, under.as_ref(), &all)
             }
@@ -795,6 +885,52 @@ impl Run<'_> {
             other => other,
         };
         (r, all)
+    }
+
+    fn on_screen(&self, (x, y): (f64, f64)) -> bool {
+        x >= 0.0 && y >= 0.0 && x <= self.points.0 && y <= self.points.1
+    }
+
+    /// `bring_into_view`, asked only when what is at the control's place is
+    /// not plainly the control itself.
+    fn into_view(&mut self, e: &crate::target::Element, at: (f64, f64)) -> View {
+        if self.on_screen(at) && self.d.element_at(at.0, at.1).is_some_and(|h| h.name == e.name && !h.name.is_empty()) {
+            return View::Seen;
+        }
+        let v = self.d.bring_into_view(e);
+        if v != View::Seen {
+            self.own_input_at = Some(Instant::now());
+        }
+        v
+    }
+
+    /// Whether typing over a field's text only added to it: what it holds now
+    /// is the old text with the new put in.
+    fn only_added(old: &str, new: &str, now: &str) -> bool {
+        !old.trim().is_empty() && !new.is_empty() && now != old && now.match_indices(new).any(|(i, _)| format!("{}{}", &now[..i], &now[i + new.len()..]) == old)
+    }
+
+    /// After typing over a field in a native app: when the old text is still
+    /// there, select it and type once more. Err holds what the field reads
+    /// when that did not help either.
+    fn replaced(&mut self, old: &str, new: &str) -> Result<std::result::Result<bool, String>> {
+        for again in [false, true] {
+            // The app may still be taking the keys in.
+            let t = Instant::now();
+            let mut now = self.d.focused_value().unwrap_or_default();
+            while now != new && t.elapsed() < Duration::from_millis(400) {
+                std::thread::sleep(Duration::from_millis(40));
+                now = self.d.focused_value().unwrap_or_default();
+            }
+            if !Self::only_added(old, new, &now) {
+                return Ok(Ok(again));
+            }
+            if again || !self.d.select_field()? {
+                return Ok(Err(now));
+            }
+            self.d.type_text(new)?;
+        }
+        Ok(Ok(true))
     }
 
     fn glide(&self, find_ms: f64) {
@@ -1164,6 +1300,7 @@ impl Run<'_> {
         if let Some(g) = self.d.guard() {
             let _ = g.check_tool(&call.name);
         }
+        self.before_tool(&call.name);
         let barred = self.d.guard().is_some_and(|g| g.refused.is_some());
         let r = if barred { Ok(Next::Failed(json!({"ok": false}))) } else { self.execute_call(call, think_ms) };
         let refused = self.d.guard().and_then(|g| {
@@ -1186,7 +1323,7 @@ impl Run<'_> {
         // type_text with a label: click that field first, then type. One
         // call instead of two for every field of a form.
         if call.name == "type_text" && a_label(&call.args).is_some() {
-            let click = FnCall { id: call.id.clone(), name: "click".into(), args: json!({"label": call.args["label"], "x": call.args["x"], "y": call.args["y"]}) };
+            let click = FnCall { id: call.id.clone(), name: "click".into(), args: json!({"label": call.args["label"], "x": call.args["x"], "y": call.args["y"], "for_typing": true}) };
             match self.execute(&click, think_ms)? {
                 Next::Ok(_) => {}
                 other => return Ok(other),
@@ -1349,7 +1486,7 @@ impl Run<'_> {
             // Arrow keys in a key-played game (2048) repeat on purpose; a move
             // that did nothing gets a hint instead of ending the game.
             let arrow = call.name == "key" && is_move_key(a["combo"].as_str().unwrap_or(""));
-            if !self.game && !arrow && !matches!(call.name.as_str(), "wait" | "read_text" | "draw" | "ask_user") {
+            if !self.game && !arrow && !matches!(call.name.as_str(), "wait" | "read_text" | "draw" | "ask_user" | "files") {
                 let sig = format!("{}{}", call.name, a);
                 // "Nothing changed" is judged inside the app's own windows:
                 // another app animating (a video, a chat streaming) must not
@@ -1591,7 +1728,16 @@ impl Run<'_> {
                         entry["row"] = a["row"].clone();
                         (Resolved::Click { x, y, what: e.describe(), how: "row", verified: true, el: Some(e) }, Vec::new())
                     }
-                    None => self.locate(&label, aim, entry),
+                    None => match self.locate(&label, aim, entry) {
+                        // Nothing by that name in view, but one in a list
+                        // that has scrolled it off the screen.
+                        (r, all) if mode == Mode::Act && self.off_view.len() == 1 && !matches!(r, Resolved::Click { verified: true, .. }) => {
+                            let e = self.off_view.remove(0);
+                            let (x, y) = e.center();
+                            (Resolved::Click { x, y, what: e.describe(), how: "found by name, scrolled out of view", verified: true, el: Some(e) }, all)
+                        }
+                        found => found,
+                    },
                 };
                 let find = ms(t.elapsed());
                 self.t.find += find;
@@ -1607,6 +1753,23 @@ impl Run<'_> {
                         ));
                     }
                     Resolved::Click { x, y, what, how, verified, el } => (x, y, what, how, verified, el),
+                };
+                // A row that its list has scrolled out of view still has a
+                // place, over or under the list: scroll it there first.
+                let (x, y, el) = match el {
+                    Some(e) if mode == Mode::Act && how != "on target" && e.w * e.h < 40_000.0 => match self.into_view(&e, (x, y)) {
+                        View::Seen if self.on_screen((x, y)) => (x, y, Some(e)),
+                        View::Moved(n) if self.on_screen(n.center()) => {
+                            entry["scrolled_into_view"] = json!(true);
+                            let (x, y) = n.center();
+                            (x, y, Some(n))
+                        }
+                        _ => {
+                            entry["out_of_view"] = json!(true);
+                            return Ok(self.refuse(&label, format!("{label} is scrolled out of view"), format!("not clicked: {label} is scrolled out of view and could not be brought into view. Scroll the list or page it is in with scroll, then look again.")));
+                        }
+                    },
+                    el => (x, y, el),
                 };
                 // Jarhead trick B: before a click on a control found by name,
                 // check that the control is what a click there would reach (a
@@ -1671,6 +1834,19 @@ impl Run<'_> {
                 let mut verdict = safety::click_verdict(&label, &name, &role, verified, self.cfg.strict);
                 if self.cfg.confirm_all && verdict == Verdict::Free {
                     verdict = Verdict::Hold(format!("Click “{shown}”"));
+                }
+                // Nothing here could read the button: the task's words, or
+                // the planner, who sees the picture, say what it may do.
+                let typing = a["for_typing"].as_bool() == Some(true);
+                let blind = !verified && !right && !typing && (a["commits"].as_bool() == Some(true) || crate::pay::orders(&self.cfg.task));
+                if blind && verdict == Verdict::Free {
+                    verdict = Verdict::Hold(self.tell(&format!("Bấm “{shown}”? Tôi không đọc được nút này, nó có thể đặt hàng hoặc trả tiền"), &format!("Click “{shown}”? I cannot read this button; it may order or pay")));
+                }
+                // Not a field, a tick box or a row that only bears such a name.
+                let holds_state = matches!(role.as_str(), "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField" | "AXCheckBox" | "AXRadioButton" | "AXSwitch" | "AXPopUpButton" | "AXRow" | "AXHeading" | "AXTab");
+                let commits = !right && !typing && !holds_state && (a["commits"].as_bool() == Some(true) || self.commits(&[&label, &name]));
+                if mode == Mode::Act && self.repeats_commit(Some((x, y)), commits) {
+                    return Ok(Next::Failed(self.not_again()));
                 }
                 if verdict == Verdict::Free && mode == Mode::Act && (safety::plain_commit(&label) || safety::plain_commit(&name)) && self.risky_click(&shown, (x, y), &all, entry) {
                     verdict = Verdict::Hold(format!("Click “{shown}”"));
@@ -1760,7 +1936,7 @@ impl Run<'_> {
                                 Some(true) => {}
                             }
                         } else if let Verdict::Hold(text) = &verdict {
-                            match self.wait_hold(text, rect, verified) {
+                            match self.wait_click(text, &[&label, &name], rect, verified) {
                                 None => return Ok(Next::End(Outcome::Stopped, "Stopped".into())),
                                 Some(false) => return Ok(Next::Failed(json!({"ok": false, "error": "the user said no to this action"}))),
                                 Some(true) => {}
@@ -1781,6 +1957,7 @@ impl Run<'_> {
                         let page_field = is_browser(&app) && matches!(role.as_str(), "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField");
                         let background = self.cfg.background && !needs_real_input(&app) && !page_field;
                         let mut by_ax = false;
+                        let pressing = if commits || blind { self.before_commit(&shown, Some((x, y)), verified, !commits) } else { None };
                         let fancy = button == "middle" || !mods.is_empty();
                         let plain = !right && count == 1 && !fancy;
                         let (changed, settle) = self.act(at, self.policy, |d| {
@@ -1823,7 +2000,9 @@ impl Run<'_> {
                         entry["pointer_after"] = json!(self.d.cursor());
                         entry["settle_ms"] = json!(settle.round());
                         entry["reaction_ms"] = json!(self.last_reaction.map(|r| r.round()));
-                        Ok(Next::Ok(json!({"ok": true, "clicked": what, "how": how, "verified": verified, "screen_changed_percent": round1(changed)})))
+                        let mut result = json!({"ok": true, "clicked": what, "how": how, "verified": verified, "screen_changed_percent": round1(changed)});
+                        self.after_commit(pressing, &mut result);
+                        Ok(Next::Ok(result))
                     }
                 }
             }
@@ -2073,6 +2252,15 @@ impl Run<'_> {
                         }
                     }
                 }
+                // Unseen: a browser that says nothing about its page.
+                let commits = match &button {
+                    Some(b) if b.role == UNSEEN => self.commits(&["OK"]),
+                    Some(b) => self.commits(&[&b.name]),
+                    None => false,
+                };
+                if mode == Mode::Act && self.repeats_commit(None, commits) {
+                    return Ok(Next::Failed(self.not_again()));
+                }
                 if self.cfg.confirm_all && verdict == Verdict::Free {
                     verdict = Verdict::Hold(if typing { format!("Type “{}”", v.trim_end()) } else { format!("Press {v}") });
                 }
@@ -2091,7 +2279,8 @@ impl Run<'_> {
                     Mode::Guide => Ok(Next::Ok(self.wait_for_user(&caption)?)),
                     Mode::Act => {
                         if let Verdict::Hold(text) = &verdict {
-                            match self.wait_hold(text, r, true) {
+                            let names: Vec<&str> = button.iter().filter(|b| b.role != UNSEEN).map(|b| b.name.as_str()).collect();
+                            match self.wait_click(text, &names, r, true) {
                                 None => return Ok(Next::End(Outcome::Stopped, "Stopped".into())),
                                 Some(false) => return Ok(Next::Failed(json!({"ok": false, "error": "the user said no to this action"}))),
                                 Some(true) => {}
@@ -2129,11 +2318,22 @@ impl Run<'_> {
                         if by_grid {
                             entry["grid_settle"] = json!(true);
                         }
+                        // A native field is selected through Accessibility: in an
+                        // app without an Edit menu Cmd+A selects nothing, and the
+                        // new name went behind the old one in a save panel.
+                        let native = replace && !is_browser(&app);
+                        let old = if native { self.d.focused_value().unwrap_or_default() } else { String::new() };
+                        let pressing = if commits { self.before_commit(&button.as_ref().filter(|b| b.role != UNSEEN).map_or(v.clone(), |b| safety::short(&b.name)), None, button.as_ref().is_some_and(|b| b.role != UNSEEN), false) } else { None };
+                        // Undo takes out exactly what this typing put in. An
+                        // app joins typed runs into one step of its own Undo,
+                        // the ones of earlier tasks and the user's own too.
+                        let in_text = typing && app != "Finder" && !needs_real_input(&app) && !is_browser(&app) && focused.as_ref().is_some_and(|e| e.role.contains("Text") || e.role == "AXComboBox");
+                        let before = if in_text { self.d.focused_value().filter(|t| t.len() <= UNDO_TEXT) } else { None };
                         let pressed = if by_grid {
                             self.key_by_grid(&v)
                         } else {
                             self.act((-9999, -9999), policy, |d| {
-                            if replace {
+                            if replace && !(native && d.select_field()?) {
                                 d.key("cmd+a")?;
                             }
                             // Background typing goes straight into the focused
@@ -2151,9 +2351,15 @@ impl Run<'_> {
                             Ok(r) => r,
                             Err(e) => return Ok(Next::Failed(json!({"ok": false, "error": format!("{e:#}")}))),
                         };
-                        if typing {
+                        if typing && app == "Finder" {
+                            // A path or a search there is nothing to undo, and
+                            // Finder's Undo would put back the user's own last
+                            // move or delete.
+                            self.t.undo_partial = true;
+                        } else if typing {
                             // Apps undo a typed run in one step, in the window it went to.
-                            self.t.undo.insert(0, UndoStep::Keys { app: app.clone(), combo: "cmd+z".into(), window });
+                            let text = before.and_then(|before| self.d.focused_value().filter(|t| t.len() <= UNDO_TEXT && *t != before).map(|after| Typed { before, after }));
+                            self.t.undo.insert(0, UndoStep::Keys { app: app.clone(), combo: "cmd+z".into(), window, text });
                         } else if safety::risky_key(&v) || v.contains("return") || v.contains("enter") {
                             self.t.undo_partial = true;
                         }
@@ -2163,12 +2369,24 @@ impl Run<'_> {
                         }
                         entry["settle_ms"] = json!(settle.round());
                         entry["reaction_ms"] = json!(self.last_reaction.map(|r| r.round()));
+                        if native {
+                            match self.replaced(&old, &v)? {
+                                Ok(again) => {
+                                    if again {
+                                        entry["replaced_again"] = json!(true);
+                                    }
+                                }
+                                // Ends this reply: Return would save the wrong name.
+                                Err(now) => return Ok(Next::Failed(json!({"ok": false, "field_now_reads": now.chars().take(160).collect::<String>(), "error": format!("the old text is still in the field: it reads “{}”, not “{}”. Clear the field first, check what it reads, and only then press return or a button", safety::short(&now), safety::short(&v))}))),
+                            }
+                        }
                         // Shortcuts keeps a new name only after Return.
                         if typing && replace && app == "Shortcuts" && focused.as_ref().is_some_and(|e| e.name.contains("Name")) {
                             let _ = self.d.key("return");
                             entry["pressed_return"] = json!(true);
                         }
                         let mut result = json!({"ok": true, "screen_changed_percent": round1(changed)});
+                        self.after_commit(pressing, &mut result);
                         // Typing that went nowhere: nothing that takes text had
                         // the focus and the screen barely moved (a new document
                         // whose window was not focused yet).
@@ -2395,6 +2613,38 @@ impl Run<'_> {
                 }
                 Ok(Next::Ok(json!({"ok": false, "appeared": false, "note": format!("{want:?} did not appear in {} s", limit.as_secs())})))
             }
+            "files" => {
+                self.t.file_calls += 1;
+                let listing = a["op"].as_str() == Some("list");
+                if mode != Mode::Act && !listing {
+                    return Ok(Next::Ok(json!({"ok": true, "dry_run": true})));
+                }
+                if !crate::files::on() || self.private().is_some() || safety::is_excluded("Finder", &self.cfg.excluded_apps) {
+                    return Ok(Next::Failed(json!({"ok": false, "error": "not done: the user's settings keep Oxidive away from files here"})));
+                }
+                if !listing {
+                    self.state(State::Acting, self.tell("Đang sắp xếp file", "Working on files"));
+                }
+                let ctl = self.ctl;
+                let mut undo = Vec::new();
+                let Some(root) = self.d.files_root() else {
+                    return Ok(Next::Failed(json!({"ok": false, "error": "not done: there are no files here"})));
+                };
+                let r = crate::files::run(a, &root, &|| ctl.stopped(), &mut |b| self.ask_files(b), &mut undo);
+                if ctl.stopped() && undo.is_empty() && r.is_err() {
+                    return Ok(Next::End(Outcome::Stopped, "Stopped".into()));
+                }
+                self.t.undo.splice(0..0, undo.into_iter().rev());
+                Ok(match r {
+                    Ok((v, said)) => {
+                        if !said.is_empty() {
+                            self.t.files.push(said);
+                        }
+                        Next::Ok(v)
+                    }
+                    Err(e) => Next::Failed(json!({"ok": false, "error": format!("{e:#}")})),
+                })
+            }
             "clipboard" => {
                 let write = a["text"].as_str();
                 if let Some(t) = write {
@@ -2448,6 +2698,9 @@ impl Run<'_> {
             }
             "done" => {
                 let summary = a["summary"].as_str().unwrap_or("").to_string();
+                if mode == Mode::Act && self.answered_late() {
+                    return Ok(Next::Failed(json!({"ok": false, "error": "not yet: the screen has changed since you last looked. Look again, then call done and say what it shows now. Do not press the button again."})));
+                }
                 // NOCA's evidence-gated completion: one {label, expect} per
                 // part of the request, each read back by Oxidive. All of
                 // them showing is the proof, so the part-by-part bounce and
@@ -2533,7 +2786,10 @@ impl Run<'_> {
                 // Skipped when the model already read the result back after
                 // its last change: the check would only repeat that (and on a
                 // rename once argued for a minute over a name it had read).
-                if mode == Mode::Act && self.t.actions >= 5 && !self.requirements_checked && !self.read_since_change && !evidenced {
+                // Nor when all of it was direct file work, whose results are
+                // exact (this done is an action too).
+                let only_files = !self.t.files.is_empty() && self.t.file_calls + 1 >= self.t.actions;
+                if mode == Mode::Act && self.t.actions >= 5 && !only_files && !self.requirements_checked && !self.read_since_change && !evidenced {
                     self.requirements_checked = true;
                     let how = if evidence_on() {
                         "If the screen already shows everything, call done again at once with evidence: one {label, expect} per part, where it shows now and what it reads."
@@ -2720,6 +2976,10 @@ impl Run<'_> {
                 if mode != Mode::Act {
                     return Ok(Next::Ok(json!({"ok": true, "dry_run": mode == Mode::DryRun})));
                 }
+                let commits = safety::commits(&last);
+                if self.repeats_commit(None, commits) {
+                    return Ok(Next::Failed(self.not_again()));
+                }
                 if safety::risky(&last) {
                     match self.wait_hold(&format!("Choose {}", path.join(" › ")), [-1.0, -1.0, 0.0, 0.0], true) {
                         None => return Ok(Next::End(Outcome::Stopped, "Stopped".into())),
@@ -2729,6 +2989,7 @@ impl Run<'_> {
                 }
                 self.state(State::Acting, caption);
                 let mut found = Ok(());
+                let pressing = if commits { self.before_commit(&last, None, true, false) } else { None };
                 let (changed, settle) = self.act((-9999, -9999), self.policy, |d| {
                     found = d.choose_menu(&path)?;
                     Ok(())
@@ -2738,7 +2999,9 @@ impl Run<'_> {
                 match found {
                     Ok(()) => {
                         self.t.undo_partial = true;
-                        Ok(Next::Ok(json!({"ok": true, "chosen": path.join(" > "), "screen_changed_percent": round1(changed)})))
+                        let mut result = json!({"ok": true, "chosen": path.join(" > "), "screen_changed_percent": round1(changed)});
+                        self.after_commit(pressing, &mut result);
+                        Ok(Next::Ok(result))
                     }
                     Err(names) => Ok(Next::Failed(json!({"ok": false, "error": format!("no such menu item; at that level the menu has: {}", names.join(", "))}))),
                 }
@@ -3297,7 +3560,7 @@ impl Run<'_> {
         let jpeg = self.look().ok()?;
         let t = Instant::now();
         let context = format!("A screenshot of a Mac taken right after an assistant worked on this task for the user: {}
-The assistant reports: {summary}", self.cfg.task.trim());
+The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.files));
         let p = crate::decision::yes_probability(&url, &key, &jpeg, &context, "Does this screen show that the task has been completed as asked (or, for a question, that the answer is on screen)?");
         entry["done_check_ms"] = json!(ms(t.elapsed()).round());
         let p = p.map_err(|e| entry["done_check_error"] = json!(format!("{e:#}"))).ok()?;
@@ -4468,7 +4731,9 @@ The assistant reports: {summary}", self.cfg.task.trim());
                                 // A done that follows actions in the same reply was
                                 // decided before their effect was seen: make the
                                 // model look first.
-                                Next::Done(_) if i > 0 && self.cfg.mode != Mode::DryRun => {
+                                // (Direct file work says exactly what it did, and a
+                                // failure ends the reply before its done.)
+                                Next::Done(_) if i > 0 && self.cfg.mode != Mode::DryRun && !calls[..i].iter().all(|c| c.name == "files" && c.args["op"].as_str() != Some("list")) => {
                                     results.push((call.clone(), json!({"ok": false, "error": "not finished yet: check the new screenshot first, then call done only if the request is really complete"})));
                                     break;
                                 }
@@ -4591,6 +4856,9 @@ The assistant reports: {summary}", self.cfg.task.trim());
     }
 }
 
+/// The longest field text kept to undo typing, in bytes.
+const UNDO_TEXT: usize = 400_000;
+
 /// Reverse a run's changes, newest first. A toggle is clicked again only if
 /// the same control is still under that point. Returns what was done.
 pub fn run_undo(steps: &[UndoStep], d: &mut dyn Desktop, emit: &dyn Fn(Event)) -> Result<String> {
@@ -4598,11 +4866,23 @@ pub fn run_undo(steps: &[UndoStep], d: &mut dyn Desktop, emit: &dyn Fn(Event)) -
     let mut skipped = 0;
     for s in steps {
         match s {
-            UndoStep::Keys { app, window, .. } => {
+            UndoStep::MoveBack { .. } | UndoStep::RemoveCopy { .. } | UndoStep::RemoveFolder { .. } => {
+                if d.files_root().is_some_and(|root| crate::files::undo(s, &root)) { done += 1 } else { skipped += 1 }
+                // Nothing on the screen to wait for.
+                continue;
+            }
+            UndoStep::Keys { app, window, text, .. } => {
                 emit(Event::State { state: State::Acting, text: format!("Undo in {app}"), step: done + 1, elapsed_ms: 0 });
-                match d.undo_in(app, window) {
-                    Ok(()) => done += 1,
-                    Err(_) => skipped += 1,
+                let ok = match text.as_ref().and_then(|t| Some((t, d.field_text(app, window)?))) {
+                    // The app's own Undo could take more with it, so it is not
+                    // used where the text itself can be read.
+                    Some((t, now)) => t.reverse(&now).is_some_and(|(at, len, old)| d.replace_text(app, at, len, &old).is_ok()),
+                    None => d.undo_in(app, window).is_ok(),
+                };
+                if ok {
+                    done += 1;
+                } else {
+                    skipped += 1;
                 }
             }
             UndoStep::Toggle { app, name, x, y } => {
@@ -4735,6 +5015,7 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         pointer: None,
         refusals: Vec::new(),
         cached: Vec::new(),
+        off_view: Vec::new(),
         fresh: None,
         call_started: Instant::now(),
         cmd_to_act: None,
@@ -4752,6 +5033,7 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         seen_text: String::new(),
         quotes_checked: false,
         typed_missing: None,
+        commit: None,
         last_field: None,
         last_click: String::new(),
         weak_done_asked: false,
@@ -4828,6 +5110,11 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
             Err(e) => return (Outcome::Failed, format!("{e:#}"), run.t),
         }
     }
+    if !cfg.spoken && crate::instant::is_undo(&cfg.task) && run.undoes_files() {
+        run.t.local = true;
+        let (o, s) = run.undo_files(false).unwrap_or_else(|e| (Outcome::Failed, format!("{e:#}")));
+        return (o, s, run.t);
+    }
     // Voice navigation: here and at once, or handed over when unsure.
     if let Some(n) = crate::nav::parse(&cfg.task).filter(|_| !cfg.spoken && !cfg.game) {
         match run.run_nav(&n) {
@@ -4868,6 +5155,7 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         Err(_) if run.ctl.stopped() => (Outcome::Stopped, "Stopped".into()),
         Err(e) => (Outcome::Failed, format!("{e:#}")),
     };
+    let (outcome, summary) = run.end_commit(outcome, summary);
     (outcome, summary, run.t)
 }
 
@@ -4927,7 +5215,12 @@ fn fence_on() -> bool {
 
 /// Ask the stronger model whether the screen shows the task complete.
 /// Some(what is missing) when it is not; None when it is, or the check failed.
-fn strong_check(cfg: &TaskConfig, d: &mut dyn Desktop, summary: &str) -> Option<String> {
+/// What was done to files directly, for a check that sees only the screen.
+fn files_note(files: &[String]) -> String {
+    if files.is_empty() { String::new() } else { format!("\nThese file changes are certain, whatever the screen shows: {}", files.join("; ")) }
+}
+
+fn strong_check(cfg: &TaskConfig, d: &mut dyn Desktop, summary: &str, files: &[String]) -> Option<String> {
     use base64::Engine as _;
     let f = d.grab().ok()?;
     let jpeg = vision::encode_jpeg(&f, None, 1280, 70).ok()?;
@@ -4938,9 +5231,9 @@ fn strong_check(cfg: &TaskConfig, d: &mut dyn Desktop, summary: &str) -> Option<
         "response_format": {"type": "json_object"},
         "messages": [{"role": "user", "content": [
             {"type": "text", "text": format!(
-                "A Mac assistant was asked: {}\nIt says it finished: {summary}\nLook at the screenshot of the Mac now. Is every part of the request visibly done, and is the answer it gave supported by what is on screen? \
+                "A Mac assistant was asked: {}\nIt says it finished: {summary}{}\nLook at the screenshot of the Mac now. Is every part of the request visibly done, and is the answer it gave supported by what is on screen? \
                  Reply as JSON: {{\"complete\": true or false, \"missing\": \"what is not done or not supported, in a few words\"}}. Say complete only when the screen shows it.",
-                cfg.task)},
+                cfg.task, files_note(files))},
             {"type": "image_url", "image_url": {"url": img}}
         ]}]
     });
@@ -4995,9 +5288,11 @@ pub fn run_task(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &
     let (mut outcome, mut summary, mut t) = run_once(cfg, planner, d, ctl, policy, emit);
     // Escalation: Gemini Live goes first; only if it gets nowhere does the
     // stronger planner take over, from the screen as it is now.
+    // Neither after a press that orders, pays, sends or deletes and that
+    // nothing on the screen answered: a second planner would press it again.
     // A recipe replays a recorded run step by step, each target found again
     // by name. If the screen is not what it expects, Gemini Live takes over.
-    if cfg.recipe_fallback && cfg.planner_url.starts_with("replay:") && outcome != Outcome::Done && !ctl.stopped() {
+    if cfg.recipe_fallback && cfg.planner_url.starts_with("replay:") && outcome != Outcome::Done && t.unsure.is_none() && !ctl.stopped() {
         let mut live_cfg = cfg.clone();
         live_cfg.planner_url = String::new();
         live_cfg.recipe_fallback = false;
@@ -5020,11 +5315,11 @@ pub fn run_task(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &
     let cli_escalate = crate::cli_planner::parse(&cfg.escalate_model).is_some();
     if !t.local && cfg.verify_done && !cli_escalate && !cfg.escalate_model.trim().is_empty() && !ctl.stopped() && outcome == Outcome::Done && cfg.mode == Mode::Act {
         emit(Event::State { state: State::Thinking, text: format!("Checking the result with {}", cfg.escalate_model), step: t.actions, elapsed_ms: start.elapsed().as_millis() as u64 });
-        if let Some(missing) = strong_check(cfg, d, &summary) {
+        if let Some(missing) = strong_check(cfg, d, &summary, &t.files) {
             doubt = missing;
         }
     }
-    if !t.local && !cfg.escalate_model.trim().is_empty() && !ctl.stopped() && (went_nowhere(&outcome, &summary) || !doubt.is_empty()) {
+    if !t.local && t.unsure.is_none() && !cfg.escalate_model.trim().is_empty() && !ctl.stopped() && (went_nowhere(&outcome, &summary) || !doubt.is_empty()) {
         if !doubt.is_empty() {
             summary = format!("{summary} (a check found this not finished: {doubt})");
         }
@@ -5092,6 +5387,10 @@ pub(crate) fn text_lane() -> bool {
 /// One line per planner turn in ~/Library/Logs/Oxidive/turn-trace.log (only
 /// when that file exists): model time, settle, look, fast or full, keys.
 fn turn_trace(v: &Value) {
+    // Tests run in the user's account: their turns do not go into that log.
+    if cfg!(test) {
+        return;
+    }
     let file = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Library/Logs/Oxidive/turn-trace.log");
     if file.exists() {
         let _ = std::fs::OpenOptions::new().append(true).open(&file).and_then(|mut f| std::io::Write::write_all(&mut f, format!("{v}\n").as_bytes()));

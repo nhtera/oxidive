@@ -75,6 +75,17 @@ pub struct Inputs {
     pub wheel: u64,
 }
 
+/// Whether a control can be seen where Accessibility says it is.
+#[derive(Debug, Clone, PartialEq)]
+pub enum View {
+    /// In view, or nothing says otherwise.
+    Seen,
+    /// Now in view, at this place.
+    Moved(Element),
+    /// Out of view, and it could not be scrolled there.
+    Hidden,
+}
+
 pub trait Desktop {
     /// The last look before input is sent. None for a desktop that is only a
     /// page of its own (no system input).
@@ -186,12 +197,31 @@ pub trait Desktop {
     fn hit_ok(&mut self, _x: f64, _y: f64, _el: &Element) -> Option<bool> {
         None
     }
+    /// The home folder the files tool works in; None: no files here.
+    fn files_root(&mut self) -> Option<std::path::PathBuf> {
+        Some(crate::files::home())
+    }
+    /// A control that its list or page has scrolled out of view still has a
+    /// place, where a click would hit something else: scroll it into view.
+    fn bring_into_view(&mut self, _el: &Element) -> View {
+        View::Seen
+    }
+    /// Select everything in the focused one-line field, and say whether it is
+    /// selected. False when the field does not tell.
+    fn select_field(&mut self) -> Result<bool> {
+        Ok(false)
+    }
     fn elements_near(&mut self, _x: f64, _y: f64) -> Vec<Element> {
         self.elements()
     }
     /// Elements of the front window only, without the menu bar: quicker,
     /// for reading a grid of texts between key presses. Defaults to elements().
     fn window_elements(&mut self) -> Vec<Element> {
+        self.elements()
+    }
+    /// Every short text and control the window shows, with its place, for
+    /// reading what a payment page says. Defaults to elements().
+    fn window_texts(&mut self) -> Vec<Element> {
         self.elements()
     }
     /// The app (process) that owns the element at a point: a privacy prompt
@@ -380,6 +410,15 @@ pub trait Desktop {
     /// A click there reaches that window, whatever the last look showed.
     fn top_window_at(&mut self, _x: f64, _y: f64) -> Option<TopWindow> {
         None
+    }
+    /// The text of the field in use in an app's window, brought forward
+    /// inside its app first (never a password field).
+    fn field_text(&mut self, _app: &str, _window: &str) -> Option<String> {
+        None
+    }
+    /// Put `with` in place of `len` UTF-16 units from `at` in that field.
+    fn replace_text(&mut self, app: &str, _at: usize, _len: usize, _with: &str) -> Result<()> {
+        anyhow::bail!("{app} does not take text this way")
     }
     /// Undo in a given app and window by the app's own Edit > Undo, so the
     /// command reaches that window whatever has keyboard focus. Falls back

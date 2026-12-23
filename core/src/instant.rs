@@ -86,6 +86,11 @@ pub fn spoken(text: &str) -> Option<&'static str> {
     shortcut(&s)
 }
 
+/// "Hoàn tác", "quay lại bước trước", "undo" and nothing else.
+pub fn is_undo(text: &str) -> bool {
+    spoken(text) == Some("cmd+z")
+}
+
 /// "Hoàn tất" said alone: how the Vietnamese recognizer often spells "hoàn
 /// tác" (8 of 20 said quietly). It also means "finish", so the user is asked.
 pub fn maybe_undo(text: &str) -> bool {
@@ -121,7 +126,15 @@ pub fn parse(text: &str) -> Option<Vec<(String, Value)>> {
     for p in ["type ", "gõ ", "nhập "] {
         if s.starts_with(p) {
             let words = original[original.char_indices().nth(p.chars().count()).map(|(i, _)| i).unwrap_or(original.len())..].trim();
+            let quoted = words.len() > 1 && words.starts_with(['"', '“']) && words.ends_with(['"', '”']);
             let words = words.trim_matches('"').trim_matches('“').trim_matches('”');
+            // "Gõ số 1 trong TextEdit", "gõ dòng “abc” vào ghi chú": where, or
+            // which part, is not to be typed. The planner sorts that out.
+            let w = format!(" {} ", norm(words));
+            let place = [" trong ", " vào ", " ở ", " in ", " into ", " on "].iter().any(|p| w.contains(p));
+            if words.contains(['"', '“', '”']) || (place && !quoted) {
+                return None;
+            }
             if !words.is_empty() {
                 return Some(vec![("type_text".into(), json!({"text": words}))]);
             }
@@ -202,6 +215,10 @@ mod tests {
         assert_eq!(first("open github.com/trending").unwrap().1["url"], "https://github.com/trending");
         assert_eq!(first("Type Hello, World"), Some(("type_text".into(), json!({"text": "Hello, World"}))));
         assert_eq!(first("gõ xin chào"), Some(("type_text".into(), json!({"text": "xin chào"}))));
+        for t in ["Gõ số 1 trong TextEdit", "gõ dòng “để hoàn tác” trong TextEdit", "nhập tên vào ô tìm kiếm", "type hello in Notes"] {
+            assert!(parse(t).is_none(), "{t}: the place is not typed");
+        }
+        assert_eq!(first("gõ “tôi ở trong nhà”"), Some(("type_text".into(), json!({"text": "tôi ở trong nhà"}))));
         assert_eq!(first("please zoom in"), Some(("key".into(), json!({"combo": "cmd+="}))));
     }
 

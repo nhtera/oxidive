@@ -180,11 +180,15 @@ impl Run<'_> {
             Ok(f) => f,
             Err(e) => return Ok(Next::Failed(json!({"ok": false, "error": format!("{e:#}")}))),
         };
+        let commits = self.commits(&[&want, &found.name]);
+        if mode == Mode::Act && self.repeats_commit(None, commits) {
+            return Ok(Next::Failed(self.not_again()));
+        }
         // The same local checks as a click on screen, from the element's real name.
         match safety::click_verdict(&want, &found.name, if found.password { "AXSecureTextField" } else { "AXButton" }, true, false) {
             Verdict::Refuse(why) => return Ok(self.refuse(&want, format!("I won't click {want}: {why}"), format!("not clicked: {why}"))),
             Verdict::Hold(text) if mode == Mode::Act => {
-                let answer = if self.injected && self.cfg.injection_guard { self.wait_card("injection", &format!("The screen had instructions written for an AI. {text}?"), [-1.0, -1.0, 0.0, 0.0]) } else { self.wait_hold(&text, [-1.0, -1.0, 0.0, 0.0], true) };
+                let answer = if self.injected && self.cfg.injection_guard { self.wait_card("injection", &format!("The screen had instructions written for an AI. {text}?"), [-1.0, -1.0, 0.0, 0.0]) } else { self.wait_click(&text, &[&want, &found.name], [-1.0, -1.0, 0.0, 0.0], true) };
                 match answer {
                     Some(true) => {}
                     Some(false) => return Ok(Next::Failed(json!({"ok": false, "error": "the user said no to this click"}))),
@@ -200,6 +204,7 @@ impl Run<'_> {
         }
         self.state(State::Acting, caption);
         let mut res = Ok(());
+        let pressing = if commits { self.before_commit(safety::short(&found.name).as_str(), None, true, false) } else { None };
         let (changed, settle) = self.act((-9999, -9999), self.policy, |_| {
             res = chrome::with_link(app, |c| c.click_found(page));
             Ok(())
@@ -207,7 +212,11 @@ impl Run<'_> {
         entry["settle_ms"] = json!(settle.round());
         self.web_sent.clear();
         match res {
-            Ok(()) => Ok(Next::Ok(json!({"ok": true, "clicked": found.name, "role": found.role, "screen_changed_percent": round1(changed)}))),
+            Ok(()) => {
+                let mut result = json!({"ok": true, "clicked": found.name, "role": found.role, "screen_changed_percent": round1(changed)});
+                self.after_commit(pressing, &mut result);
+                Ok(Next::Ok(result))
+            }
             Err(e) => Ok(Next::Failed(json!({"ok": false, "error": format!("{e:#}")}))),
         }
     }

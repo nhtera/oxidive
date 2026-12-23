@@ -105,7 +105,7 @@ const GEMINI_OPENAI: &str = "https://generativelanguage.googleapis.com/v1beta/op
 /// typed tasks, and never for instant commands or replays. Returns a note
 /// for the user when it switched.
 fn route(cfg: &mut TaskConfig) -> Option<String> {
-    if !cfg.route || cfg.spoken || !cfg.planner_url.trim().is_empty() || oxidive_core::instant::parse(&cfg.task).is_some() {
+    if !cfg.route || cfg.spoken || !cfg.planner_url.trim().is_empty() || oxidive_core::instant::is_undo(&cfg.task) || oxidive_core::instant::parse(&cfg.task).is_some() {
         return None;
     }
     let nav = oxidive_core::nav::parse(&cfg.task).is_some();
@@ -262,8 +262,9 @@ fn serve(fake: bool) -> Result<()> {
         let url = std::env::var("OXIDIVE_LIVE_URL").unwrap_or_else(|_| GOOGLE_WS.to_string());
         std::thread::spawn(move || oxidive_core::voice::run(&url, voice_rx, &*emit));
     }
-    // The last run's undo plan, kept for an Undo from the receipt card.
-    let last_undo: Arc<Mutex<Vec<UndoStep>>> = Arc::new(Mutex::new(Vec::new()));
+    // The last run's undo plan and when it ended, kept for an Undo from the
+    // receipt card, or for "hoàn tác" right after work on files.
+    let last_undo: Arc<Mutex<(Vec<UndoStep>, std::time::Instant)>> = Arc::new(Mutex::new((Vec::new(), std::time::Instant::now())));
     let mut current: Option<(Arc<Control>, std::thread::JoinHandle<()>)> = None;
     // Held by a task for as long as its thread lives, so two never act at once.
     let turn: Arc<Mutex<()>> = Arc::new(Mutex::new(()));
@@ -309,6 +310,10 @@ fn serve(fake: bool) -> Result<()> {
                             return;
                         }
                     };
+                    if let Ok(u) = undo2.lock() {
+                        cfg.last_files = files_to_undo(&u.0);
+                        cfg.last_files_old = u.1.elapsed().as_secs() >= 120;
+                    }
                     let rec = recorder(&cfg.task);
                     let emit3 = emit2.clone();
                     let c3 = c2.clone();
@@ -338,7 +343,11 @@ fn serve(fake: bool) -> Result<()> {
                         Ok((planner, _mock, mut d)) => {
                             let r = run_task(&cfg, &planner, d.as_mut(), &c2, Policy::default(), &log);
                             if let Ok(mut u) = undo2.lock() {
-                                *u = r.undo;
+                                // "Hoàn tất" asked about, or nothing heard: the
+                                // task before is still the last one that did anything.
+                                if r.actions > 0 || !r.undo.is_empty() {
+                                    *u = (r.undo, std::time::Instant::now());
+                                }
                             }
                         }
                         Err(e) => {
@@ -446,7 +455,7 @@ fn serve(fake: bool) -> Result<()> {
                     emit(Event::Error { text: "stop the running task before undoing".into() });
                     continue;
                 }
-                let steps = last_undo.lock().map(|mut u| std::mem::take(&mut *u)).unwrap_or_default();
+                let steps = last_undo.lock().map(|mut u| std::mem::take(&mut u.0)).unwrap_or_default();
                 if steps.is_empty() {
                     emit(Event::Error { text: "nothing to undo".into() });
                     continue;
@@ -469,6 +478,12 @@ fn serve(fake: bool) -> Result<()> {
         let _ = h.join();
     }
     Ok(())
+}
+
+/// The whole undo plan of the last task that did anything, when it worked on
+/// files.
+fn files_to_undo(steps: &[UndoStep]) -> Vec<UndoStep> {
+    if steps.iter().any(UndoStep::is_file) { steps.to_vec() } else { Vec::new() }
 }
 
 /// Wait up to 2 s for the task before this one, which was told to stop.
@@ -509,6 +524,23 @@ fn stand_in(labels: &str) -> Result<MockServer> {
     let mut script: Vec<Turn> = labels.split(',').map(|l| calls(&[("click", json!({"label": l.trim(), "x": 500, "y": 500}))])).collect();
     script.push(calls(&[("done", json!({"summary": "stand-in script finished"}))]));
     mock_server(script, Duration::from_millis(300))
+}
+
+/// One call of the files tool, without a planner: `files '{"op":…}'`. Only in
+/// a test copy that was built for one temporary folder, to show that it
+/// reaches nothing else. Every question is answered yes.
+fn files(args: &[String]) -> Result<()> {
+    use oxidive_core::files;
+    if files::BUILT_FOR.is_none() {
+        bail!("only for a test copy built with OXIDIVE_BUILD_FILES_ROOT");
+    }
+    let call: serde_json::Value = serde_json::from_str(args.get(1).context("give the call as JSON")?)?;
+    let mut undo = Vec::new();
+    match files::run(&call, &files::home(), &|| false, &mut |b| { println!("ASKED: {} {} files, {} to {}", b.op, b.count(), b.from, b.to); Some(true) }, &mut undo) {
+        Ok((v, _)) => println!("{v}"),
+        Err(e) => println!("REFUSED: {e:#}"),
+    }
+    Ok(())
 }
 
 /// One task from a terminal. Live clicking needs `--mode act`.
@@ -1326,6 +1358,7 @@ fn main() -> Result<()> {
         Some("point") => point(&args),
         Some("doctor") => doctor(),
         Some("models") => models(&args),
+        Some("files") => files(&args),
         // Checks the panic hook: oxidive-core panic-test
         Some("panic-test") => panic!("panic-test asked for a panic"),
         Some("reflex") => reflex(&args, fake),

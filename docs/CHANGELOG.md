@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.12.29, 2026-12-23
+
+- "Done" needs proof when a task orders, pays, sends or deletes. After such a button is pressed, Oxidive checks that the window answered: its texts, its title, its windows or, when the page cannot be read, its picture. It waits up to 6 seconds. If nothing changed it says "I pressed … but did not see the page change. Please check it", and neither it nor a stronger model that takes over presses the button again. When it could press a button only by its place, it says so.
+- A button that cannot be read asks first when the task is an order or a payment, or when the model sees on the picture that the click would order, pay, send or delete. As before, "never ask" in Settings turns this question off.
+- The card for a payment says how much and what pays, read from the page on this Mac, and says so when the page is not clear. If the amount or the method changes while the card waits, a new card asks again.
+- Files are moved, copied, renamed and put in new folders directly, without clicking through Finder, and Undo puts them back. Nothing is overwritten and nothing is deleted.
+- A task that would change more than 20 files shows a card first, with the number, the folders and some of the names. This card shows even with "never ask" on, and in hands free.
+- "Undo" / "hoàn tác" right after work on files puts the files back. More than two minutes later Oxidive asks which undo you mean, instead of pressing Command+Z in the app in front.
+- Undo after typing takes out only the words the last task typed. The app's own Undo could take the text before them too. If you have changed those words since, nothing is touched and Oxidive says so. An empty line that Return made before the typing stays.
+- A path typed in Finder no longer leaves an Undo. Pressing it could have reversed your own last move or deletion there.
+- A row that its list has scrolled out of view is scrolled into view before the click.
+- A new name in a save panel replaces the old one, and Oxidive reads it back before saving.
+- A broken reply from Claude Code or Codex is asked again, no longer reported as finished.
+- "Gõ số 1 trong TextEdit" / "type hello in Notes" types only the words, not the place.
+- With two copies of a browser open, Oxidive looks at the windows of the one in front.
+- Known limits: a page that changes by itself just after the press, such as a rotating advertisement, can pass for an answer. Undo of file work is kept only until the next task or until Oxidive quits.
+
 ## 0.12.28, 2026-12-23
 
 - A smaller bar. It is as wide as what it has to say: a short one to ask or to follow a task, the wide one when you type, answer or open it. After six seconds without use, or once you had time to read the answer, it folds to its mark; a click, the bar's key or your voice opens it. Folding never takes the keyboard from the app you are using. It starts to fold only after your first request. "Keep the bar small when it isn't needed" in Settings turns that off.

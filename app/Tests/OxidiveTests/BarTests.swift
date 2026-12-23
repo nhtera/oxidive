@@ -72,11 +72,11 @@ final class LangTests: XCTestCase {
         }
         UserDefaults.standard.set("en", forKey: "uiLanguage")
         XCTAssertEqual(line(0, false), "4 looks · 16 actions · 9.1 s · nothing to undo")
-        XCTAssertEqual(line(2, true), "4 looks · 16 actions · 9.1 s · Undo covers typing and switches only")
+        XCTAssertEqual(line(2, true), "4 looks · 16 actions · 9.1 s · Undo covers typing, switches and files only")
         XCTAssertEqual(String(format: L("Going ahead in %d s. Press Cancel to stop it."), 12), "Going ahead in 12 s. Press Cancel to stop it.")
         UserDefaults.standard.set("vi", forKey: "uiLanguage")
         XCTAssertEqual(line(0, false), "4 lần nhìn · 16 thao tác · 9.1 s · không thể hoàn tác")
-        XCTAssertEqual(line(2, true), "4 lần nhìn · 16 thao tác · 9.1 s · chỉ hoàn tác chữ gõ, công tắc")
+        XCTAssertEqual(line(2, true), "4 lần nhìn · 16 thao tác · 9.1 s · chỉ hoàn tác chữ gõ, công tắc, file")
         XCTAssertEqual(String(format: L("Going ahead in %d s. Press Cancel to stop it."), 12), "Sẽ làm sau 12 giây. Bấm Huỷ để dừng.")
     }
 }
@@ -159,6 +159,9 @@ final class BarShots: XCTestCase {
             ("16-long-command", { $0.beginTask(long); $0.showVoice(.heard, text: long, final: true, command: "Nhảy đến phần Bảng giá và các gói dịch vụ") }),
             ("17-long-done", { $0.showVoice(.heard, text: long, final: true); $0.phase = .done; $0.receipt = .init(outcome: "needs_you", summary: long, looks: 4, actions: 6, secs: 9.1, undoSteps: 2); $0.showReceipt = true }),
             ("19-hold-countdown", { $0.beginTask(long); $0.showVoice(.heard, text: long, final: true); $0.phase = .holding; $0.holdKind = "confirm"; $0.hold = "Xoá 12 tệp trong thư mục Tải về?" }),
+            ("25-hold-pay", { $0.beginTask(said); $0.showVoice(.heard, text: said, final: true); $0.phase = .holding; $0.holdKind = "confirm"; $0.holdPay = Pay(amount: "199.000 ₫", total: true, method: "Ví MoMo"); $0.hold = "Click “Đặt hàng”" }),
+            ("26-hold-pay-changed", { $0.beginTask(said); $0.phase = .holding; $0.holdKind = "confirm_unchecked"; $0.holdPay = Pay(amount: "249.000 ₫", total: true, method: "Ví MoMo", was: "199.000 ₫"); $0.hold = "The amount changed. Click “Đặt hàng”" }),
+            ("27-hold-pay-unread", { $0.beginTask(said); $0.phase = .holding; $0.holdKind = "confirm"; $0.holdPay = Pay(); $0.hold = "Click “Mua ngay”" }),
             ("20-needs-you", { $0.beginTask(said); $0.phase = .holding; $0.holdKind = "needs_you"; $0.hold = "Đăng nhập vào trang đặt vé" }),
             ("21-undo-partial", { $0.phase = .done; $0.receipt = .init(outcome: "done", summary: "Đã điền xong mẫu.", looks: 14, actions: 26, secs: 109.1, undoSteps: 3, undoPartial: true); $0.showReceipt = true }),
             ("22-button-talk", { $0.showVoice(.listening, text: said); $0.buttonTalk = true }),

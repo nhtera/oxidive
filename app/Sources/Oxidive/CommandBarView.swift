@@ -223,7 +223,7 @@ struct CommandBarView: View {
                 .barGlass(radius: 14, edge: Theme.amber.opacity(0.5))
             }
             if let hold = store.hold {
-                HoldCard(text: L(hold), request: store.heardText.isEmpty ? store.task : store.heardText, needsYou: store.holdKind == "needs_you", countdown: store.holdKind == "confirm" ? max(0, UserDefaults.standard.object(forKey: "holdCountdown") as? Int ?? -1) : 0, answer: answer)
+                HoldCard(text: L(hold), request: store.heardText.isEmpty ? store.task : store.heardText, needsYou: store.holdKind == "needs_you", pay: store.holdPay, countdown: store.holdKind == "confirm" ? max(0, UserDefaults.standard.object(forKey: "holdCountdown") as? Int ?? -1) : 0, answer: answer)
             } else if let r = store.receipt, Self.showsReceipt(store) {
                 ReceiptCard(receipt: r, heard: store.correcting ? "" : store.heardText, undo: undo, details: details, saveRecipe: saveRecipe, correct: store.canCorrect && !store.correcting ? correct : nil, width: Self.cardWidth(store), ask: Self.showsBar(store) ? nil : wake, dismiss: { store.showReceipt = false })
             }
@@ -690,6 +690,33 @@ struct GoButton: ButtonStyle {
     }
 }
 
+/// What a held click spends, as the core read it from the page.
+struct Pay: Equatable {
+    var amount = ""
+    /// The page (or the button) calls the amount the total.
+    var total = false
+    var method = ""
+    /// The amount said yes to before it changed.
+    var was = ""
+
+    init(amount: String = "", total: Bool = false, method: String = "", was: String = "") {
+        (self.amount, self.total, self.method, self.was) = (amount, total, method, was)
+    }
+    init?(_ any: Any?) {
+        guard let e = any as? [String: Any] else { return nil }
+        self.init(amount: e["amount"] as? String ?? "", total: e["total"] as? Bool ?? false, method: e["method"] as? String ?? "", was: e["was"] as? String ?? "")
+    }
+
+    /// "Total: $51.25 (was $41.25) · Visa ending in 4242". No amount read:
+    /// say so, never guess.
+    var line: String {
+        var s = amount.isEmpty ? L("Could not read the amount. Check the page before you go on.") : (total ? L("Total") : L("Price shown")) + ": " + amount
+        if !was.isEmpty { s += " (" + L("was") + " " + was + ")" }
+        if !method.isEmpty { s += " · " + method }
+        return s
+    }
+}
+
 /// Waits on the user: a confirmation (Go or Cancel), or a hand-over for
 /// something only they can do, such as a sign-in (Continue or Stop).
 struct HoldCard: View {
@@ -697,6 +724,8 @@ struct HoldCard: View {
     /// What the user asked for, in view while they decide.
     var request = ""
     var needsYou = false
+    /// The amount and what pays, for a click that spends money.
+    var pay: Pay?
     /// Seconds before a confirm card goes ahead by itself; 0 waits forever.
     /// Never applies to "needs you" cards.
     var countdown = 0
@@ -709,6 +738,10 @@ struct HoldCard: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(needsYou ? L("Needs you:") + " " + text : text).font(.system(size: 14, weight: .semibold)).foregroundStyle(.white)
                     .lineLimit(2).truncationMode(.tail)
+                if let pay {
+                    Text(pay.line).font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.amber)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 if !request.isEmpty {
                     Text("“\(request)”").font(.system(size: 12)).foregroundStyle(.white.opacity(0.85)).lineLimit(2)
                         .accessibilityLabel(L("You asked") + ": " + request)
@@ -740,6 +773,7 @@ struct HoldCard: View {
         .barGlass(radius: 16, edge: Theme.amber)
         .onAppear { startCountdown() }
         .onChange(of: text) { _, _ in startCountdown() }
+        .onChange(of: pay) { _, _ in startCountdown() }
         .onDisappear { timer?.invalidate() }
     }
 
@@ -801,7 +835,7 @@ struct ReceiptCard: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             HStack(spacing: 0) {
                 if receipt.undoSteps > 0 {
-                    small("arrow.uturn.backward", receipt.undoPartial ? "Undo typing and switches" : "Undo this task", action: undo).accessibilityLabel(L("Undo"))
+                    small("arrow.uturn.backward", receipt.undoPartial ? "Undo typing, switches and files" : "Undo this task", action: undo).accessibilityLabel(L("Undo"))
                 }
                 if !receipt.summary.isEmpty || receipt.actions > 0 { more }
                 if let ask { small("plus.bubble", "Ask something else", action: ask) }
@@ -840,7 +874,7 @@ struct ReceiptCard: View {
         var c = String(format: L("%d looks · %d actions · %.1f s"), receipt.looks, receipt.actions, receipt.secs)
         if !receipt.planners.isEmpty { c += " · " + receipt.planners.joined(separator: " → ") }
         if receipt.actions > 0 && receipt.undoSteps == 0 { c += " · " + L("nothing to undo") }
-        if receipt.undoSteps > 0 && receipt.undoPartial { c += " · " + L("Undo covers typing and switches only") }
+        if receipt.undoSteps > 0 && receipt.undoPartial { c += " · " + L("Undo covers typing, switches and files only") }
         return c
     }
 }

@@ -160,7 +160,7 @@ impl HttpSession {
 /// ~/Library/Logs/Oxidive/http-trace.log only while that file exists.
 pub fn trace(took: Duration, sent: usize, reply: Option<&Value>) {
     let file = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Library/Logs/Oxidive/http-trace.log");
-    let Some(v) = reply.filter(|_| file.exists()) else { return };
+    let Some(v) = reply.filter(|_| !cfg!(test) && file.exists()) else { return };
     let u = &v["usage"];
     let pick = |a: &str, b: &str| if u[a].is_null() { u[b].clone() } else { u[a].clone() };
     let cached = if u["prompt_tokens_details"].is_null() { &u["input_tokens_details"] } else { &u["prompt_tokens_details"] };

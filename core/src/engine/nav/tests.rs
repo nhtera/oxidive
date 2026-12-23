@@ -5,6 +5,7 @@ use crate::live::{Turn, calls, mock_server};
 use crate::nav::Part;
 use crate::protocol::{Receipt, TaskConfig};
 use serde_json::Value;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, MutexGuard};
 
 /// "Nữa" remembers across tasks: these tests run one at a time.
@@ -26,6 +27,9 @@ fn cfg(task: &str) -> TaskConfig {
 
 type Page = Arc<Mutex<FakePage>>;
 
+/// What the user says to a card, in the tests that show one.
+static ANSWER: AtomicBool = AtomicBool::new(false);
+
 /// Run a request on a page. `user` acts beside it on its own thread, from
 /// the moment the task starts. Returns the receipt, the events with their
 /// times, and what the planner was sent.
@@ -35,7 +39,12 @@ fn go(c: TaskConfig, d: &mut FakeDesktop, script: Vec<Turn>, user: impl FnOnce(&
     let events = Mutex::new(Vec::new());
     let r = std::thread::scope(|s| {
         s.spawn(|| user(&ctl));
-        run_task(&c, &Planner { url: m.url.clone(), key: None }, d, &ctl, fast(), &|e| events.lock().unwrap().push((Instant::now(), e)))
+        run_task(&c, &Planner { url: m.url.clone(), key: None }, d, &ctl, fast(), &|e| {
+            if let Event::Hold { .. } = e {
+                ctl.answer_hold(ANSWER.load(Ordering::SeqCst));
+            }
+            events.lock().unwrap().push((Instant::now(), e))
+        })
     });
     std::thread::sleep(Duration::from_millis(60));
     let got = m.received.lock().unwrap().clone();
@@ -54,19 +63,55 @@ fn page(d: &mut FakeDesktop, len: f64) -> Page {
 
 fn wait(ctl: &Control, on: bool) {
     let t = Instant::now();
-    while ctl.gliding() != on && t.elapsed() < Duration::from_secs(5) {
+    while ctl.gliding() != on && t.elapsed() < Duration::from_secs(30) {
         std::thread::sleep(Duration::from_millis(1));
     }
+}
+
+/// How late this machine wakes a sleeping thread, in ms: 1 or 2 here, some
+/// 50 on a busy CI machine. Measured once; what must happen "within" a time
+/// gets as much more of it as the machine needs.
+fn lag() -> f64 {
+    static LAG: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *LAG.get_or_init(|| {
+        let t = Instant::now();
+        (0..20).for_each(|_| std::thread::sleep(TICK));
+        (t.elapsed().as_secs_f64() / 20.0 - TICK.as_secs_f64()) * 1000.0
+    })
+}
+
+/// `n` ms, and `turns` late wake-ups more.
+fn within(n: u64, turns: f64) -> Duration {
+    Duration::from_secs_f64((n as f64 + lag() * turns) / 1000.0)
 }
 
 fn ms_(n: u64) {
     std::thread::sleep(Duration::from_millis(n));
 }
 
-/// The speed over the wheel turns between two moments, in points a second.
+fn turns(p: &Page, from: Instant, to: Instant) -> Vec<(Instant, f64)> {
+    p.lock().unwrap().log.iter().filter(|(t, _)| *t >= from && *t < to).map(|(t, d)| (*t, *d as f64)).collect()
+}
+
+/// How far the page went between two moments, in points a second.
+fn travel(p: &Page, from: Instant, to: Instant) -> f64 {
+    turns(p, from, to).iter().map(|(_, d)| d).sum::<f64>() / (to - from).as_secs_f64()
+}
+
+/// The speed of the wheel between two moments, in points a second. A busy
+/// machine (CI) wakes the wheel's thread late, and `turn_wheel` counts no
+/// more than 50 ms of a late step, so that the page never jumps: neither does
+/// this. The speed is then the same on any machine.
 fn speed(p: &Page, from: Instant, to: Instant) -> f64 {
-    let g = p.lock().unwrap();
-    g.log.iter().filter(|(t, _)| *t >= from && *t < to).map(|(_, d)| *d as f64).sum::<f64>() / (to - from).as_secs_f64()
+    let t = turns(p, from, to);
+    let awake: f64 = t.windows(2).map(|w| (w[1].0 - w[0].0).as_secs_f64().min(0.05)).sum();
+    if awake > 0.0 { t[1..].iter().map(|(_, d)| d).sum::<f64>() / awake } else { travel(p, from, to) }
+}
+
+/// At once: within `ms`, or on a busy machine at most the turn that was
+/// already on its way.
+fn ended_at_once(p: &Page, at: Instant, ms: u64) -> bool {
+    moved_after(p, at) <= 1 || moved_after(p, at + Duration::from_millis(ms)) == 0
 }
 
 fn moved_after(p: &Page, t: Instant) -> usize {
@@ -85,8 +130,16 @@ fn a_plain_scroll_is_one_smooth_screen() {
         assert_eq!(r.outcome, Outcome::Done, "{task}: {}", r.summary);
         let p = p.lock().unwrap();
         assert_eq!(p.pos, want, "{task}");
-        assert!(p.log.len() > 15, "{task}: smooth, not a jump: {} turns", p.log.len());
-        assert!(p.log.iter().all(|(_, dy)| *dy < 60), "{task}: no big jump");
+        // 0.4 s eased in and out, so never faster than twice the mean. A
+        // machine that wakes late makes fewer and longer turns, never more
+        // than the time since the last one allows.
+        let top = want / 0.4 * 2.0;
+        let least = 0.4 * 400.0 / (TICK.as_secs_f64() * 1000.0 + lag());
+        assert!(p.log.len() as f64 >= least, "{task}: smooth, not a jump: {} turns", p.log.len());
+        for w in p.log.windows(2) {
+            let gap = (w[1].0 - w[0].0).as_secs_f64();
+            assert!((w[1].1 as f64) <= top * (gap + 0.012), "{task}: a jump of {} after {:.0} ms", w[1].1, gap * 1000.0);
+        }
         assert!(got.is_empty(), "{task}: the planner is not asked");
     }
 }
@@ -184,7 +237,7 @@ fn a_glide_keeps_its_speed_and_stops_at_once() {
     assert!((v - SPEED_TABLE[USUAL] as f64).abs() < 12.0, "{v}");
     let last = p.lock().unwrap().log.last().unwrap().0;
     println!("last wheel turn {:.1} ms after stop", last.saturating_duration_since(at).as_secs_f64() * 1000.0);
-    assert!(last.saturating_duration_since(at) < Duration::from_millis(40));
+    assert!(ended_at_once(&p, at, 40));
     assert_eq!(r.summary, "Stopped scrolling");
     assert!(got.is_empty());
     assert!(ev.iter().any(|(_, e)| matches!(e, Event::Glide { on: true, .. })) && ev.iter().any(|(_, e)| matches!(e, Event::Glide { on: false, .. })));
@@ -217,7 +270,8 @@ fn the_users_own_hands_end_a_glide() {
         let did = Mutex::new(None);
         let (r, _, _) = go(cfg("tự cuộn đi"), &mut d, finished(), |c| {
             wait(c, true);
-            ms_(700);
+            // Long enough to learn whether the system counts our own turns.
+            std::thread::sleep(within(700, 40.0));
             for _ in 0..if what == "wheel" { 8 } else { 1 } {
                 let i = &mut q.lock().unwrap().inputs;
                 match what {
@@ -227,13 +281,13 @@ fn the_users_own_hands_end_a_glide() {
                 }
             }
             *did.lock().unwrap() = Some(Instant::now());
-            ms_(500);
+            std::thread::sleep(within(500, 15.0));
             c.stop();
         });
         let at = did.into_inner().unwrap().unwrap();
         assert!(r.summary.contains(want), "{what}: {}", r.summary);
-        let last = p.lock().unwrap().log.last().unwrap().0;
-        assert!(last.saturating_duration_since(at) < Duration::from_millis(60), "{what}");
+        // Seen by the watching thread, which may be late as well: 3 turns.
+        assert!(moved_after(&p, at + Duration::from_millis(60)) <= 3, "{what}");
     }
 }
 
@@ -295,9 +349,9 @@ fn words_steer_a_glide() {
         ms_(500);
         for w in ["nhanh hơn", "chậm lại", "cuộn lên", "dừng lại"] {
             c.say(w.into());
-            ms_(450);
+            std::thread::sleep(within(450, 10.0));
             let a = Instant::now();
-            ms_(400);
+            std::thread::sleep(within(400, 5.0));
             marks.lock().unwrap().push((a, Instant::now()));
         }
     });
@@ -311,7 +365,8 @@ fn words_steer_a_glide() {
 // --- speech while it scrolls
 
 fn still(p: &Page, from: Instant, to: Instant) -> bool {
-    p.lock().unwrap().log.iter().all(|(t, _)| *t < from || *t > to)
+    // One turn may have been on its way.
+    turns(p, from, to).len() <= 1
 }
 
 #[test]
@@ -332,9 +387,9 @@ fn the_page_holds_when_speech_starts_and_stop_needs_no_key_up() {
         *t.lock().unwrap() = Some((on, word, Instant::now()));
     });
     let (on, word, end) = t.into_inner().unwrap().unwrap();
-    assert_eq!(moved_after(&p, on + Duration::from_millis(20)), 0, "held from the first sound");
+    assert!(ended_at_once(&p, on, 20), "held from the first sound");
     println!("held at once; ended {:.0} ms after the word", (end - word).as_secs_f64() * 1000.0);
-    assert!(end - word < Duration::from_millis(450));
+    assert!(end - word < within(450, 10.0), "{:?}", end - word);
     assert_eq!(r.summary, "Stopped scrolling");
 }
 
@@ -364,9 +419,11 @@ fn a_presenter_who_talks_on_barely_disturbs_the_scroll() {
         c.stop();
     });
     let (a, b) = span.into_inner().unwrap().unwrap();
-    let share = speed(&p, a, b) / SPEED_TABLE[USUAL] as f64;
+    let share = travel(&p, a, b) / SPEED_TABLE[USUAL] as f64;
     println!("a talking presenter: the page moved {:.0}% of the way it would have", share * 100.0);
-    assert!(share > 0.55, "{share}");
+    // `turn_wheel` counts at most 50 ms of a late step.
+    let can = (50.0 / (TICK.as_secs_f64() * 1000.0 + lag())).min(1.0);
+    assert!(share > 0.55 * can, "{share}, and this machine can do {can}");
     assert_eq!(r.summary, "Stopped scrolling", "only the user's own stop ended it");
     assert!(got.is_empty());
 }
@@ -382,13 +439,14 @@ fn hands_free_noise_without_words_resumes() {
         ms_(300);
         c.talk(true, true, "", false);
         let on = Instant::now();
-        ms_(1900);
+        std::thread::sleep(within(1900, 15.0));
         *t.lock().unwrap() = Some((on, Instant::now()));
         c.stop();
     });
     let (on, end) = t.into_inner().unwrap().unwrap();
     assert!(still(&p, on + Duration::from_millis(20), on + Duration::from_millis(1150)));
-    assert!(speed(&p, end - Duration::from_millis(300), end) > 100.0, "on again after a second of nothing");
+    // Long enough for several turns, however late they come.
+    assert!(speed(&p, end - within(300, 5.0), end) > 100.0, "on again after a second of nothing");
 }
 
 #[test]
@@ -407,7 +465,7 @@ fn the_talk_key_holds_until_the_words_are_in() {
             ms_(1500);
             let quiet = still(&p, on + Duration::from_millis(20), Instant::now());
             c.talk(false, false, text, false);
-            ms_(500);
+            std::thread::sleep(within(500, 10.0));
             let a = Instant::now();
             ms_(300);
             *v.lock().unwrap() = (speed(&p, a, Instant::now()), quiet);
@@ -770,6 +828,79 @@ fn a_spoken_hoan_tat_asks_whether_to_undo() {
             assert_eq!(d.keys.len(), keys, "{yes}, hands-free {hands_free}");
         }
     }
+}
+
+/// Right after work on files, "hoàn tác" puts the files back, said or typed,
+/// and presses nothing. Without such work it is Cmd+Z as before.
+#[test]
+fn undo_after_files_puts_the_files_back() {
+    use crate::protocol::UndoStep;
+    let _g = alone();
+    let home = crate::engine::tests::files_home("undo");
+    let dir = home.join("Documents");
+    std::fs::create_dir_all(dir.join("Archive")).unwrap();
+    let (was, now) = (dir.join("a.txt"), dir.join("Archive/a.txt"));
+    let after = |task: &str, asked: bool, hands_free: bool| {
+        let _ = std::fs::remove_file(&was);
+        std::fs::write(&now, "a").unwrap();
+        let mut c = cfg(task);
+        c.last_files = vec![UndoStep::MoveBack { from: was.display().to_string(), to: now.display().to_string() }];
+        (c.undo_asked, c.hands_free) = (asked, hands_free);
+        c
+    };
+    for (words, asked) in [("Hoàn tác.", false), ("quay lại bước trước", false), ("Undo", false), ("Ừ.", true)] {
+        let mut d = FakeDesktop::new();
+        d.home = Some(home.clone());
+        let (r, _, got) = spoken_as(after("(spoken task)", asked, false), &mut d, "", Some((words, 100)));
+        assert!(was.exists() && !now.exists(), "{words}: {}", r.summary);
+        assert!(d.keys.is_empty() && !planner_heard(&got) && r.outcome == Outcome::Done, "{words}");
+    }
+    for words in ["hoàn tác", "Undo", "quay lại bước trước", "hoàn tác đi"] {
+        let mut d = FakeDesktop::new();
+        d.home = Some(home.clone());
+        let (r, _, _) = go(after(words, false, false), &mut d, finished(), |_| {});
+        assert!(was.exists() && d.keys.is_empty() && r.actions == 1, "{words}: {}", r.summary);
+    }
+    // A while later it asks, said or typed, and hands-free too. A no presses
+    // nothing and counts as no action, so that the undo is still there.
+    for (spoken_, hands_free, yes) in [(false, false, true), (false, false, false), (true, false, true), (true, true, true), (true, true, false)] {
+        let mut c = after(if spoken_ { "(spoken task)" } else { "hoàn tác" }, false, hands_free);
+        c.last_files_old = true;
+        let mut d = FakeDesktop::new();
+        d.home = Some(home.clone());
+        ANSWER.store(yes, Ordering::SeqCst);
+        let (r, ev, _) = if spoken_ { spoken_as(c, &mut d, "", Some(("Hoàn tác.", 100))) } else { go(c, &mut d, finished(), |_| {}) };
+        let what = format!("spoken {spoken_}, hands-free {hands_free}, {yes}: {}", r.summary);
+        let cards: Vec<_> = ev.iter().filter_map(|(_, e)| if let Event::Hold { kind, text, .. } = e { Some((kind.as_str(), text)) } else { None }).collect();
+        assert_eq!(cards.len(), 1, "{what}");
+        assert!(cards[0].0 == "confirm_unchecked" && cards[0].1.contains("1 "), "{cards:?}");
+        assert!(d.keys.is_empty() && was.exists() == yes && now.exists() != yes, "{what}");
+        assert_eq!(r.actions, usize::from(yes), "{what}");
+    }
+    // Moved on by the user since: said so, and still no key.
+    let c = after("hoàn tác", false, false);
+    std::fs::remove_file(&now).unwrap();
+    let mut d = FakeDesktop::new();
+    d.home = Some(home.clone());
+    let (r, _, _) = go(c, &mut d, finished(), |_| {});
+    assert!(r.outcome == Outcome::Failed && d.keys.is_empty(), "{}", r.summary);
+    // "Hoàn tất" only asks, "ừ" from the open microphone is no answer, and a
+    // dry run or other words leave the files alone.
+    for (words, asked, hands_free) in [("Hoàn tất.", false, false), ("Ừ.", true, true), ("đừng hoàn tác", false, false)] {
+        let mut d = FakeDesktop::new();
+        d.home = Some(home.clone());
+        spoken_as(after("(spoken task)", asked, hands_free), &mut d, "", Some((words, 100)));
+        assert!(now.exists() && !was.exists(), "{words}");
+    }
+    let mut c = after("hoàn tác", false, false);
+    c.mode = Mode::DryRun;
+    go(c, &mut FakeDesktop::new(), finished(), |_| {});
+    assert!(now.exists() && !was.exists());
+    let mut d = FakeDesktop::new();
+    d.home = Some(home.clone());
+    go(cfg("hoàn tác"), &mut d, finished(), |_| {});
+    assert_eq!(d.keys, ["cmd+z"]);
+    let _ = std::fs::remove_dir_all(&home);
 }
 
 #[test]

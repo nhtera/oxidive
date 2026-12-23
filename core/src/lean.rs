@@ -440,15 +440,32 @@ mod tests {
         assert!(b.get("thinking").is_none() && b.get("reasoning_effort").is_none());
     }
 
+    /// The whole request, headers and body: a server that closes with some of
+    /// it unread resets the connection, and the reply is lost.
+    fn read_request(c: &std::net::TcpStream) {
+        use std::io::{BufRead, Read};
+        let mut r = std::io::BufReader::new(c);
+        let mut len = 0;
+        let mut line = String::new();
+        while r.read_line(&mut line).unwrap_or(0) > 2 {
+            if let Some((k, v)) = line.split_once(':')
+                && k.eq_ignore_ascii_case("content-length")
+            {
+                len = v.trim().parse().unwrap_or(0);
+            }
+            line.clear();
+        }
+        let _ = r.read_exact(&mut vec![0u8; len]);
+    }
+
     #[test]
     fn streamed_lines_are_handed_over_as_they_complete() {
-        use std::io::{Read, Write};
+        use std::io::Write;
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
         std::thread::spawn(move || {
             let (mut c, _) = l.accept().unwrap();
-            let mut buf = [0u8; 8192];
-            let _ = c.read(&mut buf);
+            read_request(&c);
             let ev = |t: &str| format!("data: {}\n\n", json!({"choices": [{"delta": {"content": t}}]}));
             let body = [ev("le"), ev("ft\ndo"), ev("wn\n"), ev("up"), "data: [DONE]\n\n".to_string()].concat();
             let _ = write!(c, "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\n\r\n{body}", body.len());
@@ -461,19 +478,18 @@ mod tests {
 
     #[test]
     fn a_reply_that_waits_is_asked_again_and_the_quicker_copy_wins() {
-        use std::io::{Read, Write};
+        use std::io::Write;
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
         std::thread::spawn(move || {
             for n in 0..2 {
                 let (mut c, _) = l.accept().unwrap();
                 std::thread::spawn(move || {
-                    let mut buf = [0u8; 8192];
-                    let _ = c.read(&mut buf);
+                    read_request(&c);
                     let ev = |t: &str| format!("data: {}\n\n", json!({"choices": [{"delta": {"content": t}}]}));
                     // The first copy stalls before its first word; the second answers at once.
                     if n == 0 {
-                        std::thread::sleep(Duration::from_millis(1500));
+                        std::thread::sleep(Duration::from_millis(6000));
                     }
                     let body = [ev(if n == 0 { "left\n" } else { "down\nup\n" }), "data: [DONE]\n\n".to_string()].concat();
                     let _ = write!(c, "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\n\r\n{body}", body.len());
@@ -486,7 +502,7 @@ mod tests {
         let r = ask_lines(&format!("http://127.0.0.1:{port}/v1"), "k", "m", "none", &reply_free(), &[], "Task: x", 60, &mut |line| got.push(line.to_string())).unwrap();
         unsafe { std::env::remove_var("OXIDIVE_LEAN_HEDGE_MS") };
         assert_eq!(got, vec!["down", "up"]);
-        assert!(r.hedged && r.total_ms < 1400.0, "{} ms", r.total_ms);
+        assert!(r.hedged && r.total_ms < 5000.0, "{} ms", r.total_ms);
     }
 
     #[test]

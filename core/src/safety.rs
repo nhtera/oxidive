@@ -47,6 +47,19 @@ pub fn risky(label: &str) -> bool {
     })
 }
 
+/// Of those, the ones that order, pay, send, publish or delete: pressing one
+/// twice does it twice, and a miss leaves it undone.
+pub fn commits(label: &str) -> bool {
+    const WORDS: [&str; 12] = ["send", "delete", "remove", "erase", "pay", "buy", "purchase", "order", "submit", "post", "publish", "trash"];
+    const VI: [&str; 9] = ["gửi", "xóa", "xoá", "thanh toán", "đặt hàng", "mua", "chuyển khoản", "chuyển tiền", "đăng bài"];
+    let words: Vec<String> = label.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_string).collect();
+    // Names of things, not of an action.
+    if ["order history", "order details", "order status", "order number", "order by", "my orders", "sort order", "post title", "mua sắm", "đã gửi", "đã mua"].iter().any(|p| has_phrase(&words, p)) {
+        return false;
+    }
+    words.iter().any(|w| WORDS.contains(&w.as_str())) || (words.len() == 1 && words[0] == "đăng") || VI.iter().any(|p| has_phrase(&words, p))
+}
+
 /// A button that grants access ("Allow", "Allow Once", "Grant", "Trust",
 /// "Authorize", "Cho phép"), never one that refuses it ("Don't Allow").
 pub fn grants_access(label: &str) -> bool {
@@ -163,6 +176,16 @@ mod allow_tests {
         assert!(!super::plain_commit("Equals"));
         assert!(!super::plain_commit("Search flights"));
         assert!(!super::plain_commit("Okay so this is a very long link title about nothing"));
+    }
+
+    #[test]
+    fn what_orders_pays_sends_or_deletes_is_known_by_its_words() {
+        for t in ["Đặt hàng", "Gửi", "Xoá vĩnh viễn", "Mua ngay", "Pay now", "Place order", "Delete", "Đăng"] {
+            assert!(super::commits(t), "{t}");
+        }
+        for t in ["Đăng nhập", "Order history", "Đã gửi", "Allow", "Reset", "Install", "Appearance", ""] {
+            assert!(!super::commits(t), "{t}");
+        }
     }
 }
 

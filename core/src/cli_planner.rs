@@ -109,6 +109,16 @@ pub fn instructions(system: &str, declarations: &Value) -> String {
 /// The calls and words in a reply. A reply that is not the JSON object is
 /// kept as words, with no calls.
 pub fn parse_answer(text: &str, turn: usize) -> (Vec<FnCall>, String) {
+    let (calls, said) = parse_reply(text, turn);
+    // Call markup with no call in it is a broken reply, not an answer: taken
+    // for words it would end the task as done. Silence is asked again.
+    if calls.is_empty() && ["<call>", "<invoke", "<function_calls>"].iter().any(|m| said.contains(m)) {
+        return (calls, String::new());
+    }
+    (calls, said)
+}
+
+fn parse_reply(text: &str, turn: usize) -> (Vec<FnCall>, String) {
     let t = text.trim();
     // Some models fall back to their native call markup: read it too.
     if t.contains("<invoke name=") {
@@ -729,6 +739,9 @@ mod tests {
         assert_eq!((calls[0].name.as_str(), calls[0].args["label"].as_str(), calls[0].args["x"].as_i64()), ("click", Some("7"), Some(120)));
         let (calls, said) = parse_answer("{\"say\":\"A\",\"calls\":[{\"name\":\"open_url\",\"args\":{\"url\":\"https://example.com\"}}]}\n{\"say\":\"B\",\"calls\":[{\"name\":\"done\",\"args\":{}}]}", 4);
         assert_eq!((calls.len(), calls[1].name.as_str(), said.as_str()), (2, "done", "A B"));
+        for broken in ["<call>\n\n\n<call>\n\n\n<call>", "Đang sửa.<call>\n<call>", "<invoke name="] {
+            assert_eq!(parse_answer(broken, 1), (Vec::new(), String::new()), "{broken}");
+        }
         let (calls, said) = parse_answer("I am not sure what to do.", 1);
         assert!(calls.is_empty());
         assert_eq!(said, "I am not sure what to do.");
