@@ -231,6 +231,31 @@ fn type_text_can_replace_the_field() {
     assert_eq!((d.keys.clone(), d.typed.clone()), (vec!["cmd+a".to_string()], vec!["notes".to_string()]));
 }
 
+/// One letter less changes far below 0.5% of the picture. Three backspaces
+/// that worked ended a task with "nothing changed" (seen in TextEdit).
+#[test]
+fn backspace_that_takes_letters_away_is_not_stuck() {
+    let go = |text: &str, times: usize| {
+        let mut d = FakeDesktop::new();
+        d.static_screen = true;
+        d.document = Some(text.into());
+        let mut script: Vec<Turn> = (0..times).map(|_| calls(&[("key", json!({"combo": "backspace"}))])).collect();
+        // The first done of a longer task is asked to check once more.
+        script.extend((0..2).map(|_| calls(&[("done", json!({"summary": "ok"}))])));
+        let (r, _, sent) = run(script, Mode::Act, &mut d, nothing);
+        (d.document.unwrap(), r, format!("{sent:?}"))
+    };
+    let (text, r, sent) = go("Budget 2027: 10400 and more", 12);
+    assert_eq!((text.as_str(), &r.outcome), ("Budget 2027: 10", &Outcome::Done), "{}", r.summary);
+    assert!(!sent.contains("it is not working") && !sent.contains("round in a loop"));
+    // The planner is told, as the picture alone says 0% changed.
+    assert!(sent.contains("text_changed"));
+    // Nothing left to delete: that is stuck, and still ends.
+    let (text, r, _) = go("ab", 12);
+    assert_eq!((text.as_str(), &r.outcome), ("", &Outcome::NeedsYou));
+    assert!(r.summary.contains("nothing changed") && r.actions < 8, "{} {}", r.actions, r.summary);
+}
+
 /// A save panel in an app without an Edit menu: Cmd+A selected nothing, the
 /// name went behind the old one, and Return saved "Untitled.txtreport".
 #[test]
