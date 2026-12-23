@@ -813,6 +813,10 @@ impl Desktop for MacDesktop {
                     return Ok(false);
                 }
                 if has_action(e, "AXPress") {
+                    let size = pair_attr(e, "AXSize", kAXValueTypeCGSize).unwrap_or_default();
+                    if place_matters(&role, (size.a, size.b)) {
+                        return Ok(false);
+                    }
                     return Ok(AXUIElementPerformAction(e, CFString::new("AXPress").as_concrete_TypeRef()) == kAXErrorSuccess);
                 }
                 if role == "AXRow" {
@@ -1778,6 +1782,13 @@ unsafe fn ax_scroll(x: f64, y: f64, steps: i32) -> bool {
     }
 }
 
+/// Whether a press must say where: a drawing (canvas, map, chart) or a large
+/// area of a page that handles its own clicks. An Accessibility press has no
+/// place: a web page gets it at its corner, and nothing says that it missed.
+fn place_matters(role: &str, (w, h): (f64, f64)) -> bool {
+    matches!(role, "AXImage" | "AXCanvas" | "AXGroup" | "AXWebArea" | "AXScrollArea" | "AXUnknown" | "AXLayoutArea" | "") && (w > 64.0 || h > 64.0)
+}
+
 /// Whether an element offers an action, such as AXPress.
 unsafe fn has_action(el: AXUIElementRef, action: &str) -> bool {
     unsafe {
@@ -2209,5 +2220,22 @@ mod folder_tests {
         std::fs::remove_file(&file).unwrap();
         std::fs::remove_dir(&dir).unwrap();
         assert_eq!(folder_of(&number), "", "gone: nothing made up");
+    }
+}
+
+#[cfg(test)]
+mod press_tests {
+    use super::place_matters;
+
+    #[test]
+    fn a_press_on_a_drawing_needs_its_place() {
+        for role in ["AXImage", "AXGroup", "AXWebArea"] {
+            assert!(place_matters(role, (1512.0, 801.0)), "{role}");
+            assert!(place_matters(role, (300.0, 40.0)), "{role}");
+            assert!(!place_matters(role, (32.0, 32.0)), "{role}");
+        }
+        for role in ["AXButton", "AXLink", "AXCheckBox", "AXMenuItem", "AXPopUpButton", "AXRadioButton"] {
+            assert!(!place_matters(role, (600.0, 300.0)), "{role}");
+        }
     }
 }
