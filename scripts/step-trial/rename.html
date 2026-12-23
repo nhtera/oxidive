@@ -1,0 +1,14 @@
+<!doctype html><meta charset=utf-8><title>Rename trial</title>
+<style>body{font:15px sans-serif;margin:20px}button{font-size:18px;padding:12px 20px;margin:6px}</style>
+<h1>Rename trial</h1><button id=b>Alpha</button><div id=many></div>
+<script>
+// ?period=N: the first button swaps between two names every N ms (0: never).
+// Below it, buttons that keep their words while a count in them ticks.
+const q=new URLSearchParams(location.search),p=+q.get('period')||0;
+const log=o=>fetch('/log',{method:'POST',body:JSON.stringify(o)});
+if(p)setInterval(()=>{b.textContent=b.textContent==='Alpha'?'Omega':'Alpha'},p);
+b.onmousedown=()=>log({hit:b.textContent});
+const words=['Maple','Cedar','Willow','Birch','Aspen','Hazel','Rowan','Linden','Poplar','Spruce'];
+words.forEach((w,i)=>{const e=document.createElement('button');e.dataset.w=w;e.textContent=i%2?w:w+' 1';e.onmousedown=()=>log({hit:w});many.append(e)});
+let n=1;setInterval(()=>{n++;document.querySelectorAll('[data-w]').forEach((e,i)=>{if(!(i%2))e.textContent=e.dataset.w+' '+n})},150);
+</script>

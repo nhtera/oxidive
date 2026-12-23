@@ -5850,12 +5850,94 @@ pub const ESCALATE_URL: &str = "https://generativelanguage.googleapis.com/v1beta
 
 /// One pass of a task with one planner: its outcome, its words and its totals.
 fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Control, policy: Policy, emit: &dyn Fn(Event)) -> (Outcome, String, Totals) {
+    let mut run = new_run(cfg, planner, d, ctl, policy, emit);
+    // Game mode's own switch, and another round of the game just played.
+    if !cfg.spoken {
+        if let Some(c) = crate::game::command(&cfg.task) {
+            let s = run.game_command(c);
+            run.t.local = true;
+            return (Outcome::Done, s, run.t);
+        }
+        if crate::game::unclear(&cfg.task) {
+            run.t.local = true;
+            return (Outcome::NeedsYou, run.which_game(), run.t);
+        }
+        match run.play_again(&cfg.task) {
+            Ok(None) => {}
+            Ok(Some((o, s))) => {
+                run.t.local = true;
+                return (o, s, run.t);
+            }
+            Err(e) => return (Outcome::Failed, format!("{e:#}"), run.t),
+        }
+    }
+    if cfg.game && !cfg.spoken {
+        match run.play_seen(&cfg.task) {
+            Ok(None) => {}
+            Ok(Some((o, s))) => {
+                run.t.local = true;
+                return (o, s, run.t);
+            }
+            Err(e) => return (Outcome::Failed, format!("{e:#}"), run.t),
+        }
+    }
+    if !cfg.spoken && crate::instant::is_undo(&cfg.task) && run.undoes_files() {
+        run.t.local = true;
+        let (o, s) = run.undo_files(false).unwrap_or_else(|e| (Outcome::Failed, format!("{e:#}")));
+        return (o, s, run.t);
+    }
+    // Voice navigation: here and at once, or handed over when unsure.
+    if let Some(n) = crate::nav::parse(&cfg.task).filter(|_| !cfg.spoken && !cfg.game) {
+        match run.run_nav(&n) {
+            Ok(Some((o, s))) => {
+                run.t.local = true;
+                return (o, s, run.t);
+            }
+            Ok(None) => {}
+            Err(e) => return (Outcome::Failed, format!("{e:#}"), run.t),
+        }
+        if planner.url.is_empty() && crate::instant::parse(&cfg.task).is_none() {
+            return (Outcome::Failed, "no Gemini API key: add it in Oxidive settings".into(), run.t);
+        }
+    }
+    if crate::instant::parse(&cfg.task).is_none() && !crate::mcp_client::servers_in(&cfg.mcp_servers).is_empty() {
+        run.state(State::Thinking, "Starting your MCP servers");
+        let (m, notes) = crate::mcp_client::McpClients::start(&cfg.mcp_servers);
+        run.mcp = m;
+        for n in notes {
+            (run.emit)(Event::Said { text: n });
+        }
+    }
+    // Instant commands run without the planner: no network, no key.
+    let result = match crate::instant::parse(&cfg.task) {
+        Some(list) => {
+            run.note_scroll(&list);
+            run.run_instant(list)
+        }
+        None if instant_click_on() && !cfg.spoken && cfg.mode != Mode::Guide => match run.instant_click(&cfg.task) {
+            Some(Ok((o, s))) if o != Outcome::Failed => Ok((o, s)),
+            _ => run.drive(),
+        },
+        None => run.drive(),
+    };
+    let (outcome, summary) = match result {
+        Ok(r) => r,
+        // Stopped by the user while something was failing: that is a stop.
+        Err(_) if run.ctl.stopped() => (Outcome::Stopped, "Stopped".into()),
+        Err(e) => (Outcome::Failed, format!("{e:#}")),
+    };
+    let (outcome, summary) = run.end_commit(outcome, summary);
+    run.t.notebook = std::mem::take(&mut run.notebook);
+    (outcome, summary, run.t)
+}
+
+fn new_run<'a>(cfg: &'a TaskConfig, planner: &'a Planner, d: &'a mut dyn Desktop, ctl: &'a Control, policy: Policy, emit: &'a dyn Fn(Event)) -> Run<'a> {
     let points = d.points();
     let scale = d.grab().map(|f| f.w as f64 / points.0.max(1.0)).unwrap_or(1.0);
     let own_page = d.web_page().is_some();
     let ordinary = Policy { near: (150.0 * scale) as i32, first_change: cfg.settle_first, ..policy };
     let web_ok = own_page || web_ready(cfg.web_link);
-    let mut run = Run {
+    Run {
         cfg,
         planner,
         d,
@@ -5954,85 +6036,49 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         nav_tried: false, heard: String::new(), heard_all: false, heard_whole: false, voice: Vec::new(), early: Vec::new(), player: cfg.game_player.clone(), game_miss: None,
         t: Totals::default(),
         start: Instant::now(),
-    };
-    // Game mode's own switch, and another round of the game just played.
-    if !cfg.spoken {
-        if let Some(c) = crate::game::command(&cfg.task) {
-            let s = run.game_command(c);
-            run.t.local = true;
-            return (Outcome::Done, s, run.t);
+    }
+}
+
+/// Trial: one action at a time, chosen by another agent instead of a planner,
+/// through the same name matching, checks and safety gate as a task.
+pub struct Steps<'a>(Run<'a>);
+
+impl<'a> Steps<'a> {
+    pub fn new(cfg: &'a TaskConfig, planner: &'a Planner, d: &'a mut dyn Desktop, ctl: &'a Control, policy: Policy, emit: &'a dyn Fn(Event)) -> Self {
+        Self(new_run(cfg, planner, d, ctl, policy, emit))
+    }
+
+    /// The app in front and its controls, with a picture when asked.
+    pub fn look(&mut self, picture: bool) -> Result<(Value, Option<Vec<u8>>)> {
+        let jpeg = if picture { Some(self.0.look()?) } else { None };
+        Ok((self.0.context(), jpeg))
+    }
+
+    /// The user moved the mouse since Oxidive's last action: said once, and
+    /// nothing is done, so the agent does not fight them for it.
+    fn user_has_the_mouse(&mut self) -> bool {
+        // In the background the pointer is the user's anyway.
+        if self.0.cfg.background {
+            return false;
         }
-        if crate::game::unclear(&cfg.task) {
-            run.t.local = true;
-            return (Outcome::NeedsYou, run.which_game(), run.t);
+        let now = self.0.d.cursor();
+        let was = std::mem::replace(&mut self.0.pointer, now);
+        matches!((was, now), (Some(a), Some(b)) if (a.0 - b.0).abs() > 8 || (a.1 - b.1).abs() > 8)
+    }
+
+    /// Do one action. The value is what a planner would get back.
+    pub fn act(&mut self, name: &str, args: Value) -> Value {
+        if self.user_has_the_mouse() {
+            return json!({"ok": false, "error": "not done: the user is moving the mouse. Wait a moment, look again, then go on only if it still fits."});
         }
-        match run.play_again(&cfg.task) {
-            Ok(None) => {}
-            Ok(Some((o, s))) => {
-                run.t.local = true;
-                return (o, s, run.t);
-            }
-            Err(e) => return (Outcome::Failed, format!("{e:#}"), run.t),
+        let call = FnCall { id: "step".into(), name: name.into(), args };
+        match self.0.execute(&call, 0.0) {
+            Ok(Next::Ok(v) | Next::Failed(v)) => v,
+            Ok(Next::Done(s)) => json!({"ok": true, "summary": s}),
+            Ok(Next::End(_, s)) => json!({"ok": false, "error": s}),
+            Err(e) => json!({"ok": false, "error": format!("{e:#}")}),
         }
     }
-    if cfg.game && !cfg.spoken {
-        match run.play_seen(&cfg.task) {
-            Ok(None) => {}
-            Ok(Some((o, s))) => {
-                run.t.local = true;
-                return (o, s, run.t);
-            }
-            Err(e) => return (Outcome::Failed, format!("{e:#}"), run.t),
-        }
-    }
-    if !cfg.spoken && crate::instant::is_undo(&cfg.task) && run.undoes_files() {
-        run.t.local = true;
-        let (o, s) = run.undo_files(false).unwrap_or_else(|e| (Outcome::Failed, format!("{e:#}")));
-        return (o, s, run.t);
-    }
-    // Voice navigation: here and at once, or handed over when unsure.
-    if let Some(n) = crate::nav::parse(&cfg.task).filter(|_| !cfg.spoken && !cfg.game) {
-        match run.run_nav(&n) {
-            Ok(Some((o, s))) => {
-                run.t.local = true;
-                return (o, s, run.t);
-            }
-            Ok(None) => {}
-            Err(e) => return (Outcome::Failed, format!("{e:#}"), run.t),
-        }
-        if planner.url.is_empty() && crate::instant::parse(&cfg.task).is_none() {
-            return (Outcome::Failed, "no Gemini API key: add it in Oxidive settings".into(), run.t);
-        }
-    }
-    if crate::instant::parse(&cfg.task).is_none() && !crate::mcp_client::servers_in(&cfg.mcp_servers).is_empty() {
-        run.state(State::Thinking, "Starting your MCP servers");
-        let (m, notes) = crate::mcp_client::McpClients::start(&cfg.mcp_servers);
-        run.mcp = m;
-        for n in notes {
-            (run.emit)(Event::Said { text: n });
-        }
-    }
-    // Instant commands run without the planner: no network, no key.
-    let result = match crate::instant::parse(&cfg.task) {
-        Some(list) => {
-            run.note_scroll(&list);
-            run.run_instant(list)
-        }
-        None if instant_click_on() && !cfg.spoken && cfg.mode != Mode::Guide => match run.instant_click(&cfg.task) {
-            Some(Ok((o, s))) if o != Outcome::Failed => Ok((o, s)),
-            _ => run.drive(),
-        },
-        None => run.drive(),
-    };
-    let (outcome, summary) = match result {
-        Ok(r) => r,
-        // Stopped by the user while something was failing: that is a stop.
-        Err(_) if run.ctl.stopped() => (Outcome::Stopped, "Stopped".into()),
-        Err(e) => (Outcome::Failed, format!("{e:#}")),
-    };
-    let (outcome, summary) = run.end_commit(outcome, summary);
-    run.t.notebook = std::mem::take(&mut run.notebook);
-    (outcome, summary, run.t)
 }
 
 /// OXIDIVE_INSTANT_CLICK=1 turns on the strict instant click (rival idea 1).

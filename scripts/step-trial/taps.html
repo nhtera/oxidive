@@ -1,0 +1,15 @@
+<!doctype html><meta charset=utf-8><title>Tap trial</title>
+<style>body{font:15px sans-serif;margin:20px}#pad{width:260px;height:120px;font-size:20px}</style>
+<h1>Tap trial</h1><button id=pad>Pad</button><p id=out></p>
+<script>
+// A game that asks "is it down?" once a tick, as many engines do, instead of
+// listening for each press. A tap shorter than a tick can be missed.
+const q=new URLSearchParams(location.search),hz=+q.get('hz')||60;
+const down={},seen={},sent={},was={};let keys=0,mouse=0;
+const log=o=>fetch('/log',{method:'POST',body:JSON.stringify(o)});
+const dn=k=>{down[k]=true;sent[k]=(sent[k]||0)+1},up=k=>{down[k]=false};
+addEventListener('keydown',e=>{e.preventDefault();if(!e.repeat)dn('key')});addEventListener('keyup',()=>up('key'));
+pad.onmousedown=()=>dn('mouse');addEventListener('mouseup',()=>up('mouse'));
+setInterval(()=>{for(const k of ['key','mouse']){if(down[k]&&!was[k]){seen[k]=(seen[k]||0)+1}was[k]=down[k]}},1000/hz);
+setInterval(()=>{const s=JSON.stringify({sent,seen});out.textContent=s;log({taps:{sent,seen}})},300);
+</script>
