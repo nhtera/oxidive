@@ -4,6 +4,27 @@ import OxidiveLink
 
 /// The Mac's side of the link: lets paired phones in, passes on what they may
 /// ask for, and shows them what the host reports.
+/// Of sound as it comes in, in dB below full scale.
+struct Loudness {
+    private var most = 0.0, squares = 0.0, samples = 0
+    var peak: Double { Self.db(most) }
+    var average: Double { samples == 0 ? -96 : Self.db((squares / Double(samples)).squareRoot()) }
+    /// A microphone in the quietest room is louder than this.
+    var silent: Bool { peak < -75 }
+
+    mutating func add(_ pcm: Data) {
+        pcm.withUnsafeBytes { raw in
+            for i in 0..<raw.count / 2 {
+                let v = Double(Int16(littleEndian: raw.loadUnaligned(fromByteOffset: i * 2, as: Int16.self))) / 32768
+                most = max(most, abs(v))
+                squares += v * v
+            }
+            samples += raw.count / 2
+        }
+    }
+    private static func db(_ v: Double) -> Double { v <= 0 ? -96 : max(-96, 20 * log10(v)) }
+}
+
 public final class Gateway {
     public struct Config {
         /// This Mac's own addresses to listen on; nothing else is opened.
@@ -50,7 +71,12 @@ public final class Gateway {
         var sent = 0, skipped = 0
         /// It shows video; it has nothing to build on; a picture was asked for, true for a whole one.
         var decodes = false, lost = true, asked: Bool?
+        /// The part it looks at closely; whether a newer one waits, one is being made, and when the last one went.
+        var part: Area?, partOwed = false, making = false, partAt = -Double.infinity
+        /// The last whole picture it was sent.
+        var whole: UInt32?
         var turn: (id: UInt32, next: UInt32, chunks: Int, gaps: Int, bytes: Int, began: Date)?
+        var heard = Loudness(), mic: MicKind?
         /// Sound it may still send: as fast as one speaks, and some at once
         /// after a pause in the network.
         var sound = (left: Double(Gateway.burst), at: 0.0)
@@ -254,7 +280,7 @@ public final class Gateway {
             guard streaming == nil, !wasLocked, !host.info.locked else { return }
             frame &+= 1
             picture = .frame(seq: frame, sentAt: UInt64(at.timeIntervalSince1970 * 1000), jpeg: jpeg)
-            for p in peers.values where p.phone != nil && p.viewing != .none { offer(p) }
+            for p in peers.values where p.phone != nil && p.viewing != .none { p.partOwed = p.part != nil; offer(p); offerPart(p) }
         }
     }
 
@@ -381,7 +407,7 @@ public final class Gateway {
     private func letGo(_ p: Peer) {
         // First of all nothing may stay pressed.
         if controller === p { giveBack(finished: false) }
-        if p.turn != nil { p.turn = nil; host.voice(.drop) }
+        if p.turn != nil { ended("cut off", p); p.turn = nil; host.voice(.drop) }
         if let ph = p.phone { cfg.log?(["ev": "left", "phone": ph.id, "frames_sent": p.sent, "frames_skipped": p.skipped]) }
         p.phone = nil
         presenceChanged()
@@ -394,12 +420,14 @@ public final class Gateway {
             now.phones.append(ph)
             now.viewing = max(now.viewing, p.viewing)
             now.listening = now.listening || p.listening
+            now.closer = now.closer || p.part != nil && p.viewing != .none
             // One screen is recorded for all: the weakest network decides.
             if p.viewing != .none { now.grade = max(now.grade, p.pace.grade) }
         }
-        if wasLocked { (now.viewing, now.grade, now.listening) = (.none, Grade(), false) }
+        if wasLocked { (now.viewing, now.grade, now.listening, now.closer) = (.none, Grade(), false, false) }
         let watching = wasLocked ? [] : peers.values.filter { $0.phone != nil && $0.viewing != .none }
-        let one = video && watching.count == 1 && watching[0].decodes ? watching[0] : nil
+        // A part goes with JPEGs: both are cut from the same picture.
+        let one = video && !now.closer && watching.count == 1 && watching[0].decodes ? watching[0] : nil
         now.video = one != nil
         let begins = one != nil && one !== streaming
         if begins { picture = nil }
@@ -434,7 +462,7 @@ public final class Gateway {
         case .json(let d):
             if let c = try? PhoneCommand(json: d) { a = c.isIntroduction ? proof(c, p.nonce) : .command(c) } else { a = .no(.badMessage) }
         case .mic(let turn, let seq, let pcm): a = pcm.count <= 32000 ? .mic(turn: turn, seq: seq, pcm: pcm) : .no(.badMessage)
-        case .frame, .video, .voice: a = .no(.badMessage)
+        case .frame, .part, .video, .voice: a = .no(.badMessage)
         }
         sync { got(a, p) }
     }
@@ -486,6 +514,7 @@ public final class Gateway {
             p.sound.left -= Double(pcm.count)
             t.chunks += 1
             t.bytes += pcm.count
+            p.heard.add(pcm)
             host.voice(.sound(pcm))
         }
         p.turn = t
@@ -547,7 +576,7 @@ public final class Gateway {
     /// at earlier tasks, and say what it wants to see later.
     private static func whileLocked(_ c: PhoneCommand) -> Bool {
         switch c {
-        case .stop, .hold(_, go: false), .listening, .voiceEnd, .voiceDrop, .view, .seen, .decodes, .control(on: false), .history, .run, .thumb, .recipes, .ping: true
+        case .stop, .hold(_, go: false), .listening, .voiceEnd, .voiceDrop, .view, .closer, .mic, .seen, .decodes, .control(on: false), .history, .run, .thumb, .recipes, .ping: true
         default: false
         }
     }
@@ -578,13 +607,15 @@ public final class Gateway {
         case .voiceStart(let turn):
             // One voice at a time.
             guard !peers.values.contains(where: { $0.turn != nil && $0 !== p }) else { return send(.heard("", done: true), p) }
-            if p.turn != nil { host.voice(.drop) }
+            if p.turn != nil { ended("cut off", p); host.voice(.drop) }
             p.turn = (turn, 0, 0, 0, 0, Date())
+            (p.heard, p.mic) = (Loudness(), nil)
             talker = p
             host.voice(.begin)
         case .voiceEnd(let turn, let chunks):
             // Not listened to, so there is nothing to wait for.
             guard let t = p.turn, t.id == turn else { return send(.heard("", done: true), p) }
+            ended(t.bytes < 8000 ? "too short" : p.heard.silent ? "silent" : "sent", p)
             p.turn = nil
             let lost = max(0, chunks.subtractingReportingOverflow(t.chunks).partialValue)
             cfg.log?(["ev": "voice", "turn": turn, "sent": chunks, "got": t.chunks, "lost": lost, "gaps": t.gaps, "audio_secs": Double(t.bytes) / 32000, "wall_secs": Date().timeIntervalSince(t.began)])
@@ -593,15 +624,24 @@ public final class Gateway {
             host.voice(t.bytes >= 8000 ? .end : .drop)
         case .voiceDrop(let turn):
             guard p.turn?.id == turn else { return }
+            ended("taken back", p)
             p.turn = nil
             host.voice(.drop)
         case .view(let v):
             p.viewing = v
             presenceChanged()
-            if v != .none { offer(p) }
+            if v != .none { offer(p); offerPart(p) }
+        case .closer(let a):
+            (p.part, p.partOwed) = (a, a != nil)
+            presenceChanged()
+            offerPart(p)
+        case .mic(let k): if p.turn != nil { p.mic = k }
         case .seen(let n):
             paced(p) { $0.seen(n, at: clock) }
-            if p.owed || p === streaming { offer(p) }
+            // On a weak network whole pictures would take all the room.
+            if p.partOwed, clock - p.partAt > 1 { offerPart(p, first: true) }
+            if !(p.making && p.pace.grade.level > 0), p.owed || p === streaming { offer(p) }
+            offerPart(p)
         case .decodes(let on):
             (p.decodes, p.lost) = (on, true)
             presenceChanged()
@@ -694,16 +734,51 @@ public final class Gateway {
     private func offer(_ p: Peer) {
         if p === streaming { return ask(p) }
         guard p.phone != nil, p.viewing != .none, let picture, case .frame(let n, _, _) = picture else { return }
-        guard p.pace.last != n else { p.owed = false; return }
+        guard p.whole != n else { p.owed = false; return }
         guard p.pace.room else {
             if p.owed { p.skipped += 1 }
             p.owed = true
             return
         }
         p.owed = false
+        p.whole = n
         p.pace.sent(n, at: clock)
         p.sent += 1
         p.wire.send(picture)
+    }
+
+    /// No more than four a second: the whole picture shows what moves.
+    private static let partEvery = 0.25
+
+    /// The part a phone looks at closely, after the whole picture and in the
+    /// same room on the network. Made one at a time, of the newest screen.
+    private func offerPart(_ p: Peer, first: Bool = false) {
+        guard let a = p.part, p.partOwed, !p.making, p.phone != nil, p.viewing != .none, first || !p.owed, p.pace.room, !wasLocked, !host.info.locked else { return }
+        p.making = true
+        p.partOwed = false
+        let made: (Data?) -> Void = { [weak self, weak p] d in
+            self?.queue.async {
+                guard let self, let p else { return }
+                p.making = false
+                // Meanwhile it may have moved on, or the Mac was locked.
+                if let d, p.part == a, p.phone != nil, p.viewing != .none, !self.wasLocked, !self.host.info.locked {
+                    self.frame &+= 1
+                    p.partAt = self.clock
+                    p.pace.sent(self.frame, at: self.clock)
+                    p.wire.send(.part(seq: self.frame, sentAt: UInt64(Date().timeIntervalSince1970 * 1000), a, jpeg: d))
+                }
+                if p.owed { self.offer(p) }
+                self.offerPart(p)
+            }
+        }
+        let host = host, grade = p.pace.grade
+        queue.asyncAfter(deadline: .now() + max(0, p.partAt + Self.partEvery - clock)) { host.part(a, grade, done: made) }
+    }
+
+    /// One line for each turn: how much sound, how loud, how it ended. Never the words.
+    private func ended(_ how: String, _ p: Peer) {
+        guard let t = p.turn else { return }
+        cfg.log?(["ev": "turn", "how": how, "secs": Double(t.bytes) / Double(Self.perSecond), "peak": p.heard.peak, "average": p.heard.average, "mic": p.mic?.rawValue ?? "unknown"])
     }
 
     /// Has the next picture of the video made as soon as there is room for it,

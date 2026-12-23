@@ -13,6 +13,8 @@ final class GatewayTests: XCTestCase {
         let client = ScriptedPhone()
         private let lock = NSLock()
         private var _statuses: [ScriptedPhone.Status] = [], _events: [MacEvent] = [], _mac: PairedMac?, _frames: [UInt32] = [], _voice = 0, _sizes: [(width: Int, bytes: Int)] = [], _delays: [Double] = []
+        private var _parts: [(area: Area, width: Int, bytes: Int, delay: Double)] = []
+        var parts: [(area: Area, width: Int, bytes: Int, delay: Double)] { lock.withLock { _parts } }
         /// Of every picture, as they came: how large, and how old.
         var sizes: [(width: Int, bytes: Int)] { lock.withLock { _sizes } }
         var delays: [Double] { lock.withLock { _delays } }
@@ -41,6 +43,10 @@ final class GatewayTests: XCTestCase {
                     $0._sizes.append((i?[kCGImagePropertyPixelWidth] as? Int ?? 0, d.count))
                     $0._delays.append(Date().timeIntervalSince1970 - Double(at) / 1000)
                 }
+            }
+            client.onPart = { [weak self] _, at, a, d in
+                let i = CGImageSourceCreateWithData(d as CFData, nil).flatMap { CGImageSourceCopyPropertiesAtIndex($0, 0, nil) as? [CFString: Any] }
+                self?.add { $0._parts.append((a, i?[kCGImagePropertyPixelWidth] as? Int ?? 0, d.count, Date().timeIntervalSince1970 - Double(at) / 1000)) }
             }
             client.onVideo = { [weak self] n, at, f in
                 self?.add {
@@ -577,6 +583,120 @@ final class GatewayTests: XCTestCase {
         p.client.send(.view(.large))
         wait("looking again") { p.frames.count == 2 }
         XCTAssertEqual(p.frames.last, 6)
+    }
+
+    private static let corner = Area(x: 0.3, y: 0.2, w: 0.25, h: 0.25)
+
+    func testAPartInFullDetailForThePhoneThatAskedAndNobodyElse() throws {
+        _ = try serve { $0.moving = 20 }
+        let p = try pairedPhone(), other = try pairedPhone()
+        XCTAssertEqual(p.events.compactMap { if case .ready(let i) = $0 { i.can(.closer) } else { nil } }.last, true)
+        for x in [p, other] { x.client.send(.view(.large)) }
+        wait("whole pictures") { p.frames.count >= 5 && other.frames.count >= 5 }
+        XCTAssertTrue(p.parts.isEmpty, "only when asked for")
+        p.client.send(.closer(Self.corner))
+        wait("parts") { p.parts.count >= 4 }
+        XCTAssertTrue(p.parts.allSatisfy { $0.area == Self.corner && $0.width == 800 }, "\(p.parts)")
+        // Twice what a whole picture has of it, which goes on as before.
+        XCTAssertEqual(p.sizes.last?.width, 1600)
+        XCTAssertTrue(other.parts.isEmpty)
+        let n = p.frames.count, m = other.frames.count
+        wait("both go on") { p.frames.count > n + 5 && other.frames.count > m + 5 }
+        // Another place: nothing of the old one comes any more.
+        let next = Area(x: 0, y: 0, w: 0.4, h: 0.4), had = p.parts.count
+        p.client.send(.closer(next))
+        wait("the next place") { p.parts.last?.area == next }
+        XCTAssertLessThanOrEqual(p.parts.dropFirst(had).filter { $0.area == Self.corner }.count, 1)
+        p.client.send(.closer(nil))
+        wait("told") { !self.mac.lastPresence.closer }
+        Thread.sleep(forTimeInterval: 0.3)
+        let after = p.parts.count
+        Thread.sleep(forTimeInterval: 0.8)
+        XCTAssertEqual(p.parts.count, after)
+    }
+
+    func testNoPartWhileTheMacIsLockedOrNobodyLooks() throws {
+        _ = try serve { $0.moving = 20 }
+        let p = try pairedPhone()
+        p.client.send(.closer(Self.corner))
+        wait("a part") { !p.parts.isEmpty }
+        mac.lockScreen(true)
+        wait("locked") { p.events.contains { if case .ready(let i) = $0 { i.locked } else { false } } }
+        let n = p.parts.count
+        // Asked for again while it is locked.
+        p.client.send(.closer(Area(x: 0, y: 0, w: 0.5, h: 0.5)))
+        Thread.sleep(forTimeInterval: 0.8)
+        XCTAssertEqual(p.parts.count, n)
+        XCTAssertFalse(mac.lastPresence.closer)
+        XCTAssertTrue(p.online, "it is not cut off for asking")
+        mac.lockScreen(false)
+        wait("back") { p.parts.count > n }
+        p.client.send(.view(.none))
+        wait("looks away") { self.mac.lastPresence.viewing == .none }
+        Thread.sleep(forTimeInterval: 0.3)
+        let m = p.parts.count
+        Thread.sleep(forTimeInterval: 0.6)
+        XCTAssertEqual(p.parts.count, m)
+    }
+
+    /// A still screen: one part, once, and no whole picture more than before.
+    func testAPartOfAStillScreenIsSentOnce() throws {
+        _ = try serve()
+        let p = try pairedPhone()
+        wait("the picture") { p.frames.count == 1 }
+        p.client.send(.closer(Self.corner))
+        wait("the part") { p.parts.count == 1 }
+        Thread.sleep(forTimeInterval: 1)
+        XCTAssertEqual(p.parts.count, 1)
+        XCTAssertEqual(p.frames.count, 1)
+        let all = p.sizes[0], part = p.parts[0]
+        print("MEASURE whole picture: \(all.width) px wide, \(all.bytes) bytes, \(Int(p.delays[0] * 1000)) ms; part: \(part.width) px of a quarter, \(part.bytes) bytes, \(Int(part.delay * 1000)) ms")
+    }
+
+    func testAPartOnAWeakNetworkDoesNotPileUp() throws {
+        let g = try serve { $0.moving = 10 }
+        let pipe = try SlowPipe(to: g.addresses[0].port)
+        defer { pipe.stop() }
+        var l = try link()
+        l.addresses = [Address(host: "127.0.0.1", port: pipe.port)]
+        let p = try pairedPhone(l)
+        p.client.send(.view(.large))
+        p.client.send(.closer(Self.corner))
+        pipe.rate = 60_000
+        Thread.sleep(forTimeInterval: 15)
+        let late = p.delays.suffix(5).max() ?? 99, partLate = p.parts.suffix(3).map(\.delay).max() ?? 99
+        print("MEASURE at 60 KB a second: whole \(Int(late * 1000)) ms, part \(Int(partLate * 1000)) ms, \(p.frames.count) whole and \(p.parts.count) parts in 15 s")
+        XCTAssertLessThan(late, 3)
+        XCTAssertLessThan(partLate, 3)
+        XCTAssertGreaterThanOrEqual(p.parts.count, 3, "whole pictures leave some room")
+        XCTAssertTrue(p.online)
+    }
+
+    func testEachTurnLeavesOneLineWithoutWords() throws {
+        _ = try serve()
+        let p = try pairedPhone()
+        func said(_ turn: UInt32, _ n: Int, _ v: Int16, mic: MicKind? = nil, drop: Bool = false) {
+            p.client.send(.voiceStart(turn: turn))
+            if let mic { p.client.send(.mic(mic)) }
+            let d = [Int16](repeating: v, count: 800).withUnsafeBytes { Data($0) }
+            for i in 0..<n { p.client.sendMic(turn: turn, seq: UInt32(i), pcm: d) }
+            p.client.send(drop ? .voiceDrop(turn: turn) : .voiceEnd(turn: turn, chunks: n))
+        }
+        said(1, 40, 8000, mic: .phone)
+        said(2, 40, 0, mic: .headphones)
+        said(3, 3, 8000)
+        said(4, 20, 8000, drop: true)
+        p.client.send(.voiceStart(turn: 5))
+        func lines() -> [[String: Any]] { logLock.withLock { log.filter { $0["ev"] as? String == "turn" } } }
+        wait("four") { lines().count == 4 }
+        p.client.disconnect()
+        wait("five") { lines().count == 5 }
+        let all = lines()
+        XCTAssertEqual(all.map { $0["how"] as? String }, ["sent", "silent", "too short", "taken back", "cut off"])
+        XCTAssertEqual(all.map { $0["mic"] as? String }, ["phone", "headphones", "unknown", "unknown", "unknown"])
+        XCTAssertEqual(all[0]["secs"] as? Double ?? 0, 2, accuracy: 0.01)
+        XCTAssertEqual(all[0]["peak"] as? Double ?? 0, -12.2, accuracy: 0.1)
+        XCTAssertEqual(Set(all[0].keys), ["ev", "how", "secs", "peak", "average", "mic"])
     }
 
     func testTwoPicturesOnTheWayAtMostAndTheNewestAlwaysArrives() throws {

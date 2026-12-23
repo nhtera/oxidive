@@ -25,6 +25,10 @@ public protocol GatewayHost: AnyObject {
     /// While `presence.video`: one more picture is wanted, by `show(video:)`,
     /// once there is something new; at once if it is to be a whole one (`key`).
     func nextPicture(key: Bool)
+    /// While `presence.closer`: that part of the screen as it is now, as JPEG
+    /// in full detail, under every rule that the whole picture obeys. nil
+    /// when there is none. Any thread.
+    func part(_ a: Area, _ grade: Grade, done: @escaping (Data?) -> Void)
     /// A phone took the mouse and keyboard. `nil`: nobody has them;
     /// `finished` when the person said so and did not just drop off.
     func control(by phone: Phone?, finished: Bool)
@@ -32,6 +36,7 @@ public protocol GatewayHost: AnyObject {
 
 public extension GatewayHost {
     func nextPicture(key: Bool) {}
+    func part(_ a: Area, _ grade: Grade, done: @escaping (Data?) -> Void) { done(nil) }
     var whyLocked: String { "This Mac is locked." }
 }
 
@@ -52,6 +57,8 @@ public struct Presence: Equatable {
     public var grade = Grade()
     /// It is to be video, made when asked for.
     public var video = false
+    /// A phone looks at a part closely.
+    public var closer = false
     /// A phone's microphone is open.
     public var listening = false
     public init() {}

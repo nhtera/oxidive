@@ -19,11 +19,28 @@ final class MessageTests: XCTestCase {
         XCTAssertThrowsError(try MacEvent.read(Data("[]".utf8)))
     }
 
+    /// A Mac from before says nothing of what it can do, and a phone from
+    /// before does not mind that this one does.
+    func testWhatAMacCanDoIsOptionalBothWays() throws {
+        struct Old: Decodable { var name: String, language: String, addresses: [Address], pictures: Bool, control: Bool, locked: Bool }
+        let new = MacInfo(name: "Mac", language: "vi-VN", can: Feature.allCases), d = try JSONEncoder().encode(new)
+        XCTAssertEqual(try JSONDecoder().decode(Old.self, from: d).name, "Mac")
+        XCTAssertTrue(new.can(.closer) && new.can(.mic))
+        let old = try JSONDecoder().decode(MacInfo.self, from: Data(#"{"name":"Mac","language":"vi-VN","addresses":[],"pictures":true,"control":true,"locked":false}"#.utf8))
+        XCTAssertFalse(old.can(.closer) || old.can(.mic))
+        XCTAssertFalse(String(decoding: try JSONEncoder().encode(old), as: UTF8.self).contains("can\""))
+        // One that a later Mac adds is passed over.
+        let later = try JSONDecoder().decode(MacInfo.self, from: Data(#"{"name":"Mac","language":"vi-VN","addresses":[],"pictures":true,"control":true,"locked":false,"can":["closer","dance"]}"#.utf8))
+        XCTAssertTrue(later.can(.closer))
+        XCTAssertFalse(later.can(.mic))
+        XCTAssertEqual(LinkVersion.current, 3, "nobody is turned away for it")
+    }
+
     func testEveryCommandSurvivesTheTrip() throws {
         let all: [PhoneCommand] = [
             .pair(version: 2, code: "c", name: "iPhone", key: "k", sig: "s"), .auth(version: 2, phone: "p", sig: "s"), .start(task: "Mở Mail"), .correct(text: "Mở Lịch"), .say(text: "nhanh lên"), .stop, .resume, .undo(id: "d1"),
             .hold(id: "h", go: true), .hold(id: "h", go: false), .listening(on: true), .decodes(video: true), .voiceStart(turn: 4_000_000_000), .voiceEnd(turn: 1, chunks: 6000), .voiceDrop(turn: 1),
-            .view(.none), .view(.live), .seen(frame: 9), .control(on: true), .move(x: 0, y: 1), .click(.right, count: 1, x: 0.25, y: 0.5, mods: [.shift, .command]), .click(.left, count: 2, x: 0.25, y: 0.5, mods: []),
+            .view(.none), .view(.live), .closer(Area(x: 0.25, y: 0.5, w: 0.4, h: 0.5)), .closer(nil), .mic(.headphones), .seen(frame: 9), .control(on: true), .move(x: 0, y: 1), .click(.right, count: 1, x: 0.25, y: 0.5, mods: [.shift, .command]), .click(.left, count: 2, x: 0.25, y: 0.5, mods: []),
             .grab(x: 0.1, y: 0.2), .drop(x: 0.1, y: 0.2), .scroll(dx: -0.5, dy: 1), .key(Key("c")!, mods: [.command]), .key(Key("escape")!, mods: []), .key(Key("home")!, mods: [.shift]), .key(Key("pagedown")!, mods: []), .type(text: "Chào chị Lan"),
             .history, .run(id: "r"), .thumb(id: "r"), .recipes, .recipe(name: "a"), .saveRecipe(id: "d1"), .ping,
         ]
@@ -40,6 +57,8 @@ final class MessageTests: XCTestCase {
             #"{"cmd":"move","x":1.1,"y":0}"#, #"{"cmd":"move","x":-0.1,"y":0}"#, #"{"cmd":"move","x":0}"#, #"{"cmd":"scroll","dx":0,"dy":99}"#,
             #"{"cmd":"click","button":"middle","count":1,"x":0,"y":0,"mods":[]}"#, #"{"cmd":"click","button":"left","count":3,"x":0,"y":0,"mods":[]}"#, #"{"cmd":"click","button":"left","count":1,"x":0,"y":0,"mods":["fn"]}"#,
             #"{"cmd":"key","key":"power","mods":[]}"#, #"{"cmd":"key","key":"","mods":[]}"#, #"{"cmd":"key","key":"é","mods":[]}"#, #"{"cmd":"view","size":"huge"}"#,
+            #"{"cmd":"closer","x":0,"y":0,"w":0.05,"h":0.5}"#, #"{"cmd":"closer","x":0.8,"y":0,"w":0.5,"h":0.5}"#, #"{"cmd":"closer","x":0,"y":0,"w":0.5}"#, #"{"cmd":"closer","x":0,"y":0,"w":0.5,"h":0.5,"app":"Mail"}"#,
+            #"{"cmd":"mic","kind":"Tim's AirPods"}"#, #"{"cmd":"mic"}"#,
         ] { XCTAssertThrowsError(try PhoneCommand(json: Data(bad.utf8)), bad) }
         XCTAssertThrowsError(try PhoneCommand(json: PhoneCommand.start(task: String(repeating: "x", count: 4001)).json()))
         XCTAssertNoThrow(try PhoneCommand(json: PhoneCommand.start(task: String(repeating: "x", count: 4000)).json()))
@@ -51,6 +70,7 @@ final class FramingTests: XCTestCase {
         .json(Data("{}".utf8)), .frame(seq: 0xDEADBEEF, sentAt: 1_797_641_086_543, jpeg: Data([1, 2, 3])),
         .mic(turn: 1, seq: 2, pcm: Data(count: 1600)), .voice(utterance: 3, seq: 4, pcm: Data()),
         .video(seq: 7, sentAt: 8, VideoFrame(sets: [Data([1, 2]), Data([3])], data: Data([4, 5, 6]))), .video(seq: 8, sentAt: 9, VideoFrame(sets: [], data: Data([7]))),
+        .part(seq: 9, sentAt: 10, Area(x: 0.1, y: 0.2, w: 0.4, h: 0.4), jpeg: Data([8, 9])),
     ]
 
     func testPacketsSurviveAnyCut() throws {

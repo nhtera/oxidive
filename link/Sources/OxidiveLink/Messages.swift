@@ -52,9 +52,22 @@ public struct MacInfo: Codable, Equatable, Sendable {
     /// The Mac can show its screen, and lets phones use mouse and keyboard.
     public var pictures, control: Bool
     public var locked: Bool
-    public init(name: String, language: String, addresses: [Address] = [], pictures: Bool = true, control: Bool = true, locked: Bool = false) {
+    /// What this Mac knows beyond the first release of the link; nil from an
+    /// older one. A phone sends the commands of a feature only to a Mac that
+    /// names it here, as others are cut off for it.
+    public var can: [String]?
+    public func can(_ f: Feature) -> Bool { can?.contains(f.rawValue) ?? false }
+    public init(name: String, language: String, addresses: [Address] = [], pictures: Bool = true, control: Bool = true, locked: Bool = false, can: [Feature]? = nil) {
+        self.can = can?.map(\.rawValue)
         self.name = name; self.language = language; self.addresses = addresses; self.pictures = pictures; self.control = control; self.locked = locked
     }
+}
+
+public enum Feature: String, CaseIterable, Sendable {
+    /// `closer`: a part of the screen in full detail.
+    case closer
+    /// `mic`: the kind of microphone, for the log.
+    case mic
 }
 
 /// A place on the captured display, 0...1 from its top left corner.
@@ -194,6 +207,9 @@ public enum Viewing: String, Sendable, Comparable {
     public static func < (a: Viewing, b: Viewing) -> Bool { a.rank < b.rank }
 }
 
+/// What sound came from. Never the name a person gave it.
+public enum MicKind: String, Sendable { case phone, headphones, wired, car, other }
+
 public enum MouseButton: String, Sendable { case left, right }
 
 public enum Modifier: String, CaseIterable, Sendable { case command, option, control, shift }
@@ -234,6 +250,11 @@ public enum PhoneCommand: Equatable, Sendable {
     /// Not sent after all; nothing it said counts.
     case voiceDrop(turn: UInt32)
     case view(Viewing)
+    /// Also wants this part as sharp as the screen is, by itself and only for
+    /// this phone; nil: no longer. Only with `Feature.closer`.
+    case closer(Area?)
+    /// The microphone of the turn that is being said. Only with `Feature.mic`.
+    case mic(MicKind)
     /// This picture arrived. The Mac keeps two on the way and no more, so a
     /// slow network gets fewer pictures, not late ones.
     case seen(frame: UInt32)
@@ -264,6 +285,8 @@ public enum PhoneCommand: Equatable, Sendable {
     case ping
 
     public static let maxText = 4000
+    /// The smallest part, of the width and of the height.
+    public static let closest = 0.1
 
     /// Strict: throws on anything outside the allow-list.
     public init(json: Data) throws {
@@ -313,6 +336,12 @@ public enum PhoneCommand: Equatable, Sendable {
             self = .voiceEnd(turn: try take("turn"), chunks: n)
         case "voice_drop": self = .voiceDrop(turn: try take("turn"))
         case "view": self = .view(try one("size"))
+        case "closer":
+            guard !left.isEmpty else { self = .closer(nil); break }
+            let p = try place(), w = try number("w", Self.closest...1), h = try number("h", Self.closest...1)
+            guard p.x + w <= 1.0001, p.y + h <= 1.0001 else { throw LinkError.badMessage }
+            self = .closer(Area(x: p.x, y: p.y, w: w, h: h))
+        case "mic": self = .mic(try one("kind"))
         case "seen": self = .seen(frame: try take("frame"))
         case "decodes": self = .decodes(video: try take("video"))
         case "control": self = .control(on: try take("on"))
@@ -359,6 +388,8 @@ public enum PhoneCommand: Equatable, Sendable {
         case .voiceEnd(let turn, let chunks): out = o("voice_end", ["turn": turn, "chunks": chunks])
         case .voiceDrop(let turn): out = o("voice_drop", ["turn": turn])
         case .view(let v): out = o("view", ["size": v.rawValue])
+        case .closer(let a): out = o("closer", a.map { ["x": $0.x, "y": $0.y, "w": $0.w, "h": $0.h] } ?? [:])
+        case .mic(let k): out = o("mic", ["kind": k.rawValue])
         case .seen(let n): out = o("seen", ["frame": n])
         case .decodes(let v): out = o("decodes", ["video": v])
         case .control(let on): out = o("control", ["on": on])

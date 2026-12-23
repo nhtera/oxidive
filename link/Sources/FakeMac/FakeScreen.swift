@@ -28,11 +28,12 @@ final class FakeScreen {
     static func area(_ r: CGRect) -> Area { Area(x: r.minX / 640, y: r.minY / 400, w: r.width / 640, h: r.height / 400) }
 
     private let ctx: CGContext
-    private let scale: CGFloat = 2.5
 
-    init() {
-        ctx = CGContext(data: nil, width: 1600, height: 1000, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
-        ctx.translateBy(x: 0, y: 1000)
+    /// Of 640 x 400: 2.5 is what whole pictures have, 5 what the display has.
+    init(scale: CGFloat = 2.5) {
+        let (w, h) = (Int(640 * scale), Int(400 * scale))
+        ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+        ctx.translateBy(x: 0, y: CGFloat(h))
         ctx.scaleBy(x: scale, y: -scale)
     }
 
@@ -41,6 +42,18 @@ final class FakeScreen {
         let out = NSMutableData()
         let dst = CGImageDestinationCreateWithData(out, "public.jpeg" as CFString, 1, nil)!
         CGImageDestinationAddImage(dst, shrunk(ctx.makeImage()!, grade.scale), [kCGImageDestinationLossyCompressionQuality: grade.jpeg] as CFDictionary)
+        CGImageDestinationFinalize(dst)
+        return out as Data
+    }
+
+    /// Cut from what is on the screen now, at most 1600 wide.
+    func part(_ s: Scene, _ a: Area, _ grade: Grade) -> Data {
+        paint(s)
+        let i = ctx.makeImage()!, w = Double(i.width), h = Double(i.height)
+        let c = i.cropping(to: CGRect(x: a.x * w, y: a.y * h, width: a.w * w, height: a.h * h).integral)!
+        let out = NSMutableData()
+        let dst = CGImageDestinationCreateWithData(out, "public.jpeg" as CFString, 1, nil)!
+        CGImageDestinationAddImage(dst, shrunk(c, min(1, 1600 * grade.scale / Double(c.width))), [kCGImageDestinationLossyCompressionQuality: grade.jpeg] as CFDictionary)
         CGImageDestinationFinalize(dst)
         return out as Data
     }
