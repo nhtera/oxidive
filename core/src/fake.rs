@@ -105,6 +105,9 @@ pub struct FakeDesktop {
     pub quit: Vec<String>,
     /// Actions change nothing on screen (to test the stuck detector).
     pub static_screen: bool,
+    /// Every action is answered, and by the next look the screen is the one
+    /// from before again (a next question that looks like the last one).
+    pub same_again: bool,
     /// VS Code: says yes to text through Accessibility, shows nothing, and
     /// reports an empty field whatever it holds.
     pub ax_deaf: bool,
@@ -197,6 +200,7 @@ impl FakeDesktop {
             quit_after_types: None,
             quit: Vec::new(),
             static_screen: false,
+            same_again: false,
             ax_deaf: false,
             set_values: Vec::new(),
             typed: Vec::new(),
@@ -229,7 +233,7 @@ impl FakeDesktop {
         if self.static_screen {
             return;
         }
-        self.version = self.version.wrapping_add(1);
+        self.version = if self.same_again { 120 } else { self.version.wrapping_add(1) };
     }
 }
 
@@ -292,6 +296,9 @@ impl Desktop for FakeDesktop {
     }
     fn elements(&mut self) -> Vec<Element> {
         self.answer_click();
+        if self.same_again {
+            self.version = 0;
+        }
         if self.hold_shown.load(std::sync::atomic::Ordering::SeqCst)
             && let Some(e) = self.elements_after_hold.take()
         {

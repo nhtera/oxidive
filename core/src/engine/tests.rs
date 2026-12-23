@@ -3016,3 +3016,21 @@ fn aim_bench() {
         }
     });
 }
+
+#[test]
+fn the_same_right_click_on_questions_that_look_alike_is_not_stuck() {
+    let script = || {
+        let mut turns: Vec<Turn> = (0..3).map(|_| calls(&[("click", json!({"label": "Wi-Fi"}))])).collect();
+        turns.push(calls(&[("done", json!({"summary": "ok"}))]));
+        turns
+    };
+    let mut d = FakeDesktop::new();
+    d.same_again = true;
+    let (r, _, _) = run(script(), Mode::Act, &mut d, nothing);
+    assert_eq!((r.outcome, d.clicks.len()), (Outcome::Done, 3), "{}", r.summary);
+    // Clicks that change nothing still end the task.
+    let mut d = FakeDesktop::new();
+    d.static_screen = true;
+    let (r, _, _) = run(script(), Mode::Act, &mut d, nothing);
+    assert!(r.outcome == Outcome::NeedsYou && r.summary.contains("three times and nothing changed"), "{}", r.summary);
+}

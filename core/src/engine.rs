@@ -491,10 +491,11 @@ struct Run<'a> {
     web_error: String,
     /// The Chrome link's tools are offered in this task (see web_ready).
     web_on: bool,
-    /// The screen after the last action and the one before, to tell
-    /// whether the app's window changed.
+    /// The screen before and after the last action, to tell whether that
+    /// action changed the app's window. Not the screens after two actions:
+    /// a right answer often brings a next question that looks the same.
+    last_before: Option<crate::vision::Frame>,
     last_after: Option<crate::vision::Frame>,
-    prev_after: Option<crate::vision::Frame>,
     /// Length and hash of the focused field's text after the last key press
     /// or typing: one letter less is too small a change to see in a picture.
     text_after: Option<(usize, u64)>,
@@ -835,7 +836,8 @@ impl Run<'_> {
         self.last_reaction = s.reaction.map(ms);
         self.t.settle += settle;
         let changed = s.diff.fraction() * 100.0;
-        self.prev_after = std::mem::replace(&mut self.last_after, Some(s.after));
+        self.last_after = Some(s.after);
+        self.last_before = Some(before);
         Ok((changed, settle))
     }
 
@@ -3632,7 +3634,7 @@ impl Run<'_> {
     /// Whether the front app's windows look the same after this action as
     /// after the one before (under 0.5% of sampled pixels differ).
     fn window_unchanged(&mut self) -> bool {
-        let (Some(a), Some(b)) = (self.prev_after.as_ref(), self.last_after.as_ref()) else { return false };
+        let (Some(a), Some(b)) = (self.last_before.as_ref(), self.last_after.as_ref()) else { return false };
         let app = self.d.front_app().unwrap_or_default();
         let wins = self.d.app_windows(&app);
         if wins.is_empty() {
@@ -5347,8 +5349,8 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         web_sent: String::new(),
         web_error: String::new(),
         web_on: !cfg.game && web_ok,
+        last_before: None,
         last_after: None,
-        prev_after: None,
         text_after: None,
         ax_deaf: Default::default(),
         text_lane: text_lane(),
