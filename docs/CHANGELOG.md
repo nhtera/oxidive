@@ -7,7 +7,8 @@
 - A planner whose connection is gone at the moment Oxidive sends it the results is connected again. That used to end the task with "Broken pipe".
 - With planners over a chat API, lists of controls from earlier screens are no longer sent again with every step.
 - Known limit: a value the planner only saw in a picture, without reading it as text, is not written down.
-- Tested with stand-ins only: 40 steps with cuts and dropped connections. Not yet tested with a real planner, nor by hand in the app.
+- Known limit: Oxidive sometimes still asks which earlier thing you mean, though it was told.
+- Tested with stand-ins: 40 steps with cuts and dropped connections. With real Claude Code on a pretend screen: 35 of 40 short follow-ups understood (the other five were asked back; without the memory none of 20 was understood), 20 of 20 unrelated requests left alone, 3 of 3 long tasks kept a correction over two dropped connections. Not yet tested with Gemini, OpenAI or Codex, nor by hand in the app.
 
 ## 0.12.31, 2026-12-23
 
