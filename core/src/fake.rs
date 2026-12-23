@@ -108,6 +108,10 @@ pub struct FakeDesktop {
     /// Every action is answered, and a moment later the screen is the one
     /// from before again (a next question that looks like the last one).
     pub same_again: bool,
+    /// The pages an action opens, one after the other, from the start again
+    /// after the last.
+    pub pages: Vec<Vec<Element>>,
+    page_at: usize,
     back_at: usize,
     /// VS Code: says yes to text through Accessibility, shows nothing, and
     /// reports an empty field whatever it holds.
@@ -202,6 +206,8 @@ impl FakeDesktop {
             quit: Vec::new(),
             static_screen: false,
             same_again: false,
+            pages: Vec::new(),
+            page_at: 0,
             back_at: 0,
             ax_deaf: false,
             set_values: Vec::new(),
@@ -232,6 +238,10 @@ impl FakeDesktop {
     }
 
     fn changed(&mut self) {
+        if !self.pages.is_empty() {
+            self.elements = self.pages[self.page_at % self.pages.len()].clone();
+            self.page_at += 1;
+        }
         if self.static_screen {
             return;
         }

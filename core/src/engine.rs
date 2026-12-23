@@ -464,6 +464,8 @@ struct Run<'a> {
     repeats: u32,
     /// The same action, whatever the screen did, in a row.
     same_in_a_row: u32,
+    /// What showed after each repeat of the action being repeated.
+    pages_seen: std::collections::HashSet<u64>,
     /// The last actions' signatures: a loop of a few actions repeated
     /// (Insert Text, type, Insert Text, type...) goes nowhere too.
     recent_sigs: std::collections::VecDeque<String>,
@@ -1723,10 +1725,27 @@ impl Run<'_> {
                 // The same action again and again with small changes each
                 // time (a scroll bar flashing) is going nowhere too: say so
                 // at 4, stop at 10.
-                if !deleting && self.last_sig.as_deref() == Some(sig.as_str()) {
-                    self.same_in_a_row += 1;
-                } else {
+                // A press that opened a page not seen since these presses
+                // began (Next, Next, Next…) got somewhere: only the others
+                // count. Two pages that take turns are soon both seen.
+                let again = self.last_sig.as_deref() == Some(sig.as_str());
+                if !again {
+                    self.pages_seen.clear();
+                }
+                let mut fresh_page = false;
+                if again && call.name != "scroll" {
+                    use std::hash::{Hash, Hasher};
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    for e in self.d.elements() {
+                        (e.name, e.value).hash(&mut h);
+                    }
+                    // The first repeat has none to be told from: it counts.
+                    fresh_page = self.pages_seen.insert(h.finish()) && self.pages_seen.len() > 1 && !still;
+                }
+                if !again {
                     self.same_in_a_row = 0;
+                } else if !deleting && !fresh_page {
+                    self.same_in_a_row += 1;
                 }
                 if self.same_in_a_row == 3 {
                     if let Next::Ok(v) = &mut next {
@@ -1742,7 +1761,7 @@ impl Run<'_> {
                 }
                 // A loop: the same action 4 times among the last 12 (with
                 // others in between) is a warning; 6 times ends the task.
-                let small = little && !deleting && !answered;
+                let small = little && !deleting && !answered && !fresh_page;
                 self.recent_sigs.push_back(if small { sig.clone() } else { String::new() });
                 if self.recent_sigs.len() > 12 {
                     self.recent_sigs.pop_front();
@@ -5346,6 +5365,7 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         look_override: None,
         repeats: 0,
         same_in_a_row: 0,
+        pages_seen: Default::default(),
         recent_sigs: std::collections::VecDeque::new(),
         failed_tries: 0,
         sent_names: (String::new(), Vec::new()),

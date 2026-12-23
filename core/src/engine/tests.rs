@@ -3035,3 +3035,31 @@ fn the_same_right_click_on_questions_that_look_alike_is_not_stuck() {
     let (r, _, _) = run(script(), Mode::Act, &mut d, nothing);
     assert!(r.outcome == Outcome::NeedsYou && r.summary.contains("three times and nothing changed"), "{}", r.summary);
 }
+
+#[test]
+fn next_pressed_through_new_pages_goes_on_and_through_the_same_ones_ends() {
+    let page = |n: usize| {
+        let mut e = FakeDesktop::new().elements;
+        e.push(Element { role: "AXStaticText".into(), name: format!("Page {n}"), x: 200.0, y: 300.0, w: 90.0, h: 20.0, ..Default::default() });
+        e
+    };
+    let press = |n: usize| {
+        let mut turns: Vec<Turn> = (0..n).map(|_| calls(&[("click", json!({"label": "Wi-Fi"}))])).collect();
+        turns.extend((0..2).map(|_| calls(&[("done", json!({"summary": "ok"}))])));
+        turns
+    };
+    let mut d = FakeDesktop::new();
+    d.pages = (1..=15).map(page).collect();
+    let (r, _, got) = run(press(15), Mode::Act, &mut d, nothing);
+    assert_eq!((r.outcome, d.clicks.len()), (Outcome::Done, 15), "{}", r.summary);
+    assert!(!format!("{got:?}").contains("it is not working"), "no warning either");
+    // The page moves a little at each press but stays the same one.
+    let mut d = FakeDesktop::new();
+    let (r, _, _) = run(press(15), Mode::Act, &mut d, nothing);
+    assert!(r.outcome == Outcome::NeedsYou && d.clicks.len() == 10, "{} {}", d.clicks.len(), r.summary);
+    // Two pages that take turns.
+    let mut d = FakeDesktop::new();
+    d.pages = vec![page(1), page(2)];
+    let (r, _, _) = run(press(20), Mode::Act, &mut d, nothing);
+    assert!(r.outcome == Outcome::NeedsYou && d.clicks.len() <= 12, "{} {}", d.clicks.len(), r.summary);
+}
