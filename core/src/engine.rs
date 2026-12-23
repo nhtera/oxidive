@@ -166,6 +166,35 @@ pub fn web_ready(web_link: bool) -> bool {
     web_link && (crate::chrome::connected() || crate::chrome::endpoint_for("").is_ok())
 }
 
+/// The aim of a call that gives no point: off every screen.
+const NO_AIM: (f64, f64) = (-1.0, -1.0);
+
+/// The call with every number its tool asks for that came as text ("385")
+/// made a number, as some planners send them; None when there is none. Text
+/// where the tool asks for text stays text.
+fn numbers_as_numbers(call: &FnCall) -> Option<FnCall> {
+    static TOOLS: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    fn fix(v: &mut Value, schema: &Value) -> bool {
+        match (schema["type"].as_str(), v) {
+            (Some("INTEGER" | "NUMBER"), v) => {
+                let Some(n) = v.as_str().and_then(|s| s.trim().parse::<f64>().ok()).filter(|n| n.is_finite()) else { return false };
+                *v = if n.fract() == 0.0 && n.abs() < 1e15 { json!(n as i64) } else { json!(n) };
+                true
+            }
+            (Some("ARRAY"), Value::Array(a)) => a.iter_mut().fold(false, |any, v| fix(v, &schema["items"]) || any),
+            _ => false,
+        }
+    }
+    let tools = TOOLS.get_or_init(|| tools_with(true, false).1);
+    let props = &tools.as_array()?.iter().find(|d| d["name"] == call.name.as_str())?["parameters"]["properties"];
+    let mut args = call.args.clone();
+    let mut any = false;
+    for (k, v) in args.as_object_mut()? {
+        any |= fix(v, &props[k.as_str()]);
+    }
+    any.then(|| FnCall { id: call.id.clone(), name: call.name.clone(), args })
+}
+
 fn tools_with(game: bool, web: bool) -> (String, Value) {
     let (mut system, mut decls) = (system_for(game), declarations_for(game));
     if web && !game {
@@ -910,7 +939,8 @@ impl Run<'_> {
     /// Also returns the controls searched, for refusal hints.
     fn locate(&mut self, label: &str, aim: (f64, f64), entry: &mut Value) -> (Resolved, Vec<Element>) {
         self.off_view.clear();
-        let under = self.d.element_at(aim.0, aim.1);
+        // With no point given (NO_AIM) only the name can find it.
+        let under = if self.on_screen(aim) { self.d.element_at(aim.0, aim.1) } else { None };
         let on_target = under.as_ref().is_some_and(|u| match_score(label, &u.name) > 0);
         // Try the controls seen at the last look first, and keep the
         // answer only if a hit test confirms the control is still there.
@@ -954,6 +984,15 @@ impl Run<'_> {
             other => other,
         };
         (r, all)
+    }
+
+    /// The point `args` give on the 0-999 grid, on the screen; NO_AIM when
+    /// they give none (never the corner of the screen).
+    fn aim_of(&self, args: &Value, x: &str, y: &str) -> (f64, f64) {
+        match (args[x].as_f64(), args[y].as_f64()) {
+            (Some(x), Some(y)) => (x / 1000.0 * self.points.0, y / 1000.0 * self.points.1),
+            _ => NO_AIM,
+        }
     }
 
     fn on_screen(&self, (x, y): (f64, f64)) -> bool {
@@ -1369,6 +1408,8 @@ impl Run<'_> {
         if let Some(g) = self.d.guard() {
             let _ = g.check_tool(&call.name);
         }
+        let fixed = numbers_as_numbers(call);
+        let call = fixed.as_ref().unwrap_or(call);
         self.before_tool(&call.name);
         let barred = self.d.guard().is_some_and(|g| g.refused.is_some());
         let r = if barred { Ok(Next::Failed(json!({"ok": false}))) } else { self.execute_call(call, think_ms) };
@@ -1779,7 +1820,7 @@ impl Run<'_> {
         match call.name.as_str() {
             "click" => {
                 let label = a["label"].as_str().unwrap_or("").to_string();
-                let aim = (a["x"].as_f64().unwrap_or(0.0) / 1000.0 * self.points.0, a["y"].as_f64().unwrap_or(0.0) / 1000.0 * self.points.1);
+                let aim = self.aim_of(a, "x", "y");
                 let button = match a["button"].as_str() {
                     Some("right") => "right",
                     Some("middle") => "middle",
@@ -1850,6 +1891,9 @@ impl Run<'_> {
                     }
                     Resolved::Click { x, y, what, how, verified, el } => (x, y, what, how, verified, el),
                 };
+                if (x, y) == NO_AIM {
+                    return Ok(Next::Failed(json!({"ok": false, "error": format!("not clicked: no control named {label:?} is there now, and no x and y were given. Row numbers change when the screen does: use the newest visible_controls, or give x and y from the newest screenshot.")})));
+                }
                 // A row that its list has scrolled out of view still has a
                 // place, over or under the list: scroll it there first.
                 let (x, y, el) = match el {
@@ -2105,8 +2149,7 @@ impl Run<'_> {
             "drag" => {
                 let from_label = a["label"].as_str().unwrap_or("").to_string();
                 let to_label = a["to_label"].as_str().unwrap_or("").to_string();
-                let p = |k: &str, n: f64| a[k].as_f64().unwrap_or(0.0) / 1000.0 * n;
-                let (aim, to_aim) = ((p("x", self.points.0), p("y", self.points.1)), (p("to_x", self.points.0), p("to_y", self.points.1)));
+                let (aim, to_aim) = (self.aim_of(a, "x", "y"), self.aim_of(a, "to_x", "to_y"));
                 let t = Instant::now();
                 let (from, all_from) = self.locate(&from_label, aim, entry);
                 let (to, all_to) = self.locate(&to_label, to_aim, entry);
@@ -2125,6 +2168,9 @@ impl Run<'_> {
                     }
                 };
                 let ((x, y, v1, e1), (tx, ty, v2, e2)) = ends;
+                if (x, y) == NO_AIM || (tx, ty) == NO_AIM {
+                    return Ok(Next::Failed(json!({"ok": false, "error": "not dragged: give x, y and to_x, to_y on the 0-999 grid; no control by that name was found for the end without a point"})));
+                }
                 let own = self.ctl.own_rects();
                 if safety::inside(&own, x, y) || safety::inside(&own, tx, ty) {
                     return Ok(self.refuse(&from_label, "That is Oxidive's own window".into(), "not dragged: one end is on Oxidive's own window".into()));
@@ -2183,7 +2229,7 @@ impl Run<'_> {
             }
             "read_text" => {
                 let label = a["label"].as_str().unwrap_or("").to_string();
-                let aim = (a["x"].as_f64().unwrap_or(0.0) / 1000.0 * self.points.0, a["y"].as_f64().unwrap_or(0.0) / 1000.0 * self.points.1);
+                let aim = self.aim_of(a, "x", "y");
                 let (r, _) = self.locate(&label, aim, entry);
                 let (x, y) = match r {
                     Resolved::Click { x, y, .. } => (x, y),
@@ -2237,7 +2283,7 @@ impl Run<'_> {
             "set_value" => {
                 let label = a["label"].as_str().unwrap_or("").to_string();
                 let value = a["value"].as_f64().unwrap_or(0.0);
-                let aim = (a["x"].as_f64().unwrap_or(0.0) / 1000.0 * self.points.0, a["y"].as_f64().unwrap_or(0.0) / 1000.0 * self.points.1);
+                let aim = self.aim_of(a, "x", "y");
                 let t = Instant::now();
                 let (r, all) = self.locate(&label, aim, entry);
                 let find = ms(t.elapsed());
@@ -2990,12 +3036,15 @@ impl Run<'_> {
             }
             "hover" => {
                 let label = a["label"].as_str().unwrap_or("").to_string();
-                let aim = (a["x"].as_f64().unwrap_or(0.0) / 1000.0 * self.points.0, a["y"].as_f64().unwrap_or(0.0) / 1000.0 * self.points.1);
+                let aim = self.aim_of(a, "x", "y");
                 let (r, _) = self.locate(&label, aim, entry);
                 let (x, y) = match r {
                     Resolved::Click { x, y, .. } => (x, y),
                     Resolved::Refuse { .. } => aim,
                 };
+                if (x, y) == NO_AIM {
+                    return Ok(Next::Failed(json!({"ok": false, "error": format!("not done: no control named {label:?} was found, and no x and y were given")})));
+                }
                 (self.emit)(Event::Aim { kind: "click".into(), caption: format!("Point at {}", safety::short(&label)), x: x - 12.0, y: y - 12.0, w: 24.0, h: 24.0 });
                 if mode != Mode::Act {
                     return Ok(Next::Ok(json!({"ok": true, "dry_run": mode == Mode::DryRun})));

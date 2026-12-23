@@ -54,7 +54,11 @@ fn has_words(whole: &str, part: &str) -> bool {
 pub fn match_score(label: &str, name: &str) -> u8 {
     let (l, n) = (norm(label), norm(name));
     if l.is_empty() || n.is_empty() {
-        0
+        // Names with no letter or digit at all ("★", "+", "−") are compared
+        // as they are; anything less than the same name is no match.
+        let symbol = |s: &str| !s.is_empty() && !s.chars().any(char::is_alphanumeric);
+        let (l, n) = (label.trim(), name.trim());
+        if symbol(l) && l == n { 2 } else { 0 }
     } else if l == n {
         2
     } else if (has_words(&n, &l) && n.split(' ').count() <= l.split(' ').count() + 5) || has_words(&l, &n) {
@@ -315,6 +319,11 @@ mod tests {
         assert_eq!(match_score("Save", "Cancel"), 0);
         assert_eq!(match_score("the button", "Save"), 0);
         assert_eq!(match_score("Save", ""), 0);
+        // A name that is only a symbol is still a name.
+        assert_eq!(match_score("★", " ★"), 2);
+        assert_eq!(match_score("+", "−"), 0);
+        assert_eq!(match_score("", " "), 0);
+        assert_eq!(match_score("★", "★ Favorites"), 0);
     }
 
     #[test]

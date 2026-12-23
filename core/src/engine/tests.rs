@@ -2798,3 +2798,72 @@ fn a_planner_that_is_gone_when_results_are_sent_is_reconnected() {
     assert_eq!((r.outcome, r.reconnects, r.summary.as_str()), (Outcome::Done, 1, "ok after all"));
     assert!(got.iter().any(|v| v.to_string().contains("clipboard \\\"written before")), "{got:?}");
 }
+
+/// Controls whose whole name is a symbol (● ▲ ★), as some pages have.
+fn symbols() -> FakeDesktop {
+    let mut d = FakeDesktop::new();
+    let el = |role: &str, name: &str, x: f64, y: f64, w: f64, h: f64| Element { role: role.into(), name: name.into(), x, y, w, h, ..Default::default() };
+    d.elements = vec![el("AXMenuBarItem", "Apple", 0.0, 0.0, 40.0, 24.0), el("AXButton", "▲", 300.0, 400.0, 80.0, 50.0), el("AXButton", "★", 500.0, 400.0, 80.0, 50.0)];
+    d
+}
+
+/// The user says yes to every card, so what a click would reach shows.
+fn say_yes(e: &Event, c: &Control) {
+    if matches!(e, Event::Hold { .. }) {
+        c.answer_hold(true);
+    }
+}
+
+#[test]
+fn a_control_named_by_a_symbol_is_clicked_by_row_and_by_name() {
+    for args in [json!({"label": "★", "row": 3}), json!({"row": 3}), json!({"label": "★", "x": 540, "y": 400}), json!({"label": "★"})] {
+        let mut d = symbols();
+        let script = vec![calls(&[("click", args.clone())]), calls(&[("done", json!({"summary": "ok"}))])];
+        run(script, Mode::Act, &mut d, say_yes);
+        assert_eq!(d.clicks, vec![(540, 425)], "{args}");
+    }
+}
+
+#[test]
+fn a_symbol_under_the_aim_does_not_refuse_a_label_in_words() {
+    let mut d = symbols();
+    let script = vec![calls(&[click("purple star", at(545.0, 430.0))]), calls(&[("done", json!({"summary": "ok"}))])];
+    run(script, Mode::Act, &mut d, say_yes);
+    assert_eq!(d.clicks, vec![(545, 430)]);
+}
+
+#[test]
+fn a_click_that_gives_no_point_and_finds_nothing_presses_nothing() {
+    // Before: a missing x and y meant the top left corner, the Apple menu.
+    for args in [json!({}), json!({"label": "Export"}), json!({"label": "Export", "row": 2}), json!({"label": "Export", "row": 40})] {
+        let mut d = symbols();
+        let script = vec![calls(&[("click", args.clone())]), calls(&[("done", json!({"summary": "gave up"}))])];
+        let (_, _, got) = run(script, Mode::Act, &mut d, say_yes);
+        assert!(d.clicks.is_empty(), "{args}: {:?}", d.clicks);
+        let tr = got.iter().find(|v| v.get("toolResponse").is_some()).unwrap();
+        assert!(tr["toolResponse"]["functionResponses"][0]["response"]["error"].as_str().unwrap().starts_with("not clicked"), "{args}");
+    }
+}
+
+#[test]
+fn a_drag_without_an_end_moves_nothing() {
+    let mut d = symbols();
+    d.elements.remove(0); // nothing in the corner to refuse it
+    let script = vec![calls(&[("drag", json!({"label": "★", "x": 540, "y": 708, "to_label": "upper left"}))]), calls(&[("done", json!({"summary": "gave up"}))])];
+    run(script, Mode::Act, &mut d, say_yes);
+    assert!(d.drags.is_empty(), "{:?}", d.drags);
+}
+
+#[test]
+fn numbers_sent_as_text_are_read_as_numbers() {
+    let mut d = symbols();
+    let script = vec![
+        calls(&[("drag", json!({"label": "spot", "x": "200", "y": "500", "to_label": "upper left", "to_x": "700", "to_y": "200"}))]),
+        calls(&[("click", json!({"label": "▲", "row": "2"}))]),
+        calls(&[("type_text", json!({"text": "385"})), ("done", json!({"summary": "ok"}))]),
+    ];
+    run(script, Mode::Act, &mut d, say_yes);
+    assert_eq!(d.drags, vec![((200, 300), (700, 120))]);
+    assert_eq!(d.clicks, vec![(340, 425)]);
+    assert_eq!(d.typed, vec!["385".to_string()], "text stays text");
+}
