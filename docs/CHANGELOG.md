@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.12.33, not released yet
+
+- Oxidive no longer misses what shows only briefly. While the planner thinks, Oxidive goes on reading the window in front, four times a second, and tells the planner with the next look what came and went. Where an app says little about its contents, such as a page drawn as a picture, macOS reads the text from the picture on the Mac itself, in English and Vietnamese. No model is called for this.
+- With every action the planner writes down in one line what is new on the screen and matters for the task. These notes come back whenever the older part of the conversation is cut. A value it only saw in a picture used to be lost there.
+- Oxidive keeps the texts of all screens of a task and can look things up in them. When an earlier screen seems to matter for the present one, it reminds the planner by itself.
+- All of this is held in memory only and goes when the task ends. It is not written to the run history; what the planner itself says still is. In private mode the reading between looks and the record of screens are off. Reading rests after three minutes without a look.
+- When one reply holds the same click several times, only the first is done if it changed the screen.
+- Known limit: texts that show for well under a second can still be missed.
+- Known limit: when the window of an excluded app lies behind the window in front, no text is read from pictures there. Very small text on a crowded page may not be read either.
+- Cost: 4 to 8 percent of one CPU core while a task runs, and 5 to 17 points more in Chrome, whose page is read. Nothing without a task.
+- Tested with real Claude Code. On a real screen in Chrome, five orders shown for one second each: 40 of 50 right over ten runs, before 10 of 50. On pretend screens, with the conversation cut every six looks: 137 of 140 questions right over 36 runs. Not yet tested: OpenAI, and the notes and the record in long tasks in real apps.
+
 ## 0.12.32, 2026-12-23
 
 - A long task keeps what matters. Oxidive writes down what you say while it works, the texts it reads and the steps it has done, and gives them to the planner again whenever the older part of the conversation is cut or a connection is renewed. A correction you made early on used to be lost there. The same goes for a stronger planner that takes over. The notes are kept in memory only and go when the task ends.
