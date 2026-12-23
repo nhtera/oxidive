@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 #
+# Needs a full clone (sync-docs reads git history for page dates).
 # Build, check and deploy the site from a Mac where `wrangler whoami` shows the
 # erai.dev account. No API token needed. Then smoke-test the live domain.
 #
@@ -19,5 +20,5 @@ npm run build:site
 npm run check-links
 dry=()
 [ -n "${DRY_RUN:-}" ] && dry=(--dry-run)
-npx -y wrangler@4 deploy --config deploy/wrangler.jsonc "${dry[@]}"
+npx -y wrangler@4 deploy --config deploy/wrangler.jsonc ${dry[@]+"${dry[@]}"}
 [ -n "${DRY_RUN:-}" ] || { sleep 20; deploy/smoke.sh https://oxidive.erai.dev 1; }

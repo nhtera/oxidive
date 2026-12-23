@@ -18,6 +18,6 @@
   },
   // Wrangler creates the DNS record and certificate for the custom domain.
   "routes": [{ "pattern": "oxidive.erai.dev", "custom_domain": true }],
-  "workers_dev": true,
+  "workers_dev": false,
   "observability": { "enabled": false }
 }
