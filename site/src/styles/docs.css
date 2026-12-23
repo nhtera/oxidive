@@ -150,7 +150,8 @@
   @media (max-width: 720px) {
     .article .quick-steps { grid-template-columns: minmax(0, 1fr); }
     .article table { font-size: 14px; }
-    .article th, .article td { padding: 8px 10px; overflow-wrap: anywhere; }
+    .article th, .article td { padding: 8px 10px; overflow-wrap: break-word; hyphens: auto; }
+    .article td:first-child, .article th:first-child { min-width: 6.5rem; }
     .pager { grid-template-columns: minmax(0, 1fr); }
     .pager .next { grid-column: 1; }
   }
