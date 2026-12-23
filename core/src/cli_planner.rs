@@ -111,7 +111,7 @@ pub fn instructions(system: &str, declarations: &Value) -> String {
 pub fn broken_action(words: &str) -> bool {
     let t = words.trim().trim_start_matches("```json").trim_start_matches("```").trim_start();
     let has = |k: &str| t.contains(&format!("\"{k}\""));
-    ["<call>", "<invoke", "<function_calls>"].iter().any(|m| t.contains(m))
+    ["<call>", "<invoke", "</invoke>", "<parameter name=", "<function_calls>"].iter().any(|m| t.contains(m))
         || (t.contains('{') && (has("calls") || (has("name") && (has("args") || has("arguments") || has("parameters")))))
 }
 
@@ -133,6 +133,15 @@ fn parse_reply(text: &str, turn: usize) -> (Vec<FnCall>, String, bool) {
     // Some models fall back to their native call markup: read it too.
     if t.contains("<invoke name=") {
         let calls = parse_invokes(t, turn);
+        // A call that came out empty, with the whole reply in JSON after it:
+        // the JSON is what was meant.
+        let after = t.rfind("</invoke>").map_or("", |i| &t[i + "</invoke>".len()..]);
+        if calls.iter().any(|c| c.args.as_object().is_none_or(|a| a.is_empty())) && after.contains('{') {
+            let (meant, said, whole) = parse_reply(after, turn);
+            if whole && !meant.is_empty() {
+                return (meant, said, true);
+            }
+        }
         if !calls.is_empty() {
             let said = t[..t.find("<invoke").unwrap_or(0)].trim().to_string();
             return (calls, said, true);
@@ -764,9 +773,15 @@ mod tests {
         assert_eq!((calls[0].name.as_str(), calls[0].args["name"].as_str(), calls[1].id.as_str()), ("open_app", Some("Calculator"), "t3c1"));
         let (calls, _) = parse_answer("Ok.\n<invoke name=\"click\">\n<parameter name=\"label\">7</parameter>\n<parameter name=\"x\">120</parameter>\n</invoke>", 2);
         assert_eq!((calls[0].name.as_str(), calls[0].args["label"].as_str(), calls[0].args["x"].as_i64()), ("click", Some("7"), Some(120)));
+        // An empty call before the real one, as Claude Code sends it at times.
+        let (calls, _) = parse_answer("<invoke name=\"click\">\n</invoke>\n</invoke>\n\n{\"say\":\"\",\"calls\":[{\"name\":\"click\",\"args\":{\"label\":\"Save\",\"x\":80}}]}", 2);
+        assert_eq!((calls.len(), calls[0].args["label"].as_str()), (1, Some("Save")));
+        // The same call in both ways runs once.
+        let (calls, _) = parse_answer("<invoke name=\"click\">\n<parameter name=\"label\">7</parameter>\n</invoke>\n{\"say\":\"\",\"calls\":[{\"name\":\"click\",\"args\":{\"label\":\"7\"}}]}", 2);
+        assert_eq!(calls.len(), 1);
         let (calls, said) = parse_answer("{\"say\":\"A\",\"calls\":[{\"name\":\"open_url\",\"args\":{\"url\":\"https://example.com\"}}]}\n{\"say\":\"B\",\"calls\":[{\"name\":\"done\",\"args\":{}}]}", 4);
         assert_eq!((calls.len(), calls[1].name.as_str(), said.as_str()), (2, "done", "A B"));
-        for broken in ["<call>\n\n\n<call>\n\n\n<call>", "Đang sửa.<call>\n<call>", "<invoke name="] {
+        for broken in ["<call>\n\n\n<call>\n\n\n<call>", "Đang sửa.<call>\n<call>", "<invoke name=", "<parameter name=\"scroll\">\n<parameter name=\"label\">Results</parameter>\n</parameter>\n</invoke>"] {
             assert_eq!(parse_answer(broken, 1), (Vec::new(), String::new()), "{broken}");
         }
         for broken in [
