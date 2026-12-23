@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { landing } from "@/content/landing";
 import { DemoVideo } from "./demo-video";
 
@@ -10,6 +10,25 @@ const t = landing.showcase;
 export function Showcase() {
   const [id, setId] = useState(t.items[0].id);
   const item = t.items.find((s) => s.id === id) ?? t.items[0];
+  // A tour: the next demo every few seconds while the section is on screen,
+  // until the reader picks one (or asked for reduced motion).
+  const [touring, setTouring] = useState<boolean | null>(false);
+  const box = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const el = box.current;
+    if (!el || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    const io = new IntersectionObserver(([e]) => setTouring((was) => (was === null ? null : e.isIntersecting)), { threshold: 0.4 });
+    io.observe(el);
+    return () => io.disconnect();
+  }, []);
+  const next = () => {
+    const i = t.items.findIndex((s) => s.id === id);
+    setId(t.items[(i + 1) % t.items.length].id);
+  };
+  const pick = (to: string) => {
+    setTouring(null);
+    setId(to);
+  };
   return (
     <section className="band" id={t.id}>
       <div className="wrap">
@@ -18,7 +37,7 @@ export function Showcase() {
           <h2>{t.title}</h2>
           <p className="band-lead">{t.lead}</p>
         </div>
-        <div className="show">
+        <div className={`show${touring ? " is-touring" : ""}`} ref={box}>
           <div className="show-tabs" role="tablist" aria-label={t.tabsLabel}>
             {t.items.map((s) => (
               <button
@@ -29,11 +48,12 @@ export function Showcase() {
                 aria-selected={s.id === id}
                 aria-controls="show-panel"
                 className="show-tab"
-                onClick={() => setId(s.id)}
+                onClick={() => pick(s.id)}
               >
                 <span className="show-tab-label">{s.label}</span>
                 <span className="show-tab-title">{s.title}</span>
                 <span className="show-tab-body">{s.body}</span>
+                {s.id === id && touring ? <span className="show-tab-progress" aria-hidden="true" onAnimationEnd={next} /> : null}
               </button>
             ))}
           </div>

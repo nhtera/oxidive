@@ -45,7 +45,7 @@ export const landing = {
     id: "showcase",
     eyebrow: "See it work",
     title: "Real tasks, real apps, no cuts",
-    lead: "Every clip is recorded on a Mac with the released app. Timers show real time.",
+    lead: "Every clip is recorded on a Mac with the released app, with no cuts. Clips that are sped up say so.",
     tabsLabel: "Choose a demo",
     items: [
       {
@@ -71,7 +71,7 @@ export const landing = {
         id: "games",
         label: "Games",
         title: "Fast enough for games",
-        body: "Say “play this”. Game mode runs a local reflex that reads the screen every ~23 ms and presses the keys itself. No model in the loop.",
+        body: "Say “play this”. Game mode runs a local reflex that reads the screen every ~23 ms and presses the keys itself. No model in the loop. Shown at 4× speed.",
         kind: "video",
         src: "/media/geometry-dash-30s.mp4",
         poster: "/media/geometry-dash-30s-poster.webp",
@@ -81,7 +81,7 @@ export const landing = {
         id: "chess",
         label: "Chess",
         title: "Thinks several moves ahead",
-        body: "“Play this chess game in Chrome as White.” No chess engine: the planner reads the board and picks every move, then clicks the pieces.",
+        body: "“Play this chess game in Chrome as White.” No chess engine: the planner reads the board and picks every move, then clicks the pieces. Shown at 10× speed.",
         kind: "video",
         src: "/media/chess-47s.mp4",
         poster: "/media/chess-47s-poster.webp",

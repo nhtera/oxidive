@@ -10,8 +10,9 @@ import { SearchField } from "./search-field";
 import { parseDocsUrl } from "@/lib/docs-toc";
 import { groupResults, highlightSegments } from "@/lib/search-text";
 
-// The prerendered index: a static file, downloaded on first query.
-const client = staticClient({ from: "/api/search.json" });
+// The prerendered index: a static file, downloaded on first query. One typo
+// per word is forgiven ("permision" finds "permission").
+const client = staticClient({ from: "/api/search.json", search: { tolerance: 1 } });
 
 /** Result text as React text nodes; matches in <mark>. Never HTML. */
 function Highlighted({ text }: { text: string }) {

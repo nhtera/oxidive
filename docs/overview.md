@@ -4,6 +4,8 @@ Oxidive is a macOS menu-bar app that does what you ask on your screen while you 
 
 It is open source under the Apache License 2.0, free, and runs on macOS 14 or later on Apple silicon.
 
+![Asked in Vietnamese to turn on dark mode, Oxidive has opened System Settings and is clicking Dark](images/say-it.jpg)
+
 ## How it works
 
 Each step, Oxidive looks at the screen and lists the controls of the app in front by their real names, through macOS Accessibility. A planner model picks the next actions. Oxidive finds each target by its name, checks the action against your safety settings, acts, and waits for the screen to settle before it looks again.

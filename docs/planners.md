@@ -19,6 +19,8 @@ Multi-step tasks (several apps, dialogs, editors, searching) plan with a stronge
 
 Oxidive starts the CLI in an empty folder of its own, with the CLI's own tools, your settings, hooks and MCP servers off (for Codex: shell, apps and browser off, a read-only sandbox, every approval declined). The CLI only plans: every click and keystroke still goes through Oxidive's own checks. Each step takes a few seconds, slower than Gemini Live. Your use is governed by Anthropic's and OpenAI's terms for those products.
 
+![The Settings menu that picks Gemini, Claude Code or Codex as the planner](images/no-api-key.jpg)
+
 ## Local pointing model
 
 When an app exposes no name for a control, an optional local model (Holo 3.1 0.8B on MLX) can find it on screen. Settings > Planner > **Download and turn on** installs it in one click: Oxidive checks free disk space, installs Python and MLX in its own folder, downloads the model and checks that it starts.

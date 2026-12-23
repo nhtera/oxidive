@@ -79,6 +79,7 @@ test("the hostile fixture renders inert", async () => {
 
 test("images fail the build", async () => {
   await assert.rejects(render("![logo](logo.png)"), /images are not supported/);
+  await render("![The bar](/docs-images/bar.jpg)");
 });
 
 test("files outside content/docs are left alone; unknown generated files fail", async () => {

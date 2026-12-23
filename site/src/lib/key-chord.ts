@@ -10,3 +10,13 @@ const WORDS = new RegExp(String.raw`^(?:${MODIFIER_WORD}\+)+${KEY}$`);
 export function isKeyChord(text: string): boolean {
   return SYMBOLS.test(text) || WORDS.test(text);
 }
+
+// Bold text in the docs that names keys (**Option+Space**, **Esc**,
+// **Right Option**, **Command+Comma**) renders as keycaps, one per key.
+const BOLD_KEY = String.raw`(?:Command|Option|Control|Shift|Right Option|Left Option|Right Command|Fn|Esc|Escape|Return|Enter|Tab|Space|Delete|Comma|Period|Up|Down|Left|Right|F\d{1,2}|[A-Z0-9])`;
+const BOLD_KEYS = new RegExp(String.raw`^${BOLD_KEY}(?:\+${BOLD_KEY})*$`);
+
+/** The keys of a bold key name, or null when the text is not one. */
+export function boldKeys(text: string): string[] | null {
+  return BOLD_KEYS.test(text) ? text.split("+") : null;
+}

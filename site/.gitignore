@@ -11,3 +11,4 @@
 *.tsbuildinfo
 /src/routeTree.gen.ts
 /content.*/
+/public/docs-images/

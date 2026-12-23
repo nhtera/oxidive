@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { landing } from "@/content/landing";
+import { VoiceWave } from "./voice-wave";
 
 const t = landing.bento;
 
@@ -16,9 +17,7 @@ export function Bento() {
         <div className="bento">
           <article className="tile tile-voice">
             <div className="tile-art wave-art" aria-hidden="true">
-              {Array.from({ length: 28 }, (_, k) => (
-                <i key={k} style={{ animationDelay: `${((k * 7) % 11) / 10}s` }} />
-              ))}
+              <VoiceWave bars={41} height={88} barWidth={4} pitch={7.5} speaking="loop" />
             </div>
             <h3>{t.voice.title}</h3>
             <p>{t.voice.body}</p>

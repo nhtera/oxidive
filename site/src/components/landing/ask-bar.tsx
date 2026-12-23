@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { landing } from "@/content/landing";
+import { VoiceWave } from "./voice-wave";
 
 const ASKS = landing.hero.asks;
 
@@ -45,9 +46,7 @@ export function AskBar() {
       </ul>
       <div className={`askbar${done ? " is-done" : ""}`} aria-hidden="true">
         <span className="askbar-wave">
-          {Array.from({ length: 7 }, (_, k) => (
-            <i key={k} style={{ animationDelay: `${(k * 0.13) % 0.7}s` }} />
-          ))}
+          <VoiceWave bars={15} height={26} speaking={phase === "type"} />
         </span>
         <span className="askbar-text" lang={ask.lang}>
           {ask.text.slice(0, n)}

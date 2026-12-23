@@ -7,6 +7,7 @@ import { CompareTable } from "@/components/landing/compare-table";
 import { FaqSection } from "@/components/landing/faq";
 import { GetBand } from "@/components/landing/get-band";
 import { Hero } from "@/components/landing/hero";
+import { useLandingMotion } from "@/components/landing/motion";
 import { MeasuredBand } from "@/components/landing/measured-band";
 import { PrivacyBand } from "@/components/landing/privacy-band";
 import { Showcase } from "@/components/landing/showcase";
@@ -28,6 +29,7 @@ export const Route = createFileRoute("/")({
 });
 
 function Landing() {
+  useLandingMotion();
   return (
     <main id="main">
       <Hero />

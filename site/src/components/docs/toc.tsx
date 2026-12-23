@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import type { TOCItemType } from "fumadocs-core/toc";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { strings } from "@/content/strings";
 
 /** h2/h3 of the page; the heading in view is marked `aria-current="true"`. Hidden below 1100 px by CSS. */
@@ -25,9 +25,20 @@ export function Toc({ items }: { items: TOCItemType[] }) {
     return () => obs.disconnect();
   }, [key]);
 
+  // Long pages (the changelog) have more entries than fit: keep the
+  // current one in view inside the list, without moving the page.
+  const box = useRef<HTMLElement>(null);
+  useEffect(() => {
+    const nav = box.current;
+    const link = active ? nav?.querySelector<HTMLElement>(`a[href="#${CSS.escape(active)}"]`) : null;
+    if (!nav || !link) return;
+    const top = link.offsetTop - nav.offsetTop;
+    if (top < nav.scrollTop + 40 || top > nav.scrollTop + nav.clientHeight - 60) nav.scrollTo({ top: top - nav.clientHeight / 3, behavior: "smooth" });
+  }, [active]);
+
   if (entries.length === 0) return null;
   return (
-    <nav className="toc" aria-label={strings.docs.toc}>
+    <nav className="toc" aria-label={strings.docs.toc} ref={box}>
       <p>{strings.docs.toc}</p>
       {entries.map((e) => (
         <a key={e.url} href={e.url} data-depth={e.depth} aria-current={active === e.url.slice(1) ? "true" : undefined}>

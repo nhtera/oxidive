@@ -68,6 +68,9 @@ function visit(node: Nodes, source: string, opts: OxidiveLinksOptions): void {
         parent.children.splice(i, 1);
         continue;
       case "image":
+        // sync-docs has already moved every allowed picture to /docs-images/.
+        if (!child.url.startsWith("/docs-images/")) throw new Error(`${source}: images are not supported outside docs/images/`);
+        continue;
       case "imageReference":
         throw new Error(`${source}: images are not supported on the site yet`);
       case "link":

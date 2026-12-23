@@ -6,7 +6,7 @@ import { type ComponentProps, createContext, isValidElement, type ReactElement, 
 import { CodeBlock } from "@/components/docs/code-block";
 import { strings } from "@/content/strings";
 import { parseDocsUrl } from "@/lib/docs-toc";
-import { isKeyChord } from "@/lib/key-chord";
+import { boldKeys, isKeyChord } from "@/lib/key-chord";
 
 // Scrollable tables are keyboard-focusable named groups (the code block is its own).
 const group = (label: string) => ({ role: "group", "aria-label": label, tabIndex: 0 });
@@ -25,7 +25,7 @@ function isStepList(children: ReactNode): boolean {
   return items.every((li) => {
     let first = elementChildren(li.props.children)[0];
     if (isValidElement<{ children?: ReactNode }>(first) && first.type === "p") first = elementChildren(first.props.children)[0];
-    return isValidElement(first) && first.type === "strong";
+    return isValidElement(first) && (first.type === "strong" || first.type === Strong);
   });
 }
 
@@ -41,6 +41,33 @@ function Code({ children, ...props }: ComponentProps<"code">) {
   const inBlock = use(InBlock);
   if (!inBlock && typeof children === "string" && isKeyChord(children)) return <kbd>{children}</kbd>;
   return <code {...props}>{children}</code>;
+}
+
+// Bold key names are keycaps: <kbd> per key, joined by "+".
+function Strong({ children, ...props }: ComponentProps<"strong">) {
+  const keys = !use(InBlock) && typeof children === "string" ? boldKeys(children) : null;
+  if (!keys) return <strong {...props}>{children}</strong>;
+  return (
+    <span className="keys">
+      {keys.map((k, i) => (
+        <span key={`${k}-${i}`}>
+          {i > 0 ? <span className="keys-plus">+</span> : null}
+          <kbd>{k}</kbd>
+        </span>
+      ))}
+    </span>
+  );
+}
+
+// A picture is a figure: framed, lazy, with its alt text as a visible caption
+// (hidden from screen readers, which already read the alt text).
+function Img({ alt, ...props }: ComponentProps<"img">) {
+  return (
+    <span className="doc-figure">
+      <img alt={alt} loading="lazy" decoding="async" {...props} />
+      {alt ? <span className="doc-caption" aria-hidden="true">{alt}</span> : null}
+    </span>
+  );
 }
 
 function Table(props: ComponentProps<"table">) {
@@ -75,7 +102,7 @@ function A({ href, children, ...props }: ComponentProps<"a">) {
 
 // Blockquotes are callouts: styled by the `.article blockquote` rule.
 // One stable map (not rebuilt per render, which would remount the article).
-const base = { pre: Pre, code: Code, table: Table, ol: Ol, a: A } satisfies MDXComponents;
+const base = { pre: Pre, code: Code, strong: Strong, img: Img, table: Table, ol: Ol, a: A } satisfies MDXComponents;
 
 export function getMDXComponents(components?: MDXComponents): MDXComponents {
   return components ? { ...base, ...components } : base;

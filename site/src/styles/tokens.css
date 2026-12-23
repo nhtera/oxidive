@@ -60,4 +60,8 @@
   --radius-panel: 14px;
   --radius-dialog: 18px;
   --radius-pill: 999px;
+  /* motion: set by script or animation, here so every custom property has a default */
+  --spin: 0deg;
+  --mx: 50%;
+  --my: 50%;
 }

@@ -10,9 +10,13 @@ Press **Tab** in the bar, or click the mode button, to switch between the three 
 
 Guide and Dry run show their name in amber in the bar, so you always know when Oxidive will not act.
 
+![Guide mode: asked where Wi-Fi is, Oxidive highlights Wi-Fi in System Settings instead of clicking it](images/guide-mode.jpg)
+
 ## Background work
 
 With **Work in the background** on (Settings > Actions & Safety), Oxidive acts through Accessibility instead of moving your pointer, so you can keep reading or typing in another app while it works. Drawing and dragging need the real pointer: they wait while you move the mouse and go on 1.5 s after you stop. While you type on the real keyboard, Oxidive waits too, and goes on 2 s after you stop.
+
+![Oxidive computes 1234 times 56 in Calculator while the real pointer scrolls Safari](images/background.jpg)
 
 ## Instant commands
 
@@ -21,6 +25,8 @@ Short commands such as "scroll down", "next tab", "zoom in" or "open Safari" run
 ## Ask about what the mouse is on
 
 Point at something and ask "What does this do?" or "Cái này để làm gì?". Oxidive marks the control under the pointer and answers about that control, without clicking it. This applies to short requests that say "this", "that", "here", "cái này", "nút này" or "đây".
+
+![Oxidive explains AutoFill & Passwords in System Settings: the setting that fills in your saved passwords and logins](images/pointer-ask.jpg)
 
 ## Actions it can take
 

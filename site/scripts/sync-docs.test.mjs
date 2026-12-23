@@ -64,7 +64,7 @@ test("sync writes docs with frontmatter, meta.json, nav, quick start and inputs"
   const repo = fixtureRepo();
   const out = join(repo, "out");
   const logs = [];
-  const { unpublished } = sync({ repo, out, log: (m) => logs.push(m) });
+  const { unpublished } = sync({ repo, out, media: join(repo, "media"), log: (m) => logs.push(m) });
   const install = readFileSync(join(out, "docs/install.md"), "utf8");
   assert.match(install, /^---\ntitle: Install from source\ndescription: Build from source\nsource: docs\/install\.md\nlastUpdated: \d{4}-\d{2}-\d{2}\n---\n\nRun this:\n\n```sh\ngit clone x && cd y\npnpm install\n```\n/);
   assert.match(readFileSync(join(out, "docs/privacy.md"), "utf8"), /source: PRIVACY\.md/);
@@ -82,13 +82,13 @@ test("sync writes docs with frontmatter, meta.json, nav, quick start and inputs"
   const inputs = JSON.parse(readFileSync(join(out, "generated/inputs.json"), "utf8"));
   for (const p of ["README.md", "docs/README.md", "docs/install.md", "PRIVACY.md"]) assert.ok(inputs.includes(p), p);
   // Idempotent: a second run gives the same files.
-  sync({ repo, out, log: () => {} });
+  sync({ repo, out, media: join(repo, "media"), log: () => {} });
   assert.equal(readFileSync(join(out, "docs/install.md"), "utf8"), install);
   rmSync(repo, { recursive: true, force: true });
 });
 
 test("sync fails on a missing doc, a refused row, a missing H1, an image and a shallow clone", () => {
-  const run = (repo, extra = {}) => sync({ repo, out: join(repo, "out"), dates: false, log: () => {}, ...extra });
+  const run = (repo, extra = {}) => sync({ repo, out: join(repo, "out"), media: join(repo, "media"), dates: false, log: () => {}, ...extra });
   let repo = fixtureRepo();
   rmSync(join(repo, "docs/install.md"));
   assert.throws(() => run(repo), /docs\/install\.md: listed in the docs nav but missing/);
@@ -109,8 +109,21 @@ test("sync fails on a missing doc, a refused row, a missing H1, an image and a s
   assert.throws(() => run(repo), /images are not supported/);
   rmSync(repo, { recursive: true, force: true });
 
+  repo = fixtureRepo();
+  mkdirSync(join(repo, "docs/images"), { recursive: true });
+  writeFileSync(join(repo, "docs/images/bar.jpg"), "jpg");
+  writeFileSync(join(repo, "docs/install.md"), "# Install\n\n![The bar](images/bar.jpg)\n\n```md\n![kept](images/none.jpg)\n```\n");
+  run(repo);
+  const page = readFileSync(join(repo, "out/docs/install.md"), "utf8");
+  assert.match(page, /!\[The bar\]\(\/docs-images\/bar\.jpg\)/);
+  assert.match(page, /!\[kept\]\(images\/none\.jpg\)/);
+  assert.equal(readFileSync(join(repo, "media/bar.jpg"), "utf8"), "jpg");
+  writeFileSync(join(repo, "docs/install.md"), "# Install\n\n![](images/bar.jpg)\n");
+  assert.throws(() => run(repo), /needs alt text/);
+  rmSync(repo, { recursive: true, force: true });
+
   repo = fixtureRepo({ shallow: true });
-  assert.throws(() => sync({ repo, out: join(repo, "out"), log: () => {} }), /shallow clone/);
+  assert.throws(() => sync({ repo, out: join(repo, "out"), media: join(repo, "media"), log: () => {} }), /shallow clone/);
   run(repo);
   assert.doesNotMatch(readFileSync(join(repo, "out/docs/install.md"), "utf8"), /lastUpdated/);
   rmSync(repo, { recursive: true, force: true });

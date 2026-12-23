@@ -68,8 +68,8 @@ test("/docs lists every section and page from the nav", async () => {
   const { page, context, problems } = await open("/docs");
   await page.locator("article[data-docs-article] h1").waitFor();
   assert.equal(await page.locator("article h1").textContent(), nav.index.title);
-  assert.deepEqual(await page.locator("article h2").allTextContents(), nav.sections.map((s) => s.title));
-  const cards = await page.locator("article .cards a").evaluateAll((as) => as.map((a) => [a.getAttribute("href"), a.querySelector("strong").textContent, a.querySelector("span").textContent]));
+  assert.deepEqual(await page.locator("article h2").allTextContents(), ["Start in three steps", ...nav.sections.map((s) => s.title)]);
+  const cards = await page.locator("article .cards a").evaluateAll((as) => as.map((a) => [a.getAttribute("href"), a.querySelector("strong").textContent, a.querySelector("strong + span").textContent]));
   assert.deepEqual(cards, pages.map((p) => [`/docs/${p.slug}`, p.title, p.description]));
   assert.deepEqual(problems, []);
   await context.close();

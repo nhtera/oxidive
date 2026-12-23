@@ -2,6 +2,8 @@
 
 /* The landing page. Tokens only (no hex): the look follows the app and the
    demo videos posted on X (bold Inter, teal and amber on near-black). */
+@property --spin { syntax: "<angle>"; inherits: false; initial-value: 0deg; }
+
 @layer components {
   /* ---------- hero: centred, like the GitHub cover ---------- */
   .hero { position: relative; padding-block: clamp(56px, 8vw, 112px) clamp(40px, 6vw, 72px); overflow-x: clip; }
@@ -45,16 +47,17 @@
     background: color-mix(in srgb, var(--surface) 86%, transparent); backdrop-filter: blur(12px);
     box-shadow: 0 0 0 6px color-mix(in srgb, var(--accent) 7%, transparent), 0 18px 40px -24px var(--glow-teal);
   }
-  .askbar-wave { grid-row: 1 / span 2; display: flex; align-items: center; gap: 3px; height: 34px; padding-inline: 10px; border-radius: 999px; background: var(--accent-soft); }
-  .askbar-wave i { width: 3px; height: 30%; border-radius: 3px; background: var(--accent); animation: wave 0.9s var(--ease) infinite alternate; }
-  .askbar.is-done .askbar-wave i { animation-duration: 2.4s; }
+  .askbar-wave {
+    grid-row: 1 / span 2; display: flex; align-items: center; justify-content: center; width: 92px; height: 40px; padding-inline: 10px;
+    border-radius: 999px; background: radial-gradient(closest-side, color-mix(in srgb, var(--accent) 18%, transparent), transparent), var(--sunk);
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 22%, transparent);
+  }
   .askbar-text { font-size: 17px; font-weight: 550; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-height: 1.6em; }
   .askbar-caret { display: inline-block; width: 2px; height: 1.05em; margin-left: 2px; vertical-align: -0.15em; background: var(--accent); animation: blink 1s steps(1) infinite; }
   .askbar-status { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; color: var(--muted); opacity: 0; transition: opacity 300ms var(--ease); }
   .askbar.is-done .askbar-status { opacity: 1; }
   .askbar-ring { width: 11px; height: 11px; border-radius: 50%; border: 2px solid var(--accent-soft); border-top-color: var(--accent); animation: spin 0.9s linear infinite; }
   .askbar-cursor { position: absolute; right: -14px; bottom: -22px; fill: var(--amber); stroke: var(--bg); stroke-width: 1.5; filter: drop-shadow(0 4px 10px var(--glow-amber)); animation: hover 3.2s var(--ease) infinite; }
-  @keyframes wave { from { height: 20%; } to { height: 95%; } }
   @keyframes blink { 50% { opacity: 0; } }
   @keyframes spin { to { transform: rotate(360deg); } }
   @keyframes hover { 50% { transform: translate(-6px, -4px); } }
@@ -119,6 +122,10 @@
   .show-tab-label { font-size: 12.5px; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; color: var(--faint); }
   .show-tab[aria-selected="true"] .show-tab-label { color: var(--accent); }
   .show-tab-title { font-size: 17px; font-weight: 650; color: var(--ink); line-height: 1.35; }
+  .show-tab { position: relative; overflow: hidden; }
+  .show-tab-progress { position: absolute; left: 0; bottom: 0; height: 2px; width: 100%; transform-origin: left; background: linear-gradient(90deg, var(--accent), var(--amber)); animation: progress 9s linear both; }
+  .show:hover .show-tab-progress { animation-play-state: paused; }
+  @keyframes progress { from { transform: scaleX(0); } to { transform: scaleX(1); } }
   .show-tab-body { display: none; font-size: 15px; line-height: 1.55; }
   .show-tab[aria-selected="true"] .show-tab-body { display: block; }
   .show-panel { position: sticky; top: 84px; }
@@ -145,7 +152,7 @@
   .tile-voice, .tile-safety, .tile-planners, .tile-page { grid-column: span 6; }
   .tile-art { display: grid; place-items: center; min-height: 168px; padding: 20px; margin: -6px -6px 8px; border-radius: 14px; background: var(--sunk); border: 1px solid var(--line); }
   .wave-art { display: flex; align-items: center; justify-content: center; gap: 4px; }
-  .wave-art i { width: 4px; height: 20%; border-radius: 4px; background: linear-gradient(var(--accent), color-mix(in srgb, var(--accent) 50%, var(--amber))); animation: wave 1.1s var(--ease) infinite alternate; }
+  .voice-wave { display: block; max-width: 100%; color: var(--accent); }
   .seg { list-style: none; margin: 6px 0 0; padding: 3px; display: inline-flex; justify-self: start; gap: 2px; border-radius: 10px; background: var(--sunk); border: 1px solid var(--line); font-size: 13.5px; }
   .seg li { padding: 4px 12px; border-radius: 7px; color: var(--muted); }
   .seg li.on { background: var(--surface2); color: var(--ink); box-shadow: inset 0 0 0 1px var(--line2); }
@@ -237,6 +244,63 @@
   .get-actions { display: grid; gap: 22px; }
   .get-actions .get-note { margin-top: 10px; }
 
+  /* ---------- motion ---------- */
+  /* hero: rises in, line by line */
+  .hero-inner > * { animation: rise 700ms var(--ease) both; }
+  .hero-inner > :nth-child(2) { animation-delay: 60ms; }
+  .hero-inner > :nth-child(3) { animation-delay: 140ms; }
+  .hero-inner > :nth-child(4) { animation-delay: 220ms; }
+  .hero-inner > :nth-child(5) { animation-delay: 300ms; }
+  .hero-inner > :nth-child(n+6) { animation-delay: 380ms; }
+  .hero-media { animation: rise 900ms 300ms var(--ease) both; }
+  @keyframes rise { from { opacity: 0; transform: translateY(14px); } }
+
+  /* ask bar: a light running round its edge */
+  .askbar::before {
+    content: ""; position: absolute; inset: -1px; border-radius: inherit; padding: 1px; pointer-events: none;
+    background: conic-gradient(from var(--spin), transparent 0 62%, color-mix(in srgb, var(--accent) 90%, transparent) 78%, var(--amber) 84%, transparent 92%);
+    -webkit-mask: linear-gradient(black 0 0) content-box, linear-gradient(black 0 0); -webkit-mask-composite: xor;
+    mask: linear-gradient(black 0 0) content-box exclude, linear-gradient(black 0 0);
+    animation: orbit 5s linear infinite;
+  }
+  @keyframes orbit { to { --spin: 360deg; } }
+
+  /* sections rise in as they scroll into view (set by script) */
+  .reveal { opacity: 0; transform: translateY(22px); transition: opacity 700ms var(--ease), transform 700ms var(--ease); }
+  .reveal.is-in { opacity: 1; transform: none; }
+
+  /* cards light up under the pointer */
+  .tile::after, .stat::after {
+    content: ""; position: absolute; inset: 0; border-radius: inherit; pointer-events: none; opacity: 0; transition: opacity 300ms var(--ease);
+    background: radial-gradient(22rem circle at var(--mx) var(--my), color-mix(in srgb, var(--accent) 9%, transparent), transparent 60%);
+  }
+  .tile:hover::after, .stat:hover::after { opacity: 1; }
+  .stat { position: relative; overflow: hidden; }
+  .tile, .stat { transition: border-color 250ms var(--ease), transform 250ms var(--ease); }
+  .tile:hover, .stat:hover { border-color: color-mix(in srgb, var(--accent) 35%, var(--line2)); transform: translateY(-2px); }
+
+  /* how it works: a pulse travels the pipeline */
+  .flow::after {
+    content: ""; position: absolute; top: 30px; left: 10%; width: 12%; height: 4px; border-radius: 4px; pointer-events: none;
+    background: linear-gradient(90deg, transparent, var(--accent), transparent); filter: blur(1px);
+    animation: travel 3.6s var(--ease) infinite;
+  }
+  @keyframes travel { from { transform: translateX(0); opacity: 0; } 15% { opacity: 1; } 85% { opacity: 1; } to { transform: translateX(560%); opacity: 0; } }
+  .flow-icon { transition: transform 250ms var(--ease), box-shadow 250ms var(--ease); }
+  .flow-step:hover .flow-icon { transform: translateY(-3px); box-shadow: 0 0 0 6px var(--bg), 0 12px 30px -10px var(--glow-teal); }
+
+  /* showcase: the clip fades in on a tab change */
+  .show-panel .window > :last-child { animation: fade 450ms var(--ease) both; }
+  @keyframes fade { from { opacity: 0; transform: scale(0.985); } }
+
+  /* the main button catches the light */
+  .btn-primary { position: relative; overflow: hidden; }
+  .btn-primary::after {
+    content: ""; position: absolute; inset: 0; pointer-events: none; transform: translateX(-120%);
+    background: linear-gradient(100deg, transparent 30%, color-mix(in srgb, var(--ink) 35%, transparent) 50%, transparent 70%);
+  }
+  .btn-primary:hover::after { transform: translateX(120%); transition: transform 700ms var(--ease); }
+
   /* ---------- responsive ---------- */
   @media (pointer: coarse) {
     .announce { min-height: 44px; }
@@ -258,6 +322,7 @@
     .show-tab-title, .show-tab[aria-selected="true"] .show-tab-body { display: none; }
     .show-mobile-body { display: block; margin-top: 14px; color: var(--muted); font-size: 15.5px; }
     .flow { grid-template-columns: minmax(0, 1fr); gap: 0; }
+    .flow::after { display: none; }
     .flow::before { top: 32px; bottom: 32px; left: 31px; right: auto; width: 2px; height: auto; background: linear-gradient(var(--accent), var(--amber) 70%, var(--accent)); }
     .flow-step { grid-template-columns: 64px minmax(0, 1fr); justify-items: start; text-align: left; column-gap: 18px; row-gap: 2px; padding: 0 0 22px; }
     .flow-icon { grid-row: 1 / span 3; }
@@ -272,9 +337,10 @@
     .askbar-text { white-space: normal; }
   }
   @media (prefers-reduced-motion: reduce) {
-    .askbar-wave i, .wave-art i, .askbar-caret, .askbar-ring, .askbar-cursor, .apps-row { animation: none; }
-    .wave-art i, .askbar-wave i { height: 60%; }
+    .askbar-caret, .askbar-ring, .askbar-cursor, .apps-row { animation: none; }
     .askbar-status { opacity: 1; }
+    .hero-inner > *, .hero-media, .askbar::before, .flow::after, .show-panel .window > :last-child { animation: none; }
+    .flow::after { display: none; }
     .apps-track { flex-wrap: wrap; justify-content: center; mask-image: none; }
     .apps-row { flex-wrap: wrap; justify-content: center; padding: 0 var(--gutter); }
     .apps-row[aria-hidden="true"] { display: none; }

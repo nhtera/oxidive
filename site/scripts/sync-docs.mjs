@@ -20,7 +20,7 @@
 //   node scripts/sync-docs.mjs   (OXIDIVE_SITE_NO_DATES=1 omits dates)
 
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, posix, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { stringify } from "yaml";
@@ -130,12 +130,37 @@ export function linkedFiles(body, source, repo) {
   return out;
 }
 
+/** Where docs pictures are served from on the site. */
+export const IMAGE_BASE = "/docs-images/";
+
+/**
+ * Pictures in a doc: only files in docs/images/, written `![alt](images/x.jpg)`
+ * so they also show on GitHub. Each is collected for copying into the site's
+ * public folder, and the link is rewritten to its address on the site.
+ */
+export function publishImages(body, source, repo, images) {
+  const fence = /^```[\s\S]*?^```/gm;
+  const parts = body.split(fence);
+  const fences = body.match(fence) ?? [];
+  const done = parts.map((text) =>
+    text.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (_, alt, url) => {
+      const path = posix.normalize(posix.join(repoDir(source), url));
+      if (!/^docs\/images\/[a-z0-9-]+\.(?:jpg|png|webp)$/.test(path)) throw new Error(`${source}: images are not supported outside docs/images/ (${url})`);
+      if (!alt.trim()) throw new Error(`${source}: image ${url} needs alt text`);
+      if (!existsSync(join(repo, path))) throw new Error(`${source}: image ${url} is missing`);
+      images.add(path);
+      return `![${alt}](${IMAGE_BASE}${posix.basename(path)})`;
+    }),
+  );
+  return done.reduce((acc, text, i) => acc + text + (fences[i] ?? ""), "");
+}
+
 const INDEX = {
   title: "Oxidive documentation",
   description: "How to install Oxidive, give it tasks by voice or text, and keep it safe on your Mac.",
 };
 
-export function sync({ repo = REPO, out = join(SITE, "content"), dates = !process.env.OXIDIVE_SITE_NO_DATES, log = console.log } = {}) {
+export function sync({ repo = REPO, out = join(SITE, "content"), media = join(SITE, "public", "docs-images"), dates = !process.env.OXIDIVE_SITE_NO_DATES, log = console.log } = {}) {
   const inputs = new Set(["README.md", "docs/README.md", ...BUILD_INPUTS.filter((p) => existsSync(join(repo, p)))]);
   const nav = loadNav(repo);
   const published = publishedSources(nav);
@@ -149,6 +174,7 @@ export function sync({ repo = REPO, out = join(SITE, "content"), dates = !proces
   rmSync(stage, { recursive: true, force: true });
   mkdirSync(docsOut, { recursive: true });
 
+  const images = new Set();
   const navOut = [];
   for (const section of nav) {
     const pages = [];
@@ -161,7 +187,7 @@ export function sync({ repo = REPO, out = join(SITE, "content"), dates = !proces
       const split = splitTitle(md, source);
       const body = expandQuickstart(split.body, quickstart);
       for (const linked of linkedFiles(body, source, repo)) inputs.add(linked);
-      if (/!\[[^\]]*\]\(/.test(body.replace(/```[\s\S]*?```/g, ""))) throw new Error(`${source}: images are not supported on the site yet`);
+      const body2 = publishImages(body, source, repo, images);
       const data = { title: split.title, description, source };
       if (dates) {
         const date = lastUpdated(repo, source);
@@ -169,7 +195,7 @@ export function sync({ repo = REPO, out = join(SITE, "content"), dates = !proces
       }
       const target = join(docsOut, contentPathOfSlug(slug));
       mkdirSync(dirname(target), { recursive: true });
-      writeFileSync(target, frontmatter(data) + body);
+      writeFileSync(target, frontmatter(data) + body2);
       // `title` is the page's name in the sidebar, cards, pager and llms.txt:
       // the nav row's link text when it is a label, else the H1.
       pages.push({ slug, title: label ?? split.title, heading: split.title, description, source, ...(data.lastUpdated ? { lastUpdated: data.lastUpdated } : {}) });
@@ -191,6 +217,14 @@ export function sync({ repo = REPO, out = join(SITE, "content"), dates = !proces
   mkdirSync(gen, { recursive: true });
   writeFileSync(join(gen, "nav.json"), `${JSON.stringify({ index: INDEX, sections: navOut }, null, 2)}\n`);
   writeFileSync(join(gen, "quickstart.json"), `${JSON.stringify(quickstart, null, 2)}\n`);
+
+  // Pictures: copied whole into the public folder (git-ignored), every run.
+  rmSync(media, { recursive: true, force: true });
+  if (images.size) mkdirSync(media, { recursive: true });
+  for (const path of images) {
+    inputs.add(path);
+    copyFileSync(join(repo, path), join(media, posix.basename(path)));
+  }
 
   const unpublished = listDocs(join(repo, "docs")).filter((source) => source !== "docs/README.md" && !published.has(source));
   if (unpublished.length) log(`unpublished docs: ${unpublished.join(", ")}`);
