@@ -2393,12 +2393,19 @@ impl Run<'_> {
                         }
                         // Web pages ignore text set through Accessibility: keys.
                         let background = self.cfg.background && !needs_real_input(&app) && !is_browser(&app);
+                        // In a native document also short words and several lines:
+                        // typed key by key, macOS offers a correction after each
+                        // word and the next Return takes it ("apple" became
+                        // "Apple"). Line ends at the very end stay a real Return,
+                        // which may send or run something.
+                        let lines = v.trim_end_matches('\n');
+                        let in_document = focused.as_ref().is_some_and(|e| e.role == "AXTextArea") && lines.trim().chars().count() >= 2;
                         // Text of a few words goes straight into a native app's
                         // text field through Accessibility in the foreground too,
                         // instead of key by key (cua-driver sets fields directly).
                         // Measured: the typing scenarios 8/8 either way, TextEdit
                         // 14 s to 9 s, a save dialog 65 s to 35 s. OXIDIVE_AX_TYPE=0 turns it off.
-                        let ax_type = typing && std::env::var("OXIDIVE_AX_TYPE").map_or(true, |v| v != "0") && !needs_real_input(&app) && !is_browser(&app) && v.chars().count() >= 8 && !v.contains('\n');
+                        let ax_type = typing && std::env::var("OXIDIVE_AX_TYPE").map_or(true, |v| v != "0") && !needs_real_input(&app) && !is_browser(&app) && ((v.chars().count() >= 8 && !v.contains('\n')) || in_document);
                         // A game move (an arrow key) shows within a short
                         // animation: wait less for it than for a window.
                         let arrow = !typing && matches!(v.trim().to_lowercase().as_str(), "up" | "down" | "left" | "right" | "space" | "w" | "a" | "s" | "d");
@@ -2431,6 +2438,12 @@ impl Run<'_> {
                             }
                             // Background typing goes straight into the focused
                             // field; keystrokes only if it will not take it.
+                            if ax_type && in_document && !background && d.ax_insert(lines)? {
+                                for _ in lines.len()..v.len() {
+                                    d.key("return")?;
+                                }
+                                return Ok(());
+                            }
                             if typing && (background || ax_type) && d.ax_insert(&v)? {
                                 return Ok(());
                             }
@@ -2507,7 +2520,7 @@ impl Run<'_> {
                         // Did the text go in? Read the focused field back: a
                         // click that missed the field leaves it empty, and the
                         // model would press Search and call it done.
-                        if typing && v.trim().chars().count() >= 2 && !v.contains('\n') && !v.contains('\t') {
+                        if typing && v.trim().chars().count() >= 2 && (!v.contains('\n') || (in_document && !v.ends_with('\n'))) && !v.contains('\t') {
                             let now = self.d.focused();
                             let norm = |t: &str| t.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect::<String>();
                             let field = now.as_ref().is_some_and(|e| matches!(e.role.as_str(), "AXTextField" | "AXComboBox" | "AXSearchField" | "AXTextArea"));
@@ -3635,7 +3648,7 @@ impl Run<'_> {
             Next::Ok(v) | Next::Failed(v) => v,
             _ => json!({}),
         };
-        let shown = format!("{} {} {}", read["text"].as_str().unwrap_or(""), read["texts_nearby"], read["longer_texts_in_window"]);
+        let shown = [&read["text"], &read["texts_nearby"], &read["longer_texts_in_window"]].map(plain).join(" ");
         let norm = |t: &str| t.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect::<String>();
         let weak = (strict_done_on() || evidence_on()) && !self.last_click.is_empty() && (norm(label) == norm(&self.last_click) || norm(expect) == norm(&self.last_click));
         Ok((norm(&shown).contains(&norm(expect)), shown, weak))
@@ -5533,6 +5546,18 @@ fn turn_trace(v: &Value) {
 /// Backspace, alone, with modifiers, or several times in one call.
 fn is_delete_key(combo: &str) -> bool {
     combo.to_lowercase().split(',').all(|c| matches!(c.trim().rsplit('+').next().map(str::trim), Some("backspace" | "delete")))
+}
+
+/// The texts in a value as they are. Its JSON form writes a line end as \n,
+/// whose n then counted as a letter: text of several lines never matched.
+fn plain(v: &Value) -> String {
+    match v {
+        Value::Null => String::new(),
+        Value::String(s) => s.clone(),
+        Value::Array(a) => a.iter().map(plain).collect::<Vec<_>>().join(" "),
+        Value::Object(o) => o.values().map(plain).collect::<Vec<_>>().join(" "),
+        other => other.to_string(),
+    }
 }
 
 /// An arrow key or WASD: how key-played games (2048) are moved.
