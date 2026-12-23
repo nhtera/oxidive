@@ -81,6 +81,15 @@ final class MacSound: NSObject, ObservableObject, SCStreamOutput, SCStreamDelega
         }
     }
 
+    /// Opened by macOS itself. The sound of an app that another program
+    /// started (a script, a terminal) can count as that program's, and is then
+    /// heard although the app is left out.
+    static func standsAlone(_ pid: pid_t) -> Bool {
+        var info = proc_bsdshortinfo()
+        let size = Int32(MemoryLayout<proc_bsdshortinfo>.size)
+        return proc_pidinfo(pid, PROC_PIDT_SHORTBSDINFO, 0, &info, size) == size && info.pbsi_ppid == 1
+    }
+
     /// The excluded apps that the recording does not leave out yet.
     static func stillIn(_ running: [(name: String, pid: pid_t)], _ out: Set<pid_t>) -> [(name: String, pid: pid_t)] {
         running.filter { !out.contains($0.pid) }
@@ -146,11 +155,11 @@ final class MacSound: NSObject, ObservableObject, SCStreamOutput, SCStreamDelega
                 Log.app("hearing the Mac's own sound")
             }
             guard wanted else { return }
-            leftOut = Set(out.map(\.processID))
+            leftOut = Set(out.map(\.processID).filter(Self.standsAlone))
             // macOS lists an app a moment after it opens. Until then it cannot
             // be left out, so nothing is heard at all.
             if let app = Self.stillIn(Self.excludedNow(), leftOut).first {
-                problem = String(format: L("Not listening: %@ is excluded, and macOS cannot leave its sound out yet."), app.name)
+                problem = String(format: L("Not listening while %@ is open: it is excluded, and macOS cannot leave its sound out right now."), app.name)
                 return retry(most: 5)
             }
             queue.async { self.deaf = false; self.resampler = Resampler() }

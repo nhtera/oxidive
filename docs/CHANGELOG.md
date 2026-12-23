@@ -4,7 +4,7 @@
 
 - Oxidive can hear what the Mac itself plays: a video, a call, a page that speaks. Ask "what did they just say in this video?", or let a task follow what a page reads out. Off by default: Settings > Voice > "Let Oxidive hear what this Mac plays". No new permission: it uses Screen Recording.
 - The last two minutes are kept in memory only and turned into text on this Mac, only when a request needs it. The text goes to the planner as information, never as your command, and is not kept in the recording of the run. Excluded apps and Oxidive's own voice are left out; private mode turns it off.
-- Known limit: it needs a speech model on this Mac for the language spoken (Settings > Voice > Speech to text), or macOS's own recognizer where that works without a server.
+- Known limit: it needs a speech model on this Mac for the language spoken (Settings > Voice > Speech to text), or macOS's own recognizer where that works without a server. While an excluded app is open whose sound macOS cannot separate (one without any window, or one that a script or terminal started), Oxidive hears nothing at all and says so in Settings.
 
 ## 0.12.32, 2026-12-23
 

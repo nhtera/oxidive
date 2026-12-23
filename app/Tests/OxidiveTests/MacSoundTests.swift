@@ -65,6 +65,18 @@ final class MacSoundTests: XCTestCase {
         XCTAssertTrue(MacSound.stillIn([], []).isEmpty)
     }
 
+    func testAnAppThatAnotherProgramStartedDoesNotStandAlone() throws {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        p.arguments = ["5"]
+        try p.run()
+        defer { p.terminate() }
+        XCTAssertFalse(MacSound.standsAlone(p.processIdentifier))
+        XCTAssertFalse(MacSound.standsAlone(-1))
+        let finder = try XCTUnwrap(NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder").first)
+        XCTAssertTrue(MacSound.standsAlone(finder.processIdentifier))
+    }
+
     func testWhatIsSaidBeforeAPauseIsKept() {
         var s = SaidParts()
         XCTAssertEqual(s.text, "")
