@@ -434,6 +434,8 @@ struct Run<'a> {
     /// What must outlive the planner's conversation.
     notebook: Notebook,
     quotes_checked: bool,
+    /// A done was sent back once because the page has no text to check it by.
+    unconfirmed: bool,
     /// Text typed this task that no field showed afterwards (the click
     /// before it missed the field): a done is sent back once while it is set.
     typed_missing: Option<String>,
@@ -3069,6 +3071,25 @@ impl Run<'_> {
                         self.t.evidenced_dones += 1;
                     }
                 }
+                // A page that tells Accessibility nothing cannot bear out a
+                // result, a number or a name. The planner looks at a new
+                // picture once; after that the task ends saying that it
+                // could not be confirmed, never as done.
+                if mode == Mode::Act && self.t.actions > 0 {
+                    let named = a["check_label"].as_str().is_some_and(|l| !l.trim().is_empty()) && a["expect"].as_str().is_some_and(|e| !e.trim().is_empty());
+                    let unproven = named
+                        || self.unconfirmed
+                        || !quoted_names(&summary).is_empty()
+                        || !made_up_numbers(&summary, &format!("{} {} {}", self.cfg.task, self.cfg.recent, self.notebook.known()), &self.seen_text).is_empty();
+                    if unproven && self.page_stays_silent() {
+                        entry["unconfirmed"] = json!(true);
+                        if !std::mem::replace(&mut self.unconfirmed, true) {
+                            return Ok(Next::Failed(json!({"ok": false, "error": "not confirmed: this page gives Oxidive no text to read, so it cannot check your summary. Look closely at the new picture. If it does not plainly show the result, do what is missing or bring up a place that shows it; if it does, call done again."})));
+                        }
+                        let doubt = self.tell("Tôi chưa xác nhận được kết quả này trên màn hình, vì trang không cho tôi đọc chữ. Bạn xem lại giúp nhé.", "I couldn't confirm this on screen, because the page gives me no text to read. Please check it.");
+                        return Ok(Next::End(Outcome::NeedsYou, format!("{} {doubt}", summary.trim_end())));
+                    }
+                }
                 // A result the Mac can check itself: the model names where
                 // the result shows and what it should read; Oxidive reads it.
                 // A match ends the task at once, with no extra look; a
@@ -3863,6 +3884,19 @@ impl Run<'_> {
                 false
             }
         }
+    }
+
+    /// Whether the page names nothing that is on it, now and for the next two
+    /// seconds: one that is still loading gets that time to show its text.
+    fn page_stays_silent(&mut self) -> bool {
+        let t = Instant::now();
+        while crate::target::silent_page(&self.d.elements()) {
+            if t.elapsed() >= Duration::from_secs(2) || self.ctl.stopped() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        false
     }
 
     /// Read `label` back and whether it shows `expect`: (shows, what it
@@ -5407,6 +5441,7 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         seen_text: String::new(),
         notebook: cfg.notebook.clone(),
         quotes_checked: false,
+        unconfirmed: false,
         typed_missing: None,
         commit: None,
         last_field: None,

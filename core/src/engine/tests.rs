@@ -3072,6 +3072,87 @@ fn a_wait_with_seconds_lasts_until_something_changes() {
     assert!(r["changed"] == false && r["waited_seconds"].as_f64().is_some_and(|s| s >= 2.9), "{r}");
 }
 
+/// A Chrome page with a dialog drawn on it. Some pages hide all of it from
+/// Accessibility: then only the page itself is left, and the picture.
+fn dialog_page(names: &[&str]) -> FakeDesktop {
+    let mut d = FakeDesktop::new();
+    d.front = "Chrome".into();
+    d.elements = vec![
+        Element { role: "AXTextField".into(), name: "Address and search bar".into(), x: 100.0, y: 5.0, w: 600.0, h: 25.0, ..Default::default() },
+        Element { role: "AXWebArea".into(), name: "Parcels".into(), x: 0.0, y: 80.0, w: 1000.0, h: 500.0, ..Default::default() },
+    ];
+    d.elements.extend(names.iter().enumerate().map(|(i, n)| Element { role: "AXStaticText".into(), name: n.to_string(), x: 300.0, y: 250.0 + 40.0 * i as f64, w: 200.0, h: 30.0, ..Default::default() }));
+    d
+}
+
+/// Click the dialog's button by its place, then call done `dones` times.
+fn book(done: Value, dones: usize) -> Vec<Turn> {
+    let mut turns = vec![calls(&[("click", json!({"label": "Finish", "x": 700, "y": 800}))])];
+    turns.extend((0..dones).map(|_| calls(&[("done", done.clone())])));
+    turns
+}
+
+#[test]
+fn a_silent_page_is_clicked_by_the_picture_but_never_called_done() {
+    // True or made up, the page cannot tell: neither ends as a success.
+    for (summary, expect) in [("Booked, confirmation 828806", "828806"), ("Paid 999 to “Nobody”", "999")] {
+        for done in [json!({"summary": summary, "check_label": "Confirmation", "expect": expect, "x": 400, "y": 450}), json!({"summary": format!("“{summary}” shows")})] {
+            let mut d = dialog_page(&[]);
+            let (r, _, got) = run(book(done, 3), Mode::Act, &mut d, say_yes);
+            let text = format!("{got:?}");
+            assert!(!text.contains("not clicked"), "{text}");
+            assert!(text.contains("not confirmed: this page"), "looks again first: {text}");
+            assert_eq!(r.outcome, Outcome::NeedsYou, "{}", r.summary);
+            assert!(r.summary.contains(summary) && r.summary.contains("couldn't confirm"), "{}", r.summary);
+        }
+    }
+    // A page that does tell what is on it keeps both checks.
+    let mut d = dialog_page(&["Cancel"]);
+    let (_, _, got) = run(book(json!({"summary": "Booked, confirmation 828806", "check_label": "Confirmation", "expect": "828806"}), 2), Mode::Act, &mut d, say_yes);
+    let text = format!("{got:?}");
+    assert!(text.contains("not clicked") && text.contains("not done: you expected"), "{text}");
+}
+
+#[test]
+fn a_silent_page_still_asks_before_an_order() {
+    let mut d = dialog_page(&[]);
+    let script = vec![calls(&[("click", json!({"label": "Finish", "x": 700, "y": 800, "commits": true}))]), calls(&[("done", json!({"summary": "ok"}))])];
+    let held = std::sync::atomic::AtomicBool::new(false);
+    run(script, Mode::Act, &mut d, |e, c| {
+        if matches!(e, Event::Hold { .. }) {
+            held.store(true, Ordering::SeqCst);
+            c.answer_hold(false);
+        }
+    });
+    assert!(held.load(Ordering::SeqCst) && d.clicks.is_empty(), "{:?}", d.clicks);
+}
+
+#[test]
+fn a_page_silent_only_while_it_loads_is_checked_by_its_text() {
+    let go = |shows: &str| {
+        let mut d = dialog_page(&[]);
+        d.elements_after_hold = Some(dialog_page(&["Confirmation", shows]).elements);
+        let shown = d.hold_shown.clone();
+        let once = std::sync::atomic::AtomicBool::new(false);
+        let done = json!({"summary": "Booked, confirmation 828806", "check_label": "Confirmation", "expect": "828806", "x": 400, "y": 450});
+        let (r, _, got) = run(book(done, 2), Mode::Act, &mut d, |e, c| {
+            say_yes(e, c);
+            if matches!(e, Event::Step { entry } if entry["action"] == "click") && !once.swap(true, Ordering::SeqCst) {
+                let shown = shown.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(900));
+                    shown.store(true, Ordering::SeqCst);
+                });
+            }
+        });
+        (r, format!("{got:?}"))
+    };
+    let (r, text) = go("828806");
+    assert!(r.outcome == Outcome::Done && !text.contains("not confirmed"), "{:?} {} {text}", r.outcome, r.summary);
+    let (r, text) = go("Something went wrong");
+    assert!(r.outcome != Outcome::Done && text.contains("not done: you expected"), "{:?} {} {text}", r.outcome, r.summary);
+}
+
 #[test]
 fn a_late_answer_of_a_silent_conversation_is_dropped() {
     let mut d = FakeDesktop::new();

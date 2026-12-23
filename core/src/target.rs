@@ -104,6 +104,16 @@ fn field_words(label: &str) -> bool {
     [" field", " box", " input", "textbox", " entry", " search", " bar ", " text area", " ô ", " ô nhập", " khung", " hộp", " nhập", " tìm kiếm", " thanh tìm"].iter().any(|w| l.contains(w))
 }
 
+/// Whether the web page in view names nothing that is on it. Some pages hide
+/// all of themselves from Accessibility while a dialog or menu is open.
+pub fn silent_page(all: &[Element]) -> bool {
+    let Some(page) = all.iter().filter(|e| e.role == "AXWebArea" && e.w * e.h >= 40_000.0).max_by(|a, b| (a.w * a.h).total_cmp(&(b.w * b.h))) else { return false };
+    !all.iter().any(|e| {
+        let (x, y) = e.center();
+        e.role != "AXWebArea" && e.w > 0.0 && e.h > 0.0 && !(norm(&e.name).is_empty() && norm(&e.value).is_empty()) && x > page.x && x < page.x + page.w && y > page.y && y < page.y + page.h
+    })
+}
+
 pub fn resolve(label: &str, aim: (f64, f64), under: Option<&Element>, all: &[Element]) -> Resolved {
     if let Some(u) = under {
         // A part of the name ("Docs" for "Search the docs") under the aim
@@ -178,6 +188,10 @@ pub fn resolve(label: &str, aim: (f64, f64), under: Option<&Element>, all: &[Ele
             let (x, y) = e.center();
             return Resolved::Click { x, y, what: e.describe(), how: "the only text field here (named in other words)", verified: true, el: Some((*e).clone()) };
         }
+    }
+    // The page tells nothing of what is on it: the picture is all there is.
+    if under.is_some_and(|u| u.role == "AXWebArea") && silent_page(all) {
+        return Resolved::Click { x: aim.0, y: aim.1, what: "unknown".into(), how: "aim only, the page names none of its controls", verified: false, el: None };
     }
     match under {
         Some(u) if !norm(&u.name).is_empty() && !norm(label).is_empty() => Resolved::Refuse { there: u.describe() },
