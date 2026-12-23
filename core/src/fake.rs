@@ -46,7 +46,17 @@ impl crate::desktop::Wheel for FakeWheel {
     }
 }
 
+/// Trial only: a pretend app of several screens. Clicking a control with a
+/// `go` shows that screen; every click is written to `log`.
+pub struct Deck {
+    pub dir: std::path::PathBuf,
+    pub screens: serde_json::Value,
+    pub at: usize,
+    pub log: std::path::PathBuf,
+}
+
 pub struct FakeDesktop {
+    pub deck: Option<Deck>,
     /// The pretend home folder of the files tool. Without one a pretend
     /// desktop (a test, `run --fake`) has no files: never the user's.
     pub home: Option<std::path::PathBuf>,
@@ -155,6 +165,7 @@ impl FakeDesktop {
     pub fn new() -> Self {
         let el = |role: &str, name: &str, x: f64, y: f64| Element { role: role.into(), name: name.into(), x, y, w: 120.0, h: 30.0, ..Default::default() };
         Self {
+            deck: None,
             shot: None,
             in_front: None,
             focus_from: None,
@@ -222,6 +233,34 @@ impl FakeDesktop {
         }
     }
 
+    /// Show screen `i` of the deck.
+    pub fn show_screen(&mut self, i: usize) {
+        let Some(d) = self.deck.as_mut() else { return };
+        d.at = i;
+        let s = d.screens[i].clone();
+        self.shot = Some(d.dir.join(s["png"].as_str().unwrap_or("")).display().to_string());
+        self.title = s["title"].as_str().unwrap_or("").to_string();
+        self.elements = s["elements"].as_array().into_iter().flatten().map(|e| {
+            let n = |k: &str| e[k].as_f64().unwrap_or(0.0);
+            Element { role: e["role"].as_str().unwrap_or("AXButton").into(), name: e["name"].as_str().unwrap_or("").into(), x: n("x"), y: n("y"), w: n("w"), h: n("h"), ..Default::default() }
+        }).collect();
+    }
+
+    fn deck_click(&mut self, x: f64, y: f64) {
+        let Some(d) = self.deck.as_ref() else { return };
+        let hit = d.screens[d.at]["elements"].as_array().into_iter().flatten().find(|e| {
+            let n = |k: &str| e[k].as_f64().unwrap_or(0.0);
+            !e["go"].is_null() && x >= n("x") && y >= n("y") && x <= n("x") + n("w") && y <= n("y") + n("h")
+        }).cloned();
+        let line = serde_json::json!({"screen": d.at, "click": hit.as_ref().map(|e| e["name"].clone())});
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&d.log) {
+            let _ = std::io::Write::write_all(&mut f, format!("{line}\n").as_bytes());
+        }
+        if let Some(to) = hit.and_then(|e| e["go"].as_u64()) {
+            self.show_screen(to as usize);
+        }
+    }
+
     fn changed(&mut self) {
         if self.static_screen {
             return;
@@ -286,6 +325,9 @@ impl Desktop for FakeDesktop {
     }
     fn points(&self) -> (f64, f64) {
         (self.size.0 as f64, self.size.1 as f64)
+    }
+    fn picture_texts(&mut self) -> Vec<String> {
+        self.deck.as_ref().and_then(|d| d.screens[d.at]["ocr"].as_array().cloned()).into_iter().flatten().filter_map(|t| t.as_str().map(str::to_string)).collect()
     }
     fn elements(&mut self) -> Vec<Element> {
         self.answer_click();
@@ -404,6 +446,7 @@ impl Desktop for FakeDesktop {
         self.clicks.push((x, y));
         self.clicked_at.get_or_insert_with(std::time::Instant::now);
         self.cursor = Some((x, y));
+        self.deck_click(x as f64, y as f64);
         self.changed();
         Ok(())
     }
@@ -524,6 +567,7 @@ impl Desktop for FakeDesktop {
             return Ok(false);
         }
         self.ax_presses.push((x as i32, y as i32));
+        self.deck_click(x, y);
         self.changed();
         Ok(true)
     }

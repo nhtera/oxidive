@@ -75,6 +75,14 @@ fn open_desktop(fake: bool) -> Result<Box<dyn Desktop>> {
         #[cfg(debug_assertions)]
         {
             d.shot = std::env::var("OXIDIVE_FAKE_SHOT").ok();
+            if let Ok(dir) = std::env::var("OXIDIVE_FAKE_DECK") {
+                let dir = PathBuf::from(dir);
+                let screens = serde_json::from_str(&std::fs::read_to_string(dir.join("deck.json"))?)?;
+                let log = PathBuf::from(std::env::var("OXIDIVE_FAKE_DECK_LOG").unwrap_or_default());
+                d.deck = Some(oxidive_core::fake::Deck { dir, screens, at: 0, log });
+                d.front = "Safari".into();
+                d.show_screen(0);
+            }
         }
         #[cfg(debug_assertions)]
         if let Ok(path) = std::env::var("OXIDIVE_FAKE_PAGE") {
@@ -1395,11 +1403,13 @@ fn main() -> Result<()> {
         Some("platformer") => platformer(&args, fake),
         Some("tapper") => tapper(&args, fake),
         Some("web") => web(&args),
+        #[cfg(target_os = "macos")]
         Some("ax-bench") => ax_bench(&args),
         #[cfg(target_os = "macos")]
         Some("ax-multi-bench") => ax_multi_bench(&args),
         #[cfg(target_os = "macos")]
         Some("hit-bench") => hit_bench(&args),
+        #[cfg(target_os = "macos")]
         Some("stale-bench") => stale_bench(&args),
         // The resident Chrome link holder (started by the first user of the link).
         #[cfg(unix)]

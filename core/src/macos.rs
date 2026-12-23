@@ -137,6 +137,19 @@ impl Desktop for MacDesktop {
         out
     }
 
+    fn watcher(&mut self, excluded: Vec<String>) -> Option<crate::watch::Reader> {
+        let screen = self.points();
+        Some(Box::new(move || {
+            let pid = front_pid().ok()?;
+            let app = unsafe { CFType::wrap_under_create_rule(AXUIElementCreateApplication(pid) as CFTypeRef) };
+            let name = unsafe { string_attr(app.as_CFTypeRef() as AXUIElementRef, "AXTitle") };
+            if crate::safety::is_excluded(&name, &excluded) {
+                return None;
+            }
+            Some(crate::watch::texts(&ax_snapshot(pid).elements, screen))
+        }))
+    }
+
     fn window_elements(&mut self) -> Vec<Element> {
         let mut out = Vec::new();
         unsafe {

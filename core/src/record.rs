@@ -1,0 +1,175 @@
+//! Every text the screen has shown during a task, kept word for word in
+//! memory only. The planner's conversation holds the last few screens; this
+//! holds them all and costs no tokens until something in it is needed. Two
+//! ways back: the planner asks (`recall`), or the core itself finds what an
+//! earlier screen said about the things on this one (`related`), with no
+//! model and in well under a millisecond.
+//! OXIDIVE_RECALL=tool,auto turns them on.
+use std::collections::{HashMap, HashSet};
+use std::time::Instant;
+
+/// Characters kept; the oldest screens go first.
+const HELD: usize = 400_000;
+/// Texts beside a match that go with it: the name over a price.
+const BESIDE: usize = 2;
+const LINE: usize = 260;
+
+pub fn on(what: &str) -> bool {
+    std::env::var("OXIDIVE_RECALL").is_ok_and(|v| v.split(',').any(|w| w.trim() == what))
+}
+
+struct Screen {
+    look: usize,
+    at: Instant,
+    place: String,
+    texts: Vec<String>,
+    words: Vec<HashSet<String>>,
+}
+
+#[derive(Default)]
+pub struct Record {
+    screens: Vec<Screen>,
+    last: HashSet<String>,
+    size: usize,
+}
+
+/// A text's words, without accents and case: "Tổng: 45.000" is tong, 45.000.
+fn words(t: &str) -> HashSet<String> {
+    let plain: String = t.chars().flat_map(char::to_lowercase).map(fold).collect();
+    plain
+        .split(|c: char| !(c.is_alphanumeric() || matches!(c, '.' | ',' | ':' | '-')))
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).trim_end_matches('s').to_string())
+        .filter(|w| w.chars().count() > 1 || w.chars().any(|c| c.is_ascii_digit()))
+        .collect()
+}
+
+fn fold(c: char) -> char {
+    const OF: [(&str, char); 7] = [
+        ("àáảãạăằắẳẵặâầấẩẫậäå", 'a'),
+        ("èéẻẽẹêềếểễệë", 'e'),
+        ("ìíỉĩịï", 'i'),
+        ("òóỏõọôồốổỗộơờớởỡợöø", 'o'),
+        ("ùúủũụưừứửữựü", 'u'),
+        ("ỳýỷỹỵ", 'y'),
+        ("đ", 'd'),
+    ];
+    OF.iter().find(|(l, _)| l.contains(c)).map_or(c, |f| f.1)
+}
+
+impl Record {
+    /// What a look shows: only what the look before did not is written down.
+    pub fn look(&mut self, look: usize, place: &str, texts: Vec<String>) {
+        let mut new: Vec<String> = Vec::new();
+        for t in &texts {
+            if !self.last.contains(t) && !new.contains(t) && !crate::safety::injection_text(t) {
+                new.push(t.clone());
+            }
+        }
+        self.last = texts.into_iter().collect();
+        if new.is_empty() {
+            return;
+        }
+        self.size += new.iter().map(String::len).sum::<usize>();
+        let words = new.iter().map(|t| words(t)).collect();
+        self.screens.push(Screen { look, at: Instant::now(), place: crate::notebook::line(place, 60), texts: new, words });
+        while self.size > HELD && self.screens.len() > 1 {
+            self.size -= self.screens.remove(0).texts.iter().map(String::len).sum::<usize>();
+        }
+    }
+
+    /// The screens up to `until` that share the rarest words with `query`,
+    /// best first, at most `n`.
+    fn find(&self, query: &HashSet<String>, until: usize, n: usize, rare: bool) -> Vec<(f64, &Screen)> {
+        let mut on: HashMap<&str, usize> = HashMap::new();
+        for s in &self.screens {
+            for w in s.words.iter().flatten().collect::<HashSet<_>>() {
+                *on.entry(w).or_default() += 1;
+            }
+        }
+        let all = self.screens.len() as f64;
+        let weight = |w: &str| on.get(w).map_or(0.0, |n| (1.0 + all / *n as f64).ln());
+        // A word on a third of all screens says nothing about any of them.
+        let common = (self.screens.len() / 3).max(6);
+        let mut out: Vec<(f64, &Screen)> = Vec::new();
+        for s in self.screens.iter().filter(|s| s.look <= until) {
+            let shared: HashSet<&String> = s.words.iter().flatten().filter(|w| query.contains(*w) && !(rare && on.get(w.as_str()).is_some_and(|n| *n > common))).collect();
+            let score: f64 = shared.iter().map(|w| weight(w)).sum();
+            if score > 0.0 {
+                out.push((score, s));
+            }
+        }
+        // As good a match: the newer one.
+        out.sort_by(|a, b| b.0.total_cmp(&a.0).then(b.1.look.cmp(&a.1.look)));
+        out.truncate(n);
+        out
+    }
+
+    /// A screen as one line: the texts that match and those beside them.
+    fn line(s: &Screen, query: &HashSet<String>) -> String {
+        let hit: Vec<usize> = (0..s.texts.len()).filter(|i| s.words[*i].iter().any(|w| query.contains(w))).collect();
+        let near: Vec<&str> = (0..s.texts.len()).filter(|i| hit.iter().any(|h| h.abs_diff(*i) <= BESIDE)).map(|i| s.texts[i].as_str()).collect();
+        format!("{} s ago, {}: {}", s.at.elapsed().as_secs(), s.place, crate::notebook::line(&near.join(" | "), LINE))
+    }
+
+    /// The planner asks for something it saw before.
+    pub fn recall(&self, query: &str) -> Vec<String> {
+        let q = words(query);
+        let mut found = self.find(&q, usize::MAX, 8, false);
+        found.sort_by_key(|f| f.1.look);
+        found.iter().map(|(_, s)| Self::line(s, &q)).collect()
+    }
+
+    /// What screens older than the last few said about what is new on this
+    /// one, oldest first.
+    pub fn related(&self, look: usize, older: usize) -> Vec<String> {
+        let Some(now) = self.screens.last().filter(|s| s.look == look) else { return Vec::new() };
+        let q: HashSet<String> = now.words.iter().flatten().cloned().collect();
+        let mut found = self.find(&q, look.saturating_sub(older), 6, true);
+        let best = found.first().map_or(0.0, |f| f.0);
+        found.retain(|f| f.0 >= best * 0.4);
+        found.sort_by_key(|f| f.1.look);
+        found.iter().map(|(_, s)| Self::line(s, &q)).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn v(t: &[&str]) -> Vec<String> {
+        t.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn an_earlier_screen_comes_back_when_this_one_is_about_it() {
+        let mut r = Record::default();
+        r.look(1, "Shop", v(&["Menu", "Alder shop", "Đèn bàn: 42 dollars", "Shipping: 9 dollars"]));
+        r.look(2, "Shop", v(&["Menu", "Birch shop", "Đèn bàn: 47 dollars", "Shipping: 3 dollars"]));
+        for i in 3..12 {
+            r.look(i, "Shop", v(&["Menu", &format!("Tip number {i} for plants")]));
+        }
+        r.look(12, "Shop", v(&["Menu", "Choose one", "Alder", "Birch"]));
+        let got = r.related(12, 3);
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert!(got[0].contains("Alder shop | Đèn bàn: 42 dollars") && got[1].contains("47"), "{got:?}");
+        // The planner's own words, without the accents.
+        assert!(r.recall("den ban")[0].contains("42"));
+        assert!(r.recall("nothing like it").is_empty());
+        // The same screen again adds nothing.
+        r.look(13, "Shop", v(&["Menu", "Choose one", "Alder", "Birch"]));
+        assert!(r.related(13, 3).is_empty());
+    }
+
+    #[test]
+    fn a_long_task_is_searched_fast_and_stays_within_its_room() {
+        let mut r = Record::default();
+        for i in 0..400 {
+            r.look(i, "Mail", (0..60).map(|k| format!("Row {i} {k} from sender {} about item {}", i * k % 97, i + k)).collect());
+        }
+        assert!(r.size <= HELD);
+        let t = Instant::now();
+        r.related(399, 3);
+        assert!(t.elapsed().as_millis() < 1500, "{:?}", t.elapsed());
+        eprintln!("related over {} screens: {:?}", r.screens.len(), t.elapsed());
+    }
+}

@@ -44,6 +44,11 @@ For a game where the character falls and one key lifts it through gaps in walls 
 For a platform runner (Geometry Dash and its kind), where the character runs by itself through a level of blocks to land on and spikes to avoid, one key jumps, and a hit restarts the level by itself, call platformer with key (the key that jumps, usually space) once the level is running; choose runner instead when the ground is flat and the game only gets faster until game over. \
 For a tap-timing game, where notes travel down lanes to a row of targets and each lane has a key, call tapper with keys (one per lane, left to right, as the game shows them, such as d,f,j,k) and start_key if the song has not started; it presses each key once first to find the targets.";
 
+/// OXIDIVE_SAW=1: each action carries a line about what is new on the screen.
+fn saw_on() -> bool {
+    std::env::var("OXIDIVE_SAW").is_ok_and(|v| v == "1")
+}
+
 pub fn declarations() -> Value {
     declarations_for(false)
 }
@@ -56,6 +61,24 @@ pub fn declarations_for(game: bool) -> Value {
         if matches!(d["name"].as_str(), Some("click" | "key" | "type_text" | "open_app" | "open_url" | "scroll" | "drag" | "set_value" | "window")) {
             d["parameters"]["properties"]["expect"] = json!({"type": "STRING", "description": "Optional: a short text that should show after this action (a window title, a control's name). The next action in the same reply runs only if it shows."});
         }
+    }
+    // What a picture showed is gone with the picture: planners keep only the
+    // newest ones. So every action says in a few words what is new on the
+    // screen it was chosen on, and the notebook keeps that.
+    if saw_on() {
+        for d in v.as_array_mut().into_iter().flatten().filter(|d| matches!(d["name"].as_str(), Some("click" | "key" | "type_text" | "open_app" | "open_url" | "scroll" | "read_text" | "wait" | "menu"))) {
+            d["parameters"]["properties"]["saw"] = json!({"type": "STRING", "description": "Always: in a few words, the facts new on this screen or in between_looks (names, numbers, choices, changes), exactly as shown, or \"nothing new\". Older screens are forgotten and only this line stays."});
+            if let Some(r) = d["parameters"]["required"].as_array_mut() {
+                r.push(json!("saw"));
+            }
+        }
+    }
+    if crate::record::on("tool")
+        && let Some(a) = v.as_array_mut()
+    {
+        a.push(json!({"name": "recall", "behavior": "BLOCKING",
+            "description": "Everything every earlier screen of this task showed is kept word for word on this Mac, though older screens leave your view. Before you choose, answer or type something that depends on an earlier screen you no longer see, call recall with a few words for it (a name, a label): it returns the matching lines at once. Never guess and never ask the user for what a screen has shown.",
+            "parameters": {"type": "OBJECT", "properties": {"words": {"type": "STRING"}}, "required": ["words"]}}));
     }
     if crate::files::on()
         && let Some(a) = v.as_array_mut()
