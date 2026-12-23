@@ -2982,8 +2982,10 @@ fn a_point_in_the_padding_is_refused() {
 }
 
 #[test]
-fn a_square_look_moves_drags_and_rows_too_and_is_off_by_default() {
-    assert!(!cfg(Mode::Act).square_look);
+fn a_square_look_moves_drags_and_rows_too_and_is_on_by_default() {
+    // The app does not send the switch; it can still be turned off.
+    let given = |v: Value| serde_json::from_value::<TaskConfig>(v).unwrap().square_look;
+    assert!(given(json!({"task": "t"})) && !given(json!({"task": "t", "square_look": false})));
     let mut d = symbols();
     let mut c = cfg(Mode::Act);
     c.square_look = true;
