@@ -151,7 +151,7 @@ pub(super) fn base_declarations() -> Value {
     let (i, s) = (json!({"type": "INTEGER"}), json!({"type": "STRING"}));
     json!([
         f("click", "Click a control. count 2 double-clicks (open a file or folder in Finder, select a word); button right opens its context menu, middle opens a link in a new tab. modifiers holds keys during the click: cmd adds a file to a selection or opens a link in a background tab, shift selects a range, option and ctrl as apps define. Set commits true when the picture shows that this click places an order, pays, sends or deletes.",
-          json!({"row": i, "label": s, "x": i, "y": i, "commits": {"type": "BOOLEAN"}, "count": i, "button": {"type": "STRING", "enum": ["left", "right", "middle"]}, "modifiers": {"type": "ARRAY", "items": {"type": "STRING", "enum": ["cmd", "shift", "option", "ctrl"]}}}), &["label"]),
+          json!({"row": i, "label": s, "x": i, "y": i, "commits": {"type": "BOOLEAN"}, "says": {"type": "STRING", "description": "only when Oxidive asks for it: the exact words written on the button"}, "count": i, "button": {"type": "STRING", "enum": ["left", "right", "middle"]}, "modifiers": {"type": "ARRAY", "items": {"type": "STRING", "enum": ["cmd", "shift", "option", "ctrl"]}}}), &["label"]),
         f("hover", "Move the pointer over a control without clicking, for menus that open on hover, tooltips or controls that appear on hover, then look again.",
           json!({"label": s, "x": i, "y": i}), &["label", "x", "y"]),
         f("choose_file", "When an Open, Upload or Attach file dialog is showing, pick a file by its full path in one step (it goes to the path and opens it): path such as ~/Desktop/clip.mp4.", json!({"path": s}), &["path"]),

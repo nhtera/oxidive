@@ -3189,11 +3189,46 @@ fn without_asking_a_silent_page_is_never_sent_deleted_or_ordered_on() {
         assert!(r.summary.contains(&left) && r.summary.contains("press it yourself"), "{step:?} {}", r.summary);
         assert!(!ev.iter().any(|e| matches!(e, Event::Hold { .. })), "{step:?}");
     }
-    // A plain click goes ahead.
+    // A drag that commits nothing is not made either.
     let mut d = dialog_page(&[]);
-    d.answer = Some((Duration::ZERO, None));
-    run_cfg(vec![calls(&[click("Two seats")]), done(), done()], never("Open Appearance"), &mut d, nothing);
-    assert_eq!(d.clicks.len() + d.ax_presses.len(), 1);
+    let (_, _, got) = run_cfg(vec![calls(&[("drag", json!({"label": "Ticket", "x": 300, "y": 800, "to_label": "the box", "to_x": 700, "to_y": 800}))]), done(), done()], never("Open Appearance"), &mut d, nothing);
+    assert!(d.drags.is_empty() && format!("{got:?}").contains("not dragged"), "{got:?}");
+}
+
+#[test]
+fn without_asking_a_button_only_described_on_a_silent_page_is_not_pressed() {
+    let click = |more: Value| {
+        let mut a = json!({"label": "the blue button", "x": 700, "y": 800});
+        a.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        ("click", a)
+    };
+    let go = |clicks: Vec<(&'static str, Value)>| {
+        let mut c = asking();
+        c.bypass = true;
+        c.task = "Open Appearance".into();
+        let mut d = dialog_page(&[]);
+        d.answer = Some((Duration::ZERO, None));
+        let mut script: Vec<Turn> = clicks.iter().map(|c| calls(&[c.clone()])).collect();
+        script.extend((0..2).map(|_| calls(&[("done", json!({"summary": "It is finished"}))])));
+        let (r, _, got) = run_cfg(script, c, &mut d, nothing);
+        (d.clicks.len() + d.ax_presses.len(), r, format!("{got:?}"))
+    };
+    // Sent back once for its words; plain ones let it through.
+    let (pressed, r, text) = go(vec![click(json!({})), click(json!({"says": "Two seats"}))]);
+    assert!(pressed == 1 && text.contains("not pressed yet"), "{pressed} {} {text}", r.summary);
+    let (pressed, _, text) = go(vec![click(json!({"says": "Two seats"}))]);
+    assert!(pressed == 1 && !text.contains("not pressed yet"), "{text}");
+    // Words that commit something, none at all, or no answer: left to the user.
+    for says in [json!({"says": "Send"}), json!({"says": "Xóa"}), json!({"says": "Yes"}), json!({"says": "Place order"}), json!({"says": ""}), json!({"says": "→"}), json!({})] {
+        let (pressed, r, text) = go(vec![click(json!({})), click(says.clone())]);
+        assert_eq!((pressed, r.outcome), (0, Outcome::NeedsYou), "{says} {} {text}", r.summary);
+        assert!(r.summary.contains("press it yourself"), "{says} {}", r.summary);
+    }
+    // A field to type in and a context menu are no buttons.
+    for free in [json!({"for_typing": true}), json!({"button": "right"})] {
+        let (_, r, text) = go(vec![click(free.clone())]);
+        assert!(!text.contains("not pressed yet") && !r.summary.contains("press it yourself"), "{free} {text}");
+    }
 }
 
 #[test]
