@@ -176,6 +176,7 @@ fn value_of(call: &FnCall, r: &Value) -> Option<String> {
             Some([vec![text.as_str()], near, long].concat().into_iter().filter(|t| !t.trim().is_empty()).collect::<Vec<_>>().join(" | "))
         }
         "clipboard" => r["text"].as_str().map(str::to_string),
+        "hear_mac" => r["said"].as_str().map(str::to_string),
         "files" if call.args["op"].as_str() == Some("list") => {
             let mut r = r.clone();
             r.as_object_mut().map(|o| o.remove("ok"));

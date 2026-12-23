@@ -77,6 +77,8 @@ enum Prefs {
             "excludedApps": defaultExcluded,
             "instructions": "",
             "recentTasks": true,
+            // Hear the Mac's own sound when a task asks what was said there.
+            "macSound": false,
             "overlay": true,
             "model": "gemini-3.8-live",
         ])

@@ -428,7 +428,7 @@ fn serve(fake: bool) -> Result<()> {
                     std::thread::spawn(move || {
                         // Only a real planner: a stand-in lives with its task.
                         if let Ok((planner, None)) = planner_for(&cfg, fake) {
-                            oxidive_core::engine::prewarm(&planner, &cfg.model, cfg.web_link, &cfg.language);
+                            oxidive_core::engine::prewarm(&planner, &cfg.model, cfg.web_link, cfg.mac_sound, &cfg.language);
                         }
                     });
                 }
@@ -458,6 +458,16 @@ fn serve(fake: bool) -> Result<()> {
             Command::VoiceAlso { text, done } => {
                 if let Some(c) = running.as_ref() {
                     c.set_also(&text, done);
+                }
+            }
+            Command::MacHeard { id, text, why } => {
+                if let Some(c) = running {
+                    c.mac_heard(id, text, why);
+                }
+            }
+            Command::MacSaid { text } => {
+                if let Some(c) = running {
+                    c.mac_said(&text);
                 }
             }
             Command::VoiceFinal { text } => {
@@ -659,7 +669,7 @@ fn run(args: &[String], fake: bool) -> Result<()> {
     }
     // --prewarm: open the planner session first, as the command bar does.
     if args.iter().any(|a| a == "--prewarm") {
-        oxidive_core::engine::prewarm(&planner, &cfg.model, cfg.web_link, &cfg.language);
+        oxidive_core::engine::prewarm(&planner, &cfg.model, cfg.web_link, cfg.mac_sound, &cfg.language);
     }
     // Terminal runs are recorded too, so they can be replayed.
     let rec = if fake { None } else { recorder(&cfg.task) };

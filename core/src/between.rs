@@ -38,7 +38,18 @@ impl Between {
 
     /// Everything there is, once.
     pub fn take(&mut self) -> Vec<Value> {
-        self.entries.drain(..).map(|(at, from, text)| json!({"seconds_ago": (at.elapsed().as_secs_f64() * 10.0).round() / 10.0, "from": from, "text": text})).collect()
+        Self::told(std::mem::take(&mut self.entries))
+    }
+
+    /// Only what came from there; the rest stays.
+    pub fn take_from(&mut self, from: &str) -> Vec<Value> {
+        let (out, rest) = std::mem::take(&mut self.entries).into_iter().partition(|e| e.1 == from);
+        self.entries = rest;
+        Self::told(out)
+    }
+
+    fn told(entries: VecDeque<(Instant, &'static str, String)>) -> Vec<Value> {
+        entries.into_iter().map(|(at, from, text)| json!({"seconds_ago": (at.elapsed().as_secs_f64() * 10.0).round() / 10.0, "from": from, "text": text})).collect()
     }
 }
 
@@ -61,5 +72,9 @@ mod tests {
         b.add("mac_sound", &"a".repeat(1400));
         b.add("mac_sound", &"b".repeat(1400));
         assert_eq!(b.take().len(), 1);
+        b.add("screen", "Saved");
+        b.add("mac_sound", "hello");
+        assert_eq!((b.take_from("mac_sound").len(), b.take_from("mac_sound").len()), (1, 0));
+        assert_eq!(b.take()[0]["text"], "Saved");
     }
 }

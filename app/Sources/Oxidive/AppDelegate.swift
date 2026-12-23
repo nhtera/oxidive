@@ -176,6 +176,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 if Prefs.replyVoice == "live" { self.speaker.play(base64: d) }
                 return
             }
+            if e["ev"] as? String == "hear_mac" { return self.hearMac(e) }
+            if ["done", "error"].contains(e["ev"] as? String ?? "") { MacSound.shared.forget() }
             if self.dropped(e) { return }
             // A try that was called off is not over for the phones: the
             // corrected one follows.
@@ -245,6 +247,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         core.start()
         core.send(["cmd": "status"])
+        MacSound.shared.talking = { [weak self] in self?.store.phase == .listening || self?.voice.keyDown == true }
+        MacSound.shared.onSaid = { [weak self] text in self?.core.send(["cmd": "mac_said", "text": text]) }
+        MacSound.shared.watch()
         startPhones()
 
         #if DEBUG
@@ -1082,7 +1087,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard provider.id == "gemini", UserDefaults.standard.bool(forKey: "privacyAccepted") else { return }
         let env = ProcessInfo.processInfo.environment
         guard let key = Keychain.read(provider.id) ?? env["GEMINI_API_KEY"] else { return }
-        core.send(["cmd": "prewarm", "task": "", "model": Provider.model, "planner_url": Provider.url, "key": key, "web_link": UserDefaults.standard.bool(forKey: "webLink"), "language": Prefs.voiceLanguage])
+        core.send(["cmd": "prewarm", "task": "", "model": Provider.model, "planner_url": Provider.url, "key": key, "web_link": UserDefaults.standard.bool(forKey: "webLink"), "mac_sound": MacSound.on, "language": Prefs.voiceLanguage])
     }
 
     private func toggleBar() {
@@ -1400,6 +1405,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // Off unless set by hand: defaults write dev.nhtera.oxidive logControls -bool true
             "control_log": UserDefaults.standard.bool(forKey: "logControls") ? NSHomeDirectory() + "/Library/Application Support/Oxidive/control-log" : "",
             "web_link": UserDefaults.standard.bool(forKey: "webLink"),
+            "mac_sound": MacSound.on,
             "bg_web": UserDefaults.standard.bool(forKey: "bgWeb"),
             "reasoning": UserDefaults.standard.string(forKey: "reasoningEffort") ?? "",
             "mcp_servers": MCPServersEditor.current,
@@ -1546,8 +1552,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    /// The planner asks what the Mac's own sound said. The words go back as
+    /// data for this task, never through `say`.
+    private func hearMac(_ e: [String: Any]) {
+        guard let id = e["id"] as? Int else { return }
+        MacSound.shared.hear(seconds: e["seconds"] as? Int ?? 60, language: e["language"] as? String ?? "") { [weak self] text, why in
+            var cmd: [String: Any] = ["cmd": "mac_heard", "id": id, "text": text]
+            if let why { cmd["why"] = why }
+            self?.core.send(cmd)
+        }
+    }
+
     /// `heard`: the turn was held back until now.
     private func talkStarted(heard: Bool = false) {
+        MacSound.shared.giveWay()
         dropPhoneTurn()
         if !heard && holdBack() { return }
         maybeNothing = false
