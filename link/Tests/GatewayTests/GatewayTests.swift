@@ -661,8 +661,8 @@ final class GatewayTests: XCTestCase {
         print("MEASURE video at full speed: \(p.video.count - before) pictures, \(p.video[before...].map(\.data.count).reduce(0, +) / 2) bytes/s, keys \(p.video.filter(\.key).map(\.data.count))")
         // The drawn picture needs about 15 kB a second at full speed. From 8 on
         // fewer pictures are enough to stay close; here they have to get smaller.
-        pipe.rate = 6_000
-        wait("a lower grade", 20) { self.mac.lastPresence.grade.level > 0 }
+        pipe.rate = 3_000
+        wait("a lower grade", 30) { self.mac.lastPresence.grade.level > 0 }
         Thread.sleep(forTimeInterval: 3)
         let seen = p.delays.count
         Thread.sleep(forTimeInterval: 4)
@@ -692,22 +692,23 @@ final class GatewayTests: XCTestCase {
 
         // One sharp picture a second is all that fits.
         pipe.rate = Double(sharp.bytes)
-        wait("the phone to be told") { p.events.contains(.weak(true)) }
-        wait("smaller pictures", 20) { p.sizes.last!.width < 1300 }
+        wait("the phone to be told", 40) { p.events.contains(.weak(true)) }
+        wait("smaller pictures", 40) { p.sizes.last!.width < 1300 }
         Thread.sleep(forTimeInterval: 4)
         XCTAssertGreaterThan(mac.lastPresence.grade.level, 0)
-        XCTAssertLessThan(p.sizes.last!.bytes, sharp.bytes * 2 / 3)
+        // Level 2 is about 68 % of the sharp one, level 3 less than half.
+        XCTAssertLessThan(p.sizes.last!.bytes, sharp.bytes * 3 / 4)
         // Old ones were left out, so what is seen now was drawn just now.
         let seen = p.delays.count
         Thread.sleep(forTimeInterval: 5)
         let late = p.delays.dropFirst(seen)
         XCTAssertGreaterThan(late.count, 5, "it still moves")
-        XCTAssertLessThan(late.sorted()[late.count / 2], 0.8, "\(late)")
+        XCTAssertLessThan(late.sorted()[late.count / 2], 1.2, "\(late)")
         XCTAssertLessThan(late.max()!, 2.5, "\(late)")
 
         pipe.rate = 0
         wait("sharp again", 100) { p.sizes.last!.width == 1600 }
-        XCTAssertEqual(p.events.last { if case .weak = $0 { true } else { false } }, .weak(false))
+        wait("the phone to be told again", 40) { p.events.last { if case .weak = $0 { true } else { false } } == .weak(false) }
         print("weak network: grades \(grades()), sharp \(sharp.bytes) bytes, delays on it \(late.map { ($0 * 100).rounded() / 100 })")
     }
 
@@ -725,35 +726,98 @@ final class GatewayTests: XCTestCase {
         wait("looking away", 15) { self.mac.lastPresence.grade.level == 0 }
     }
 
+    /// Late and now and then still for a second, but fast: that is Wi-Fi with
+    /// a phone that saves power, not a weak network.
+    func testALateButFastNetworkIsNotWeak() throws {
+        let g = try serve { $0.moving = 6 }
+        let pipe = try SlowPipe(to: g.addresses[0].port)
+        defer { pipe.stop() }
+        pipe.nap = .init(late: 0.05...0.3, every: 5, pause: 1)
+        var l = try link()
+        l.addresses = [Address(host: "127.0.0.1", port: pipe.port)]
+        let p = try pairedPhone(l)
+        Thread.sleep(forTimeInterval: 30)
+        XCTAssertGreaterThan(p.sizes.count, 50)
+        XCTAssertGreaterThan(p.delays.max() ?? 0, 0.9, "the pauses are there")
+        XCTAssertFalse(p.events.contains(.weak(true)))
+        XCTAssertEqual(grades(), [], "all of it is carried")
+        XCTAssertTrue(p.sizes.allSatisfy { $0.width == 1600 })
+    }
+
+    /// The app asks at every report about the network.
+    func testListeningIsLoggedOnlyWhenAnAddressIsNew() throws {
+        let g = try serve()
+        for _ in 0..<3 { try g.listen(on: ["127.0.0.1"]) }
+        XCTAssertEqual(logLock.withLock { log.filter { $0["ev"] as? String == "listening" }.count }, 1)
+        XCTAssertEqual(g.addresses.count, 1)
+    }
+
     func testPace() {
         var p = Pace(), t = 100.0
         func one(_ took: Double, _ n: UInt32) { p.sent(n, at: t); t += took; p.look(at: t); p.seen(n, at: t); t += 0.05 }
+        func three(_ took: Double, _ n: UInt32) { for i in 0..<3 { one(took, n + UInt32(i)) } }
+        // Everything is late at first: the phone has just joined.
+        for n in 0..<5 { one(0.8, UInt32(500 + n)) }
+        XCTAssertEqual(p.grade.level, 0)
         for n in 0..<50 { one(0.05, UInt32(n)) }
         XCTAssertEqual(p.grade.level, 0)
         XCTAssertTrue({ p.sent(900, at: t); return p.room }())
         p.sent(901, at: t); XCTAssertFalse(p.room, "two at most")
         p.seen(901, at: t); XCTAssertEqual(p.count, 0, "the later one stands for both")
-        one(0.5, 100); XCTAssertEqual(p.grade.level, 1)
+        // One pause, however long, holds up all that is on the way.
+        p.sent(1000, at: t); p.sent(1001, at: t + 0.1); p.sent(1002, at: t + 0.2)
+        t += 2
+        for n in 1000...1002 { p.seen(UInt32(n), at: t) }
+        XCTAssertEqual(p.grade.level, 0)
+        one(0.7, 1003); one(0.1, 1004); one(0.7, 1005); one(0.7, 1006)
+        XCTAssertEqual(p.grade.level, 0, "one in between was in time")
+        one(0.7, 1007); XCTAssertEqual(p.grade.level, 1, "three in a row")
         p.sent(101, at: t); XCTAssertFalse(p.room, "one on a weak network")
         t += 1; p.seen(101, at: t)
-        XCTAssertEqual(p.grade.level, 1, "sent before the change settled")
-        t += 1; one(1.3, 102); XCTAssertEqual(p.grade.level, 3, "much too late: two at once")
+        t += 1; three(1.6, 110); XCTAssertEqual(p.grade.level, 3, "much too late: two at once")
         // Calm: better, one by one, and slower after each failure.
         let from = t
         while p.grade.level == 3 { t += 0.25; p.look(at: t) }
         XCTAssertEqual(t - from, 4, accuracy: 0.6)
-        t += 1; one(0.6, 103); XCTAssertEqual(p.grade.level, 3)
+        t += 1; three(0.7, 120); XCTAssertEqual(p.grade.level, 3)
         XCTAssertEqual(p.wait, 8)
-        for n in 0..<8 { while p.grade.level == 3 { t += 0.25; p.look(at: t) }; t += 1; one(0.6, UInt32(200 + n)) }
-        XCTAssertEqual(p.wait, 60, "never longer than a minute")
-        // A still screen: nothing on the way, and in the end it is sharp.
-        for _ in 0..<2000 where p.grade.level > 0 { t += 0.25; p.look(at: t) }
-        XCTAssertEqual(p.grade.level, 0)
+        for n in 0..<8 { while p.grade.level == 3 { t += 0.25; p.look(at: t) }; t += 1; three(0.7, UInt32(200 + n * 3)) }
+        XCTAssertEqual(p.wait, 20, "never longer than that")
+        let still = t
+        while p.grade.level > 0 { t += 0.25; p.look(at: t) }
+        XCTAssertLessThan(t - still, 61, "a still screen gets everything back")
         // Nothing arrives at all.
         p.sent(999, at: t)
         for _ in 0..<40 { t += 0.25; p.look(at: t) }
         XCTAssertEqual(p.grade.level, 3)
-        XCTAssertEqual((0...3).map { Grade($0).scale }, [1, 0.8, 0.6, 0.45])
+    }
+
+    /// The word on the phone follows the sharpness, not every step, and does not flicker.
+    func testTheWordForAWeakNetworkIsSteady() {
+        var p = Pace(), t = 100.0, n: UInt32 = 0, words: [(Bool, Double)] = []
+        func late(_ took: Double) { n += 1; p.sent(n, at: t); t += took; p.seen(n, at: t); t += 0.05; if let w = p.news(at: t) { words.append((w, t)) } }
+        late(0.1); t += 6
+        for _ in 0..<3 { late(0.8) }
+        XCTAssertEqual(p.grade.level, 1)
+        XCTAssertTrue(words.isEmpty, "fewer pictures, as sharp as before")
+        // It gets better and worse again and again for two minutes.
+        let from = t
+        while t < from + 120 {
+            for _ in 0..<8 { late(0.8) }
+            for _ in 0..<60 { t += 0.25; p.look(at: t); if let w = p.news(at: t) { words.append((w, t)) } }
+        }
+        XCTAssertFalse(words.isEmpty)
+        XCTAssertLessThanOrEqual(words.count, 5)
+        for (a, b) in zip(words, words.dropFirst()) { XCTAssertGreaterThanOrEqual(b.1 - a.1, 30) }
+    }
+
+    /// Pictures get rarer before they get smaller, and never too small to read.
+    func testGradesKeepTextReadable() {
+        let all = (0...3).map { Grade($0) }
+        XCTAssertEqual((all[1].scale, all[1].jpeg, all[1].soft).0, 1)
+        XCTAssertLessThan(all[1].rate, 1)
+        XCTAssertTrue(all.allSatisfy { $0.scale >= 0.75 && $0.jpeg >= 0.4 })
+        XCTAssertEqual(all.map(\.soft), [false, false, true, true])
     }
 
     // MARK: history, recipes, undo

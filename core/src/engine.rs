@@ -155,7 +155,7 @@ pub struct Planner {
 /// so the next task skips the connection and setup. Used once, and only
 /// for the same address, model and language, within 30 s (an idle session may close).
 /// The flag says whether it carries the Chrome link's tools.
-type Prewarmed = (Instant, String, String, bool, String, Box<dyn Session>);
+type Prewarmed = (live::Opened, String, String, bool, String, Box<dyn Session>);
 static PREWARMED: Mutex<Option<Prewarmed>> = Mutex::new(None);
 
 /// Whether a task may offer the Chrome link's tools: the setting is on and
@@ -182,7 +182,7 @@ pub fn prewarm(planner: &Planner, model: &str, web_link: bool, language: &str) {
     }
     let web = web_ready(web_link);
     if let Ok(g) = PREWARMED.lock() {
-        if g.as_ref().is_some_and(|(at, u, m, w, l, _)| at.elapsed() < Duration::from_secs(25) && *u == planner.url && m == model && *w == web && l == language) {
+        if g.as_ref().is_some_and(|(at, u, m, w, l, _)| at.within(Duration::from_secs(25)) && *u == planner.url && m == model && *w == web && l == language) {
             return;
         }
     }
@@ -190,16 +190,24 @@ pub fn prewarm(planner: &Planner, model: &str, web_link: bool, language: &str) {
     let setup = live::setup_message(model, &system, decls, None, language);
     if let Ok(live) = Live::connect(&planner.url, planner.key.as_deref(), &setup) {
         if let Ok(mut g) = PREWARMED.lock() {
-            if let Some((_, _, _, _, _, old)) = g.replace((Instant::now(), planner.url.clone(), model.to_string(), web, language.to_string(), Box::new(live))) {
+            if let Some((_, _, _, _, _, old)) = g.replace((live::Opened::now(), planner.url.clone(), model.to_string(), web, language.to_string(), Box::new(live))) {
                 old.close();
             }
         }
     }
 }
 
+/// The Mac woke up or its network changed: a session made before may be dead.
+pub fn drop_prewarmed() {
+    if let Some((.., s)) = PREWARMED.lock().ok().and_then(|mut g| g.take()) {
+        // Saying goodbye to a dead one can take a while.
+        std::thread::spawn(move || s.close());
+    }
+}
+
 fn take_prewarmed(url: &str, model: &str, web: bool, language: &str) -> Option<Box<dyn Session>> {
     let (at, u, m, w, l, s) = PREWARMED.lock().ok()?.take()?;
-    if at.elapsed() < Duration::from_secs(30) && u == url && m == model && w == web && l == language {
+    if at.within(Duration::from_secs(30)) && u == url && m == model && w == web && l == language {
         Some(s)
     } else {
         s.close();
@@ -4233,7 +4241,7 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
             return;
         }
         self.heard.push_str(piece);
-        (self.emit)(Event::Heard { text: self.heard.trim().to_string(), done: self.heard_all, command: None, task: true });
+        (self.emit)(Event::Heard { text: self.heard.trim().to_string(), done: self.heard_all, command: None, task: true, why: None });
     }
 
     /// Something for the planner to know. In a spoken task it must not be a
@@ -4332,7 +4340,7 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
         self.heard_all = true;
         self.heard_whole = by != "planner";
         let text = self.heard.trim().to_string();
-        (self.emit)(Event::Heard { text: text.clone(), done: true, command: None, task: true });
+        (self.emit)(Event::Heard { text: text.clone(), done: true, command: None, task: true, why: None });
         (self.emit)(Event::Step { entry: json!({"action": "heard", "args": {"text": text}, "result": {"ok": true, "by": by, "ms_after_key_up": ms(up.elapsed()).round()}}) });
     }
 
@@ -4500,7 +4508,7 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
             self.voice = Vec::new();
             if first.is_none() {
                 live.close();
-                (self.emit)(Event::Heard { text: String::new(), done: true, command: None, task: true });
+                (self.emit)(Event::Heard { text: String::new(), done: true, command: None, task: true, why: None });
                 (self.emit)(Event::Step { entry: json!({"action": "heard", "args": {"text": ""}, "result": {"ok": false, "error": "no clear words, so nothing was done"}}) });
                 let msg = if self.cfg.language.starts_with("vi") {
                     "Mình không nghe rõ yêu cầu nên chưa làm gì. Bạn nói lại giúp mình nhé."
@@ -4521,7 +4529,7 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
                 self.set_game(true);
                 if let Some(r) = self.play_seen(&words)? {
                     live.close();
-                    (self.emit)(Event::Heard { text: words.trim().into(), done: true, command: None, task: true });
+                    (self.emit)(Event::Heard { text: words.trim().into(), done: true, command: None, task: true, why: None });
                     return Ok(r);
                 }
                 first = None;

@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.12.31, 2026-12-23
+
+- Speech written down by Gemini's transcription, as with an iPhone or while a page scrolls by itself, no longer gets lost when the connection to Gemini died while it waited for the next sentence. Oxidive keeps the sound of the sentence until its words are there, and sends all of it once more on a new connection when no answer comes. After sleep or a change of network it opens a new connection at once.
+- When that connection breaks in the middle of a sentence, the part that was heard is never taken for the whole ("delete the file", with more to follow). You get the whole sentence or nothing.
+- An answer that takes longer than 2.5 seconds still counts; Oxidive gives up after about 10 seconds. If you speak again before the words of a sentence are there, only the new sentence counts.
+- When there are no words because the speech service failed, Oxidive says why: no connection, no answer in time, or the sound was refused.
+- Sound that comes in small pieces reaches Gemini as fast as it is spoken. Pieces of 50 ms used to go out at half that speed.
+- iPhone link: Wi-Fi that is late now and then no longer counts as a weak network. On a network that is weak, pictures get rarer before they get smaller, and they stay large enough to read.
+- The log says how long and how loud a phone's sentence was, how many words came of it, or why there were none. It never holds the words or the sound.
+- The programs inside the app no longer hold the folder names of the Mac they were built on.
+- Tested: automated tests, and whole sentences against a stand-in for Gemini that closes, goes silent, breaks off or answers late. Not yet tested in this version: the real Gemini service with a bad connection, a real iPhone, real Wi-Fi, and a Mac that really sleeps. What 0.12.30 lists as not yet tried by hand is still open. The iPhone app is still not available.
+
 ## 0.12.30, 2026-12-23
 
 - The card that asks before a deletion names what will be deleted: up to three names, how many more, and the folder. When a dialog asks, the card repeats the dialog's own question. When Oxidive cannot read it, the card says so. If something else is selected by the time you say Go, also among the files that the card does not name, a new card asks again and never counts down by itself.

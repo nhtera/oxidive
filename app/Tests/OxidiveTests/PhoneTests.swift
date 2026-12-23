@@ -707,13 +707,17 @@ final class PhoneLinkTests: XCTestCase {
         for _ in 0..<3 { g.show(jpeg: Data(count: 30_000)) }
         wait("less") { pictures.grades.last! > 0 }
         XCTAssertEqual(pictures.wants.last, .live)
+        for _ in 0..<9 where !events.contains(.weak(true)) { g.show(jpeg: Data(count: 30_000)); Thread.sleep(forTimeInterval: 0.1) }
         wait("the phone knows") { events.contains(.weak(true)) }
         XCTAssertEqual(PhoneScreen.most(.live, Grade(0)).width, 1920)
         XCTAssertEqual(PhoneScreen.most(.live, Grade(0)).fps, 24)
         for v in [Viewing.small, .large, .live] {
             let all = (0...3).map { PhoneScreen.most(v, Grade($0)) }
             let widths = all.map { $0.width }
-            XCTAssertEqual(widths, Set(widths).sorted(by: >), "smaller each time")
+            // The first step takes pictures away, not sharpness.
+            XCTAssertEqual(widths[0], widths[1])
+            XCTAssertLessThan(all[1].fps, all[0].fps)
+            XCTAssertEqual(Array(widths[1...]), Set(widths).sorted(by: >), "smaller each time")
             XCTAssertTrue(all.allSatisfy { $0.width % 2 == 0 && $0.fps >= 2 })
         }
     }

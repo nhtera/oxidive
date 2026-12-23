@@ -152,6 +152,7 @@ public final class Gateway {
         let have = sync { Set(listeners.keys) }
         // One address that does not open must not keep the others from working.
         var failed: Error?
+        let new = hosts.contains { !have.contains($0) }
         for host in hosts where !have.contains(host) {
             do { try open(host) } catch { failed = failed ?? error }
         }
@@ -162,7 +163,8 @@ public final class Gateway {
             try cfg.folder.write(Serving(mac: host.info.name, addresses: bound, fingerprint: identity.fingerprint, pid: getpid()), "serving.json")
             infoChanged()
         }
-        cfg.log?(["ev": "listening", "on": addresses.map(\.description)])
+        // Asked again whenever the network says something: only news is worth a line.
+        if new { cfg.log?(["ev": "listening", "on": addresses.map(\.description)]) }
         if let failed { throw failed }
     }
 
@@ -677,14 +679,14 @@ public final class Gateway {
         for p in peers.values where p.phone != nil && p.viewing != .none { paced(p) { $0.look(at: clock) } }
     }
 
-    /// The phone is told when its network gets too weak for sharp pictures, and when it is fine again.
+    /// The phone is told when its pictures are less sharp for lack of bandwidth, and when they are sharp again.
     private func paced(_ p: Peer, _ f: (inout Pace) -> Void) {
         let was = p.pace.grade
         f(&p.pace)
         let now = p.pace.grade
+        if let soft = p.pace.news(at: clock) { send(.weak(soft), p) }
         guard now != was else { return }
-        cfg.log?(["ev": "grade", "phone": p.phone?.id ?? "", "level": now.level])
-        if (now.level == 0) != (was.level == 0) { send(.weak(now.level > 0), p) }
+        cfg.log?(["ev": "grade", "phone": p.phone?.id ?? "", "level": now.level, "took_ms": p.pace.why.took, "waiting": p.pace.why.waiting])
         presenceChanged()
     }
 

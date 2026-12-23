@@ -12,6 +12,15 @@ public final class SlowPipe {
     private var _rate: Double
     /// Bytes a second towards the phone; 0 is as fast as it goes.
     public var rate: Double { get { queue.sync { _rate } } set { queue.sync { _rate = newValue } } }
+    /// Wi-Fi with a phone that saves power: everything arrives this much
+    /// later, and now and then nothing does for a while. As fast as before.
+    public struct Nap {
+        public var late: ClosedRange<Double>, every: Double, pause: Double
+        public init(late: ClosedRange<Double>, every: Double, pause: Double) { (self.late, self.every, self.pause) = (late, every, pause) }
+    }
+    private var held: [ObjectIdentifier: [Data]] = [:]
+    private var _nap: Nap?, pausedUntil = DispatchTime.now(), nextPause = DispatchTime.now()
+    public var nap: Nap? { get { queue.sync { _nap } } set { queue.sync { _nap = newValue; nextPause = .now() + (newValue?.every ?? 0) } } }
     public var port: UInt16 { listener.port?.rawValue ?? 0 }
 
     /// Only on 127.0.0.1. Port 0 picks a free one.
@@ -46,9 +55,28 @@ public final class SlowPipe {
         pass(mac, phone, slow: true)
     }
 
-    private func pass(_ a: NWConnection, _ b: NWConnection, slow: Bool) {
+    /// Read at once, handed on later and in order: late, but not slow.
+    private func arrival(after last: DispatchTime) -> DispatchTime {
+        guard let n = _nap else { return last }
+        let now = DispatchTime.now()
+        if now >= nextPause { (pausedUntil, nextPause) = (now + n.pause, now + n.every) }
+        return max(last, pausedUntil, now + Double.random(in: n.late))
+    }
+
+    private func pass(_ a: NWConnection, _ b: NWConnection, slow: Bool, last: DispatchTime = .now()) {
         a.receive(minimumIncompleteLength: 1, maximumLength: slow && _rate > 0 ? max(512, Int(_rate / 20)) : 65536) { [self] d, _, over, e in
             guard let d, !d.isEmpty, !over, e == nil else { a.cancel(); b.cancel(); return }
+            if slow, _nap != nil {
+                let at = arrival(after: last)
+                // Blocks due at the same moment run in any order; the bytes must not.
+                held[ObjectIdentifier(b), default: []].append(d)
+                queue.asyncAfter(deadline: at) { [self] in
+                    guard let first = held[ObjectIdentifier(b)]?.first else { return }
+                    held[ObjectIdentifier(b)]?.removeFirst()
+                    b.send(content: first, completion: .contentProcessed { _ in })
+                }
+                return pass(a, b, slow: slow, last: at)
+            }
             let secs = slow && _rate > 0 ? Double(d.count) / _rate : 0
             queue.asyncAfter(deadline: .now() + secs) {
                 b.send(content: d, completion: .contentProcessed { [self] _ in pass(a, b, slow: slow) })

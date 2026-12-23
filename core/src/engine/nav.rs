@@ -250,7 +250,7 @@ impl Run<'_> {
         }
         let what = self.caption(&nav);
         if self.cfg.spoken {
-            (self.emit)(Event::Heard { text: self.heard.clone(), done: true, command: Some(what.clone()), task: true });
+            (self.emit)(Event::Heard { text: self.heard.clone(), done: true, command: Some(what.clone()), task: true, why: None });
         }
         if self.cfg.mode != Mode::Act {
             self.t.actions += 1;
@@ -294,7 +294,7 @@ impl Run<'_> {
     pub(super) fn undo_question(&mut self, words: &str) -> Result<Option<(Outcome, String)>> {
         let yes = self.cfg.undo_asked && !self.hands_free() && crate::instant::yes(words);
         if (yes || crate::instant::is_undo(words)) && self.undoes_files() {
-            (self.emit)(Event::Heard { text: words.trim().into(), done: true, command: Some(words.trim().into()), task: true });
+            (self.emit)(Event::Heard { text: words.trim().into(), done: true, command: Some(words.trim().into()), task: true, why: None });
             // "Ừ" has answered the question already.
             return self.undo_files(yes).map(Some);
         }
@@ -305,7 +305,7 @@ impl Run<'_> {
         if !crate::instant::maybe_undo(words) {
             return Ok(None);
         }
-        (self.emit)(Event::Heard { text: words.trim().into(), done: true, command: None, task: true });
+        (self.emit)(Event::Heard { text: words.trim().into(), done: true, command: None, task: true, why: None });
         (self.emit)(Event::MaybeUndo { text: words.trim().into() });
         Ok(Some((Outcome::Stopped, String::new())))
     }
@@ -347,7 +347,7 @@ impl Run<'_> {
         }
         let app = self.d.front_app().unwrap_or_default();
         let what = self.heard.trim().trim_end_matches(['.', '!', '?']).to_string();
-        (self.emit)(Event::Heard { text: self.heard.clone(), done: true, command: Some(what.clone()), task: true });
+        (self.emit)(Event::Heard { text: self.heard.clone(), done: true, command: Some(what.clone()), task: true, why: None });
         if let Some(no) = self.nav_refused(&app) {
             self.t.refused += 1;
             (self.emit)(Event::Refused { text: no.clone() });
@@ -681,7 +681,7 @@ impl Run<'_> {
                 // A key held without a word stops the page too; that is not
                 // something heard.
                 if !words.trim().is_empty() {
-                    (self.emit)(Event::Heard { text: words.trim().to_string(), done: true, command: Some(self.steer_caption(s)), task: true });
+                    (self.emit)(Event::Heard { text: words.trim().to_string(), done: true, command: Some(self.steer_caption(s)), task: true, why: None });
                 }
                 match s {
                     Steer::Stop => {

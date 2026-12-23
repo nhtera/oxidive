@@ -275,8 +275,13 @@ pub enum Command {
     },
     /// Base64 PCM16 mono 16 kHz audio while the talk key is held.
     VoiceAudio { data: String },
-    /// The talk key came up.
-    VoiceEnd,
+    /// The talk key came up. `drop`: nobody wants the words any more.
+    VoiceEnd {
+        #[serde(default)]
+        drop: bool,
+    },
+    /// The Mac woke up or its network changed: connections opened ahead go.
+    Renew,
     /// The user began to speak while the page scrolls by itself (`on`), or
     /// finished: `text` is what the Mac's recognizer made of it, and `more`
     /// says that another transcript follows as `say`.
@@ -509,6 +514,9 @@ pub enum Event {
         /// lane whose words are still to be handled.
         #[serde(skip_serializing_if = "std::ops::Not::not")]
         task: bool,
+        /// There are no words because the speech service failed, in words for the user.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        why: Option<String>,
     },
     Error { text: String },
     /// The page scrolls by itself (`on`), or stopped. While it does, speech

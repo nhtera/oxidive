@@ -145,7 +145,7 @@ final class PhoneLink: ObservableObject, GatewayHost {
                     switch e["ev"] as? String {
                     case "reached": DispatchQueue.main.async { self?.reached = Date() }
                     case "voice", nil: break
-                    case "grade": Log.app("iPhone link: grade \(e["level"] ?? "")")
+                    case "grade": Log.app("iPhone link: grade \(e["level"] ?? ""), seen after \(e["took_ms"] ?? "") ms, \(e["waiting"] ?? "") on the way")
                     case let ev?: Log.app("iPhone link: \(ev) \(e["reason"] ?? e["phone"] ?? "")")
                     }
                 }
