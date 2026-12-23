@@ -455,6 +455,9 @@ struct Run<'a> {
     /// Length and hash of the focused field's text after the last key press
     /// or typing: one letter less is too small a change to see in a picture.
     text_after: Option<(usize, u64)>,
+    /// Apps that said yes to text through Accessibility and showed nothing
+    /// (VS Code): they get keys from then on.
+    ax_deaf: std::collections::HashSet<String>,
     /// The text lane (OXIDIVE_TEXT_LANE=1): a grid of short texts in the
     /// front window goes to the planner as text, and turns after key-only
     /// replies go without a screenshot.
@@ -2392,7 +2395,8 @@ impl Run<'_> {
                             entry["replace_ignored"] = json!("the focused element is not a one-line field");
                         }
                         // Web pages ignore text set through Accessibility: keys.
-                        let background = self.cfg.background && !needs_real_input(&app) && !is_browser(&app);
+                        let takes_ax = !needs_real_input(&app) && !is_browser(&app) && !is_terminal(&app) && !self.ax_deaf.contains(&app);
+                        let background = self.cfg.background && takes_ax;
                         // In a native document also short words and several lines:
                         // typed key by key, macOS offers a correction after each
                         // word and the next Return takes it ("apple" became
@@ -2405,7 +2409,7 @@ impl Run<'_> {
                         // instead of key by key (cua-driver sets fields directly).
                         // Measured: the typing scenarios 8/8 either way, TextEdit
                         // 14 s to 9 s, a save dialog 65 s to 35 s. OXIDIVE_AX_TYPE=0 turns it off.
-                        let ax_type = typing && std::env::var("OXIDIVE_AX_TYPE").map_or(true, |v| v != "0") && !needs_real_input(&app) && !is_browser(&app) && ((v.chars().count() >= 8 && !v.contains('\n')) || in_document);
+                        let ax_type = typing && std::env::var("OXIDIVE_AX_TYPE").map_or(true, |v| v != "0") && takes_ax && ((v.chars().count() >= 8 && !v.contains('\n')) || in_document);
                         // A game move (an arrow key) shows within a short
                         // animation: wait less for it than for a window.
                         let arrow = !typing && matches!(v.trim().to_lowercase().as_str(), "up" | "down" | "left" | "right" | "space" | "w" | "a" | "s" | "d");
@@ -2429,6 +2433,7 @@ impl Run<'_> {
                         // the ones of earlier tasks and the user's own too.
                         let in_text = typing && app != "Finder" && !needs_real_input(&app) && !is_browser(&app) && focused.as_ref().is_some_and(|e| e.role.contains("Text") || e.role == "AXComboBox");
                         let before = if in_text { self.d.focused_value().filter(|t| t.len() <= UNDO_TEXT) } else { None };
+                        let mut deaf = false;
                         let pressed = if by_grid {
                             self.key_by_grid(&v)
                         } else {
@@ -2438,18 +2443,24 @@ impl Run<'_> {
                             }
                             // Background typing goes straight into the focused
                             // field; keystrokes only if it will not take it.
-                            if ax_type && in_document && !background && d.ax_insert(lines)? {
+                            if ax_type && in_document && !background && !deaf && ax_insert_seen(d, lines, &mut deaf)? {
                                 for _ in lines.len()..v.len() {
                                     d.key("return")?;
                                 }
                                 return Ok(());
                             }
-                            if typing && (background || ax_type) && d.ax_insert(&v)? {
+                            if typing && (background || ax_type) && !deaf && ax_insert_seen(d, &v, &mut deaf)? {
                                 return Ok(());
                             }
                             if typing { d.type_text(&v) } else { d.key(&v) }
                             })
                         };
+                        if deaf {
+                            self.ax_deaf.insert(app.clone());
+                            entry["typed_by_keys"] = json!("the app took the text through Accessibility and did not show it");
+                        }
+                        // Its field says it is empty whatever it holds.
+                        let mute = typing && self.ax_deaf.contains(&app) && self.d.focused_value().is_none_or(|t| t.trim().is_empty());
                         if arrow {
                             self.moves_sent += 1;
                         }
@@ -2539,7 +2550,10 @@ impl Run<'_> {
                             } else {
                                 browser && now.as_ref().map_or(true, |e| e.role == "AXWebArea")
                             };
-                            if missing {
+                            if missing && mute && !in_address {
+                                result["note"] = json!(format!("{app} does not report what its field holds: check in the new screenshot that the text is there, once"));
+                                self.typed_missing = None;
+                            } else if missing {
                                 result["warning"] = json!(if in_address {
                                     format!("the text went into the browser's address bar, not into “{}” (put back with Escape). Click that field by its name and type again", self.last_field.clone().unwrap_or_default())
                                 } else if field {
@@ -5202,6 +5216,7 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         last_after: None,
         prev_after: None,
         text_after: None,
+        ax_deaf: Default::default(),
         text_lane: text_lane(),
         lattice: Default::default(),
         grid_now: None,
@@ -5540,6 +5555,35 @@ fn turn_trace(v: &Value) {
     let file = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Library/Logs/Oxidive/turn-trace.log");
     if file.exists() {
         let _ = std::fs::OpenOptions::new().append(true).open(&file).and_then(|mut f| std::io::Write::write_all(&mut f, format!("{v}\n").as_bytes()));
+    }
+}
+
+/// Terminals: their text changes by itself, and what is inserted through
+/// Accessibility does not reach the shell. They always get keys.
+fn is_terminal(app: &str) -> bool {
+    matches!(app.to_lowercase().as_str(), "terminal" | "iterm" | "iterm2" | "ghostty" | "kitty" | "wezterm" | "alacritty" | "warp" | "hyper" | "tabby" | "rio")
+}
+
+/// Insert text through Accessibility and see it arrive. VS Code says yes and
+/// shows nothing: `deaf` is then set and the text still has to be typed. An
+/// unreadable field, or one that held the same text before (it may have been
+/// selected and replaced), is taken at its word, so nothing is typed twice.
+fn ax_insert_seen(d: &mut dyn Desktop, text: &str, deaf: &mut bool) -> Result<bool> {
+    let before = d.focused_value();
+    if !d.ax_insert(text)? {
+        return Ok(false);
+    }
+    let Some(before) = before.filter(|b| !text.is_empty() && !b.contains(text)) else { return Ok(true) };
+    let t = Instant::now();
+    loop {
+        if d.focused_value().is_none_or(|now| now != before) {
+            return Ok(true);
+        }
+        if t.elapsed() > Duration::from_millis(600) {
+            *deaf = true;
+            return Ok(false);
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
