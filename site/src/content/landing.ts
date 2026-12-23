@@ -8,9 +8,9 @@ import type { IconName } from "@/components/site/icons";
 
 export const landing = {
   hero: {
-    announceTag: "0.12.12",
-    announce: "Point at anything and ask what it does",
-    announceHref: "#point",
+    announceTag: "0.12.32",
+    announce: "Follow-ups that remember, and long tasks that keep your corrections",
+    announceHref: "/docs/changelog",
     title: "Tell your Mac what to do. Watch it happen.",
     sub: "Oxidive is an open-source menu-bar app that works your apps for you. Say a task or type it, and it clicks and types through your real apps, finding each button by its real name. The first action usually starts within a second.",
     primary: "Download for Mac",
@@ -164,13 +164,14 @@ export const landing = {
     id: "features",
     title: "Everything else it does",
     items: [
-      { title: "Voice, your way", body: "Push to talk or hands free. Talk over a running task to change it. Vietnamese is recognized on the Mac in about a quarter of a second." },
+      { title: "Voice, your way", body: "Push to talk or hands free, which tells speech from noise and leaves talk between people alone. Click the sentence it heard to fix it. Talk over a running task to change it." },
+      { title: "Move around a page", body: "\"Scroll down\", \"start scrolling\" until \"stop\", \"jump to the pricing section\", \"find warranty\", \"next slide\". In English or Vietnamese, at once, without the planner." },
       { title: "Act, Guide, Dry run", body: "Do it, show me where, or plan without touching anything. Press Tab in the bar to switch." },
-      { title: "Undo and a flight recorder", body: "Undo typing and switches. Details shows every step with its timing, and every run is kept on your Mac." },
-      { title: "Recipes", body: "Save a task that went well and repeat it by name, without the model. If the screen changed, the planner takes over." },
+      { title: "Undo and a flight recorder", body: "\"Undo\" puts back files a task moved or renamed and takes out only the words it typed. Details shows every step with its timing, and every run is kept on your Mac." },
+      { title: "Recipes, links and schedules", body: "Save a task that went well and repeat it without the model. Start one from Raycast, Shortcuts or an oxidive:// link, or every day at 08:30." },
       { title: "Your MCP servers", body: "Add local MCP servers and their tools join Oxidive's. Other agents can drive Oxidive through its own MCP server." },
-      { title: "Chrome link", body: "With Chrome in front, click and fill pages by name and call the tools a page declares through WebMCP.", tag: "Beta" },
-      { title: "Links and schedules", body: "Start a task from Raycast, Shortcuts or a script with an oxidive:// link, or run one every day at 08:30." },
+      { title: "Chrome link", body: "Click and fill pages by name, call the tools a page declares through WebMCP, or run web tasks in a Chrome window behind your work.", tag: "Beta" },
+      { title: "From your iPhone", body: "An iPhone app that watches and drives your Mac over your own network, paired with a six-digit code.", tag: "Coming soon" },
       { title: "Updates itself", body: "New versions install between tasks, only when signed by the same developer and notarized. Pick Stable or Beta." },
     ] as { title: string; body: string; tag?: string }[],
   },

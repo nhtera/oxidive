@@ -2,9 +2,27 @@
 
 Settings > Voice has a **Mode** choice:
 
-- **Push to talk** (default): hold **Right Option**, speak, let go to send.
-- **Hands free**: just speak. A short pause sends it. Best in a quiet place. Oxidive does not listen while it is talking itself.
-- **Off**.
+- **Push to talk** (default): hold **Right Option**, speak, let go to send. Only letting go ends the request, so a pause in the middle is fine. You can also click the microphone in the bar (**Command+D**).
+- **Hands free**: just speak. Oxidive tells speech from noise, follows the room's level, and leaves alone talk between people that is not meant for it. Double-tap **Right Option** to switch to it and back.
+- **Off**: the microphone stays closed. **Option+Shift+Space** switches voice off and on.
+
+Hands-free requests always ask before they send, delete, pay or allow something, even when Settings says never to ask, because an open microphone hears everyone in the room.
+
+## See and correct what was heard
+
+The sentence Oxidive heard stays above the bar while the task runs. Click it, fix it and press **Return**: the task starts again with your words. When nothing was recognized, Oxidive says "Didn't catch that" and does nothing.
+
+## Move around a page
+
+Without the planner, in English or Vietnamese:
+
+- "scroll down" / "cuộn xuống" (one screen), "a little" / "một chút", "more" / "nữa";
+- "start scrolling" / "cuộn liên tục" until "stop" / "dừng", with "faster", "slower" and "scroll up" on the way;
+- "jump to the pricing section" / "nhảy đến phần …", "go to the top", "go to the bottom";
+- "find warranty" / "tìm chữ …", "next match";
+- in a playing Keynote slideshow: "next slide", "previous slide", "go to slide 12".
+
+Short commands such as "undo" / "hoàn tác", "next tab", "zoom in" and "open Safari" also run at once.
 
 ## Talk over a running task
 

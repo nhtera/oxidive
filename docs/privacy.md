@@ -6,6 +6,7 @@ Oxidive has no account, no server of its own and no analytics. What leaves your 
 |---|---|---|
 | Screenshots (512 px wide) and the names of on-screen controls | Only while a task runs; the menu bar shows when the screen is shared | The planner you chose (Gemini by default) |
 | Your voice | Only while you hold the talk key, or in hands-free mode while you speak | Gemini Live, unless you pick speech recognition on your Mac |
+| Your last five requests and their results, from the past 30 minutes | With a new request, so "now send it to Lan too" makes sense. Never in private mode; Settings > Actions & Safety turns it off | The planner you chose; kept in memory only |
 | Your API keys | Only to their own service | Stored in your Keychain |
 | Runs and recordings | Never | `~/Library/Application Support/Oxidive/runs/` on your Mac |
 | Logs and crash traces | Never, unless you send them | `~/Library/Logs/Oxidive` on your Mac |

@@ -31,3 +31,7 @@ Other agents can drive Oxidive through its own MCP server (`oxidive-core mcp`). 
 ## Chrome link (beta)
 
 Settings > Automation > Chrome link, off by default. With it on and Chrome in front, Oxidive talks to the page through Chrome's DevTools Protocol: it clicks and fills page elements by their text, and calls the tools a page declares through WebMCP. In our tests with the real planner, 15 web tasks run 3 times each passed 41 of 45 times with the Chrome link against 26 of 45 without it, and the median task took 6.5 s instead of 16.9 s. Enable it in Chrome once at `chrome://inspect/#remote-debugging`; Chrome asks you to allow the connection.
+
+### Web tasks in the background
+
+Settings > Automation, under Chrome link, off by default. A task that names a web address or asks for a web search runs in a Chrome window of its own behind your work, so the mouse, the keyboard and the app you are using stay yours. It uses your Chrome's sign-ins and leaves your tabs alone. In a test of 15 web tasks run 3 times each, it finished 41 of 45 with a median of 4.9 s and kept the app in front every time. Chrome asks once per Chrome session to allow the link.

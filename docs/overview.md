@@ -24,6 +24,9 @@ The app is a Swift menu-bar shell around a Rust core. The two talk over a pipe, 
 - "Mở Cài đặt hệ thống rồi vào mục Bluetooth" (Vietnamese works too)
 - "Where is Wi-Fi in System Settings? Show me" (Guide mode points instead of clicking)
 - Point at something and ask "What does this do?"
+- "Scroll down", "jump to the pricing section", "next slide" (page and slide commands run at once)
+- "Play this" with a game in front (Game mode)
+- "Now send it to Lan too" (a follow-up: Oxidive remembers your last five requests for 30 minutes)
 
 ## Status
 
@@ -32,5 +35,6 @@ Oxidive is beta software. It works on everyday tasks and is still rough on compl
 Known limits:
 
 - Only the main display is used.
+- An iPhone app that drives your Mac from your phone is coming soon. It is not available yet.
 - Complex editors can take many steps or miss one.
 - Each release is checked against a live regression of about 35 tasks before it reaches the Stable channel. The [Changelog](CHANGELOG.md) lists the results, including the tasks that failed.
