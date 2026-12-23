@@ -491,6 +491,11 @@ impl Desktop for FakeDesktop {
     fn key(&mut self, combo: &str) -> Result<()> {
         self.gate(crate::guard::To::Keys)?;
         self.keys.push(combo.into());
+        if combo == "backspace" {
+            for t in [self.field.as_mut(), self.document.as_mut()].into_iter().flatten() {
+                t.pop();
+            }
+        }
         if combo == "cmd+f"
             && let Some(r) = self.find_role.clone()
         {

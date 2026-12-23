@@ -544,7 +544,15 @@ impl Desktop for MacDesktop {
         // in the middle of a long text gets none of the rest.
         for part in pieces(text) {
             self.gate(To::Keys)?;
-            self.enigo.text(part).map_err(|e| anyhow!("{e}"))?;
+            // enigo types an invisible U+200B before a line end or tab that
+            // a text begins with: press those as keys.
+            let rest = part.trim_start_matches(['\n', '\t']);
+            for c in part[..part.len() - rest.len()].chars() {
+                self.press_combo(if c == '\n' { "return" } else { "tab" }, Press::Click)?;
+            }
+            if !rest.is_empty() {
+                self.enigo.text(rest).map_err(|e| anyhow!("{e}"))?;
+            }
         }
         Ok(())
     }

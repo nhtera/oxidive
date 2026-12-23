@@ -452,6 +452,9 @@ struct Run<'a> {
     /// whether the app's window changed.
     last_after: Option<crate::vision::Frame>,
     prev_after: Option<crate::vision::Frame>,
+    /// Length and hash of the focused field's text after the last key press
+    /// or typing: one letter less is too small a change to see in a picture.
+    text_after: Option<(usize, u64)>,
     /// The text lane (OXIDIVE_TEXT_LANE=1): a grid of short texts in the
     /// front window goes to the planner as text, and turns after key-only
     /// replies go without a screenshot.
@@ -1541,6 +1544,29 @@ impl Run<'_> {
             }
         }
         let mut next = next;
+        // What the last keys did to the text of the focused field.
+        let (mut edited, mut shorter) = (false, false);
+        if matches!(call.name.as_str(), "key" | "type_text") && !self.game && matches!(next, Next::Ok(_)) {
+            let now = self.d.focused_value().map(|t| {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                t.hash(&mut h);
+                (t.len(), h.finish())
+            });
+            if let (Some(was), Some(now)) = (self.text_after, now) {
+                edited = was != now;
+                shorter = now.0 < was.0;
+            }
+            self.text_after = now;
+        } else {
+            self.text_after = None;
+        }
+        if let Next::Ok(v) = &mut next
+            && edited
+            && v["screen_changed_percent"].as_f64().is_some_and(|c| c < 0.5)
+        {
+            v["text_changed"] = json!(true);
+        }
         // Stuck: the same action three times in a row with the screen not
         // changing. With no action limit, this is what ends a run that goes
         // nowhere.
@@ -1556,8 +1582,11 @@ impl Run<'_> {
                 // hide that this one is going nowhere.
                 // Only actions that barely changed the screen count: a game
                 // of 2048 repeats its four keys and moves every time.
-                let small = v["screen_changed_percent"].as_f64().is_none_or(|c| c < 3.0);
-                let still = v["screen_changed_percent"].as_f64().is_some_and(|c| c < 0.5) || self.window_unchanged();
+                let little = v["screen_changed_percent"].as_f64().is_none_or(|c| c < 3.0);
+                let still = !edited && (v["screen_changed_percent"].as_f64().is_some_and(|c| c < 0.5) || self.window_unchanged());
+                // Backspace that takes letters away is working, however often
+                // it is pressed. It ends by itself when the text is gone.
+                let deleting = shorter && call.name == "key" && is_delete_key(a["combo"].as_str().unwrap_or(""));
                 if still && self.last_sig.as_deref() == Some(sig.as_str()) {
                     self.repeats += 1;
                 } else {
@@ -1566,7 +1595,7 @@ impl Run<'_> {
                 // The same action again and again with small changes each
                 // time (a scroll bar flashing) is going nowhere too: say so
                 // at 4, stop at 10.
-                if self.last_sig.as_deref() == Some(sig.as_str()) {
+                if !deleting && self.last_sig.as_deref() == Some(sig.as_str()) {
                     self.same_in_a_row += 1;
                 } else {
                     self.same_in_a_row = 0;
@@ -1585,6 +1614,7 @@ impl Run<'_> {
                 }
                 // A loop: the same action 4 times among the last 12 (with
                 // others in between) is a warning; 6 times ends the task.
+                let small = little && !deleting;
                 self.recent_sigs.push_back(if small { sig.clone() } else { String::new() });
                 if self.recent_sigs.len() > 12 {
                     self.recent_sigs.pop_front();
@@ -2363,12 +2393,19 @@ impl Run<'_> {
                         }
                         // Web pages ignore text set through Accessibility: keys.
                         let background = self.cfg.background && !needs_real_input(&app) && !is_browser(&app);
+                        // In a native document also short words and several lines:
+                        // typed key by key, macOS offers a correction after each
+                        // word and the next Return takes it ("apple" became
+                        // "Apple"). Line ends at the very end stay a real Return,
+                        // which may send or run something.
+                        let lines = v.trim_end_matches('\n');
+                        let in_document = focused.as_ref().is_some_and(|e| e.role == "AXTextArea") && lines.trim().chars().count() >= 2;
                         // Text of a few words goes straight into a native app's
                         // text field through Accessibility in the foreground too,
                         // instead of key by key (cua-driver sets fields directly).
                         // Measured: the typing scenarios 8/8 either way, TextEdit
                         // 14 s to 9 s, a save dialog 65 s to 35 s. OXIDIVE_AX_TYPE=0 turns it off.
-                        let ax_type = typing && std::env::var("OXIDIVE_AX_TYPE").map_or(true, |v| v != "0") && !needs_real_input(&app) && !is_browser(&app) && v.chars().count() >= 8 && !v.contains('\n');
+                        let ax_type = typing && std::env::var("OXIDIVE_AX_TYPE").map_or(true, |v| v != "0") && !needs_real_input(&app) && !is_browser(&app) && ((v.chars().count() >= 8 && !v.contains('\n')) || in_document);
                         // A game move (an arrow key) shows within a short
                         // animation: wait less for it than for a window.
                         let arrow = !typing && matches!(v.trim().to_lowercase().as_str(), "up" | "down" | "left" | "right" | "space" | "w" | "a" | "s" | "d");
@@ -2401,6 +2438,12 @@ impl Run<'_> {
                             }
                             // Background typing goes straight into the focused
                             // field; keystrokes only if it will not take it.
+                            if ax_type && in_document && !background && d.ax_insert(lines)? {
+                                for _ in lines.len()..v.len() {
+                                    d.key("return")?;
+                                }
+                                return Ok(());
+                            }
                             if typing && (background || ax_type) && d.ax_insert(&v)? {
                                 return Ok(());
                             }
@@ -2477,7 +2520,7 @@ impl Run<'_> {
                         // Did the text go in? Read the focused field back: a
                         // click that missed the field leaves it empty, and the
                         // model would press Search and call it done.
-                        if typing && v.trim().chars().count() >= 2 && !v.contains('\n') && !v.contains('\t') {
+                        if typing && v.trim().chars().count() >= 2 && (!v.contains('\n') || (in_document && !v.ends_with('\n'))) && !v.contains('\t') {
                             let now = self.d.focused();
                             let norm = |t: &str| t.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect::<String>();
                             let field = now.as_ref().is_some_and(|e| matches!(e.role.as_str(), "AXTextField" | "AXComboBox" | "AXSearchField" | "AXTextArea"));
@@ -3605,7 +3648,7 @@ impl Run<'_> {
             Next::Ok(v) | Next::Failed(v) => v,
             _ => json!({}),
         };
-        let shown = format!("{} {} {}", read["text"].as_str().unwrap_or(""), read["texts_nearby"], read["longer_texts_in_window"]);
+        let shown = [&read["text"], &read["texts_nearby"], &read["longer_texts_in_window"]].map(plain).join(" ");
         let norm = |t: &str| t.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect::<String>();
         let weak = (strict_done_on() || evidence_on()) && !self.last_click.is_empty() && (norm(label) == norm(&self.last_click) || norm(expect) == norm(&self.last_click));
         Ok((norm(&shown).contains(&norm(expect)), shown, weak))
@@ -5158,6 +5201,7 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         web_on: !cfg.game && web_ok,
         last_after: None,
         prev_after: None,
+        text_after: None,
         text_lane: text_lane(),
         lattice: Default::default(),
         grid_now: None,
@@ -5496,6 +5540,23 @@ fn turn_trace(v: &Value) {
     let file = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Library/Logs/Oxidive/turn-trace.log");
     if file.exists() {
         let _ = std::fs::OpenOptions::new().append(true).open(&file).and_then(|mut f| std::io::Write::write_all(&mut f, format!("{v}\n").as_bytes()));
+    }
+}
+
+/// Backspace, alone, with modifiers, or several times in one call.
+fn is_delete_key(combo: &str) -> bool {
+    combo.to_lowercase().split(',').all(|c| matches!(c.trim().rsplit('+').next().map(str::trim), Some("backspace" | "delete")))
+}
+
+/// The texts in a value as they are. Its JSON form writes a line end as \n,
+/// whose n then counted as a letter: text of several lines never matched.
+fn plain(v: &Value) -> String {
+    match v {
+        Value::Null => String::new(),
+        Value::String(s) => s.clone(),
+        Value::Array(a) => a.iter().map(plain).collect::<Vec<_>>().join(" "),
+        Value::Object(o) => o.values().map(plain).collect::<Vec<_>>().join(" "),
+        other => other.to_string(),
     }
 }
 

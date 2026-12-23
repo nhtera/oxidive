@@ -231,6 +231,31 @@ fn type_text_can_replace_the_field() {
     assert_eq!((d.keys.clone(), d.typed.clone()), (vec!["cmd+a".to_string()], vec!["notes".to_string()]));
 }
 
+/// One letter less changes far below 0.5% of the picture. Three backspaces
+/// that worked ended a task with "nothing changed" (seen in TextEdit).
+#[test]
+fn backspace_that_takes_letters_away_is_not_stuck() {
+    let go = |text: &str, times: usize| {
+        let mut d = FakeDesktop::new();
+        d.static_screen = true;
+        d.document = Some(text.into());
+        let mut script: Vec<Turn> = (0..times).map(|_| calls(&[("key", json!({"combo": "backspace"}))])).collect();
+        // The first done of a longer task is asked to check once more.
+        script.extend((0..2).map(|_| calls(&[("done", json!({"summary": "ok"}))])));
+        let (r, _, sent) = run(script, Mode::Act, &mut d, nothing);
+        (d.document.unwrap(), r, format!("{sent:?}"))
+    };
+    let (text, r, sent) = go("Budget 2027: 10400 and more", 12);
+    assert_eq!((text.as_str(), &r.outcome), ("Budget 2027: 10", &Outcome::Done), "{}", r.summary);
+    assert!(!sent.contains("it is not working") && !sent.contains("round in a loop"));
+    // The planner is told, as the picture alone says 0% changed.
+    assert!(sent.contains("text_changed"));
+    // Nothing left to delete: that is stuck, and still ends.
+    let (text, r, _) = go("ab", 12);
+    assert_eq!((text.as_str(), &r.outcome), ("", &Outcome::NeedsYou));
+    assert!(r.summary.contains("nothing changed") && r.actions < 8, "{} {}", r.actions, r.summary);
+}
+
 /// A save panel in an app without an Edit menu: Cmd+A selected nothing, the
 /// name went behind the old one, and Return saved "Untitled.txtreport".
 #[test]
@@ -297,6 +322,39 @@ fn replace_never_wipes_a_document() {
     assert!(d.keys.is_empty(), "no select-all in a document");
     // Typed key by key, or inserted through Accessibility.
     assert_eq!([d.typed.clone(), d.ax_inserted.clone()].concat(), vec!["second line".to_string()]);
+}
+
+/// Key by key, macOS offers "Apple" after "apple" and the next Return takes
+/// it. A document gets its text in one piece; a line end at the very end
+/// stays a real Return.
+#[test]
+fn lines_go_into_a_document_in_one_piece() {
+    for (role, text, inserted, keys) in [
+        ("AXTextArea", "apple\nbanana", vec!["apple\nbanana"], 0),
+        ("AXTextArea", "\nmango", vec!["\nmango"], 0),
+        ("AXTextArea", "400", vec!["400"], 0),
+        ("AXTextArea", "apple\n", vec!["apple"], 1),
+        ("AXTextArea", "\n", vec![], 0),
+        ("AXTextArea", "x", vec![], 0),
+        ("AXTextField", "apple\nbanana", vec![], 0),
+    ] {
+        let mut d = FakeDesktop::new();
+        d.elements = vec![Element { role: role.into(), name: "Body".into(), x: 100.0, y: 100.0, w: 400.0, h: 300.0, value: String::new() }];
+        d.focused_role = role.into();
+        d.document = Some(String::new());
+        let script = vec![calls(&[("type_text", json!({"text": text}))]), calls(&[("done", json!({"summary": "ok"}))])];
+        // A Return at the end asks first, as before.
+        run(script, Mode::Act, &mut d, |e, c| if matches!(e, Event::Hold { .. }) { c.answer_hold(true) });
+        assert_eq!((d.ax_inserted.clone(), d.keys.len()), (inserted.iter().map(|s| s.to_string()).collect::<Vec<_>>(), keys), "{role} {text:?}");
+        assert_eq!(d.typed.is_empty(), !inserted.is_empty(), "{role} {text:?}");
+    }
+}
+
+#[test]
+fn a_text_of_several_lines_is_found_when_done_is_checked() {
+    let v = json!({"texts_nearby": ["apple\nbanana"], "more": {"a": "cherry", "b": null, "c": 4}});
+    assert_eq!(plain(&v["texts_nearby"]), "apple\nbanana");
+    assert_eq!(plain(&v["more"]), "cherry  4");
 }
 
 #[test]
