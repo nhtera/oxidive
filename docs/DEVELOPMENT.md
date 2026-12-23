@@ -65,6 +65,9 @@ All off by default; pass them with `open --env NAME=value /Applications/Oxidive.
 | `GEMINI_API_KEY` | Key from the environment instead of the Keychain |
 | `OXIDIVE_DOCK=1` | Dock icon, so testing tools that only see regular apps can reach Oxidive |
 | `OXIDIVE_SHOW_WINDOWS=1` | Oxidive's windows can be captured (normally they are kept out of every frame) |
+| `OXIDIVE_SAW=0` | Actions carry no line about what is new on the screen |
+| `OXIDIVE_RECALL=0` | No record of earlier screens; `tool` or `auto` leaves one of the two ways back |
+| `OXIDIVE_WATCH=0` | The screen is not read between two looks |
 
 `scripts/bundle.sh` signs with the Developer ID Application identity when the Keychain has one, so macOS keeps the Accessibility and Screen Recording grants across rebuilds. Install by copying `dist/Oxidive.app` to `/Applications`.
 

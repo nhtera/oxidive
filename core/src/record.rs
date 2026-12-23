@@ -4,7 +4,7 @@
 //! ways back: the planner asks (`recall`), or the core itself finds what an
 //! earlier screen said about the things on this one (`related`), with no
 //! model and in well under a millisecond.
-//! OXIDIVE_RECALL=tool,auto turns them on.
+//! Both are on; OXIDIVE_RECALL=tool or auto leaves one, 0 none.
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
@@ -15,7 +15,7 @@ const BESIDE: usize = 2;
 const LINE: usize = 260;
 
 pub fn on(what: &str) -> bool {
-    std::env::var("OXIDIVE_RECALL").is_ok_and(|v| v.split(',').any(|w| w.trim() == what))
+    std::env::var("OXIDIVE_RECALL").map_or(true, |v| v.split(',').any(|w| w.trim() == what))
 }
 
 struct Screen {
@@ -147,7 +147,10 @@ impl Record {
         // for nothing.
         let often = |t: &String| self.screens.iter().filter(|s| s.texts.contains(t)).count() > 2;
         let q: HashSet<String> = self.last.iter().filter(|t| !often(t)).flat_map(|t| words(t)).collect();
-        let mut found = self.find(&q, look.saturating_sub(older), 6, true);
+        // A screen that shows nothing but what is here now is this one.
+        let mut found = self.find(&q, look.saturating_sub(older), usize::MAX, true);
+        found.retain(|(_, s)| s.texts.iter().any(|t| !self.last.contains(t)));
+        found.truncate(6);
         let best = found.first().map_or(0.0, |f| f.0);
         found.retain(|f| f.0 >= best * 0.25);
         found.sort_by_key(|f| f.1.look);
@@ -182,6 +185,9 @@ mod tests {
         let held = r.size;
         r.look(13, "Shop", v(&["Menu", "Choose one", "Alder", "Birch"]));
         assert_eq!((r.size, r.related(13, 3)), (held, got));
+        // Nor is it told about itself.
+        r.look(20, "Shop", v(&["Menu", "Choose one", "Alder", "Birch"]));
+        assert_eq!(r.related(20, 3).len(), 2);
     }
 
     #[test]

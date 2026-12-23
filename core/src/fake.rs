@@ -56,6 +56,9 @@ pub struct Deck {
 }
 
 pub struct FakeDesktop {
+    /// Texts that show by themselves, from and until (ms from the start of
+    /// the watching), for a desktop that can be watched.
+    pub passing: Option<Vec<(u64, u64, String)>>,
     pub deck: Option<Deck>,
     /// The pretend home folder of the files tool. Without one a pretend
     /// desktop (a test, `run --fake`) has no files: never the user's.
@@ -165,6 +168,7 @@ impl FakeDesktop {
     pub fn new() -> Self {
         let el = |role: &str, name: &str, x: f64, y: f64| Element { role: role.into(), name: name.into(), x, y, w: 120.0, h: 30.0, ..Default::default() };
         Self {
+            passing: None,
             deck: None,
             shot: None,
             in_front: None,
@@ -325,6 +329,15 @@ impl Desktop for FakeDesktop {
     }
     fn points(&self) -> (f64, f64) {
         (self.size.0 as f64, self.size.1 as f64)
+    }
+    fn watcher(&mut self, _excluded: Vec<String>) -> Option<crate::watch::Reader> {
+        let passing = self.passing.clone()?;
+        let still = crate::watch::texts(&self.elements, self.points());
+        let t = std::time::Instant::now();
+        Some(Box::new(move || {
+            let now = t.elapsed().as_millis() as u64;
+            Some(still.iter().cloned().chain(passing.iter().filter(|p| p.0 <= now && now < p.1).map(|p| (p.2.clone(), false))).collect())
+        }))
     }
     fn picture_texts(&mut self, _excluded: &[String]) -> Vec<String> {
         self.deck.as_ref().and_then(|d| d.screens[d.at]["ocr"].as_array().cloned()).into_iter().flatten().filter_map(|t| t.as_str().map(str::to_string)).collect()

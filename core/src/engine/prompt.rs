@@ -44,9 +44,10 @@ For a game where the character falls and one key lifts it through gaps in walls 
 For a platform runner (Geometry Dash and its kind), where the character runs by itself through a level of blocks to land on and spikes to avoid, one key jumps, and a hit restarts the level by itself, call platformer with key (the key that jumps, usually space) once the level is running; choose runner instead when the ground is flat and the game only gets faster until game over. \
 For a tap-timing game, where notes travel down lanes to a row of targets and each lane has a key, call tapper with keys (one per lane, left to right, as the game shows them, such as d,f,j,k) and start_key if the song has not started; it presses each key once first to find the targets.";
 
-/// OXIDIVE_SAW=1: each action carries a line about what is new on the screen.
+/// Each action carries a line about what is new on the screen; OXIDIVE_SAW=0
+/// leaves it out.
 fn saw_on() -> bool {
-    std::env::var("OXIDIVE_SAW").is_ok_and(|v| v == "1")
+    std::env::var("OXIDIVE_SAW").map_or(true, |v| v != "0")
 }
 
 pub fn declarations() -> Value {

@@ -5,7 +5,7 @@ screen, mouse or keyboard is used. Needs Pillow.
   memory_trial.py <oxidive-core> [--planner cli:claude] [--reps 3] [--jobs 2]
                   [--arms base,saw,tool,auto,saw+auto,saw+auto+tool] [--cuts 0,6] [--cases orders,shops,booking,ledger,plain]
                   [--labels pixels,named] [--ocr <deck_ocr, built from deck_ocr.swift>]
-saw: OXIDIVE_SAW=1; tool, auto: OXIDIVE_RECALL. pixels: Accessibility says nothing about the page.
+saw: OXIDIVE_SAW; tool, auto: OXIDIVE_RECALL. pixels: Accessibility says nothing about the page.
 Results go to out/<time>/results.jsonl, with every event of every run."""
 import argparse, concurrent.futures as cf, itertools, json, os, pathlib, random, subprocess, threading, time
 from PIL import Image, ImageDraw, ImageFont
@@ -94,7 +94,7 @@ a = ap.parse_args(); out = pathlib.Path('out', time.strftime('%m%d-%H%M%S')).res
 def one(job):
     rep, case, labels, cut, arm = job; name = f'{case}-{labels}-cut{cut}-{arm}-{rep}'
     r = random.Random(f'{case}{rep}'); d = Deck(r, labels == 'named'); task, want = CASES[case](d, r); d.save(out / name); clicks = out / name / 'clicks.jsonl'
-    env = dict(os.environ, OXIDIVE_FAKE_PLANNER='real', OXIDIVE_FAKE_DECK=str(out / name), OXIDIVE_FAKE_DECK_LOG=str(clicks), OXIDIVE_SAW='1' if 'saw' in arm else '', OXIDIVE_RECALL=','.join(w for w in arm.split('+') if w in ('tool', 'auto')), OXIDIVE_TEST_CUT=cut)
+    env = dict(os.environ, OXIDIVE_FAKE_PLANNER='real', OXIDIVE_FAKE_DECK=str(out / name), OXIDIVE_FAKE_DECK_LOG=str(clicks), OXIDIVE_SAW='1' if 'saw' in arm else '0', OXIDIVE_RECALL=','.join(w for w in arm.split('+') if w in ('tool', 'auto')) or '0', OXIDIVE_WATCH='0', OXIDIVE_TEST_CUT=cut)
     for k in ('GEMINI_API_KEY', 'ANTHROPIC_API_KEY', 'OPENAI_API_KEY'): env.pop(k, None)
     p = subprocess.Popen([a.core, 'serve', '--fake'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=open(out / name / 'stderr.txt', 'w'), env=env, text=True)
     def send(o): p.stdin.write(json.dumps(o) + '\n'); p.stdin.flush()

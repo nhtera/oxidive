@@ -4,7 +4,7 @@
 //! reads the front window's names a few times a second. No model is asked and
 //! nothing is written down: what is gone by the next look is told with it
 //! (`between.rs`), the rest the planner sees for itself.
-//! OXIDIVE_WATCH=1 turns it on.
+//! OXIDIVE_WATCH=0 turns it off.
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -36,7 +36,7 @@ pub fn pause(took: Duration) -> Duration {
 }
 
 pub fn on() -> bool {
-    std::env::var("OXIDIVE_WATCH").is_ok_and(|v| v == "1")
+    std::env::var("OXIDIVE_WATCH").map_or(true, |v| v != "0")
 }
 
 /// Whether two readings of a picture are of the same text: the same digits,
@@ -94,8 +94,9 @@ impl Shown {
 struct Seen {
     /// On the screen at the last look, and at the last reading before it.
     known: [Shown; 2],
-    /// Came up since, oldest first, and when.
-    came: Vec<(Instant, Text)>,
+    /// Came up since, oldest first, when, and whether a look has left it
+    /// open already.
+    came: Vec<(Instant, Text, bool)>,
     /// On the screen at the last reading.
     here: Shown,
 }
@@ -103,8 +104,8 @@ struct Seen {
 impl Seen {
     fn read(&mut self, at: Instant, texts: Vec<Text>) {
         for t in &texts {
-            if !self.known.iter().any(|k| k.has(t)) && !self.came.iter().any(|(_, c)| c.0 == t.0 || (c.1 && t.1 && same(&c.0, &t.0))) {
-                self.came.push((at, t.clone()));
+            if !self.known.iter().any(|k| k.has(t)) && !self.came.iter().any(|(_, c, _)| c.0 == t.0 || (c.1 && t.1 && same(&c.0, &t.0))) {
+                self.came.push((at, t.clone(), false));
             }
         }
         let over = self.came.len().saturating_sub(HELD);
@@ -116,23 +117,30 @@ impl Seen {
     /// per moment, oldest first.
     fn looked(&mut self, texts: Vec<Text>) -> Vec<(Instant, String)> {
         let now = Shown::of(texts);
-        let here = std::mem::take(&mut self.here);
-        let mut gone = std::mem::take(&mut self.came);
+        let mut here = std::mem::take(&mut self.here);
+        // Not in the look, but there at the reading a moment before it: gone
+        // since, or past the end of the look's own list. The next look tells.
+        let (open, mut gone): (Vec<_>, Vec<_>) = std::mem::take(&mut self.came).into_iter().partition(|(_, t, before)| !before && here.has(t) && !now.has(t));
+        for (_, t, _) in &open {
+            here.exact.remove(&t.0);
+            here.read.retain(|r| *r != t.0);
+        }
         // A text that grew letter by letter is told by its last state.
-        let all: Vec<String> = now.all().chain(here.all()).chain(gone.iter().map(|(_, t)| &t.0)).cloned().collect();
-        gone.retain(|(_, t)| !now.has(t) && !here.has(t) && !all.iter().any(|s| s.len() > t.0.len() && s.starts_with(t.0.as_str())));
+        let all: Vec<String> = now.all().chain(here.all()).chain(gone.iter().map(|(_, t, _)| &t.0)).cloned().collect();
+        gone.retain(|(_, t, _)| !now.has(t) && !here.has(t) && !all.iter().any(|s| s.len() > t.0.len() && s.starts_with(t.0.as_str())));
         let shape = |t: &str| t.chars().map(|c| if c.is_ascii_digit() { '0' } else { c }).collect::<String>().replace("00", "0");
         let mut newer: Vec<String> = Vec::new();
         gone.reverse();
-        gone.retain(|(_, t)| {
+        gone.retain(|(_, t, _)| {
             let s = shape(&t.0);
             newer.push(s.clone());
             !s.contains('0') || newer.iter().filter(|n| **n == s).count() <= COUNTS
         });
         gone.reverse();
         self.known = [now, here];
+        self.came = open.into_iter().map(|(at, t, _)| (at, t, true)).collect();
         let mut out: Vec<(Instant, String)> = Vec::new();
-        for (at, (t, _)) in gone {
+        for (at, (t, _), _) in gone {
             match out.last_mut() {
                 Some((a, line)) if *a == at => {
                     if line.chars().count() + t.chars().count() + 3 <= MOMENT {
@@ -238,6 +246,15 @@ mod tests {
         // Read last by the watcher and missing from the look's own shorter list.
         s.read(t + EVERY * 2, v(&["Shop", "Order saved", "Row 900"]));
         assert!(lines(&mut s, &["Shop"]).is_empty());
+        s.read(t + EVERY * 3, v(&["Shop", "Order saved", "Row 900"]));
+        assert!(lines(&mut s, &["Shop"]).is_empty());
+        s.read(t + EVERY * 4, v(&["Shop"]));
+        assert!(lines(&mut s, &["Shop"]).is_empty());
+        // Went away between the last reading and the look.
+        s.read(t + EVERY * 5, v(&["Shop", "Minh: 1 milk"]));
+        assert!(lines(&mut s, &["Shop"]).is_empty());
+        s.read(t + EVERY * 6, v(&["Shop"]));
+        assert_eq!(lines(&mut s, &["Shop"]), ["Minh: 1 milk"]);
     }
 
     #[test]
