@@ -68,7 +68,7 @@ runs the smoke checks. `DRY_RUN=1` stops before the upload.
    account (no zone permissions needed).
 2. In GitHub, create the environment `site` with secrets
    `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`, and set the repository
-   variable `SITE_DEPLOY=1`.
+   variable `SITE_CI_DEPLOY=1`.
 3. After the first deploy, attach `oxidive.erai.dev` to the Worker
    `oxidive-site` (Workers & Pages → oxidive-site → Settings → Domains &
    Routes → Add custom domain). Then set the repository variable
