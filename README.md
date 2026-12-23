@@ -4,6 +4,8 @@
 
 Tell your Mac what to do, by voice or by typing, and watch it happen.
 
+**Website and docs: [oxidive.erai.dev](https://oxidive.erai.dev)**
+
 Oxidive is a macOS menu-bar app that operates your apps for you. It looks at the screen, finds buttons and fields by their real names through macOS Accessibility, clicks and types, and waits for each screen to settle before the next step. It plans with Gemini Live, so the first action usually starts within a second.
 
 <p align="center">
