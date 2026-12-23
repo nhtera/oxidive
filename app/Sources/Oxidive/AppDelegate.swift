@@ -1181,13 +1181,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// "Stop", "Stop.", "dừng lại", "thôi đi"…: a short phrase that means
     /// stop, said or typed while a task runs.
     static func meansStop(_ text: String) -> Bool {
-        let t = text.lowercased().folding(options: .diacriticInsensitive, locale: Locale(identifier: "vi"))
-            .replacingOccurrences(of: "đ", with: "d")
-            .components(separatedBy: CharacterSet.letters.inverted).filter { !$0.isEmpty }
-        guard !t.isEmpty, t.count <= 5 else { return false }
+        let plain = { (s: String) in s.folding(options: .diacriticInsensitive, locale: Locale(identifier: "vi")).replacingOccurrences(of: "đ", with: "d") }
+        // Phrase by phrase, so "Don't! Stop!" still stops.
+        let phrases = text.lowercased().precomposedStringWithCanonicalMapping.replacingOccurrences(of: "[’']", with: "", options: .regularExpression)
+            .components(separatedBy: CharacterSet(charactersIn: ".,;:!?…\n"))
+            .map { $0.components(separatedBy: CharacterSet.letters.inverted).filter { !$0.isEmpty } }
+        guard (1...5).contains(phrases.joined().count) else { return false }
         let words: Set<String> = ["stop", "cancel", "halt", "abort", "enough", "dung", "ngung", "thoi", "huy"]
         // "dừng" / "ngừng" / "thôi" / "huỷ" fold to the same plain letters.
-        return t.contains { words.contains($0) }
+        return phrases.contains { p in
+            p.indices.contains { i in
+                guard words.contains(plain(p[i])) else { return false }
+                // "Đừng dừng": the first word is a "don't", not a stop.
+                if p[i] == "đừng", i + 1 < p.count, ["dừng", "ngừng"].contains(p[i + 1]) { return false }
+                // "Dùng Safari đi" (use it) is no "dừng" when written with its
+                // accent and followed by what to use. Alone, or before "lại",
+                // "đi", "ngay"…, it may be a misheard "dừng": that stops.
+                if p[i] == "dùng", i + 1 < p.count, !["lại", "đi", "ngay", "thôi", "luôn", "hết", "ở", "đây", "nhé", "nha", "nào", "mau", "liền", "rồi"].contains(p[i + 1]), !words.contains(plain(p[i + 1])) { return false }
+                return i == 0 || !notAStop(p[i - 1], p[i])
+            }
+        }
+    }
+
+    /// Whether the word before a stop word makes it no order: "don't stop",
+    /// "đừng dừng", "the next stop". Only what is certain: any doubt stops
+    /// ("không dừng" may be "không, dừng!" written without its comma).
+    private static func notAStop(_ before: String, _ word: String) -> Bool {
+        if ["dont", "never", "not", "đừng"].contains(before) { return true }
+        return word == "stop" && ["next", "last", "first", "final", "bus", "train", "a", "the"].contains(before)
     }
 
     /// The last word or two mean stop, whatever came before.

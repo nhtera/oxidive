@@ -80,6 +80,11 @@ pub struct TaskConfig {
     /// Width of the screenshots sent to the model.
     #[serde(default = "default_width")]
     pub width: usize,
+    /// Pad the screenshot to a square (black, below or to the right), for
+    /// Claude Code, which can measure y with the ruler of x. Other planners
+    /// are not affected. Off unless asked for.
+    #[serde(default)]
+    pub square_look: bool,
     #[serde(default = "default_max_actions")]
     pub max_actions: usize,
     /// Send the fresh screenshot as live video after the tool results,

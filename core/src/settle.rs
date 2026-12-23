@@ -18,7 +18,14 @@ pub struct Settled {
     /// Everything that differs between before and after.
     pub diff: Diff,
     pub after: Frame,
+    /// Share of the screen that moved at any moment of the wait, away from
+    /// the action point: a parcel that left and one like it that came show
+    /// here, though before and after look the same.
+    pub moved: f64,
 }
+
+/// Around the action point: a pressed button's own feedback.
+const PRESSED: i32 = 200;
 
 /// How to decide the screen has answered an action.
 #[derive(Clone, Copy, Debug)]
@@ -92,10 +99,19 @@ pub fn wait_settled_masked(d: &mut dyn Desktop, before: &Frame, t0: Instant, at:
     let mut answered = first.bbox.is_some_and(|b| !is_near(b, at, p.near));
     let mut last_change = Instant::now();
     let mut answered_at: Option<Instant> = None;
+    let (tx, mut moved) = (before.w.div_ceil(vision::TILE), Vec::new());
+    let mut note = |tiles: Vec<bool>| {
+        moved.resize(tiles.len(), false);
+        moved.iter_mut().zip(tiles).for_each(|(m, t)| *m |= t);
+    };
+    if first.bbox.is_some() {
+        note(vision::changed_tiles_masked(before, &prev, ignore));
+    }
     loop {
         let cur = d.grab()?;
         let step = vision::tile_diff_masked(&prev, &cur, ignore);
         if let Some(b) = step.bbox {
+            note(vision::changed_tiles_masked(&prev, &cur, ignore));
             reaction.get_or_insert_with(|| t0.elapsed());
             answered |= !is_near(b, at, p.near);
             // Once the screen has answered, a change of a tile or two is a
@@ -121,7 +137,12 @@ pub fn wait_settled_masked(d: &mut dyn Desktop, before: &Frame, t0: Instant, at:
         let silent = reaction.is_none() && t0.elapsed() >= p.react;
         if settled || silent || t0.elapsed() >= p.timeout || cancel() {
             let diff = vision::tile_diff_masked(before, &prev, ignore);
-            return Ok(Settled { reaction, total: t0.elapsed(), diff, after: prev });
+            let far = |i: usize| {
+                let mid = |n: usize| (n * vision::TILE + vision::TILE / 2) as i32;
+                (mid(i % tx) - at.0).abs() > PRESSED || (mid(i / tx) - at.1).abs() > PRESSED
+            };
+            let n = moved.iter().enumerate().filter(|(i, m)| **m && far(*i)).count();
+            return Ok(Settled { reaction, total: t0.elapsed(), diff, after: prev, moved: n as f64 / moved.len().max(1) as f64 });
         }
         std::thread::sleep(Duration::from_millis(8));
     }

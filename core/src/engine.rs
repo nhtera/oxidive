@@ -166,6 +166,45 @@ pub fn web_ready(web_link: bool) -> bool {
     web_link && (crate::chrome::connected() || crate::chrome::endpoint_for("").is_ok())
 }
 
+/// The aim of a call that gives no point: off every screen.
+const NO_AIM: (f64, f64) = (-1.0, -1.0);
+
+/// The texts of these controls without their digits (a clock, a counter and
+/// "2 min ago" are no news), to tell whether something new shows. Each as
+/// often as it shows: a second "Open" is news.
+fn words_shown(els: &[Element]) -> Vec<String> {
+    let plain = |t: &str| t.chars().filter(|c| !c.is_ascii_digit()).collect::<String>().trim().to_string();
+    let mut words: Vec<String> = els.iter().flat_map(|e| [plain(&e.name), plain(&e.value)]).filter(|t| !t.is_empty()).collect();
+    words.sort_unstable();
+    words
+}
+
+/// The call with every number its tool asks for that came as text ("385")
+/// made a number, as some planners send them; None when there is none. Text
+/// where the tool asks for text stays text.
+fn numbers_as_numbers(call: &FnCall) -> Option<FnCall> {
+    static TOOLS: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    fn fix(v: &mut Value, schema: &Value) -> bool {
+        match (schema["type"].as_str(), v) {
+            (Some("INTEGER" | "NUMBER"), v) => {
+                let Some(n) = v.as_str().and_then(|s| s.trim().parse::<f64>().ok()).filter(|n| n.is_finite()) else { return false };
+                *v = if n.fract() == 0.0 && n.abs() < 1e15 { json!(n as i64) } else { json!(n) };
+                true
+            }
+            (Some("ARRAY"), Value::Array(a)) => a.iter_mut().fold(false, |any, v| fix(v, &schema["items"]) || any),
+            _ => false,
+        }
+    }
+    let tools = TOOLS.get_or_init(|| tools_with(true, false).1);
+    let props = &tools.as_array()?.iter().find(|d| d["name"] == call.name.as_str())?["parameters"]["properties"];
+    let mut args = call.args.clone();
+    let mut any = false;
+    for (k, v) in args.as_object_mut()? {
+        any |= fix(v, &props[k.as_str()]);
+    }
+    any.then(|| FnCall { id: call.id.clone(), name: call.name.clone(), args })
+}
+
 fn tools_with(game: bool, web: bool) -> (String, Value) {
     let (mut system, mut decls) = (system_for(game), declarations_for(game));
     if web && !game {
@@ -205,6 +244,20 @@ pub fn drop_prewarmed() {
         std::thread::spawn(move || s.close());
     }
 }
+
+/// Whether this planner is shown the square look. Only Claude Code misjudges
+/// y on a wide picture; the others aim as well without it.
+fn square_look(on: bool, url: &str) -> bool {
+    #[cfg(test)]
+    if url.ends_with(AS_CLAUDE) {
+        return on;
+    }
+    on && matches!(crate::cli_planner::parse(url), Some((crate::cli_planner::Kind::Claude, _)))
+}
+
+/// After a stand-in's address in tests: treat it as Claude Code.
+#[cfg(test)]
+const AS_CLAUDE: &str = "/?as=claude";
 
 fn take_prewarmed(url: &str, model: &str, web: bool, language: &str) -> Option<Box<dyn Session>> {
     let (at, u, m, w, l, s) = PREWARMED.lock().ok()?.take()?;
@@ -335,6 +388,8 @@ struct Run<'a> {
     /// Where we last put the pointer; if it is elsewhere, the user took over.
     pointer: Option<(i32, i32)>,
     refusals: Vec<String>,
+    /// The last click on a page without text was sent back for its words.
+    asked_words: bool,
     /// The frontmost app's controls from the last look, reused to resolve
     /// clicks when the control is still where it was.
     cached: Vec<crate::target::Element>,
@@ -381,6 +436,8 @@ struct Run<'a> {
     /// What must outlive the planner's conversation.
     notebook: Notebook,
     quotes_checked: bool,
+    /// A done was sent back once because the page has no text to check it by.
+    unconfirmed: bool,
     /// Text typed this task that no field showed afterwards (the click
     /// before it missed the field): a done is sent back once while it is set.
     typed_missing: Option<String>,
@@ -421,12 +478,16 @@ struct Run<'a> {
     repeats: u32,
     /// The same action, whatever the screen did, in a row.
     same_in_a_row: u32,
+    /// What showed after each repeat of the action being repeated.
+    pages_seen: std::collections::HashSet<u64>,
     /// The last actions' signatures: a loop of a few actions repeated
     /// (Insert Text, type, Insert Text, type...) goes nowhere too.
     recent_sigs: std::collections::VecDeque<String>,
     /// Actions that did not run (refused, failed) in this task: past a cap
     /// the model is fixing its own mistakes in circles.
     failed_tries: u32,
+    /// Calls in a row that came without the arguments they need.
+    empty_in_a_row: u32,
     /// The control list sent at the last look, and for which window, so the
     /// next look can send only what changed.
     sent_names: (String, Vec<String>),
@@ -448,10 +509,13 @@ struct Run<'a> {
     web_error: String,
     /// The Chrome link's tools are offered in this task (see web_ready).
     web_on: bool,
-    /// The screen after the last action and the one before, to tell
-    /// whether the app's window changed.
+    /// The screen before and after the last action, to tell whether that
+    /// action changed the app's window. Not the screens after two actions:
+    /// a right answer often brings a next question that looks the same.
+    last_before: Option<crate::vision::Frame>,
     last_after: Option<crate::vision::Frame>,
-    prev_after: Option<crate::vision::Frame>,
+    /// Share of the screen that moved while the last action was answered.
+    last_moved: f64,
     /// Length and hash of the focused field's text after the last key press
     /// or typing: one letter less is too small a change to see in a picture.
     text_after: Option<(usize, u64)>,
@@ -792,7 +856,9 @@ impl Run<'_> {
         self.last_reaction = s.reaction.map(ms);
         self.t.settle += settle;
         let changed = s.diff.fraction() * 100.0;
-        self.prev_after = std::mem::replace(&mut self.last_after, Some(s.after));
+        self.last_after = Some(s.after);
+        self.last_moved = s.moved;
+        self.last_before = Some(before);
         Ok((changed, settle))
     }
 
@@ -840,6 +906,22 @@ impl Run<'_> {
         }
         self.refusals.push(label.to_string());
         Next::Failed(json!({"ok": false, "error": model_text}))
+    }
+
+    /// A button that may send, delete, order, pay or confirm, on a page that
+    /// gives no text to read, for a user who chose never to be asked: it is
+    /// theirs to press, and the task ends saying which one is left.
+    fn left_to_user(&mut self, shown: &str) -> Next {
+        if !self.page_stays_silent() {
+            return Next::Failed(json!({"ok": false, "error": "not pressed: the page had no text to read a moment ago and shows its controls now. Look again and use the control's own name."}));
+        }
+        self.t.refused += 1;
+        let text = self.tell(
+            &format!("Trang này không cho tôi đọc chữ nên tôi không bấm “{shown}”: nút này có thể gửi, xóa, đặt hàng hoặc trả tiền. Việc chưa xong, bạn xem rồi tự bấm nút đó nhé."),
+            &format!("This page gives me no text to read, so I did not press “{shown}”: it may send, delete, order or pay. The task is not finished. Please check the page and press it yourself."),
+        );
+        (self.emit)(Event::Refused { text: text.clone() });
+        Next::End(Outcome::NeedsYou, text)
     }
 
     fn excluded_app(&mut self) -> Option<String> {
@@ -910,7 +992,8 @@ impl Run<'_> {
     /// Also returns the controls searched, for refusal hints.
     fn locate(&mut self, label: &str, aim: (f64, f64), entry: &mut Value) -> (Resolved, Vec<Element>) {
         self.off_view.clear();
-        let under = self.d.element_at(aim.0, aim.1);
+        // With no point given (NO_AIM) only the name can find it.
+        let under = if self.on_screen(aim) { self.d.element_at(aim.0, aim.1) } else { None };
         let on_target = under.as_ref().is_some_and(|u| match_score(label, &u.name) > 0);
         // Try the controls seen at the last look first, and keep the
         // answer only if a hit test confirms the control is still there.
@@ -954,6 +1037,75 @@ impl Run<'_> {
             other => other,
         };
         (r, all)
+    }
+
+    /// How many steps of the screen's 0-999 grid one step of the picture's
+    /// grid is, across and down: more than 1 where a square look is padded.
+    fn grid_scale(&self) -> (f64, f64) {
+        if !square_look(self.cfg.square_look, &self.planner.url) {
+            return (1.0, 1.0);
+        }
+        let side = self.points.0.max(self.points.1);
+        (side / self.points.0, side / self.points.1)
+    }
+
+    /// A planner's call with its places moved from the grid of the square
+    /// look to the grid of the screen, once, before anything reads them. Err:
+    /// the place is in the padding, where there is no screen.
+    fn off_the_square(&self, call: &FnCall) -> std::result::Result<Option<FnCall>, String> {
+        let (sx, sy) = self.grid_scale();
+        if (sx, sy) == (1.0, 1.0) {
+            return Ok(None);
+        }
+        let mut call = numbers_as_numbers(call).unwrap_or_else(|| FnCall { id: call.id.clone(), name: call.name.clone(), args: call.args.clone() });
+        // One step past the edge is rounding.
+        let place = |v: &mut Value, s: f64| -> bool {
+            let Some(n) = v.as_f64() else { return true };
+            let n = n * s;
+            *v = json!(if s > 1.0 { n.min(999.0) } else { n });
+            s == 1.0 || n <= 999.0 + s
+        };
+        fn fix(o: &mut serde_json::Map<String, Value>, (sx, sy): (f64, f64), place: &dyn Fn(&mut Value, f64) -> bool) -> bool {
+            let mut ok = true;
+            for (k, s) in [("x", sx), ("from_x", sx), ("to_x", sx), ("y", sy), ("from_y", sy), ("to_y", sy)] {
+                ok &= o.get_mut(k).is_none_or(|v| place(v, s));
+            }
+            ok
+        }
+        let Some(o) = call.args.as_object_mut() else { return Ok(None) };
+        let mut ok = fix(o, (sx, sy), &place);
+        for (k, s) in [("w", sx), ("h", sy)] {
+            if let Some(n) = o.get(k).and_then(Value::as_f64) {
+                o.insert(k.into(), json!((n * s).min(999.0)));
+            }
+        }
+        for p in o.get_mut("points").and_then(Value::as_array_mut).into_iter().flatten() {
+            if let Some([x, y, ..]) = p.as_array_mut().map(Vec::as_mut_slice) {
+                ok &= place(x, sx) & place(y, sy);
+            }
+        }
+        for e in o.get_mut("evidence").and_then(Value::as_array_mut).into_iter().flatten().filter_map(Value::as_object_mut) {
+            if !fix(e, (sx, sy), &place) {
+                e.remove("x");
+                e.remove("y");
+            }
+        }
+        if !ok && (o.get("row").is_some_and(Value::is_u64) || call.name == "done") {
+            // The row, or the name to read, says where.
+            o.remove("x");
+            o.remove("y");
+            ok = true;
+        }
+        if ok { Ok(Some(call)) } else { Err("not done: that place is in the black part of the picture, outside the screen; give a point on the screen itself".into()) }
+    }
+
+    /// The point `args` give on the 0-999 grid, on the screen; NO_AIM when
+    /// they give none (never the corner of the screen).
+    fn aim_of(&self, args: &Value, x: &str, y: &str) -> (f64, f64) {
+        match (args[x].as_f64(), args[y].as_f64()) {
+            (Some(x), Some(y)) => (x / 1000.0 * self.points.0, y / 1000.0 * self.points.1),
+            _ => NO_AIM,
+        }
     }
 
     fn on_screen(&self, (x, y): (f64, f64)) -> bool {
@@ -1369,6 +1521,8 @@ impl Run<'_> {
         if let Some(g) = self.d.guard() {
             let _ = g.check_tool(&call.name);
         }
+        let fixed = numbers_as_numbers(call);
+        let call = fixed.as_ref().unwrap_or(call);
         self.before_tool(&call.name);
         let barred = self.d.guard().is_some_and(|g| g.refused.is_some());
         let r = if barred { Ok(Next::Failed(json!({"ok": false}))) } else { self.execute_call(call, think_ms) };
@@ -1385,6 +1539,17 @@ impl Run<'_> {
             Some(crate::guard::Refused::LeftGame(who)) => Next::Failed(json!({"ok": false, "error": format!("play stopped: {who} came to the front, not the game's window. The keys are up")})),
             Some(crate::guard::Refused::Outside(who)) => Next::End(Outcome::Stopped, format!("Stopped: this test copy may act only on its test window ({who})")),
         })
+    }
+
+    /// A call that lost its arguments on the way, for a tool that needs some:
+    /// nothing may be guessed from it, least of all that it worked.
+    fn came_empty(&self, call: &FnCall) -> Option<String> {
+        if call.args.as_object().is_some_and(|o| o.values().any(|v| !v.is_null() && v.as_str() != Some(""))) {
+            return None;
+        }
+        let decls = self.declarations();
+        let needs: Vec<&str> = decls.as_array()?.iter().find(|d| d["name"] == call.name.as_str())?["parameters"]["required"].as_array()?.iter().filter_map(Value::as_str).collect();
+        (!needs.is_empty()).then(|| format!("not done: {} came without its arguments, so nothing happened. Send it again with {}", call.name, needs.join(", ")))
     }
 
     fn execute_call(&mut self, call: &FnCall, think_ms: f64) -> Result<Next> {
@@ -1586,7 +1751,12 @@ impl Run<'_> {
                 // Only actions that barely changed the screen count: a game
                 // of 2048 repeats its four keys and moves every time.
                 let little = v["screen_changed_percent"].as_f64().is_none_or(|c| c < 3.0);
-                let still = !edited && (v["screen_changed_percent"].as_f64().is_some_and(|c| c < 0.5) || self.window_unchanged());
+                // A click that was answered and led to a screen like the one
+                // before (the next question) is no standstill. Ten in a row
+                // still end the task. Not for scrolls and keys: a scroll bar
+                // flashes at the end of a page too.
+                let answered = call.name.contains("click") && self.last_moved >= 0.005;
+                let still = !edited && !answered && (v["screen_changed_percent"].as_f64().is_some_and(|c| c < 0.5) || self.window_unchanged());
                 // Backspace that takes letters away is working, however often
                 // it is pressed. It ends by itself when the text is gone.
                 let deleting = shorter && call.name == "key" && is_delete_key(a["combo"].as_str().unwrap_or(""));
@@ -1598,10 +1768,27 @@ impl Run<'_> {
                 // The same action again and again with small changes each
                 // time (a scroll bar flashing) is going nowhere too: say so
                 // at 4, stop at 10.
-                if !deleting && self.last_sig.as_deref() == Some(sig.as_str()) {
-                    self.same_in_a_row += 1;
-                } else {
+                // A press that opened a page not seen since these presses
+                // began (Next, Next, Next…) got somewhere: only the others
+                // count. Two pages that take turns are soon both seen.
+                let again = self.last_sig.as_deref() == Some(sig.as_str());
+                if !again {
+                    self.pages_seen.clear();
+                }
+                let mut fresh_page = false;
+                if again && call.name != "scroll" {
+                    use std::hash::{Hash, Hasher};
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    for e in self.d.elements() {
+                        (e.name, e.value).hash(&mut h);
+                    }
+                    // The first repeat has none to be told from: it counts.
+                    fresh_page = self.pages_seen.insert(h.finish()) && self.pages_seen.len() > 1 && !still;
+                }
+                if !again {
                     self.same_in_a_row = 0;
+                } else if !deleting && !fresh_page {
+                    self.same_in_a_row += 1;
                 }
                 if self.same_in_a_row == 3 {
                     if let Next::Ok(v) = &mut next {
@@ -1617,7 +1804,7 @@ impl Run<'_> {
                 }
                 // A loop: the same action 4 times among the last 12 (with
                 // others in between) is a warning; 6 times ends the task.
-                let small = little && !deleting;
+                let small = little && !deleting && !answered && !fresh_page;
                 self.recent_sigs.push_back(if small { sig.clone() } else { String::new() });
                 if self.recent_sigs.len() > 12 {
                     self.recent_sigs.pop_front();
@@ -1651,7 +1838,14 @@ impl Run<'_> {
         }
         // Self-repair has a cap: past 10 actions that did not run, stop and
         // hand over rather than keep correcting in circles.
-        if matches!(next, Next::Failed(_)) && self.cfg.mode == Mode::Act {
+        // A call that lost its arguments is a slip of the planner's, which
+        // the next one mends: only several in a row are the end.
+        let empty = matches!(next, Next::Failed(_)) && self.came_empty(call).is_some();
+        self.empty_in_a_row = if empty { self.empty_in_a_row + 1 } else { 0 };
+        if self.empty_in_a_row >= 5 {
+            next = Next::End(Outcome::NeedsYou, self.tell("Mô hình AI gửi năm thao tác trống liền nhau nên tôi dừng ở đây, việc chưa xong. Bạn thử lại nhé.", "The AI model sent five empty actions in a row, so I stopped here and the task is not finished. Please try again."));
+        }
+        if matches!(next, Next::Failed(_)) && !empty && self.cfg.mode == Mode::Act {
             self.failed_tries += 1;
             if self.failed_tries >= 10 {
                 next = Next::End(Outcome::NeedsYou, "Ten of my actions did not work, so I stopped here. Can you show me what to do?".into());
@@ -1736,6 +1930,9 @@ impl Run<'_> {
     }
 
     fn execute_inner(&mut self, call: &FnCall, a: &Value, entry: &mut Value) -> Result<Next> {
+        if let Some(why) = self.came_empty(call) {
+            return Ok(Next::Failed(json!({"ok": false, "error": why})));
+        }
         let mode = self.cfg.mode;
         // Another app came forward without any action of ours (a closing
         // privacy prompt left Chrome in front of Shortcuts): bring the app
@@ -1779,7 +1976,7 @@ impl Run<'_> {
         match call.name.as_str() {
             "click" => {
                 let label = a["label"].as_str().unwrap_or("").to_string();
-                let aim = (a["x"].as_f64().unwrap_or(0.0) / 1000.0 * self.points.0, a["y"].as_f64().unwrap_or(0.0) / 1000.0 * self.points.1);
+                let aim = self.aim_of(a, "x", "y");
                 let button = match a["button"].as_str() {
                     Some("right") => "right",
                     Some("middle") => "middle",
@@ -1850,6 +2047,9 @@ impl Run<'_> {
                     }
                     Resolved::Click { x, y, what, how, verified, el } => (x, y, what, how, verified, el),
                 };
+                if (x, y) == NO_AIM {
+                    return Ok(Next::Failed(json!({"ok": false, "error": format!("not clicked: no control named {label:?} is there now, and no x and y were given. Row numbers change when the screen does: use the newest visible_controls, or give x and y from the newest screenshot.")})));
+                }
                 // A row that its list has scrolled out of view still has a
                 // place, over or under the list: scroll it there first.
                 let (x, y, el) = match el {
@@ -1934,9 +2134,12 @@ impl Run<'_> {
                 // Nothing here could read the button: the task's words, or
                 // the planner, who sees the picture, say what it may do.
                 let typing = a["for_typing"].as_bool() == Some(true);
-                let blind = !verified && !right && !typing && (a["commits"].as_bool() == Some(true) || crate::pay::orders(&self.cfg.task));
+                // On a page that hides its words a "Yes" may be the last word
+                // on deleting something: the question it answers is unread.
+                let last_word = !verified && el.is_none() && (safety::plain_commit(&label) || !label.chars().any(char::is_alphanumeric)) && crate::target::silent_page(&all);
+                let blind = !verified && !right && !typing && (a["commits"].as_bool() == Some(true) || crate::pay::orders(&self.cfg.task) || last_word);
                 if blind && verdict == Verdict::Free {
-                    verdict = Verdict::Hold(self.tell(&format!("Bấm “{shown}”? Tôi không đọc được nút này, nó có thể đặt hàng hoặc trả tiền"), &format!("Click “{shown}”? I cannot read this button; it may order or pay")));
+                    verdict = Verdict::Hold(self.tell(&format!("Bấm “{shown}”? Tôi không đọc được nút này, nó có thể gửi, xóa, đặt hàng hoặc trả tiền"), &format!("Click “{shown}”? I cannot read this button; it may send, delete, order or pay")));
                 }
                 // Not a field, a tick box or a row that only bears such a name.
                 let holds_state = matches!(role.as_str(), "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField" | "AXCheckBox" | "AXRadioButton" | "AXSwitch" | "AXPopUpButton" | "AXRow" | "AXHeading" | "AXTab");
@@ -1949,6 +2152,22 @@ impl Run<'_> {
                 }
                 if let Verdict::Refuse(why) = &verdict {
                     return Ok(self.refuse(&label, format!("I won't click {shown}: {why}"), format!("not clicked: {why}")));
+                }
+                if mode == Mode::Act && how == crate::target::BY_PICTURE && self.bypass() {
+                    // The planner alone can read this button: its own words
+                    // decide, not a description like "the blue button".
+                    let says = a["says"].as_str().map(str::trim);
+                    let risky = commits || self.task_commits() || matches!(verdict, Verdict::Hold(_)) || says.is_some_and(|s| safety::risky(s) || safety::plain_commit(s) || self.commits(&[s]));
+                    let wordless = !typing && !right && !says.is_some_and(|s| s.chars().any(char::is_alphanumeric));
+                    if !risky && wordless && says.is_none() && !std::mem::replace(&mut self.asked_words, true) {
+                        return Ok(Next::Failed(json!({"ok": false, "error": "not pressed yet: this page gives Oxidive no text to read. Look at the picture and send the click again with says: the exact words written on this button, or an empty text if it has none or you cannot read them. Give says with every click on this page."})));
+                    }
+                    if risky || wordless {
+                        let shown = says.filter(|s| !s.is_empty()).map_or(shown, safety::short);
+                        entry["left_to_user"] = json!(shown);
+                        return Ok(self.left_to_user(&shown));
+                    }
+                    self.asked_words = false;
                 }
                 // After orders written for an AI were read on screen, sending,
                 // deleting or paying asks the user, even in bypass mode.
@@ -2105,16 +2324,19 @@ impl Run<'_> {
             "drag" => {
                 let from_label = a["label"].as_str().unwrap_or("").to_string();
                 let to_label = a["to_label"].as_str().unwrap_or("").to_string();
-                let p = |k: &str, n: f64| a[k].as_f64().unwrap_or(0.0) / 1000.0 * n;
-                let (aim, to_aim) = ((p("x", self.points.0), p("y", self.points.1)), (p("to_x", self.points.0), p("to_y", self.points.1)));
+                let (aim, to_aim) = (self.aim_of(a, "x", "y"), self.aim_of(a, "to_x", "to_y"));
                 let t = Instant::now();
                 let (from, all_from) = self.locate(&from_label, aim, entry);
                 let (to, all_to) = self.locate(&to_label, to_aim, entry);
                 let find = ms(t.elapsed());
                 self.t.find += find;
                 entry["find_ms"] = json!((find * 10.0).round() / 10.0);
+                let by_picture;
                 let ends = match (from, to) {
-                    (Resolved::Click { x, y, verified, el, .. }, Resolved::Click { x: tx, y: ty, verified: tv, el: tel, .. }) => ((x, y, verified, el), (tx, ty, tv, tel)),
+                    (Resolved::Click { x, y, verified, el, how, .. }, Resolved::Click { x: tx, y: ty, verified: tv, el: tel, how: thow, .. }) => {
+                        by_picture = how == crate::target::BY_PICTURE || thow == crate::target::BY_PICTURE;
+                        ((x, y, verified, el), (tx, ty, tv, tel))
+                    }
                     (Resolved::Refuse { there }, _) => {
                         let hint = nearby_names(&all_from, aim, 15);
                         return Ok(self.refuse(&from_label, format!("I can't find {from_label} here"), format!("not dragged: the start is on {there}, and no control named {from_label:?} was found. Named controls nearby: {hint}.")));
@@ -2125,6 +2347,9 @@ impl Run<'_> {
                     }
                 };
                 let ((x, y, v1, e1), (tx, ty, v2, e2)) = ends;
+                if (x, y) == NO_AIM || (tx, ty) == NO_AIM {
+                    return Ok(Next::Failed(json!({"ok": false, "error": "not dragged: give x, y and to_x, to_y on the 0-999 grid; no control by that name was found for the end without a point"})));
+                }
                 let own = self.ctl.own_rects();
                 if safety::inside(&own, x, y) || safety::inside(&own, tx, ty) {
                     return Ok(self.refuse(&from_label, "That is Oxidive's own window".into(), "not dragged: one end is on Oxidive's own window".into()));
@@ -2147,6 +2372,12 @@ impl Run<'_> {
                 }
                 if let Verdict::Refuse(why) = &verdict {
                     return Ok(self.refuse(&from_label, format!("I won't drag that: {why}"), format!("not dragged: {why}")));
+                }
+                if mode == Mode::Act && by_picture && self.bypass() {
+                    if self.task_commits() || matches!(verdict, Verdict::Hold(_)) {
+                        return Ok(self.left_to_user(&format!("{shown_from} → {shown_to}")));
+                    }
+                    return Ok(self.refuse(&from_label, format!("I can't find {from_label} here"), "not dragged: this page gives Oxidive no text to read, so it cannot tell what would be dropped where. Reach the result another way, or call done and say what is left to do".into()));
                 }
                 if !(v1 && v2) {
                     self.t.unverified += 1;
@@ -2183,7 +2414,7 @@ impl Run<'_> {
             }
             "read_text" => {
                 let label = a["label"].as_str().unwrap_or("").to_string();
-                let aim = (a["x"].as_f64().unwrap_or(0.0) / 1000.0 * self.points.0, a["y"].as_f64().unwrap_or(0.0) / 1000.0 * self.points.1);
+                let aim = self.aim_of(a, "x", "y");
                 let (r, _) = self.locate(&label, aim, entry);
                 let (x, y) = match r {
                     Resolved::Click { x, y, .. } => (x, y),
@@ -2237,7 +2468,7 @@ impl Run<'_> {
             "set_value" => {
                 let label = a["label"].as_str().unwrap_or("").to_string();
                 let value = a["value"].as_f64().unwrap_or(0.0);
-                let aim = (a["x"].as_f64().unwrap_or(0.0) / 1000.0 * self.points.0, a["y"].as_f64().unwrap_or(0.0) / 1000.0 * self.points.1);
+                let aim = self.aim_of(a, "x", "y");
                 let t = Instant::now();
                 let (r, all) = self.locate(&label, aim, entry);
                 let find = ms(t.elapsed());
@@ -2720,6 +2951,7 @@ impl Run<'_> {
                 let limit = Duration::from_secs(a["seconds"].as_u64().unwrap_or(30).clamp(1, 120));
                 self.state(State::Settling, format!("Waiting for {}", safety::short(&want)));
                 let t = Instant::now();
+                let mut first = true;
                 while t.elapsed() < limit {
                     if self.ctl.stopped() {
                         return Ok(Next::End(Outcome::Stopped, "Stopped".into()));
@@ -2727,8 +2959,13 @@ impl Run<'_> {
                     let els = self.d.elements();
                     if els.iter().any(|e| match_score(&want, &e.name) > 0 || e.value.contains(&want)) {
                         self.cached = els;
-                        return Ok(Next::Ok(json!({"ok": true, "appeared": want, "after_seconds": round1(t.elapsed().as_secs_f64())})));
+                        let mut r = json!({"ok": true, "appeared": want, "after_seconds": round1(t.elapsed().as_secs_f64())});
+                        if first {
+                            r["note"] = json!("it showed already when the wait began: to wait for another one or for a change, call wait with seconds and no text");
+                        }
+                        return Ok(Next::Ok(r));
                     }
+                    first = false;
                     std::thread::sleep(Duration::from_millis(500));
                 }
                 Ok(Next::Ok(json!({"ok": false, "appeared": false, "note": format!("{want:?} did not appear in {} s", limit.as_secs())})))
@@ -2811,10 +3048,55 @@ impl Run<'_> {
                 if mode == Mode::DryRun {
                     return Ok(Next::Ok(json!({"ok": true, "dry_run": true})));
                 }
-                let (changed, settle) = self.act((-9999, -9999), self.policy, |_| Ok(()))?;
+                let t = Instant::now();
+                // What the planner last saw: something that came while it
+                // was thinking ends the wait at once.
+                let known = words_shown(&self.cached);
+                let (mut changed, settle) = self.act((-9999, -9999), self.policy, |_| Ok(()))?;
                 entry["settle_ms"] = json!(settle.round());
                         entry["reaction_ms"] = json!(self.last_reaction.map(|r| r.round()));
-                Ok(Next::Ok(json!({"ok": true, "screen_changed_percent": round1(changed)})))
+                let limit = Duration::from_secs(a["seconds"].as_u64().unwrap_or(0).min(120));
+                if self.game || limit.is_zero() {
+                    return Ok(Next::Ok(json!({"ok": true, "screen_changed_percent": round1(changed)})));
+                }
+                // With seconds given it lasts that long, or until a text in
+                // the app or a good part of its window is another one.
+                let start = self.last_before.take();
+                let mut seen = false;
+                loop {
+                    let els = self.d.elements();
+                    if words_shown(&els) != known {
+                        self.cached = els;
+                        seen = true;
+                    } else if let Some(b) = &start {
+                        let now = self.d.grab()?;
+                        // Only the app's own windows: a video elsewhere is
+                        // not what the wait is for.
+                        let app = self.d.front_app().unwrap_or_default();
+                        let sc = self.scale;
+                        seen = self.d.app_windows(&app).iter().any(|r| {
+                            let px = ((r[0].max(0.0) * sc) as usize, (r[1].max(0.0) * sc) as usize, (r[2] * sc) as usize, (r[3] * sc) as usize);
+                            vision::changed_in(b, &now, px) >= 0.03
+                        });
+                    }
+                    if seen {
+                        // Let it finish drawing before the next look.
+                        changed = changed.max(self.act((-9999, -9999), self.policy, |_| Ok(()))?.0);
+                        break;
+                    }
+                    if self.ctl.stopped() {
+                        return Ok(Next::End(Outcome::Stopped, "Stopped".into()));
+                    }
+                    if t.elapsed() >= limit || self.ctl.has_said() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(400).min(limit.saturating_sub(t.elapsed())));
+                }
+                let mut r = json!({"ok": true, "changed": seen, "waited_seconds": round1(t.elapsed().as_secs_f64()), "screen_changed_percent": round1(changed)});
+                if !seen {
+                    r["note"] = json!("nothing new showed in that time; if the request depends on something still to come, wait again");
+                }
+                Ok(Next::Ok(r))
             }
             "done" => {
                 let summary = a["summary"].as_str().unwrap_or("").to_string();
@@ -2857,6 +3139,26 @@ impl Run<'_> {
                     if !report.is_empty() {
                         evidenced = true;
                         self.t.evidenced_dones += 1;
+                    }
+                }
+                // A page that tells Accessibility nothing cannot bear out a
+                // result, a number or a name. The planner looks at a new
+                // picture once; after that the task ends saying that it
+                // could not be confirmed, never as done.
+                if mode == Mode::Act && self.t.actions > 0 {
+                    let named = a["check_label"].as_str().is_some_and(|l| !l.trim().is_empty()) && a["expect"].as_str().is_some_and(|e| !e.trim().is_empty());
+                    let unproven = named
+                        || self.unconfirmed
+                        || self.commit.is_some()
+                        || !quoted_names(&summary).is_empty()
+                        || !made_up_numbers(&summary, &format!("{} {} {}", self.cfg.task, self.cfg.recent, self.notebook.known()), &self.seen_text).is_empty();
+                    if unproven && self.page_stays_silent() {
+                        entry["unconfirmed"] = json!(true);
+                        if !std::mem::replace(&mut self.unconfirmed, true) {
+                            return Ok(Next::Failed(json!({"ok": false, "error": "not confirmed: this page gives Oxidive no text to read, so it cannot check your summary. Look closely at the new picture. If it does not plainly show the result, do what is missing or bring up a place that shows it; if it does, call done again."})));
+                        }
+                        let doubt = self.tell("Tôi chưa xác nhận được kết quả này trên màn hình, vì trang không cho tôi đọc chữ. Bạn xem lại giúp nhé.", "I couldn't confirm this on screen, because the page gives me no text to read. Please check it.");
+                        return Ok(Next::End(Outcome::NeedsYou, format!("{} {doubt}", summary.trim_end())));
                     }
                 }
                 // A result the Mac can check itself: the model names where
@@ -2990,12 +3292,15 @@ impl Run<'_> {
             }
             "hover" => {
                 let label = a["label"].as_str().unwrap_or("").to_string();
-                let aim = (a["x"].as_f64().unwrap_or(0.0) / 1000.0 * self.points.0, a["y"].as_f64().unwrap_or(0.0) / 1000.0 * self.points.1);
+                let aim = self.aim_of(a, "x", "y");
                 let (r, _) = self.locate(&label, aim, entry);
                 let (x, y) = match r {
                     Resolved::Click { x, y, .. } => (x, y),
                     Resolved::Refuse { .. } => aim,
                 };
+                if (x, y) == NO_AIM {
+                    return Ok(Next::Failed(json!({"ok": false, "error": format!("not done: no control named {label:?} was found, and no x and y were given")})));
+                }
                 (self.emit)(Event::Aim { kind: "click".into(), caption: format!("Point at {}", safety::short(&label)), x: x - 12.0, y: y - 12.0, w: 24.0, h: 24.0 });
                 if mode != Mode::Act {
                     return Ok(Next::Ok(json!({"ok": true, "dry_run": mode == Mode::DryRun})));
@@ -3208,6 +3513,7 @@ impl Run<'_> {
                     // Where the canvas is, on the 0-999 grid, so the next
                     // strokes can be placed inside it from the start.
                     let g = |v: f64, n: f64| (v / n * 1000.0).round();
+                    let (pw, ph) = (pw * self.grid_scale().0, ph * self.grid_scale().1);
                     r["canvas_on_grid"] = json!({"x": g(e.x, pw), "y": g(e.y, ph), "w": g(e.w, pw), "h": g(e.h, ph)});
                 }
                 if changed < 0.05 {
@@ -3508,7 +3814,7 @@ impl Run<'_> {
     /// Whether the front app's windows look the same after this action as
     /// after the one before (under 0.5% of sampled pixels differ).
     fn window_unchanged(&mut self) -> bool {
-        let (Some(a), Some(b)) = (self.prev_after.as_ref(), self.last_after.as_ref()) else { return false };
+        let (Some(a), Some(b)) = (self.last_before.as_ref(), self.last_after.as_ref()) else { return false };
         let app = self.d.front_app().unwrap_or_default();
         let wins = self.d.app_windows(&app);
         if wins.is_empty() {
@@ -3568,6 +3874,10 @@ impl Run<'_> {
         }
         let pressable = |e: &Element| matches!(e.role.as_str(), "AXButton" | "AXLink" | "AXMenuItem" | "AXMenuButton" | "AXPopUpButton" | "AXCheckBox" | "AXRadioButton" | "AXSwitch");
         let mut hits: Vec<Element> = focused.filter(|e| pressable(e)).cloned().into_iter().collect();
+        // A page that hides its words: Return could press any button of it.
+        if ret && !self.game && focused.is_none_or(|e| e.role == "AXWebArea") && is_browser(&self.d.front_app().unwrap_or_default()) && crate::target::silent_page(&self.d.elements()) {
+            return Some(Element { role: UNSEEN.into(), name: keys.into(), x: -1.0, y: -1.0, ..Default::default() });
+        }
         if ret && !self.game {
             let name = focused.map(|e| e.name.trim().to_lowercase()).unwrap_or_default();
             let search = focused.is_some_and(|e| e.role == "AXSearchField" || crate::target::editable(e) && ["search", "find", "tìm", "address and search", "smart search"].iter().any(|w| name.starts_with(w)));
@@ -3649,6 +3959,19 @@ impl Run<'_> {
                 false
             }
         }
+    }
+
+    /// Whether the page names nothing that is on it, now and for the next two
+    /// seconds: one that is still loading gets that time to show its text.
+    fn page_stays_silent(&mut self) -> bool {
+        let t = Instant::now();
+        while crate::target::silent_page(&self.d.elements()) {
+            if t.elapsed() >= Duration::from_secs(2) || self.ctl.stopped() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        false
     }
 
     /// Read `label` back and whether it shows `expect`: (shows, what it
@@ -3960,7 +4283,7 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
             vision::draw_box(&mut f, ((b.0 * s) as usize, (b.1 * s) as usize, (b.2 * s) as usize, (b.3 * s) as usize), (6.0 * s) as usize);
         }
         let (width, quality) = self.look_override.unwrap_or((self.cfg.width, 60));
-        let jpeg = vision::encode_jpeg(&f, None, width, quality)?;
+        let jpeg = if square_look(self.cfg.square_look, &self.planner.url) && self.look_override.is_none() { vision::encode_square(&f, width, quality)? } else { vision::encode_jpeg(&f, None, width, quality)? };
         // For debugging what the planner sees: OXIDIVE_DUMP_FRAMES=<dir>.
         if let Some(dir) = std::env::var_os("OXIDIVE_DUMP_FRAMES") {
             let _ = std::fs::write(std::path::Path::new(&dir).join(format!("look-{:03}.jpg", self.t.looks)), &jpeg);
@@ -4704,7 +5027,13 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
                         // The model answered aloud instead of calling done: a
                         // statement after some work is a result, a question
                         // or silence needs the user.
-                        let s = said.trim();
+                        // The command-line planners judge the whole reply:
+                        // their words may quote such text.
+                        let mut s = said.trim().to_string();
+                        if crate::cli_planner::parse(&self.planner.url).is_none() && crate::cli_planner::broken_action(&s) {
+                            s.clear();
+                            said.clear();
+                        }
                         if s.is_empty() {
                             // A silent end of turn mid-task is a lapse, not an
                             // answer: nudge the model with a fresh look, twice at most.
@@ -4719,12 +5048,13 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
                             return Ok((Outcome::NeedsYou, "The planner stopped without finishing.".into()));
                         }
                         let outcome = if self.t.actions > 0 && !s.ends_with('?') { Outcome::Done } else { Outcome::NeedsYou };
-                        return Ok((outcome, s.to_string()));
+                        return Ok((outcome, s));
                     }
                     live::Event::Calls(calls) => {
                         acted = true;
                         // Progress: dropped connections before this do not count.
                         reconnects = 0;
+                        nudges = 0;
                         said.clear();
                         let think = ms(waiting_since.elapsed());
                         self.t.looks += 1;
@@ -4828,7 +5158,10 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
                             self.t.actions += 1;
                             let quick = |c: &FnCall| matches!(c.name.as_str(), "stroke" | "key" | "type_text" | "mouse") && c.args["expect"].as_str().is_none_or(|e| e.trim().is_empty());
                             self.batch_more = quick(call) && calls.get(i + 1).is_some_and(quick);
-                            let next = self.execute(call, think);
+                            let next = match self.off_the_square(call) {
+                                Ok(moved) => self.execute(moved.as_ref().unwrap_or(call), think),
+                                Err(why) => Ok(Next::Failed(json!({"ok": false, "error": why}))),
+                            };
                             self.batch_more = false;
                             match next? {
                                 // An action that says what should show after it is
@@ -5164,6 +5497,7 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         scale,
         pointer: None,
         refusals: Vec::new(),
+        asked_words: false,
         cached: Vec::new(),
         off_view: Vec::new(),
         fresh: None,
@@ -5183,6 +5517,7 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         seen_text: String::new(),
         notebook: cfg.notebook.clone(),
         quotes_checked: false,
+        unconfirmed: false,
         typed_missing: None,
         commit: None,
         last_field: None,
@@ -5202,8 +5537,10 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         look_override: None,
         repeats: 0,
         same_in_a_row: 0,
+        pages_seen: Default::default(),
         recent_sigs: std::collections::VecDeque::new(),
         failed_tries: 0,
+        empty_in_a_row: 0,
         sent_names: (String::new(), Vec::new()),
         ran_at: None,
         zoom_next: None,
@@ -5213,8 +5550,9 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         web_sent: String::new(),
         web_error: String::new(),
         web_on: !cfg.game && web_ok,
+        last_before: None,
         last_after: None,
-        prev_after: None,
+        last_moved: 0.0,
         text_after: None,
         ax_deaf: Default::default(),
         text_lane: text_lane(),

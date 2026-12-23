@@ -614,6 +614,8 @@ impl Live {
 #[derive(Clone)]
 pub enum Turn {
     Heard(String),
+    /// Words, and the end of the turn.
+    Said(String),
     Calls(Vec<(String, Value)>),
     Close,
 }
@@ -742,6 +744,11 @@ fn mock_talk(mut ws: WebSocket<TcpStream>, conn: usize, rec: &Mutex<Vec<Value>>,
         }
         match script.get(g.0) {
             None | Some(Turn::Heard(_)) => {
+                let _ = ws.send(over());
+            }
+            Some(Turn::Said(t)) => {
+                g.0 += 1;
+                let _ = ws.send(Message::Text(json!({"serverContent": {"outputTranscription": {"text": t}}}).to_string().into()));
                 let _ = ws.send(over());
             }
             Some(Turn::Close) => {

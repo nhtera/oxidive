@@ -580,6 +580,7 @@ fn run(args: &[String], fake: bool) -> Result<()> {
         "task": task, "mode": mode,
         "speed": arg(args, "--speed").unwrap_or_else(|| "balanced".into()),
         "width": arg(args, "--width").and_then(|w| w.parse::<usize>().ok()).unwrap_or(512),
+        "square_look": args.iter().any(|a| a == "--square-look"),
         "frame_in_stream": arg(args, "--frame-in").as_deref() != Some("response"),
         "max_actions": arg(args, "--max-actions").and_then(|w| w.parse::<usize>().ok()).unwrap_or(40),
         "pointer_cmd": std::env::var("OXIDIVE_POINTER").unwrap_or_default(),

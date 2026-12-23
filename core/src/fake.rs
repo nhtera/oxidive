@@ -79,6 +79,8 @@ pub struct FakeDesktop {
     /// The app that owns every point (a privacy prompt's helper), if set.
     pub owner: Option<String>,
     pub size: (usize, usize),
+    /// Pixels per point of the pretend screen's pictures (2: Retina).
+    pub pixels: usize,
     pub elements: Vec<Element>,
     /// What the page shows once `hold_shown` is set (a total that changes
     /// while a card waits for the user).
@@ -103,6 +105,14 @@ pub struct FakeDesktop {
     pub quit: Vec<String>,
     /// Actions change nothing on screen (to test the stuck detector).
     pub static_screen: bool,
+    /// Every action is answered, and a moment later the screen is the one
+    /// from before again (a next question that looks like the last one).
+    pub same_again: bool,
+    /// The pages an action opens, one after the other, from the start again
+    /// after the last.
+    pub pages: Vec<Vec<Element>>,
+    page_at: usize,
+    back_at: usize,
     /// VS Code: says yes to text through Accessibility, shows nothing, and
     /// reports an empty field whatever it holds.
     pub ax_deaf: bool,
@@ -156,6 +166,7 @@ impl FakeDesktop {
         let el = |role: &str, name: &str, x: f64, y: f64| Element { role: role.into(), name: name.into(), x, y, w: 120.0, h: 30.0, ..Default::default() };
         Self {
             shot: None,
+            pixels: 1,
             in_front: None,
             focus_from: None,
             page: None,
@@ -194,6 +205,10 @@ impl FakeDesktop {
             quit_after_types: None,
             quit: Vec::new(),
             static_screen: false,
+            same_again: false,
+            pages: Vec::new(),
+            page_at: 0,
+            back_at: 0,
             ax_deaf: false,
             set_values: Vec::new(),
             typed: Vec::new(),
@@ -223,10 +238,15 @@ impl FakeDesktop {
     }
 
     fn changed(&mut self) {
+        if !self.pages.is_empty() {
+            self.elements = self.pages[self.page_at % self.pages.len()].clone();
+            self.page_at += 1;
+        }
         if self.static_screen {
             return;
         }
         self.version = self.version.wrapping_add(1);
+        self.back_at = self.grabs + 3;
     }
 }
 
@@ -271,6 +291,9 @@ impl Desktop for FakeDesktop {
     fn grab(&mut self) -> Result<Frame> {
         self.answer_click();
         self.grabs += 1;
+        if self.same_again && self.grabs > self.back_at {
+            self.version = 0;
+        }
         if self.user_moves_on_look == Some(self.grabs) {
             std::thread::sleep(std::time::Duration::from_millis(5));
             self.user_moved_at = Some(std::time::Instant::now());
@@ -279,7 +302,7 @@ impl Desktop for FakeDesktop {
             let i = i.to_rgba8();
             return Ok(Frame { w: i.width() as usize, h: i.height() as usize, data: i.into_raw(), bgra: false });
         }
-        let (w, h) = self.size;
+        let (w, h) = (self.size.0 * self.pixels, self.size.1 * self.pixels);
         let at = self.page.as_ref().and_then(|p| p.lock().ok().map(|p| (p.pos as i64 % 251) as u8)).unwrap_or(0);
         let f = Frame { w, h, data: vec![self.version.wrapping_add(at); w * h * 4], bgra: false };
         Ok(f)
