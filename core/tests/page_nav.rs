@@ -22,6 +22,7 @@ impl Browser {
         let dir = std::env::temp_dir().join(format!("oxidive-page-nav-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let child = Command::new(chrome)
+            .args(std::env::var("CHROME_ARGS").unwrap_or_default().split_whitespace())
             .args(["--headless=new", "--no-first-run", "--mute-audio", "--use-mock-keychain", "--remote-debugging-port=0", "--window-size=1200,900"])
             .arg(format!("--user-data-dir={}", dir.display()))
             .arg("about:blank")

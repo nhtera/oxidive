@@ -96,6 +96,8 @@ final class Store: ObservableObject {
     @Published var hold: String?
     /// "confirm" (Go or Cancel) or "needs_you" (Continue or Stop).
     @Published var holdKind = "confirm"
+    /// What the held click spends, when it is a payment.
+    @Published var holdPay: Pay?
     @Published var aim: Aim?
     @Published var sharing = false
     @Published var receipt: Receipt?
@@ -304,6 +306,7 @@ final class Store: ObservableObject {
             if mode != .guide && (aim?.kind ?? "") != "guide" { ink.removeAll() }
         case "hold":
             holdKind = e["kind"] as? String ?? "confirm"
+            holdPay = Pay(e["pay"])
             hold = e["text"] as? String
         case "planner":
             let p = Planner(model: e["model"] as? String ?? "", name: e["name"] as? String ?? "", via: e["via"] as? String ?? "")

@@ -28,6 +28,9 @@ To read a setting, read its value from visible_controls; never click a slider, s
 In Guide mode, show each step with draw (circle, arrow or highlight, with a short note) and then click it the way the user would; the user does the clicking. \
 Each look comes with frontmost_app and visible_controls, the names Accessibility reports for what is on screen (with = value for the state of sliders, switches, checkboxes and pop-ups; 1 means on): each control has a row number in brackets ([12] Save). To click a control in that list, give its row number as row, with its name as label; leave x and y out. Use label with x and y only for a spot that is not in the list (a canvas, a picture). If a click is refused, pick another row from the list.";
 
+/// Added when files can be worked on directly.
+const FILES: &str = " To make folders, or to copy, move, rename or sort files, call files with full paths instead of clicking through Finder; list the folder first when you do not know the names. When files calls are the last part of the request, put done after them in the same reply. Work in Finder only when the user asks to see it done there or says how (drag it, right-click it), or when files refuses the place.";
+
 pub(super) const GAME: &str = " GAME MODE: the screen is a real-time game that never stops moving, and each of your looks takes about a second, too slow to react to it. \
 Do not try to time single key presses against moving obstacles. For anything that needs a reaction, call reflex with the player's colour (player_color) so the Mac finds the player itself and watches the space just ahead of it, and the key to press. With player_color it runs until the game stops moving (game over), up to 5 minutes, so leave seconds out. Pass start_key (the key that starts the game) so the game starts and is watched in the same step. \
 The Mac then presses the key every time something enters the box, much faster than you can; afterwards you get a fresh look and the counts. \
@@ -53,6 +56,14 @@ pub fn declarations_for(game: bool) -> Value {
         if matches!(d["name"].as_str(), Some("click" | "key" | "type_text" | "open_app" | "open_url" | "scroll" | "drag" | "set_value" | "window")) {
             d["parameters"]["properties"]["expect"] = json!({"type": "STRING", "description": "Optional: a short text that should show after this action (a window title, a control's name). The next action in the same reply runs only if it shows."});
         }
+    }
+    if crate::files::on()
+        && let Some(a) = v.as_array_mut()
+    {
+        let s = json!({"type": "STRING"});
+        a.push(json!({"name": "files", "behavior": "BLOCKING",
+            "description": "Work on files and folders directly, without Finder: op list (what is in a folder, newest first), new_folder (makes paths), copy, move (paths into the folder to; name renames on the way) or rename (one path, its new name). paths are full paths (~ is fine), and * in the last part stands for any characters (~/Downloads/*.pdf). Many files go in one call. It never overwrites and never deletes, and the user can undo it. Many files wait for the user's yes on a card by itself: do not ask first, and do not split the work to avoid it. Its result is exact: it needs no check on the screen.",
+            "parameters": {"type": "OBJECT", "properties": {"op": {"type": "STRING", "enum": ["list", "new_folder", "copy", "move", "rename"]}, "paths": {"type": "ARRAY", "items": s}, "to": s, "name": s}, "required": ["op", "paths"]}}));
     }
     // A game met on the way: the planner asks for the game tools itself.
     if let Some(a) = v.as_array_mut() {
@@ -88,7 +99,8 @@ pub fn declarations_for(game: bool) -> Value {
 
 pub(super) fn system_for(game: bool) -> String {
     let system = if super::text_lane() { text_lane_system() } else { SYSTEM.to_string() };
-    if game { format!("{system}{GAME}") } else { system }
+    let files = if crate::files::on() { FILES } else { "" };
+    if game { format!("{system}{files}{GAME}") } else { format!("{system}{files}") }
 }
 
 /// The text lane's advice for key-played turn-based games: no corner
@@ -138,8 +150,8 @@ pub(super) fn base_declarations() -> Value {
     };
     let (i, s) = (json!({"type": "INTEGER"}), json!({"type": "STRING"}));
     json!([
-        f("click", "Click a control. count 2 double-clicks (open a file or folder in Finder, select a word); button right opens its context menu, middle opens a link in a new tab. modifiers holds keys during the click: cmd adds a file to a selection or opens a link in a background tab, shift selects a range, option and ctrl as apps define.",
-          json!({"row": i, "label": s, "x": i, "y": i, "count": i, "button": {"type": "STRING", "enum": ["left", "right", "middle"]}, "modifiers": {"type": "ARRAY", "items": {"type": "STRING", "enum": ["cmd", "shift", "option", "ctrl"]}}}), &["label"]),
+        f("click", "Click a control. count 2 double-clicks (open a file or folder in Finder, select a word); button right opens its context menu, middle opens a link in a new tab. modifiers holds keys during the click: cmd adds a file to a selection or opens a link in a background tab, shift selects a range, option and ctrl as apps define. Set commits true when the picture shows that this click places an order, pays, sends or deletes.",
+          json!({"row": i, "label": s, "x": i, "y": i, "commits": {"type": "BOOLEAN"}, "count": i, "button": {"type": "STRING", "enum": ["left", "right", "middle"]}, "modifiers": {"type": "ARRAY", "items": {"type": "STRING", "enum": ["cmd", "shift", "option", "ctrl"]}}}), &["label"]),
         f("hover", "Move the pointer over a control without clicking, for menus that open on hover, tooltips or controls that appear on hover, then look again.",
           json!({"label": s, "x": i, "y": i}), &["label", "x", "y"]),
         f("choose_file", "When an Open, Upload or Attach file dialog is showing, pick a file by its full path in one step (it goes to the path and opens it): path such as ~/Desktop/clip.mp4.", json!({"path": s}), &["path"]),

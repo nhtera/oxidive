@@ -9,6 +9,9 @@ func L(_ en: String) -> String {
     for verb in ["Waiting for", "Right-click", "Double-click", "Click", "Type", "Press", "Open"] where en.hasPrefix(verb + " ") {
         if let t = Lang.vi[verb] { return t + en.dropFirst(verb.count) }
     }
+    for changed in ["The amount changed.", "The payment method changed."] where en.hasPrefix(changed + " ") {
+        if let t = Lang.vi[changed] { return t + " " + L(String(en.dropFirst(changed.count + 1))) }
+    }
     if en.hasPrefix("Your turn: ") { return "Bạn làm bước này: " + L(String(en.dropFirst(11))) }
     return en
 }
@@ -24,6 +27,12 @@ enum Lang {
 
     static let vi: [String: String] = [
         "Needs you:": "Cần bạn:",
+        "Total": "Tổng tiền",
+        "Price shown": "Giá đang hiện",
+        "was": "trước đó",
+        "Could not read the amount. Check the page before you go on.": "Không đọc được số tiền. Xem lại trang trước khi đồng ý.",
+        "The amount changed.": "Số tiền đã đổi.",
+        "The payment method changed.": "Cách trả tiền đã đổi.",
         "Answer in the box below, or do it yourself on screen, then press Continue.": "Trả lời ở ô bên dưới, hoặc tự làm trên màn hình rồi bấm Tiếp tục.",
         "Going ahead in %d s. Press Cancel to stop it.": "Sẽ làm sau %d giây. Bấm Huỷ để dừng.",
         "Oxidive waits for you. It never goes ahead on its own.": "Oxidive đang chờ bạn và sẽ không tự làm tiếp.",
@@ -32,11 +41,11 @@ enum Lang {
         "Go": "Làm đi",
         "%d looks · %d actions · %.1f s": "%d lần nhìn · %d thao tác · %.1f s",
         "nothing to undo": "không thể hoàn tác",
-        "Undo covers typing and switches only": "chỉ hoàn tác chữ gõ, công tắc",
+        "Undo covers typing, switches and files only": "chỉ hoàn tác chữ gõ, công tắc, file",
         "Copy the answer": "Sao chép câu trả lời",
         "Details: every step of this task": "Chi tiết: từng bước của việc này",
         "Save as a recipe: next time, typing its name repeats these steps without the model": "Lưu thành công thức: lần sau gõ tên là làm lại các bước này, không cần model",
-        "Undo typing and switches": "Hoàn tác phần gõ chữ và công tắc",
+        "Undo typing, switches and files": "Hoàn tác phần gõ chữ, công tắc và file",
         "Undo this task": "Hoàn tác việc này",
         "Listening…": "Đang nghe…",
         "No sound from the microphone": "Micro không có tiếng",

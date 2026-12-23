@@ -14,6 +14,7 @@ use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Se
 use crate::desktop::Desktop;
 
 mod nav;
+mod view;
 use crate::target::Element;
 use crate::vision::Frame;
 
@@ -217,6 +218,27 @@ impl Desktop for MacDesktop {
                 return Some(false);
             }
             Some(crate::target::hit_matches(&describe(h.as_CFTypeRef() as AXUIElementRef), el))
+        }
+    }
+
+    fn bring_into_view(&mut self, el: &Element) -> crate::desktop::View {
+        unsafe {
+            if !AXIsProcessTrusted() {
+                return crate::desktop::View::Seen;
+            }
+            let Ok(app) = front_app_element() else { return crate::desktop::View::Seen };
+            let app = app.as_CFTypeRef() as AXUIElementRef;
+            let Some(w) = copy_attr(app, "AXFocusedWindow").or_else(|| copy_attr(app, "AXMainWindow")) else { return crate::desktop::View::Seen };
+            view::bring(&w, el, |x, y| self.gate(To::Point(x, y)).is_ok())
+        }
+    }
+
+    fn select_field(&mut self) -> Result<bool> {
+        self.gate(To::Keys)?;
+        unsafe {
+            let Ok(app) = front_app_element() else { return Ok(false) };
+            let Some(f) = copy_attr(app.as_CFTypeRef() as AXUIElementRef, "AXFocusedUIElement") else { return Ok(false) };
+            Ok(view::select_all(f.as_CFTypeRef() as AXUIElementRef))
         }
     }
 
@@ -931,6 +953,54 @@ impl Desktop for MacDesktop {
         }
     }
 
+    fn field_text(&mut self, app: &str, window: &str) -> Option<String> {
+        self.gate_open(app).ok()?;
+        unsafe {
+            let a = CFType::wrap_under_create_rule(AXUIElementCreateApplication(pid_of(app)?) as CFTypeRef);
+            let a = a.as_CFTypeRef() as AXUIElementRef;
+            AXUIElementSetMessagingTimeout(a, 1.0);
+            raise_window(a, window).ok()?;
+            let f = text_field(a)?;
+            copy_attr(f.as_CFTypeRef() as AXUIElementRef, "AXValue").filter(|v| v.instance_of::<CFString>()).map(|v| CFString::wrap_under_get_rule(v.as_CFTypeRef() as CFStringRef).to_string())
+        }
+    }
+
+    fn replace_text(&mut self, app: &str, at: usize, len: usize, with: &str) -> Result<()> {
+        self.gate_open(app)?;
+        let pid = pid_of(app).with_context(|| format!("{app} is not running"))?;
+        unsafe {
+            let a = CFType::wrap_under_create_rule(AXUIElementCreateApplication(pid) as CFTypeRef);
+            let f = text_field(a.as_CFTypeRef() as AXUIElementRef).context("no text field in use")?;
+            let f = f.as_CFTypeRef() as AXUIElementRef;
+            let units = || string_attr(f, "AXValue").encode_utf16().collect::<Vec<u16>>();
+            let mut want = units();
+            if at + len > want.len() {
+                bail!("the text is shorter now");
+            }
+            want.splice(at..at + len, with.encode_utf16());
+            let range = core_foundation::base::CFRange { location: at as isize, length: len as isize };
+            let v = accessibility_sys::AXValueCreate(accessibility_sys::kAXValueTypeCFRange, &range as *const _ as *const std::ffi::c_void);
+            if v.is_null() {
+                bail!("no text range");
+            }
+            let v = CFType::wrap_under_create_rule(v as CFTypeRef);
+            // Never write before the right words are the selected ones.
+            let picked = AXUIElementSetAttributeValue(f, CFString::new("AXSelectedTextRange").as_concrete_TypeRef(), v.as_CFTypeRef()) == kAXErrorSuccess;
+            let now = units();
+            if !picked || at + len > now.len() || string_attr(f, "AXSelectedText").encode_utf16().ne(now[at..at + len].iter().copied()) {
+                bail!("{app} did not select the words");
+            }
+            AXUIElementSetAttributeValue(f, CFString::new("AXSelectedText").as_concrete_TypeRef(), CFString::new(with).as_CFTypeRef());
+            for _ in 0..10 {
+                if units() == want {
+                    return Ok(());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(30));
+            }
+            bail!("{app} did not change the text")
+        }
+    }
+
     fn undo_in(&mut self, app: &str, window: &str) -> Result<()> {
         self.gate_open(app)?;
         let pid = pid_of(app).with_context(|| format!("{app} is not running"))?;
@@ -938,18 +1008,7 @@ impl Desktop for MacDesktop {
             let a = CFType::wrap_under_create_rule(AXUIElementCreateApplication(pid) as CFTypeRef);
             let a = a.as_CFTypeRef() as AXUIElementRef;
             AXUIElementSetMessagingTimeout(a, 1.0);
-            // Bring the exact window forward inside its app.
-            if !window.is_empty() {
-                if let Some(ws) = copy_attr(a, "AXWindows").filter(|v| v.instance_of::<CFArray>()) {
-                    let arr: CFArray<CFType> = CFArray::wrap_under_get_rule(ws.as_CFTypeRef() as CFArrayRef);
-                    let found = arr.iter().find(|w| string_attr(w.as_CFTypeRef() as AXUIElementRef, "AXTitle") == window);
-                    let Some(w) = found else { bail!("the window {window:?} is gone") };
-                    let w = w.as_CFTypeRef() as AXUIElementRef;
-                    AXUIElementPerformAction(w, CFString::new("AXRaise").as_concrete_TypeRef());
-                    let yes = core_foundation::boolean::CFBoolean::true_value();
-                    AXUIElementSetAttributeValue(w, CFString::new("AXMain").as_concrete_TypeRef(), yes.as_CFTypeRef());
-                }
-            }
+            raise_window(a, window)?;
             // Find Edit > Undo… in the app's own menu bar and press it.
             let bar = copy_attr(a, "AXMenuBar").context("the app has no menu bar")?;
             let mut items = Vec::new();
@@ -1388,6 +1447,36 @@ fn web_engine(pid: i32) -> bool {
     c || e
 }
 
+/// Bring the exact window forward inside its app.
+unsafe fn raise_window(app: AXUIElementRef, title: &str) -> Result<()> {
+    if title.is_empty() {
+        return Ok(());
+    }
+    unsafe {
+        if let Some(ws) = copy_attr(app, "AXWindows").filter(|v| v.instance_of::<CFArray>()) {
+            let arr: CFArray<CFType> = CFArray::wrap_under_get_rule(ws.as_CFTypeRef() as CFArrayRef);
+            let found = arr.iter().find(|w| string_attr(w.as_CFTypeRef() as AXUIElementRef, "AXTitle") == title);
+            let Some(w) = found else { bail!("the window {title:?} is gone") };
+            let w = w.as_CFTypeRef() as AXUIElementRef;
+            AXUIElementPerformAction(w, CFString::new("AXRaise").as_concrete_TypeRef());
+            let yes = core_foundation::boolean::CFBoolean::true_value();
+            AXUIElementSetAttributeValue(w, CFString::new("AXMain").as_concrete_TypeRef(), yes.as_CFTypeRef());
+        }
+    }
+    Ok(())
+}
+
+/// The text field an app has in use, never one for a password.
+unsafe fn text_field(app: AXUIElementRef) -> Option<CFType> {
+    unsafe {
+        let f = copy_attr(app, "AXFocusedUIElement")?;
+        let e = f.as_CFTypeRef() as AXUIElementRef;
+        let role = string_attr(e, "AXRole");
+        let ok = role != "AXSecureTextField" && string_attr(e, "AXSubrole") != "AXSecureTextField" && (role.contains("Text") || role == "AXComboBox");
+        ok.then_some(f)
+    }
+}
+
 unsafe fn string_attr(el: AXUIElementRef, name: &str) -> String {
     unsafe {
         copy_attr(el, name)
@@ -1607,7 +1696,15 @@ unsafe fn has_action(el: AXUIElementRef, action: &str) -> bool {
 }
 
 /// Pid of a running app by its name, through `lsappinfo`.
+/// Of two running apps of one name (two Chromes) the one in front is meant:
+/// asking by name alone gave the windows of the other one.
 fn pid_of(app: &str) -> Option<i32> {
+    if let Ok(pid) = front_pid() {
+        let front = unsafe { CFType::wrap_under_create_rule(AXUIElementCreateApplication(pid) as CFTypeRef) };
+        if !app.is_empty() && unsafe { string_attr(front.as_CFTypeRef() as AXUIElementRef, "AXTitle") } == app {
+            return Some(pid);
+        }
+    }
     let out = std::process::Command::new("lsappinfo").args(["info", "-only", "pid", app]).output().ok()?;
     String::from_utf8_lossy(&out.stdout).rsplit('=').next().and_then(|v| v.trim().parse().ok())
 }

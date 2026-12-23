@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use serde_json::json;
 
-use super::{Control, Next, Run, is_browser, ms};
+use super::{Control, Next, Run, is_browser, ms, run_undo};
 use crate::chrome;
 use crate::desktop::{Area, Wheel};
 use crate::live::FnCall;
@@ -292,7 +292,13 @@ impl Run<'_> {
 
     /// "Hoàn tất" may be a misheard "hoàn tác": ask, and take "ừ" for yes.
     pub(super) fn undo_question(&mut self, words: &str) -> Result<Option<(Outcome, String)>> {
-        if self.cfg.undo_asked && !self.hands_free() && crate::instant::yes(words) {
+        let yes = self.cfg.undo_asked && !self.hands_free() && crate::instant::yes(words);
+        if (yes || crate::instant::is_undo(words)) && self.undoes_files() {
+            (self.emit)(Event::Heard { text: words.trim().into(), done: true, command: Some(words.trim().into()), task: true });
+            // "Ừ" has answered the question already.
+            return self.undo_files(yes).map(Some);
+        }
+        if yes {
             self.heard = words.into();
             return self.spoken_shortcut("cmd+z").map(Some);
         }
@@ -302,6 +308,34 @@ impl Run<'_> {
         (self.emit)(Event::Heard { text: words.trim().into(), done: true, command: None, task: true });
         (self.emit)(Event::MaybeUndo { text: words.trim().into() });
         Ok(Some((Outcome::Stopped, String::new())))
+    }
+
+    /// The task just before this one worked on files.
+    pub(super) fn undoes_files(&self) -> bool {
+        self.cfg.mode == Mode::Act && !self.cfg.last_files.is_empty()
+    }
+
+    /// "Hoàn tác" right after such a task does what its Undo button does. Two
+    /// minutes later the words may as well mean the app in front: a card asks,
+    /// and after a no nothing is pressed there either.
+    pub(super) fn undo_files(&mut self, sure: bool) -> Result<(Outcome, String)> {
+        if self.cfg.last_files_old && !sure {
+            let n = self.cfg.last_files.iter().filter(|s| s.is_file()).count();
+            let ask = self.tell(&format!("Hoàn tác việc với file trước đó ({n} thay đổi)?"), &format!("Undo the earlier work on files ({n} changes)?"));
+            if self.wait_card("confirm_unchecked", &ask, [0.0; 4]) != Some(true) {
+                return Ok((Outcome::Stopped, self.tell("Không hoàn tác gì", "Nothing was undone")));
+            }
+        }
+        self.state(State::Acting, self.tell("Đang hoàn tác", "Undoing"));
+        self.t.actions += 1;
+        let steps = self.cfg.last_files.clone();
+        let said = run_undo(&steps, self.d, self.emit)?;
+        let done = said.split(' ').nth(1).unwrap_or("0").to_string();
+        let ok = done != "0";
+        let part = if said.contains(';') { "; phần còn lại đã thay đổi nên giữ nguyên" } else { "" };
+        let said = self.tell(&format!("Đã hoàn tác {done} thay đổi{part}"), &said);
+        (self.emit)(Event::Step { entry: json!({"action": "undo", "args": {"steps": steps.len()}, "result": {"ok": ok, "text": &said}}) });
+        Ok((if ok { Outcome::Done } else { Outcome::Failed }, said))
     }
 
     /// "Hoàn tác", "undo": one key press in the app in front, behind the same

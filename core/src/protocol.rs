@@ -117,6 +117,14 @@ pub struct TaskConfig {
     /// for this turn: "ừ" is the answer.
     #[serde(default)]
     pub undo_asked: bool,
+    /// How to reverse the task before this one, when it worked on files:
+    /// "hoàn tác" then means those, not a key press. Filled in by the core,
+    /// never by the app.
+    #[serde(skip)]
+    pub last_files: Vec<UndoStep>,
+    /// That was a while ago: "hoàn tác" asks first which undo is meant.
+    #[serde(skip)]
+    pub last_files_old: bool,
     /// Play the model's voice; the transcript is shown either way.
     #[serde(default)]
     pub speak: bool,
@@ -349,6 +357,51 @@ pub struct Receipt {
     pub reconnects: usize,
 }
 
+/// A field's text before and after some typing.
+#[derive(Clone, PartialEq)]
+pub struct Typed {
+    pub before: String,
+    pub after: String,
+}
+
+impl std::fmt::Debug for Typed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Typed({} to {} characters)", self.before.chars().count(), self.after.chars().count())
+    }
+}
+
+impl Typed {
+    /// What to take out of the text as it is now, and what to put back there:
+    /// (start, length, old words) in UTF-16 units, as Accessibility counts.
+    /// `None` when the typed words are no longer there as they were typed.
+    pub fn reverse(&self, now: &str) -> Option<(usize, usize, String)> {
+        let (b, a): (Vec<char>, Vec<char>) = (self.before.chars().collect(), self.after.chars().collect());
+        let head = b.iter().zip(&a).take_while(|(x, y)| x == y).count();
+        let tail = b[head..].iter().rev().zip(a[head..].iter().rev()).take_while(|(x, y)| x == y).count();
+        let (new, old): (String, String) = (a[head..a.len() - tail].iter().collect(), b[head..b.len() - tail].iter().collect());
+        let units = |s: &str| s.encode_utf16().count();
+        if now == self.after {
+            return Some((a[..head].iter().map(|c| c.len_utf16()).sum(), units(&new), old));
+        }
+        // The user wrote something since: only words that are found once, with
+        // what stood before them.
+        if new.trim().is_empty() {
+            return None;
+        }
+        let lead: String = a[head.saturating_sub(12)..head].iter().collect();
+        let want = format!("{lead}{new}");
+        let mut at = now.match_indices(&want).map(|(i, _)| i);
+        let i = at.next().filter(|_| at.next().is_none())? + lead.len();
+        Some((units(&now[..i]), units(&new), old))
+    }
+}
+
+impl UndoStep {
+    pub fn is_file(&self) -> bool {
+        matches!(self, UndoStep::MoveBack { .. } | UndoStep::RemoveCopy { .. } | UndoStep::RemoveFolder { .. })
+    }
+}
+
 /// One step that reverses one change.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -359,9 +412,19 @@ pub enum UndoStep {
         combo: String,
         #[serde(default)]
         window: String,
+        /// The field's text around this typing. Kept in memory only: never
+        /// sent, written down or logged.
+        #[serde(skip)]
+        text: Option<Typed>,
     },
     /// Click a switch or checkbox again, if it is still there under this name.
     Toggle { app: String, name: String, x: f64, y: f64 },
+    /// A file that was moved or renamed goes back, if its place is free.
+    MoveBack { from: String, to: String },
+    /// A copy goes to the Trash, if nobody changed it since.
+    RemoveCopy { path: String, stamp: String },
+    /// A folder that was made goes, if it is empty.
+    RemoveFolder { path: String },
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -381,7 +444,17 @@ pub enum Event {
     /// `kind` is "confirm" (Go or Cancel; "confirm_unchecked" when the
     /// target could not be checked, which never auto-confirms) or "needs_you" (the user does
     /// something only they can do, then Continue).
-    Hold { kind: String, text: String, x: f64, y: f64, w: f64, h: f64 },
+    /// `pay` is there when the held click spends money.
+    Hold {
+        kind: String,
+        text: String,
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pay: Option<crate::pay::PayInfo>,
+    },
     /// What the model said, as text.
     Said { text: String },
     /// The plan a multi-step task follows, one short step per line.

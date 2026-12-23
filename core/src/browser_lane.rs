@@ -63,6 +63,26 @@ const ELEMENTS_JS: &str = r#"(() => {
   return out;
 })()"#;
 
+/// The page's plain texts with their places (elements() lists controls and
+/// headings only): each run of text once, also the ones scrolled out of
+/// view, since a checkout's total may stand above or below its button.
+/// Struck-through text (an old price) is left out.
+const TEXTS_JS: &str = r#"(() => {
+  const out = [], w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT), range = document.createRange();
+  for (let n = w.nextNode(); n && out.length < 1500; n = w.nextNode()) {
+    const t = n.textContent.replace(/\s+/g, ' ').trim();
+    const p = n.parentElement;
+    if (!t || t.length > 80 || !p || p.closest('script,style,noscript,option,s,del,strike')) continue;
+    const s = getComputedStyle(p);
+    if (s.visibility === 'hidden' || s.display === 'none' || s.textDecorationLine.includes('line-through')) continue;
+    range.selectNodeContents(n);
+    const r = range.getBoundingClientRect();
+    if (r.width < 2 || r.height < 2) continue;
+    out.push(['AXStaticText', t, '', r.left, r.top, r.width, r.height]);
+  }
+  return out;
+})()"#;
+
 /// Run in every page of the background window, before the page's own
 /// scripts: a link, form or window.open that would open a new tab or window
 /// opens in this one, so Chrome never comes to the front.
@@ -150,6 +170,26 @@ impl BrowserDesktop {
             let _ = d.open_url(&url);
         }
         Some(d)
+    }
+
+    /// Run a script that returns [role, name, value, x, y, w, h] rows.
+    fn read_rows(&mut self, js: &str) -> Vec<Element> {
+        let Ok(v) = self.eval(js) else { return Vec::new() };
+        v.as_array()
+            .map(|a| {
+                a.iter()
+                    .map(|e| Element {
+                        role: e[0].as_str().unwrap_or("").into(),
+                        name: e[1].as_str().unwrap_or("").into(),
+                        value: e[2].as_str().unwrap_or("").into(),
+                        x: e[3].as_f64().unwrap_or(0.0),
+                        y: e[4].as_f64().unwrap_or(0.0),
+                        w: e[5].as_f64().unwrap_or(0.0),
+                        h: e[6].as_f64().unwrap_or(0.0),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     fn ready(link: Link, target: String, w: u32, h: u32) -> Result<Self> {
@@ -281,22 +321,13 @@ impl Desktop for BrowserDesktop {
     }
 
     fn elements(&mut self) -> Vec<Element> {
-        let Ok(v) = self.eval(ELEMENTS_JS) else { return Vec::new() };
-        v.as_array()
-            .map(|a| {
-                a.iter()
-                    .map(|e| Element {
-                        role: e[0].as_str().unwrap_or("").into(),
-                        name: e[1].as_str().unwrap_or("").into(),
-                        value: e[2].as_str().unwrap_or("").into(),
-                        x: e[3].as_f64().unwrap_or(0.0),
-                        y: e[4].as_f64().unwrap_or(0.0),
-                        w: e[5].as_f64().unwrap_or(0.0),
-                        h: e[6].as_f64().unwrap_or(0.0),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
+        self.read_rows(ELEMENTS_JS)
+    }
+
+    fn window_texts(&mut self) -> Vec<Element> {
+        let mut all = self.read_rows(TEXTS_JS);
+        all.extend(self.read_rows(ELEMENTS_JS));
+        all
     }
 
     fn element_at(&mut self, x: f64, y: f64) -> Option<Element> {

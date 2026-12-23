@@ -1,6 +1,6 @@
 cask "oxidive" do
-  version "0.12.28"
-  sha256 "5b46530b45ef9b9b3454f6bb918fd937ebe7d188c2bad326bdc00c4106423f26"
+  version "0.12.29"
+  sha256 "dd9ea68efc274ca5ad54509042f265a5b657b698ec5f6fad0f589ba52b7fee4f"
 
   url "https://github.com/nhtera/oxidive/releases/download/v#{version}/Oxidive-#{version}.dmg"
   name "Oxidive"

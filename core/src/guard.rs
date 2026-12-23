@@ -105,12 +105,15 @@ impl Guard {
 
     /// What a test copy may use at all: only what goes through `check`, or
     /// touches nothing. The Chrome link, MCP servers, the clipboard and files
-    /// reach past its window without any input.
+    /// reach past its window without any input. The files tool is let through
+    /// only in a copy built for one temporary folder (`files::BUILT_FOR`),
+    /// which is as narrow a limit of its own.
     pub fn check_tool(&mut self, name: &str) -> Result<()> {
         const WITHIN: [&str; 24] = [
             "click", "drag", "draw", "stroke", "mouse", "hover", "scroll", "key", "hold_key", "type_text", "fill_form", "set_value", "menu", "read_text", "zoom", "wait", "ask_user", "done", "game_mode", "runner", "flyer", "tapper", "platformer", "reflex",
         ];
-        if self.only.is_some() && !WITHIN.contains(&name) { self.outside(name.to_string()) } else { Ok(()) }
+        let own_folder = name == "files" && crate::files::BUILT_FOR.is_some();
+        if self.only.is_some() && !own_folder && !WITHIN.contains(&name) { self.outside(name.to_string()) } else { Ok(()) }
     }
 
     /// Opening apps and pages, or placing windows: never in a test copy.

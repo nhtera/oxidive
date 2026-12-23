@@ -184,9 +184,11 @@ fn scroll_and_open_app_run_and_excluded_apps_are_not_opened() {
 #[test]
 fn typing_is_recorded_for_undo_and_undo_replays_it() {
     let mut d = FakeDesktop::new();
+    // A place whose text cannot be read: the app's own Undo.
+    d.focused_role = "AXWebArea".into();
     let script = vec![calls(&[("type_text", json!({"text": "hello"}))]), calls(&[("done", json!({"summary": "typed"}))])];
     let (r, _, _) = run(script, Mode::Act, &mut d, nothing);
-    assert_eq!(r.undo, vec![UndoStep::Keys { app: "System Settings".into(), combo: "cmd+z".into(), window: String::new() }]);
+    assert_eq!(r.undo, vec![UndoStep::Keys { app: "System Settings".into(), combo: "cmd+z".into(), window: String::new(), text: None }]);
     assert!(!r.undo_partial);
     let msg = run_undo(&r.undo, &mut d, &|_| {}).unwrap();
     assert_eq!(d.keys, vec!["cmd+z".to_string()]);
@@ -227,6 +229,63 @@ fn type_text_can_replace_the_field() {
     let script = vec![calls(&[("type_text", json!({"text": "notes", "replace": true}))]), calls(&[("done", json!({"summary": "ok"}))])];
     let (_, _, _) = run(script, Mode::Act, &mut d, nothing);
     assert_eq!((d.keys.clone(), d.typed.clone()), (vec!["cmd+a".to_string()], vec!["notes".to_string()]));
+}
+
+/// A save panel in an app without an Edit menu: Cmd+A selected nothing, the
+/// name went behind the old one, and Return saved "Untitled.txtreport".
+#[test]
+fn a_new_name_in_a_save_panel_is_checked_before_return() {
+    let go = |selects: bool| {
+        let mut d = FakeDesktop::new();
+        d.field = Some("Untitled.txt".into());
+        d.selects = selects;
+        let script = vec![calls(&[("type_text", json!({"text": "report", "replace": true})), ("key", json!({"combo": "return"}))]), calls(&[("done", json!({"summary": "ok"}))])];
+        let (_, _, sent) = run(script, Mode::Act, &mut d, nothing);
+        (d.field.unwrap(), d.keys, sent)
+    };
+    let (field, keys, _) = go(true);
+    assert_eq!((field.as_str(), keys), ("report", vec!["return".to_string()]));
+    // It cannot be selected: said so, and Return does not save that name.
+    let (field, keys, sent) = go(false);
+    assert_eq!((field.as_str(), keys), ("Untitled.txtreport", vec!["cmd+a".to_string()]));
+    assert!(format!("{sent:?}").contains("the old text is still in the field"));
+}
+
+#[test]
+fn only_the_old_text_with_the_new_put_in_counts_as_not_replaced() {
+    for (old, new, now, bad) in [
+        ("Untitled.txt", "report", "Untitled.txtreport", true),
+        ("Untitled.txt", "report", "reportUntitled.txt", true),
+        ("Untitled.txt", "report", "Untitledreport.txt", true),
+        ("notes", "notes", "notesnotes", true),
+        ("Untitled.txt", "report", "report", false),
+        // The panel keeps the extension; a field completes a name.
+        ("Untitled.txt", "report", "report.txt", false),
+        ("notes old", "notes", "notes old", false),
+        ("", "report", "report", false),
+    ] {
+        assert_eq!(Run::only_added(old, new, now), bad, "{old} {new} {now}");
+    }
+}
+
+/// A list row below what the list shows: its place is over something else.
+#[test]
+fn a_row_scrolled_out_of_view_is_scrolled_there_first() {
+    let el = |role: &str, name: &str, y: f64| Element { role: role.into(), name: name.into(), x: 400.0, y, w: 200.0, h: 20.0, ..Default::default() };
+    let go = |y: f64, to: Option<Element>| {
+        let mut d = FakeDesktop::new();
+        // Under the list, where the row's place is, there is another button.
+        d.elements = vec![Element { h: 100.0, ..el("AXTable", "Fruit list", 300.0) }, el("AXButton", "Delete all", 500.0), el("AXStaticText", "Papaya", y)];
+        d.out_of_view = vec![("Papaya".into(), to)];
+        let (_, _, sent) = run(vec![calls(&[click("Papaya", at(500.0, 350.0))]), calls(&[("done", json!({"summary": "ok"}))])], Mode::Act, &mut d, nothing);
+        (d.clicks, format!("{sent:?}"))
+    };
+    // Lower on the screen, and off the screen altogether.
+    for y in [500.0, 3000.0] {
+        assert_eq!(go(y, Some(el("AXStaticText", "Papaya", 340.0))).0, vec![(500, 350)], "{y}");
+        let (clicks, sent) = go(y, None);
+        assert!(clicks.is_empty() && sent.contains("scrolled out of view"), "{y}");
+    }
 }
 
 #[test]
@@ -516,6 +575,50 @@ fn the_same_action_three_times_with_nothing_changing_ends_the_run() {
     let (r, _, _) = run(script, Mode::Act, &mut d, nothing);
     assert_eq!(d.keys.len(), 3, "stopped after the third no-op");
     assert!(matches!(r.outcome, Outcome::NeedsYou));
+}
+
+#[test]
+fn undo_takes_out_only_the_last_tasks_words() {
+    let mut d = FakeDesktop::new();
+    (d.front, d.focused_role) = ("TextEdit".into(), "AXTextArea".into());
+    d.elements.push(crate::target::Element { role: "AXTextArea".into(), name: "Document".into(), x: 200.0, y: 200.0, w: 500.0, h: 300.0, ..Default::default() });
+    d.document = Some("Của bạn 😀. ".into());
+    let mut last = Vec::new();
+    for t in ["một. ", "hai. ", "ba. "] {
+        let script = vec![calls(&[("type_text", json!({"text": t}))]), calls(&[("type_text", json!({"text": "Hết. "}))]), calls(&[("done", json!({"summary": "typed"}))])];
+        last = run(script, Mode::Act, &mut d, nothing).0.undo;
+    }
+    assert_eq!(d.document.as_deref(), Some("Của bạn 😀. một. Hết. hai. Hết. ba. Hết. "));
+    assert!(!serde_json::to_string(&last).unwrap().contains("Hết") && !format!("{last:?}").contains("Hết"), "the words stay in memory");
+    assert_eq!(run_undo(&last, &mut d, &|_| {}).unwrap(), "Undid 2 change(s)");
+    assert_eq!(d.document.as_deref(), Some("Của bạn 😀. một. Hết. hai. Hết. "));
+    assert!(d.keys.is_empty(), "the app's own Undo would have taken all of it");
+}
+
+#[test]
+fn undo_leaves_what_the_user_wrote_since() {
+    let typed = crate::protocol::Typed { before: "Dear Ann, ".into(), after: "Dear Ann, thanks. ".into() };
+    let step = [UndoStep::Keys { app: "TextEdit".into(), combo: "cmd+z".into(), window: String::new(), text: Some(typed) }];
+    let mut d = FakeDesktop::new();
+    d.document = Some("Dear Ann, thanks. See you!".into());
+    run_undo(&step, &mut d, &|_| {}).unwrap();
+    assert_eq!(d.document.as_deref(), Some("Dear Ann, See you!"));
+    // The words were changed by hand: nothing is touched, and it says so.
+    d.document = Some("Dear Ann, many thanks!".into());
+    assert!(run_undo(&step, &mut d, &|_| {}).unwrap().contains("could not be found"));
+    assert_eq!(d.document.as_deref(), Some("Dear Ann, many thanks!"));
+    assert!(d.keys.is_empty());
+}
+
+#[test]
+fn a_path_typed_in_finder_is_nothing_to_undo() {
+    // Finder's Undo would put back the user's own last move or delete.
+    let mut d = FakeDesktop::new();
+    d.front = "Finder".into();
+    let script = vec![calls(&[("type_text", json!({"text": "~/Desktop"}))]), calls(&[("done", json!({"summary": "ok"}))])];
+    let (r, _, _) = run(script, Mode::Act, &mut d, nothing);
+    assert_eq!((r.actions, r.refused), (2, 0), "typed, and done");
+    assert!(r.undo.is_empty() && r.undo_partial);
 }
 
 #[test]
@@ -1927,5 +2030,302 @@ fn return_that_sends_a_chat_message_asks_when_hands_free() {
         ("Google Chrome", "Messenger", "AXTextField", "Address and search bar", None),
     ] {
         assert_eq!(go(ret(), app, title, role, field, near, true), (0, 1), "{app} {title} {field}");
+    }
+}
+
+/// A pretend home folder for one test, checked to be a temporary one.
+pub(super) fn files_home(tag: &str) -> std::path::PathBuf {
+    let home = std::env::temp_dir().join(format!("oxidive-engine-files-{}-{tag}", std::process::id()));
+    std::fs::create_dir_all(&home).unwrap();
+    crate::files::test_root(&home).unwrap();
+    home
+}
+
+/// Without a root of its own a pretend desktop has no files at all.
+#[test]
+fn a_pretend_desktop_never_reaches_the_users_files() {
+    let mut d = FakeDesktop::new();
+    let script = vec![calls(&[("files", json!({"op": "list", "paths": ["~/Downloads"]}))]), calls(&[("done", json!({"summary": "ok"}))])];
+    let (_, _, sent) = run(script, Mode::Act, &mut d, nothing);
+    assert!(format!("{sent:?}").contains("there are no files here"));
+}
+
+/// Files are worked on without a click, the planner's done in the same reply
+/// counts, and Undo puts everything back.
+#[test]
+fn files_are_sorted_in_one_look_and_undone() {
+    let home = files_home("sort");
+    std::fs::create_dir_all(home.join("Downloads")).unwrap();
+    for f in ["a.pdf", "b.pdf", "c.txt"] {
+        std::fs::write(home.join("Downloads").join(f), f).unwrap();
+    }
+    let mut d = FakeDesktop::new();
+    d.home = Some(home.clone());
+    let sort = |to: &str| vec![
+        ("files", json!({"op": "new_folder", "paths": ["~/Downloads/PDF"]})),
+        ("files", json!({"op": "move", "paths": ["~/Downloads/*.pdf"], "to": to})),
+        ("done", json!({"summary": "Sorted"})),
+    ];
+    // The first try names a folder that is not there: its done does not count.
+    let script = vec![calls(&sort("~/Downloads/PDFs")), calls(&sort("~/Downloads/PDF"))];
+    let (r, _, _) = run(script, Mode::Act, &mut d, nothing);
+    assert_eq!((r.outcome, r.looks), (Outcome::Done, 2));
+    assert!(home.join("Downloads/PDF/a.pdf").exists() && home.join("Downloads/c.txt").exists());
+    assert!(d.clicks.is_empty() && d.keys.is_empty() && !r.undo_partial);
+    assert_eq!(r.undo.len(), 3);
+    let said = run_undo(&r.undo, &mut d, &|_| {}).unwrap();
+    assert_eq!(said, "Undid 3 change(s)");
+    assert!(home.join("Downloads/a.pdf").exists() && !home.join("Downloads/PDF").exists());
+    // A dry run changes nothing.
+    let (r, _, _) = run(vec![calls(&sort("~/Downloads/PDF"))], Mode::DryRun, &mut d, nothing);
+    assert!(r.undo.is_empty() && !home.join("Downloads/PDF").exists());
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Many files at once wait for the user under every setting: bypass, the
+/// countdown, hands-free. A few go ahead, but a few again and again do not.
+#[test]
+fn many_files_wait_for_the_user_whatever_the_settings() {
+    let home = files_home("many");
+    let put = |n: usize| {
+        let _ = std::fs::remove_dir_all(home.join("Downloads"));
+        std::fs::create_dir_all(home.join("Downloads/PDF")).unwrap();
+        (0..n).for_each(|i| std::fs::write(home.join(format!("Downloads/{i:02}.pdf")), "x").unwrap());
+    };
+    let moved = || std::fs::read_dir(home.join("Downloads/PDF")).unwrap().count();
+    let mv = |p: &str| ("files", json!({"op": "move", "paths": [p], "to": "~/Downloads/PDF"}));
+    let cards = |ev: &[Event]| ev.iter().filter_map(|e| if let Event::Hold { kind, text, .. } = e { Some((kind.clone(), text.clone())) } else { None }).collect::<Vec<_>>();
+    for (n, bypass, hands_free, go) in [(20, true, false, false), (21, true, false, false), (21, true, false, true), (21, false, true, false), (21, false, false, true)] {
+        put(n);
+        let mut d = FakeDesktop::new();
+        d.home = Some(home.clone());
+        let c = TaskConfig { bypass, hands_free, ..cfg(Mode::Act) };
+        let script = vec![calls(&[mv("~/Downloads/*.pdf")]), calls(&[("done", json!({"summary": "ok"}))]), calls(&[("done", json!({"summary": "ok"}))])];
+        let (_, ev, _) = run_cfg(script, c, &mut d, |e, c| if matches!(e, Event::Hold { .. }) { c.answer_hold(go) });
+        let seen = cards(&ev);
+        assert_eq!(seen.len(), usize::from(n > 20), "{n} {bypass} {hands_free}");
+        assert_eq!(moved(), if n <= 20 || go { n } else { 0 });
+        if let Some((kind, text)) = seen.first() {
+            // "confirm_unchecked" never goes ahead by itself.
+            assert_eq!(kind, "confirm_unchecked");
+            assert!(text.contains("21") && text.contains("~/Downloads/PDF") && text.contains("00.pdf"), "{text}");
+        }
+    }
+    // Three calls of ten: the third asks, and after its no so does the next.
+    put(40);
+    let mut d = FakeDesktop::new();
+    d.home = Some(home.clone());
+    let c = TaskConfig { bypass: true, ..cfg(Mode::Act) };
+    let script = vec![calls(&[mv("~/Downloads/0*.pdf")]), calls(&[mv("~/Downloads/1*.pdf")]), calls(&[mv("~/Downloads/2*.pdf")]), calls(&[mv("~/Downloads/30.pdf")]), calls(&[("done", json!({"summary": "ok"}))]), calls(&[("done", json!({"summary": "ok"}))])];
+    let (_, ev, _) = run_cfg(script, c, &mut d, |e, c| if matches!(e, Event::Hold { .. }) { c.answer_hold(false) });
+    assert_eq!((cards(&ev).len(), moved()), (2, 20));
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A checkout page: a total, a saved card and the button that pays.
+fn checkout(total: &str) -> FakeDesktop {
+    let mut d = FakeDesktop::new();
+    let el = |role: &str, name: &str, x: f64, y: f64| Element { role: role.into(), name: name.into(), x, y, w: 120.0, h: 30.0, ..Default::default() };
+    d.elements = vec![el("AXStaticText", "Order total", 100.0, 100.0), el("AXStaticText", total, 400.0, 100.0), el("AXStaticText", "Visa ending in 4242", 100.0, 200.0), el("AXButton", "Pay now", 800.0, 400.0)];
+    d
+}
+
+fn pay_script() -> Vec<Turn> {
+    vec![calls(&[click("Pay now", at(820.0, 410.0))]), calls(&[("done", json!({"summary": "ok"}))]), calls(&[("done", json!({"summary": "ok"}))])]
+}
+
+type Pays = Vec<(String, String, crate::pay::PayInfo)>;
+
+fn pay_cards(ev: &[Event]) -> Pays {
+    ev.iter().filter_map(|e| match e { Event::Hold { kind, text, pay: Some(p), .. } => Some((kind.clone(), text.clone(), p.clone())), _ => None }).collect()
+}
+
+#[test]
+fn a_payment_card_says_how_much_and_what_pays() {
+    for go in [false, true] {
+        let mut d = checkout("$51.25");
+        let (_, ev, _) = run(pay_script(), Mode::Act, &mut d, |e, c| if matches!(e, Event::Hold { .. }) { c.answer_hold(go) });
+        let cards = pay_cards(&ev);
+        assert_eq!(cards.len(), 1);
+        assert_eq!((cards[0].0.as_str(), cards[0].1.as_str()), ("confirm", "Click “Pay now”"));
+        assert_eq!((cards[0].2.amount.as_str(), cards[0].2.total, cards[0].2.method.as_str()), ("$51.25", true, "Visa ending in 4242"));
+        assert_eq!(d.clicks.len(), usize::from(go));
+    }
+}
+
+#[test]
+fn a_total_that_changed_while_the_card_waited_needs_a_new_yes() {
+    for second in [false, true] {
+        let mut d = checkout("$51.25");
+        // The page's total goes up between the first card and its yes.
+        d.elements_after_hold = Some(checkout("$61.25").elements);
+        let shown = d.hold_shown.clone();
+        let n = std::cell::Cell::new(0);
+        let (r, ev, _) = run(pay_script(), Mode::Act, &mut d, |e, c| {
+            if matches!(e, Event::Hold { .. }) {
+                shown.store(true, Ordering::SeqCst);
+                n.set(n.get() + 1);
+                c.answer_hold(n.get() == 1 || second);
+            }
+        });
+        let cards = pay_cards(&ev);
+        assert_eq!(cards.len(), 2, "{}", r.summary);
+        assert_eq!((cards[1].0.as_str(), cards[1].1.as_str()), ("confirm_unchecked", "The amount changed. Click “Pay now”"), "the new card never goes ahead by itself");
+        assert_eq!((cards[1].2.amount.as_str(), cards[1].2.was.as_str()), ("$61.25", "$51.25"));
+        assert_eq!(d.clicks.len(), usize::from(second));
+    }
+}
+
+/// Press "Pay now" once, or twice, on a page that answers as `answer` says.
+/// `readable`: Accessibility gives the page's controls.
+fn press_pay(readable: bool, answer: Option<u64>, twice: bool, c: TaskConfig) -> (Receipt, usize, usize, Vec<Value>) {
+    let mut d = checkout("$51.25");
+    let mut after = d.elements.clone();
+    after.push(Element { role: "AXStaticText".into(), name: "Thank you".into(), x: 100.0, y: 300.0, w: 90.0, h: 20.0, ..Default::default() });
+    if !readable {
+        d.elements.clear();
+    }
+    d.static_screen = true;
+    d.answer = answer.map(|ms| (Duration::from_millis(ms), readable.then_some(after)));
+    let mut script = pay_script();
+    if twice {
+        script.insert(1, calls(&[click("Pay now", at(820.0, 410.0))]));
+    }
+    let (r, ev, got) = run_cfg(script, c, &mut d, |e, c| if matches!(e, Event::Hold { .. }) { c.answer_hold(true) });
+    (r, d.clicks.len(), ev.iter().filter(|e| matches!(e, Event::Hold { .. })).count(), got)
+}
+
+#[test]
+fn a_payment_is_done_only_when_the_page_shows_it() {
+    for readable in [true, false] {
+        // At once, and late: the page has 900 ms here, 6 s in the app.
+        for late in [0, 450] {
+            let (r, clicks, _, got) = press_pay(readable, Some(late), false, cfg(Mode::Act));
+            assert_eq!(format!("{got:?}").contains("changed since you last looked"), late > 0, "{readable} {late}: a summary of the screen before the answer goes back once");
+            assert_eq!((r.outcome, clicks), (Outcome::Done, 1), "{readable} {late}: {}", r.summary);
+            assert_eq!(r.summary.contains("could not read"), !readable, "a button nothing could read stays unsure: {}", r.summary);
+        }
+        // Missed, or the page did nothing: the planner's "ok" does not stand.
+        for twice in [false, true] {
+            for bypass in [false, true] {
+                let mut c = cfg(Mode::Act);
+                c.bypass = bypass;
+                let (r, clicks, cards, _) = press_pay(readable, None, twice, c);
+                assert_eq!((r.outcome, clicks, cards), (Outcome::NeedsYou, 1, usize::from(!bypass)), "{readable} {twice} {bypass}: {}", r.summary);
+                assert!(r.summary.starts_with("I pressed “Pay now” but did not see the page change"), "{}", r.summary);
+            }
+        }
+        // It answered: a second press is a new decision, with its own card.
+        let (_, clicks, cards, _) = press_pay(readable, Some(0), true, cfg(Mode::Act));
+        assert_eq!((clicks, cards), (2, 2), "{readable}");
+    }
+}
+
+#[test]
+fn no_second_planner_presses_a_payment_again() {
+    let mut c = cfg(Mode::Act);
+    c.escalate_model = "someone-stronger".into();
+    let (r, clicks, _, _) = press_pay(false, None, false, c);
+    assert_eq!((r.outcome, clicks), (Outcome::NeedsYou, 1), "{}", r.summary);
+}
+
+#[test]
+fn a_clock_that_ticks_is_no_answer_to_a_payment() {
+    let mut d = checkout("$51.25");
+    let clock = |t: &str| Element { role: "AXStaticText".into(), name: t.into(), x: 100.0, y: 300.0, w: 90.0, h: 20.0, ..Default::default() };
+    d.elements.push(clock("Ends in 02:13"));
+    let mut later = checkout("$51.25").elements;
+    later.push(clock("Ends in 02:12"));
+    d.static_screen = true;
+    d.elements_after_hold = Some(later);
+    let shown = d.hold_shown.clone();
+    let (r, _, _) = run(pay_script(), Mode::Act, &mut d, |e, c| match e {
+        Event::Hold { .. } => c.answer_hold(true),
+        Event::State { state: State::Acting, .. } => shown.store(true, Ordering::SeqCst),
+        _ => {}
+    });
+    assert_eq!((r.outcome, d.clicks.len()), (Outcome::NeedsYou, 1), "{}", r.summary);
+}
+
+#[test]
+fn a_button_nothing_can_read_asks_when_it_may_order() {
+    for (task, commits, asks) in [("Đặt hàng giúp tôi", false, true), ("order a pizza", false, true), ("Open Appearance", false, false), ("Open Appearance", true, true)] {
+        for go in [false, true] {
+            let mut d = FakeDesktop::new();
+            d.elements.clear();
+            d.static_screen = true;
+            let mut c = cfg(Mode::Act);
+            c.task = task.into();
+            c.strict = false;
+            let args = json!({"label": "the orange button", "x": 500, "y": 500, "commits": commits});
+            let script = vec![calls(&[("click", args)]), calls(&[("done", json!({"summary": "ok"}))])];
+            let (r, ev, _) = run_cfg(script, c, &mut d, |e, c| if matches!(e, Event::Hold { .. }) { c.answer_hold(go) });
+            let kinds: Vec<&str> = ev.iter().filter_map(|e| if let Event::Hold { kind, .. } = e { Some(kind.as_str()) } else { None }).collect();
+            assert_eq!(kinds, if asks { vec!["confirm_unchecked"] } else { vec![] }, "{task} {commits}");
+            assert_eq!(d.clicks.len(), usize::from(go || !asks), "{task} {commits} {go}");
+            if go && asks {
+                assert_eq!(r.outcome, Outcome::NeedsYou, "{task} {commits}: {}", r.summary);
+            }
+        }
+    }
+}
+
+#[test]
+fn typing_into_fields_of_an_order_is_no_press() {
+    // A field named like an action, and one nothing can read.
+    for readable in [true, false] {
+        let mut d = FakeDesktop::new();
+        d.static_screen = true;
+        d.elements = if readable { vec![Element { role: "AXTextField".into(), name: "Send to".into(), x: 100.0, y: 100.0, w: 200.0, h: 30.0, ..Default::default() }] } else { vec![] };
+        let mut c = cfg(Mode::Act);
+        c.task = "order a pizza".into();
+        let p = at(200.0, 115.0);
+        let script = vec![calls(&[("type_text", json!({"label": "Send to", "x": p.0, "y": p.1, "text": "Lan"}))]), calls(&[("done", json!({"summary": "ok"}))])];
+        let (r, _, _) = run_cfg(script, c, &mut d, |e, c| if matches!(e, Event::Hold { .. }) { c.answer_hold(true) });
+        assert!(!r.summary.contains("did not see the page change"), "{readable}: {}", r.summary);
+    }
+}
+
+#[test]
+fn hands_free_payments_ask_even_with_bypass_and_other_cards_stay_as_they_were() {
+    let mut c = cfg(Mode::Act);
+    c.bypass = true;
+    c.hands_free = true;
+    let mut d = checkout("$51.25");
+    let (_, ev, _) = run_cfg(pay_script(), c, &mut d, |e, c| if matches!(e, Event::Hold { .. }) { c.answer_hold(false) });
+    let cards = pay_cards(&ev);
+    assert_eq!((cards.len(), cards[0].0.as_str(), cards[0].2.amount.as_str()), (1, "confirm_unchecked", "$51.25"));
+    assert!(d.clicks.is_empty());
+
+    // A card that is no payment carries no "pay" field at all.
+    let mut d = FakeDesktop::new();
+    let script = vec![calls(&[click("Send", at(820.0, 50.0))]), calls(&[("done", json!({"summary": "x"}))])];
+    let (_, ev, _) = run(script, Mode::Act, &mut d, |e, c| if matches!(e, Event::Hold { .. }) { c.answer_hold(false) });
+    let hold = ev.iter().find(|e| matches!(e, Event::Hold { .. })).unwrap();
+    assert!(serde_json::to_value(hold).unwrap().get("pay").is_none());
+}
+
+#[test]
+fn paying_with_return_or_space_shows_the_same_card() {
+    for (combo, focus) in [("return", "AXTextField"), ("space", "AXButton")] {
+        let mut d = checkout("$51.25");
+        let pay = d.elements.iter().find(|e| e.name == "Pay now").cloned();
+        d.focused_role = focus.into();
+        d.elements.push(Element { role: "AXTextField".into(), name: "Voucher".into(), x: 100.0, y: 300.0, w: 200.0, h: 30.0, ..Default::default() });
+        d.default_button = pay;
+        d.elements_after_hold = Some(checkout("$61.25").elements);
+        let shown = d.hold_shown.clone();
+        let script = vec![calls(&[("key", json!({"combo": combo}))]), calls(&[("done", json!({"summary": "ok"}))])];
+        let n = std::cell::Cell::new(0);
+        let (r, ev, _) = run(script, Mode::Act, &mut d, |e, c| {
+            if matches!(e, Event::Hold { .. }) {
+                shown.store(true, Ordering::SeqCst);
+                n.set(n.get() + 1);
+                c.answer_hold(n.get() == 1);
+            }
+        });
+        let cards = pay_cards(&ev);
+        assert_eq!(cards.iter().map(|c| c.2.amount.as_str()).collect::<Vec<_>>(), ["$51.25", "$61.25"], "{combo}: {}", r.summary);
+        assert!(d.keys.is_empty(), "{combo}: the changed total was refused");
     }
 }
