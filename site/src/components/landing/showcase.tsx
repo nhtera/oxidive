@@ -1,0 +1,60 @@
+// SPDX-License-Identifier: Apache-2.0
+
+import { useState } from "react";
+import { landing } from "@/content/landing";
+import { DemoVideo } from "./demo-video";
+
+const t = landing.showcase;
+
+/** Demos behind a tab list: the text on the left, the clip in a window on the right. */
+export function Showcase() {
+  const [id, setId] = useState(t.items[0].id);
+  const item = t.items.find((s) => s.id === id) ?? t.items[0];
+  return (
+    <section className="band" id={t.id}>
+      <div className="wrap">
+        <div className="band-head center">
+          <p className="eyebrow">{t.eyebrow}</p>
+          <h2>{t.title}</h2>
+          <p className="band-lead">{t.lead}</p>
+        </div>
+        <div className="show">
+          <div className="show-tabs" role="tablist" aria-label={t.tabsLabel}>
+            {t.items.map((s) => (
+              <button
+                key={s.id}
+                type="button"
+                role="tab"
+                id={`tab-${s.id}`}
+                aria-selected={s.id === id}
+                aria-controls="show-panel"
+                className="show-tab"
+                onClick={() => setId(s.id)}
+              >
+                <span className="show-tab-label">{s.label}</span>
+                <span className="show-tab-title">{s.title}</span>
+                <span className="show-tab-body">{s.body}</span>
+              </button>
+            ))}
+          </div>
+          <div className="show-panel" id="show-panel" role="tabpanel" aria-labelledby={`tab-${item.id}`}>
+            <div className="window">
+              <div className="window-bar" aria-hidden="true">
+                <i />
+                <i />
+                <i />
+                <span>{item.title}</span>
+              </div>
+              {item.kind === "video" ? (
+                <DemoVideo key={item.id} src={item.src} poster={item.poster ?? ""} label={item.alt} width={1280} height={720} />
+              ) : (
+                <img key={item.id} className="show-img" src={item.src} alt={item.alt} width={1920} height={1080} decoding="async" />
+              )}
+            </div>
+            <p className="show-mobile-body">{item.body}</p>
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+}

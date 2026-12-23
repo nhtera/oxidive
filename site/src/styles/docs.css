@@ -3,7 +3,7 @@
 /* The docs view, from the approved prototype. Tokens only (no hex). */
 @layer components {
   .docs { display: grid; grid-template-columns: 236px minmax(0, 1fr) 200px; gap: 48px; padding-block: 32px 96px; }
-  .docs-side { position: sticky; top: 84px; align-self: start; max-height: calc(100vh - 100px); overflow-y: auto; display: grid; gap: 22px; padding-bottom: 24px; font-size: 14.5px; }
+  .docs-side { position: sticky; top: 84px; align-self: start; max-height: calc(100vh - 100px); overflow-y: auto; display: grid; gap: 22px; padding-bottom: 24px; font-size: 14.5px; scrollbar-width: thin; scrollbar-color: var(--line2) transparent; }
   .search-btn {
     display: flex; align-items: center; gap: 8px; width: 100%; height: 38px; padding-inline: 10px;
     border: 1px solid var(--line2); border-radius: var(--radius-ctl); background: var(--surface); color: var(--muted); cursor: pointer; font-size: 14px;
@@ -60,7 +60,7 @@
   .code-head > span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .article .cards { list-style: none; padding: 0; margin-top: 14px; display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 15rem), 1fr)); gap: 12px; }
   .article .cards li { margin: 0; }
-  .cards a { display: grid; gap: 4px; height: 100%; padding: 14px 16px; border: 1px solid var(--line); border-radius: var(--radius-row); background: var(--surface); color: var(--ink); text-decoration: none; }
+  .cards a { display: grid; gap: 4px; align-content: start; height: 100%; padding: 14px 16px; border: 1px solid var(--line); border-radius: var(--radius-row); background: var(--surface); color: var(--ink); text-decoration: none; }
   .cards a:hover { border-color: var(--accent); }
   .cards span { color: var(--muted); font-size: 14.5px; }
   .pager { margin-top: 56px; display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }

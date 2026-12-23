@@ -1,16 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { createFileRoute } from "@tanstack/react-router";
+import { AppStrip } from "@/components/landing/app-strip";
+import { Bento } from "@/components/landing/bento";
 import { CompareTable } from "@/components/landing/compare-table";
 import { FaqSection } from "@/components/landing/faq";
-import { FeatureGrid } from "@/components/landing/feature-grid";
-import { GameBand } from "@/components/landing/game-band";
 import { GetBand } from "@/components/landing/get-band";
 import { Hero } from "@/components/landing/hero";
 import { MeasuredBand } from "@/components/landing/measured-band";
-import { PointBand } from "@/components/landing/point-band";
 import { PrivacyBand } from "@/components/landing/privacy-band";
-import { ShotsBand } from "@/components/landing/shots-band";
+import { Showcase } from "@/components/landing/showcase";
 import { StepsBand } from "@/components/landing/steps-band";
 import { FAQ } from "@/content/faq";
 import { strings } from "@/content/strings";
@@ -32,14 +31,13 @@ function Landing() {
   return (
     <main id="main">
       <Hero />
-      <ShotsBand />
+      <AppStrip />
+      <Showcase />
       <StepsBand />
-      <PointBand />
-      <GameBand />
+      <Bento />
       <MeasuredBand />
       <PrivacyBand />
       <CompareTable />
-      <FeatureGrid />
       <FaqSection />
       <GetBand />
     </main>

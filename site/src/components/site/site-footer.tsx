@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { Link } from "@tanstack/react-router";
 import { strings } from "@/content/strings";
 import { docLink } from "@/lib/site-links";
 import { REPO_URL } from "@/lib/urls";
@@ -9,22 +8,10 @@ import { Icon } from "./icons";
 
 const t = strings.footer;
 
-/** The prototype's footer: a closing call to action, then grouped links. */
+/** Grouped links. The landing page ends with its own call to action. */
 export function SiteFooter() {
   return (
     <footer className="site-foot">
-      <div className="wrap foot-cta">
-        <h2>{t.ctaTitle}</h2>
-        <div className="hero-actions">
-          <a className="btn btn-primary" href={strings.release.latest}>
-            <Icon name="download" />
-            {t.primary}
-          </a>
-          <Link className="btn" to="/docs/$" params={{ _splat: "" }}>
-            {t.secondary}
-          </Link>
-        </div>
-      </div>
       <div className="wrap foot-grid">
         <div className="foot-brand">
           <Brand />

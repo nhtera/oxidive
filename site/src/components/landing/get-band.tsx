@@ -16,9 +16,11 @@ const COMMANDS: string = quickstart.commands;
 export function GetBand() {
   const pre = useRef<HTMLPreElement>(null);
   return (
-    <section className="band" id={t.id}>
+    <section className="band band-get" id={t.id}>
+      <div className="get-glow" aria-hidden="true" />
       <div className="wrap">
-        <div className="band-head">
+        <div className="band-head center">
+          <img className="get-logo" src="/favicon.svg" alt="" width={72} height={72} />
           <h2>{t.title}</h2>
           <p className="band-lead">{t.lead}</p>
         </div>

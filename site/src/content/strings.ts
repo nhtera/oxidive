@@ -48,9 +48,9 @@ export const strings = {
     product: {
       title: "Product",
       links: [
+        { label: "Demos", hash: "showcase" },
         { label: "How it works", hash: "how" },
-        { label: "Point and ask", hash: "point" },
-        { label: "Game mode", hash: "games" },
+        { label: "Features", hash: "features" },
         { label: "Privacy", hash: "privacy" },
         { label: "FAQ", hash: "faq" },
       ],
