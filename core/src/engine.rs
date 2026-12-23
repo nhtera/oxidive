@@ -509,6 +509,10 @@ struct Run<'a> {
     /// Text typed this task that no field showed afterwards (the click
     /// before it missed the field): a done is sent back once while it is set.
     typed_missing: Option<String>,
+    /// What Oxidive typed in this run, for the check that its own text is not
+    /// taken for a result.
+    typed_texts: Vec<String>,
+    own_text_asked: bool,
     commit: Option<commit::Commit>,
     /// An open_app or open_url is running: its settle watches the whole screen.
     opening: bool,
@@ -2386,6 +2390,20 @@ impl Run<'_> {
                         let fancy = button == "middle" || !mods.is_empty();
                         let plain = !right && count == 1 && !fancy;
                         let had_keys = if plain { self.d.focused() } else { None };
+                        // Trial: the control read once more, now that any card
+                        // was answered and the pointer glide is over.
+                        if recheck_on()
+                            && let Some(e) = el.as_ref().filter(|e| e.w * e.h < 40_000.0)
+                        {
+                            let t = Instant::now();
+                            let there = self.d.element_at(x, y);
+                            entry["recheck_ms"] = json!((ms(t.elapsed()) * 10.0).round() / 10.0);
+                            if let Some(now) = there.filter(|h| crate::target::renamed(h, e)) {
+                                entry["recheck"] = json!({"was": e.name, "now": now.name});
+                                let now = safety::short(&now.name);
+                                return Ok(self.refuse(&label, format!("{shown} changed to {now}"), format!("not clicked: the control was {shown:?} when you chose it, but it reads {now:?} now. Look at the screen again and decide.")));
+                            }
+                        }
                         let (changed, settle) = self.act(at, self.policy, |d| {
                             if plain && background && d.ax_press(x, y)? {
                                 by_ax = true;
@@ -2812,6 +2830,9 @@ impl Run<'_> {
                             if typing { d.type_text(&v) } else { d.key(&v) }
                             })
                         };
+                        if typing {
+                            self.typed_texts.push(v.trim().to_string());
+                        }
                         if deaf {
                             self.ax_deaf.insert(app.clone());
                             entry["typed_by_keys"] = json!("the app took the text through Accessibility and did not show it");
@@ -3339,6 +3360,15 @@ impl Run<'_> {
                     if mode == Mode::Act {
                         let (seen, shown, weak) = self.shows(where_, expect, &a["x"], &a["y"])?;
                         let norm = |t: &str| t.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect::<String>();
+                        // Trial: "12" found only inside the "144÷12" Oxidive
+                        // typed is no result. Said once, then taken at its word.
+                        if seen && !weak && own_text_on() && !self.own_text_asked && self.only_own_text(expect) {
+                            self.own_text_asked = true;
+                            entry["own_text"] = json!(expect);
+                            return Ok(Next::Failed(json!({"ok": false, "error": format!(
+                                "not confirmed: {expect:?} shows only inside the text you typed yourself, which proves nothing. Check that the result itself shows (press Return or the button if it has not run), then call done again."
+                            )})));
+                        }
                         if weak {
                             entry["weak_evidence"] = json!(format!("{where_} is the control just clicked"));
                         }
@@ -4160,6 +4190,16 @@ impl Run<'_> {
         let norm = |t: &str| t.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect::<String>();
         let weak = (strict_done_on() || evidence_on()) && !self.last_click.is_empty() && (norm(label) == norm(&self.last_click) || norm(expect) == norm(&self.last_click));
         Ok((norm(&shown).contains(&norm(expect)), shown, weak))
+    }
+
+    /// Whether `expect` is a part of something Oxidive typed and shows nowhere
+    /// else in the window. A whole typed text is a fair proof (a form field).
+    fn only_own_text(&mut self, expect: &str) -> bool {
+        if !self.typed_texts.iter().any(|t| crate::target::part_of(expect, t)) {
+            return false;
+        }
+        let shown = self.d.elements();
+        !shown.iter().flat_map(|e| [&e.name, &e.value]).any(|t| crate::target::shows_beyond(t, expect, &self.typed_texts))
     }
 
     /// Before trusting a "done" after actions, ask Gemini Decision 2 whether
@@ -5856,6 +5896,8 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         quotes_checked: false,
         unconfirmed: false,
         typed_missing: None,
+        typed_texts: Vec::new(),
+        own_text_asked: false,
         commit: None,
         last_field: None,
         aimed: None,
@@ -6002,6 +6044,30 @@ fn instant_click_on() -> bool {
 /// it (Jarhead trick B).
 fn click_check_on() -> bool {
     std::env::var("OXIDIVE_CLICK_CHECK").map_or(true, |v| v != "0")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The trial switches a test turns on, for its own thread only.
+    pub(crate) static TRIAL: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
+}
+
+/// OXIDIVE_RECHECK=1 (trial): read a control again just before the press.
+fn recheck_on() -> bool {
+    #[cfg(test)]
+    if TRIAL.get().0 {
+        return true;
+    }
+    std::env::var("OXIDIVE_RECHECK").is_ok_and(|v| v == "1")
+}
+
+/// OXIDIVE_OWN_TEXT=1 (trial): text Oxidive typed is no proof of a result.
+fn own_text_on() -> bool {
+    #[cfg(test)]
+    if TRIAL.get().1 {
+        return true;
+    }
+    std::env::var("OXIDIVE_OWN_TEXT").is_ok_and(|v| v == "1")
 }
 
 /// OXIDIVE_STRICT_DONE=1: the control just clicked is no evidence that a

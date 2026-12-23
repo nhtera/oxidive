@@ -3816,4 +3816,67 @@ fn a_field_that_a_button_empties_or_a_key_edits_is_no_surprise() {
     let got = fill_booking(&mut d, &steps, true);
     assert_eq!(d.form.unwrap().sent("Full name"), ["Lan", "Minh"], "{got}");
     assert!(!got.contains("not pressed yet"), "{got}");
+/// A card is up while the button under it turns into another one.
+fn send_turns_into_delete(recheck: bool) -> (Receipt, FakeDesktop) {
+    TRIAL.set((recheck, false));
+    let mut d = FakeDesktop::new();
+    let mut later = d.elements.clone();
+    later.iter_mut().find(|e| e.name == "Send").unwrap().name = "Delete".into();
+    d.elements_after_hold = Some(later);
+    let shown = d.hold_shown.clone();
+    let script = vec![calls(&[click("Send", at(820.0, 50.0))]), calls(&[("done", json!({"summary": "ok"}))])];
+    let (r, _, _) = run(script, Mode::Act, &mut d, |e, c| {
+        if matches!(e, Event::Hold { .. }) {
+            shown.store(true, std::sync::atomic::Ordering::SeqCst);
+            c.answer_hold(true);
+        }
+    });
+    TRIAL.set((false, false));
+    (r, d)
+}
+
+#[test]
+fn a_control_renamed_before_the_press_is_not_clicked_with_the_recheck() {
+    let (_, d) = send_turns_into_delete(false);
+    assert_eq!(d.clicks.len(), 1, "today it is clicked under its new name");
+    let (r, d) = send_turns_into_delete(true);
+    assert!(d.clicks.is_empty(), "{}", r.summary);
+    assert_eq!(r.refused, 1);
+}
+
+#[test]
+fn a_control_that_stays_is_clicked_with_the_recheck() {
+    TRIAL.set((true, false));
+    for name in ["Appearance", "Wi-Fi"] {
+        let mut d = FakeDesktop::new();
+        let y = if name == "Wi-Fi" { 155.0 } else { 115.0 };
+        let script = vec![calls(&[click(name, at(100.0, y))]), calls(&[("done", json!({"summary": "ok"}))])];
+        let (r, _, _) = run(script, Mode::Act, &mut d, nothing);
+        assert_eq!((d.clicks.len(), r.refused), (1, 0), "{name}");
+    }
+    TRIAL.set((false, false));
+}
+
+/// Types a sum; the window shows `also` besides the typed text.
+fn sum_then_done(own: bool, also: Option<&str>, expect: &str) -> usize {
+    TRIAL.set((false, own));
+    let mut d = FakeDesktop::new();
+    d.elements.push(Element { role: "AXStaticText".into(), name: "144÷12".into(), x: 400.0, y: 200.0, w: 120.0, h: 30.0, ..Default::default() });
+    if let Some(t) = also {
+        d.elements.push(Element { role: "AXStaticText".into(), name: t.into(), x: 400.0, y: 240.0, w: 120.0, h: 30.0, ..Default::default() });
+    }
+    let done = ("done", json!({"summary": format!("It is {expect}"), "check_label": "144÷12", "expect": expect, "x": 460, "y": 358}));
+    let script = vec![calls(&[("type_text", json!({"text": "144÷12"}))]), calls(&[done.clone()]), calls(&[done])];
+    let (r, ev, _) = run(script, Mode::Act, &mut d, nothing);
+    TRIAL.set((false, false));
+    assert_eq!(r.outcome, Outcome::Done, "{}", r.summary);
+    ev.iter().filter(|e| matches!(e, Event::Step { entry } if entry["own_text"].is_string())).count()
+}
+
+#[test]
+fn a_result_that_shows_only_in_the_typed_text_is_asked_about_once() {
+    assert_eq!(sum_then_done(false, None, "12"), 0);
+    assert_eq!(sum_then_done(true, None, "12"), 1);
+    assert_eq!(sum_then_done(true, Some("= 12"), "12"), 0, "the result shows");
+    assert_eq!(sum_then_done(true, None, "144÷12"), 0, "a whole typed text is fair proof");
 }

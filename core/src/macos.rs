@@ -80,8 +80,20 @@ impl MacDesktop {
     /// what is there: the move took a moment.
     fn button(&mut self, b: Button, d: Direction, x: i32, y: i32) -> Result<()> {
         self.gate(To::Point(x as f64, y as f64))?;
+        // Trial: a tap held down a moment, for games that miss an instant one.
+        if let (Direction::Click, Some(hold)) = (d, tap_hold()) {
+            let r = self.enigo.button(b, Direction::Press).map_err(|e| anyhow!("{e}"));
+            std::thread::sleep(hold);
+            return r.and(self.enigo.button(b, Direction::Release).map_err(|e| anyhow!("{e}")));
+        }
         self.enigo.button(b, d).map_err(|e| anyhow!("{e}"))
     }
+}
+
+/// OXIDIVE_TAP_MS=80 (trial): how long a click or a key tap stays down.
+fn tap_hold() -> Option<std::time::Duration> {
+    let ms: u64 = std::env::var("OXIDIVE_TAP_MS").ok()?.trim().parse().ok()?;
+    (1..=300).contains(&ms).then(|| std::time::Duration::from_millis(ms))
 }
 
 impl Desktop for MacDesktop {
@@ -1311,7 +1323,14 @@ impl MacDesktop {
             self.enigo.key(*m, Direction::Press).map_err(|e| anyhow!("{e}"))?;
         }
         let r = match hold {
-            Press::Click => self.enigo.key(main, Direction::Click).map_err(|e| anyhow!("{e}")),
+            Press::Click => match tap_hold() {
+                None => self.enigo.key(main, Direction::Click).map_err(|e| anyhow!("{e}")),
+                Some(hold) => {
+                    let r = self.enigo.key(main, Direction::Press).map_err(|e| anyhow!("{e}"));
+                    std::thread::sleep(hold);
+                    r.and(self.enigo.key(main, Direction::Release).map_err(|e| anyhow!("{e}")))
+                }
+            },
             Press::Down => self.enigo.key(main, Direction::Press).map_err(|e| anyhow!("{e}")),
             Press::Up => self.enigo.key(main, Direction::Release).map_err(|e| anyhow!("{e}")),
             Press::Hold(ms) => {

@@ -521,6 +521,11 @@ impl Desktop for FakeDesktop {
             let els = f.shown();
             return Form::at(&els, x, y).map(|i| els[i].clone());
         }
+        if self.hold_shown.load(std::sync::atomic::Ordering::SeqCst)
+            && let Some(e) = self.elements_after_hold.take()
+        {
+            self.elements = e;
+        }
         self.elements.iter().find(|e| x >= e.x && y >= e.y && x <= e.x + e.w && y <= e.y + e.h).cloned()
     }
     fn field_at(&mut self, x: f64, y: f64) -> Option<Element> {

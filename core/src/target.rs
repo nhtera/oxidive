@@ -214,12 +214,55 @@ pub fn hit_matches(hit: &Element, el: &Element) -> bool {
     inside || (!el.name.is_empty() && match_score(&el.name, &hit.name) == 2) || !(CONTROLS.contains(&hit.role.as_str()) || hit.role == "AXSheet")
 }
 
+/// Whether the control now at a point is the chosen one under another name
+/// ("Send" became "Delete"). Only two named controls of one kind are compared,
+/// and a count in the name may change ("Inbox (3)" to "Inbox (4)").
+pub fn renamed(now: &Element, chosen: &Element) -> bool {
+    let words = |t: &str| norm(&t.chars().map(|c| if c.is_ascii_digit() { ' ' } else { c }).collect::<String>());
+    if now.role != chosen.role || editable(now) || norm(&now.name).is_empty() || norm(&chosen.name).is_empty() {
+        return false;
+    }
+    let (a, b) = (words(&now.name), words(&chosen.name));
+    if a.is_empty() && b.is_empty() {
+        return norm(&now.name) != norm(&chosen.name);
+    }
+    a != b && match_score(&now.name, &chosen.name) == 0 && match_score(&chosen.name, &now.name) == 0
+}
+
+fn letters(t: &str) -> String {
+    t.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect()
+}
+
+/// Whether `expect` is a smaller part of the typed text.
+pub fn part_of(expect: &str, typed: &str) -> bool {
+    let (e, t) = (letters(expect), letters(typed));
+    !e.is_empty() && e != t && t.contains(&e)
+}
+
+/// Whether `shown` still shows `expect` once the typed texts are taken out.
+pub fn shows_beyond(shown: &str, expect: &str, typed: &[String]) -> bool {
+    let mut rest = letters(shown);
+    for t in typed.iter().map(|t| letters(t)).filter(|t| !t.is_empty()) {
+        rest = rest.replace(&t, " ");
+    }
+    rest.contains(&letters(expect))
+}
+
 #[cfg(test)]
 mod tests {
     fn field(name: &str, x: f64, y: f64, w: f64, h: f64) -> Element {
         Element { role: "AXTextField".into(), name: name.into(), x, y, w, h, ..Default::default() }
     }
     const LONG: &str = "Click a piece, then its square. Or type a move (e2e4, Nf3, O-O) and press Enter:";
+
+    #[test]
+    fn a_renamed_control_is_told_from_a_changed_count() {
+        let b = |name: &str| Element { role: "AXButton".into(), name: name.into(), w: 80.0, h: 20.0, ..Default::default() };
+        for (was, now, changed) in [("Send", "Delete", true), ("Play", "Pause", true), ("Gửi", "Xóa", true), ("7", "8", true), ("Inbox (3)", "Inbox (4)", false), ("Save", "Save", false), ("Save", "Save As…", false), ("Send", "", false), ("Like 12", "Like 13", false)] {
+            assert_eq!(renamed(&b(now), &b(was)), changed, "{was} -> {now}");
+        }
+        assert!(!renamed(&Element { role: "AXGroup".into(), ..b("Delete") }, &b("Send")));
+    }
 
     #[test]
     fn a_field_named_in_other_words_under_the_aim_is_clicked() {
