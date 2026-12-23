@@ -37,13 +37,13 @@
   .hero-media figcaption { font-size: 14px; color: var(--faint); text-align: center; }
 
   /* the ask bar, drawn like the app's */
-  .askbar-wrap { width: min(100%, 560px); margin-top: 8px; }
+  .askbar-wrap { width: min(100%, 560px); margin-block: 8px 14px; }
   .askbar {
     position: relative; display: grid; grid-template-columns: auto minmax(0, 1fr); grid-template-rows: auto auto; align-items: center; gap: 2px 14px;
     padding: 14px 20px 12px; text-align: left; border-radius: 22px;
     border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--line2));
     background: color-mix(in srgb, var(--surface) 86%, transparent); backdrop-filter: blur(12px);
-    box-shadow: 0 0 0 6px color-mix(in srgb, var(--accent) 7%, transparent), 0 24px 60px -20px var(--glow-teal), var(--shadow);
+    box-shadow: 0 0 0 6px color-mix(in srgb, var(--accent) 7%, transparent), 0 18px 40px -24px var(--glow-teal);
   }
   .askbar-wave { grid-row: 1 / span 2; display: flex; align-items: center; gap: 3px; height: 34px; padding-inline: 10px; border-radius: 999px; background: var(--accent-soft); }
   .askbar-wave i { width: 3px; height: 30%; border-radius: 3px; background: var(--accent); animation: wave 0.9s var(--ease) infinite alternate; }
