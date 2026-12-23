@@ -2676,3 +2676,40 @@ fn a_task_can_refer_to_the_recent_ones_but_their_words_are_only_data() {
     // Nothing of it goes to the app or the run's log.
     assert!(!ev.iter().any(|e| serde_json::to_string(e).unwrap().contains("Asked: read the total")));
 }
+
+thread_local! {
+    /// The session this test's next connection gets.
+    pub(super) static NEXT_SESSION: std::cell::RefCell<Option<Box<dyn Session>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Replies once, and is gone when the results are sent.
+struct Gone(bool);
+
+impl Session for Gone {
+    fn send_frame(&mut self, _: &[u8]) -> Result<()> {
+        Ok(())
+    }
+    fn send_text(&mut self, _: &str) -> Result<()> {
+        Ok(())
+    }
+    fn send_results(&mut self, _: &[(FnCall, Value)], _: Option<&[u8]>) -> Result<()> {
+        anyhow::bail!("Broken pipe (os error 32)")
+    }
+    fn next_events(&mut self, _: Duration, _: &dyn Fn() -> bool) -> Result<Vec<live::Event>> {
+        assert!(!std::mem::replace(&mut self.0, true), "asked again after it was gone");
+        Ok(vec![live::Event::Calls(vec![FnCall { id: "a".into(), name: "clipboard".into(), args: json!({"text": "written before"}) }])])
+    }
+    fn handle(&self) -> Option<String> {
+        None
+    }
+    fn close(self: Box<Self>) {}
+}
+
+#[test]
+fn a_planner_that_is_gone_when_results_are_sent_is_reconnected() {
+    NEXT_SESSION.with(|n| n.replace(Some(Box::new(Gone(false)))));
+    let script = vec![calls(&[("done", json!({"summary": "ok after all"}))])];
+    let (r, _, got) = run(script, Mode::Act, &mut FakeDesktop::new(), nothing);
+    assert_eq!((r.outcome, r.reconnects, r.summary.as_str()), (Outcome::Done, 1, "ok after all"));
+    assert!(got.iter().any(|v| v.to_string().contains("clipboard \\\"written before")), "{got:?}");
+}

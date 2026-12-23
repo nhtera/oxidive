@@ -3954,6 +3954,10 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
     /// The planner session: Gemini Live for a ws:// address, an
     /// OpenAI-compatible chat API for an http(s):// one.
     fn connect(&self, handle: Option<&str>) -> Result<Box<dyn Session>> {
+        #[cfg(test)]
+        if let Some(s) = tests::NEXT_SESSION.with(|n| n.take()) {
+            return Ok(s);
+        }
         // A prewarmed session has the ordinary tools (with the Chrome
         // link's when it was ready then), not the game ones.
         let decls = self.declarations();
@@ -4915,11 +4919,17 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
                             }
                             let phase = Instant::now();
                             live.set_notebook(&self.notebook.text());
-                            if self.cfg.frame_in_stream {
-                                live.send_results(&results, None)?;
-                                live.send_frame(&jpeg)?;
+                            let sent = if self.cfg.frame_in_stream {
+                                live.send_results(&results, None).and_then(|_| live.send_frame(&jpeg))
                             } else {
-                                live.send_results(&results, Some(&jpeg))?;
+                                live.send_results(&results, Some(&jpeg))
+                            };
+                            // The connection went while the actions ran: the
+                            // same as one that drops while the planner thinks.
+                            if let Err(e) = sent {
+                                eprintln!("sending to the planner: {e:#}; reconnecting");
+                                first = Some(vec![live::Event::Closed]);
+                                break;
                             }
                             if phase.elapsed() > Duration::from_secs(3) {
                                 eprintln!("slow: sending to the planner took {:.1} s", phase.elapsed().as_secs_f64());
