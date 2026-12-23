@@ -100,10 +100,10 @@ fn password_fields_are_refused_and_a_second_refusal_asks_the_user() {
 
 #[test]
 fn the_same_click_twice_in_a_reply_runs_once_when_the_page_changed() {
-    for (still, clicks) in [(false, 1), (true, 2)] {
+    for (still, clicks) in [(false, 1), (true, 3)] {
         let mut d = FakeDesktop::new();
         d.static_screen = still;
-        let script = vec![calls(&[click("Wi-Fi", at(100.0, 155.0)), click("Wi-Fi", at(100.0, 155.0))]), calls(&[("done", json!({"summary": "ok"}))])];
+        let script = vec![calls(&[click("Wi-Fi", at(100.0, 155.0)), click("Wi-Fi", at(100.0, 155.0)), click("Wi-Fi", at(100.0, 155.0))]), calls(&[("done", json!({"summary": "ok"}))])];
         run(script, Mode::Act, &mut d, nothing);
         assert_eq!(d.clicks.len(), clicks);
     }

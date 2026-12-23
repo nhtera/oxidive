@@ -4849,7 +4849,7 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
                             // one brought another page: the second would land
                             // on whatever is there now. (A "+" pressed twice
                             // changes little and goes on.)
-                            if i > 0 && call.name == "click" && calls[i - 1].name == "click" && calls[i - 1].args == call.args && results.last().is_some_and(|(_, r)| r["screen_changed_percent"].as_f64().is_some_and(|c| c >= 3.0)) {
+                            if call.name == "click" && results.iter().rev().find(|(_, r)| r["ok"] == true).is_some_and(|(c, r)| c.name == "click" && c.args == call.args && r["screen_changed_percent"].as_f64().is_some_and(|c| c >= 3.0)) {
                                 results.push((call.clone(), skipped("the same click ran just before and the screen changed: look at the new screen")));
                                 continue;
                             }

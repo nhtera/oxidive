@@ -62,16 +62,23 @@ fn bare(c: char) -> char {
 }
 
 impl Record {
-    /// What a look shows: only what the look before did not is written down.
+    /// What a look shows. A new page is kept whole; when little changed, the
+    /// change and what stands beside it (a price that is the same in the next
+    /// shop still belongs to that shop).
     pub fn look(&mut self, look: usize, place: &str, texts: Vec<String>) {
+        let before: HashSet<&String> = self.last.iter().collect();
+        let fresh: Vec<usize> = (0..texts.len()).filter(|i| !before.contains(&texts[*i])).collect();
+        let whole = fresh.len() * 5 >= texts.len();
         let mut new: Vec<String> = Vec::new();
-        for t in &texts {
-            if !self.last.contains(t) && !new.contains(t) && !crate::safety::injection_text(t) {
+        for (i, t) in texts.iter().enumerate() {
+            let kept = whole || fresh.iter().any(|f| f.abs_diff(i) <= BESIDE);
+            if kept && !new.contains(t) && !crate::safety::injection_text(t) {
                 new.push(t.clone());
             }
         }
+        let none = fresh.is_empty();
         self.last = texts;
-        if new.is_empty() {
+        if none {
             return;
         }
         self.size += new.iter().map(String::len).sum::<usize>();
@@ -142,7 +149,7 @@ impl Record {
         let q: HashSet<String> = self.last.iter().filter(|t| !often(t)).flat_map(|t| words(t)).collect();
         let mut found = self.find(&q, look.saturating_sub(older), 6, true);
         let best = found.first().map_or(0.0, |f| f.0);
-        found.retain(|f| f.0 >= best * 0.4);
+        found.retain(|f| f.0 >= best * 0.25);
         found.sort_by_key(|f| f.1.look);
         found.iter().map(|(_, s)| Self::line(s, &q)).collect()
     }
@@ -160,14 +167,14 @@ mod tests {
     fn an_earlier_screen_comes_back_when_this_one_is_about_it() {
         let mut r = Record::default();
         r.look(1, "Shop", v(&["Menu", "Alder shop", "Đèn bàn: 42 dollars", "Shipping: 9 dollars"]));
-        r.look(2, "Shop", v(&["Menu", "Birch shop", "Đèn bàn: 47 dollars", "Shipping: 3 dollars"]));
+        r.look(2, "Shop", v(&["Menu", "Birch shop", "Đèn bàn: 47 dollars", "Shipping: 9 dollars"]));
         for i in 3..12 {
             r.look(i, "Shop", v(&["Menu", &format!("Tip number {i} for plants")]));
         }
         r.look(12, "Shop", v(&["Menu", "Choose one", "Alder", "Birch"]));
         let got = r.related(12, 3);
         assert_eq!(got.len(), 2, "{got:?}");
-        assert!(got[0].contains("Alder shop | Đèn bàn: 42 dollars") && got[1].contains("47"), "{got:?}");
+        assert!(got[0].contains("Alder shop | Đèn bàn: 42 dollars") && got[1].contains("47 dollars | Shipping: 9"), "{got:?}");
         // The planner's own words, without the accents.
         assert!(r.recall("den ban")[0].contains("42"));
         assert!(r.recall("nothing like it").is_empty());
