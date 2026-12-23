@@ -28,7 +28,8 @@ final class PhoneAttackTests: XCTestCase {
     private final class Pictures: PhonePictures {
         var onPicture: ((Data) -> Void)?, onVideo: ((VideoFrame) -> Void)?, onNoVideo: (() -> Void)?
         var last = Viewing.none
-        func want(_ v: Viewing, _ g: Grade, video: Bool) { last = v }
+        func want(_ v: Viewing, _ g: Grade, video: Bool, closer: Bool) { last = v }
+        func part(_ a: Area, _ grade: Grade, done: @escaping (Data?) -> Void) { done(nil) }
         func next(key: Bool) {}
     }
     private var folder: URL!, suite = "", defaults: UserDefaults!, link: PhoneLink!, driver = Driver(), pictures = Pictures(), phone: ScriptedPhone!, hand: PhoneHand!

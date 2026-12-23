@@ -145,6 +145,7 @@ final class PhoneLink: ObservableObject, GatewayHost {
                     switch e["ev"] as? String {
                     case "reached": DispatchQueue.main.async { self?.reached = Date() }
                     case "voice", nil: break
+                    case "turn": Log.app(Self.line(e))
                     case "grade": Log.app("iPhone link: grade \(e["level"] ?? ""), seen after \(e["took_ms"] ?? "") ms, \(e["waiting"] ?? "") on the way")
                     case let ev?: Log.app("iPhone link: \(ev) \(e["reason"] ?? e["phone"] ?? "")")
                     }
@@ -172,6 +173,11 @@ final class PhoneLink: ObservableObject, GatewayHost {
         readPhones()
     }
 
+    /// How a turn from a phone went, for the log. Never the words.
+    static func line(_ e: [String: Any]) -> String {
+        String(format: "iPhone turn: %.1f s of sound, average %.0f dB, peak %.0f dB, microphone %@, %@", e["secs"] as? Double ?? 0, e["average"] as? Double ?? -96, e["peak"] as? Double ?? -96, e["mic"] as? String ?? "unknown", e["how"] as? String ?? "")
+    }
+
     private func shut() {
         monitor?.cancel()
         monitor = nil
@@ -181,7 +187,7 @@ final class PhoneLink: ObservableObject, GatewayHost {
         turns.clear()
         watch = nil
         (pictures.onPicture, pictures.onVideo, pictures.onNoVideo) = (nil, nil, nil)
-        pictures.want(.none, Grade(), video: false)
+        pictures.want(.none, Grade(), video: false, closer: false)
         // Now, not after whatever is still opening.
         if let g = gateway { gateway = nil; g.stop() }
         settle(false)
@@ -232,7 +238,7 @@ final class PhoneLink: ObservableObject, GatewayHost {
     func refresh(locked: Bool? = nil) {
         let l = locked ?? screenLocked()
         let i = MacInfo(name: SCDynamicStoreCopyComputerName(nil, nil) as String? ?? "Mac", language: Prefs.voiceLanguage, pictures: PhoneScreen.allowed,
-                        control: (defaults.object(forKey: Setting.control) as? Bool ?? true) && trusted(), locked: l)
+                        control: (defaults.object(forKey: Setting.control) as? Bool ?? true) && trusted(), locked: l, can: Feature.allCases)
         let changed = lock.withLock { defer { _info = i }; return _info != i }
         guard changed else { return }
         gateway?.infoChanged()
@@ -528,12 +534,13 @@ final class PhoneLink: ObservableObject, GatewayHost {
             guard gateway != nil else { return }
             here = Set(p.phones.map(\.id))
             readPhones()
-            pictures.want(p.viewing, p.grade, video: p.video)
+            pictures.want(p.viewing, p.grade, video: p.video, closer: p.closer)
             driver?.phoneListens(p.listening)
         }
     }
 
     func nextPicture(key: Bool) { pictures.next(key: key) }
+    func part(_ a: Area, _ grade: Grade, done: @escaping (Data?) -> Void) { pictures.part(a, grade, done: done) }
 
     func control(by phone: Phone?, finished: Bool) {
         DispatchQueue.main.async { [self] in

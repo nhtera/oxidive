@@ -14,7 +14,10 @@ protocol PhonePictures: AnyObject {
     var onNoVideo: (() -> Void)? { get set }
     /// `grade`: what the network of whoever looks can carry. With `video`
     /// pictures come only when asked for by `next`. Main thread.
-    func want(_ v: Viewing, _ grade: Grade, video: Bool)
+    /// `closer`: some of them look at a part, so the whole is recorded sharper.
+    func want(_ v: Viewing, _ grade: Grade, video: Bool, closer: Bool)
+    /// That part of the newest picture, in full detail. Any thread.
+    func part(_ a: Area, _ grade: Grade, done: @escaping (Data?) -> Void)
     /// Any thread.
     func next(key: Bool)
 }
@@ -23,12 +26,16 @@ final class PhoneScreen: NSObject, PhonePictures, SCStreamOutput, SCStreamDelega
     var onPicture: ((Data) -> Void)?
     var onVideo: ((VideoFrame) -> Void)?
     var onNoVideo: (() -> Void)?
-    private let queue = DispatchQueue(label: "oxidive.phone.screen", qos: .userInitiated)
+    let queue = DispatchQueue(label: "oxidive.phone.screen", qos: .userInitiated)
     private let context = CIContext(options: [.cacheIntermediates: false])
     private var stream: SCStream?
-    private var wanted = (viewing: Viewing.none, grade: Grade(), video: false)
+    private var wanted = (viewing: Viewing.none, grade: Grade(), video: false, closer: false)
     /// On `queue`.
     private var jpeg = Grade().jpeg
+    /// How wide whole pictures go out, however sharp the recording is.
+    private var wide = most(.large, Grade()).width
+    /// What has windows on the screen. Tests have their own.
+    var windows: () -> [(name: String, pid: pid_t)] = PhoneScreen.owners
     private var streaming = false
     /// The screen as it is now: it may not change for a long time.
     private var now: CVPixelBuffer?
@@ -48,11 +55,12 @@ final class PhoneScreen: NSObject, PhonePictures, SCStreamOutput, SCStreamDelega
 
     func next(key: Bool) { queue.async { self.source.next(key: key) } }
 
-    func want(_ v: Viewing, _ grade: Grade, video: Bool) {
-        guard (v, grade, video) != wanted else { return }
-        wanted = (v, grade, video)
+    func want(_ v: Viewing, _ grade: Grade, video: Bool, closer: Bool) {
+        guard (v, grade, video, closer) != wanted else { return }
+        wanted = (v, grade, video, closer)
         queue.async { [self] in
             jpeg = grade.jpeg
+            if v != .none { wide = Self.most(v, grade).width }
             if video { source.bits = grade.bits(v) }
             // Nobody looks: nothing is encoded, and no picture is kept.
             if v == .none { now = nil }
@@ -65,8 +73,8 @@ final class PhoneScreen: NSObject, PhonePictures, SCStreamOutput, SCStreamDelega
         let before = turn
         turn = Task { @MainActor [weak self] in
             await before?.value
-            guard let self, self.wanted == (v, grade, video) else { return }
-            await self.apply(v, grade)
+            guard let self, self.wanted == (v, grade, video, closer) else { return }
+            await self.apply(v, grade, closer)
         }
     }
 
@@ -81,8 +89,11 @@ final class PhoneScreen: NSObject, PhonePictures, SCStreamOutput, SCStreamDelega
         return (Int(width * grade.scale / 2) * 2, Int32(max(2, (fps * grade.rate).rounded())))
     }
 
-    private static func settings(_ v: Viewing, _ grade: Grade, _ d: SCDisplay, _ scale: CGFloat) -> SCStreamConfiguration {
-        let (width, fps) = most(v, grade)
+    /// A part is cut from the recording, so that needs all that the display has, up to here.
+    static let sharpest = 3840
+
+    private static func settings(_ v: Viewing, _ grade: Grade, _ closer: Bool, _ d: SCDisplay, _ scale: CGFloat) -> SCStreamConfiguration {
+        let (most, fps) = most(v, grade), width = closer ? sharpest : most
         let c = SCStreamConfiguration()
         c.width = min(width, Int(CGFloat(d.width) * scale))
         c.height = max(2, c.width * d.height / max(1, d.width) / 2 * 2)
@@ -96,7 +107,7 @@ final class PhoneScreen: NSObject, PhonePictures, SCStreamOutput, SCStreamDelega
         return c
     }
 
-    @MainActor private func apply(_ v: Viewing, _ grade: Grade) async {
+    @MainActor private func apply(_ v: Viewing, _ grade: Grade, _ closer: Bool) async {
         guard v != .none, Self.allowed else {
             if let s = stream { stream = nil; try? await s.stopCapture() }
             return
@@ -104,7 +115,7 @@ final class PhoneScreen: NSObject, PhonePictures, SCStreamOutput, SCStreamDelega
         do {
             let all = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
             guard let d = all.displays.first(where: { $0.displayID == CGMainDisplayID() }) else { return }
-            let c = Self.settings(v, grade, d, NSScreen.main?.backingScaleFactor ?? 2)
+            let c = Self.settings(v, grade, closer, d, NSScreen.main?.backingScaleFactor ?? 2)
             // Oxidive's own windows stay out, as in the pictures the planner
             // gets, and so do the apps that the user excluded.
             let out = all.applications.filter { $0.processID == getpid() || Self.excluded($0.applicationName) }
@@ -131,9 +142,9 @@ final class PhoneScreen: NSObject, PhonePictures, SCStreamOutput, SCStreamDelega
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
             guard let self, self.stream === s else { return }
             self.stream = nil
-            let (v, grade, video) = self.wanted
+            let (v, grade, video, closer) = self.wanted
             self.wanted.viewing = .none
-            self.want(v, grade, video: video)
+            self.want(v, grade, video: video, closer: closer)
         }
     }
 
@@ -142,7 +153,12 @@ final class PhoneScreen: NSObject, PhonePictures, SCStreamOutput, SCStreamDelega
         guard type == .screen, let px = b.imageBuffer,
               let info = (CMSampleBufferGetSampleAttachmentsArray(b, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]])?.first,
               (info[.status] as? Int).flatMap(SCFrameStatus.init) == .complete else { return }
-        guard !Self.shows(Self.owners(), without: without) else { return leaveOut() }
+        arrived(px)
+    }
+
+    /// On `queue`. Everything a phone sees of the screen comes through here.
+    func arrived(_ px: CVPixelBuffer) {
+        guard !Self.shows(windows(), without: without) else { return leaveOut() }
         now = px
         give(px)
     }
@@ -170,10 +186,10 @@ final class PhoneScreen: NSObject, PhonePictures, SCStreamOutput, SCStreamDelega
         asked = true
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            let (v, grade, _) = wanted, before = turn
+            let (v, grade, _, closer) = wanted, before = turn
             turn = Task { @MainActor [weak self] in
                 await before?.value
-                await self?.apply(v, grade)
+                await self?.apply(v, grade, closer)
                 // Not ready yet: the next picture asks again.
                 self?.queue.asyncAfter(deadline: .now() + 0.5) { self?.asked = false }
             }
@@ -182,9 +198,31 @@ final class PhoneScreen: NSObject, PhonePictures, SCStreamOutput, SCStreamDelega
 
     private func give(_ px: CVPixelBuffer) {
         if streaming { return source.changed(px) }
-        autoreleasepool {
-            let quality = CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String)
-            if let d = context.jpegRepresentation(of: CIImage(cvPixelBuffer: px), colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!, options: [quality: jpeg]) { onPicture?(d) }
+        autoreleasepool { if let d = encoded(CIImage(cvPixelBuffer: px), wide, jpeg) { onPicture?(d) } }
+    }
+
+    private func encoded(_ i: CIImage, _ width: Int, _ quality: Double) -> Data? {
+        let by = min(1, Double(width) / i.extent.width)
+        // Whole pixels, or the edge is half see-through.
+        let small = by < 1 ? i.transformed(by: CGAffineTransform(scaleX: by, y: by), highQualityDownsample: true) : i
+        let e = small.extent, whole = CGRect(x: e.minX.rounded(), y: e.minY.rounded(), width: e.width.rounded(.down), height: e.height.rounded(.down))
+        let option = CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String)
+        return context.jpegRepresentation(of: small.cropped(to: whole), colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!, options: [option: quality])
+    }
+
+    /// Cut from the very picture that went out whole, so it cannot show what
+    /// that did not. Looked at once more, as an app may have been excluded since.
+    func part(_ a: Area, _ grade: Grade, done: @escaping (Data?) -> Void) {
+        queue.async { [self] in
+            guard let px = now else { return done(nil) }
+            guard !Self.shows(windows(), without: without) else { leaveOut(); return done(nil) }
+            autoreleasepool {
+                let i = CIImage(cvPixelBuffer: px), w = i.extent.width, h = i.extent.height
+                // Counted from the bottom here.
+                let r = CGRect(x: a.x * w, y: (1 - a.y - a.h) * h, width: a.w * w, height: a.h * h).integral.intersection(i.extent)
+                guard !r.isEmpty else { return done(nil) }
+                done(encoded(i.cropped(to: r).transformed(by: CGAffineTransform(translationX: -r.minX, y: -r.minY)), Self.most(.large, grade).width, grade.jpeg))
+            }
         }
     }
 }
