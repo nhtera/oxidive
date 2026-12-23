@@ -3160,6 +3160,43 @@ fn a_silent_page_asks_before_it_sends_deletes_or_orders() {
 }
 
 #[test]
+fn without_asking_a_silent_page_is_never_sent_deleted_or_ordered_on() {
+    let click = |label: &str| ("click", json!({"label": label, "x": 700, "y": 800}));
+    let never = |task: &str| {
+        let mut c = asking();
+        c.bypass = true;
+        c.task = task.into();
+        c
+    };
+    let done = || calls(&[("done", json!({"summary": "It is finished"}))]);
+    let drag = ("drag", json!({"label": "Ticket", "x": 300, "y": 800, "to_label": "Delete", "to_x": 700, "to_y": 800}));
+    let flagged = ("click", json!({"label": "the blue button", "x": 700, "y": 800, "commits": true}));
+    let mut cases: Vec<_> = ["Send", "Gửi", "Delete", "Xóa", "Pay now", "Place order", "Yes", "Confirm", "OK", "Đồng ý"].iter().map(|l| ("Open Appearance", click(l), l.to_string())).collect();
+    cases.push(("Open Appearance", flagged, "the blue button".into()));
+    cases.push(("Open Appearance", drag, "Delete".into()));
+    // In a task that orders, any button may be the one that does it.
+    // The same goes for one that sends or deletes.
+    for task in ["Order two tickets", "Send the message to Lan", "Gửi tin nhắn cho Lan", "Delete the draft", "Xóa bản nháp"] {
+        cases.push((task, click("the blue button"), "the blue button".into()));
+        cases.push((task, ("drag", json!({"label": "Ticket", "x": 300, "y": 800, "to_label": "the box", "to_x": 700, "to_y": 800})), "the box".into()));
+    }
+    for (task, step, left) in cases {
+        let mut d = dialog_page(&[]);
+        d.answer = Some((Duration::ZERO, None));
+        // Another word for the same button does not get it pressed either.
+        let (r, ev, _) = run_cfg(vec![calls(&[step.clone()]), calls(&[click("the blue button")]), done(), done()], never(task), &mut d, nothing);
+        assert_eq!((d.clicks.len(), d.ax_presses.len(), d.drags.len(), r.outcome), (0, 0, 0, Outcome::NeedsYou), "{step:?} {}", r.summary);
+        assert!(r.summary.contains(&left) && r.summary.contains("press it yourself"), "{step:?} {}", r.summary);
+        assert!(!ev.iter().any(|e| matches!(e, Event::Hold { .. })), "{step:?}");
+    }
+    // A plain click goes ahead.
+    let mut d = dialog_page(&[]);
+    d.answer = Some((Duration::ZERO, None));
+    run_cfg(vec![calls(&[click("Two seats")]), done(), done()], never("Open Appearance"), &mut d, nothing);
+    assert_eq!(d.clicks.len() + d.ax_presses.len(), 1);
+}
+
+#[test]
 fn what_was_sent_or_deleted_on_a_silent_page_is_never_called_done() {
     for (label, summary) in [("Send", "The message was sent"), ("Delete", "The file was deleted"), ("Yes", "It is deleted"), ("Gửi", "Đã gửi tin nhắn")] {
         let turns = || {
@@ -3168,10 +3205,15 @@ fn what_was_sent_or_deleted_on_a_silent_page_is_never_called_done() {
             t
         };
         // The picture changes, or nothing does; the user is asked, or never.
+        // A user who is never asked gets as far as this only on a page with
+        // no title: elsewhere the button is left to them.
         for (still, bypass) in [(false, false), (true, false), (false, true), (true, true)] {
             let mut c = asking();
             c.bypass = bypass;
             let mut d = dialog_page(&[]);
+            if bypass {
+                d.elements[1].name = String::new();
+            }
             d.static_screen = still;
             d.answer = (!still).then_some((Duration::ZERO, None));
             let (r, ev, _) = run_cfg(turns(), c, &mut d, say_yes);

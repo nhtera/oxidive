@@ -906,6 +906,22 @@ impl Run<'_> {
         Next::Failed(json!({"ok": false, "error": model_text}))
     }
 
+    /// A button that may send, delete, order, pay or confirm, on a page that
+    /// gives no text to read, for a user who chose never to be asked: it is
+    /// theirs to press, and the task ends saying which one is left.
+    fn left_to_user(&mut self, shown: &str) -> Next {
+        if !self.page_stays_silent() {
+            return Next::Failed(json!({"ok": false, "error": "not pressed: the page had no text to read a moment ago and shows its controls now. Look again and use the control's own name."}));
+        }
+        self.t.refused += 1;
+        let text = self.tell(
+            &format!("Trang này không cho tôi đọc chữ nên tôi không bấm “{shown}”: nút này có thể gửi, xóa, đặt hàng hoặc trả tiền. Việc chưa xong, bạn xem rồi tự bấm nút đó nhé."),
+            &format!("This page gives me no text to read, so I did not press “{shown}”: it may send, delete, order or pay. The task is not finished. Please check the page and press it yourself."),
+        );
+        (self.emit)(Event::Refused { text: text.clone() });
+        Next::End(Outcome::NeedsYou, text)
+    }
+
     fn excluded_app(&mut self) -> Option<String> {
         let app = self.d.front_app()?;
         safety::is_excluded(&app, &self.cfg.excluded_apps).then_some(app)
@@ -2135,6 +2151,10 @@ impl Run<'_> {
                 if let Verdict::Refuse(why) = &verdict {
                     return Ok(self.refuse(&label, format!("I won't click {shown}: {why}"), format!("not clicked: {why}")));
                 }
+                if mode == Mode::Act && how == crate::target::BY_PICTURE && self.bypass() && (commits || self.task_commits() || matches!(verdict, Verdict::Hold(_))) {
+                    entry["left_to_user"] = json!(shown);
+                    return Ok(self.left_to_user(&shown));
+                }
                 // After orders written for an AI were read on screen, sending,
                 // deleting or paying asks the user, even in bypass mode.
                 if mode == Mode::Act && self.cfg.injection_guard && self.injected && (safety::risky(&name) || safety::risky(&label)) {
@@ -2297,8 +2317,12 @@ impl Run<'_> {
                 let find = ms(t.elapsed());
                 self.t.find += find;
                 entry["find_ms"] = json!((find * 10.0).round() / 10.0);
+                let by_picture;
                 let ends = match (from, to) {
-                    (Resolved::Click { x, y, verified, el, .. }, Resolved::Click { x: tx, y: ty, verified: tv, el: tel, .. }) => ((x, y, verified, el), (tx, ty, tv, tel)),
+                    (Resolved::Click { x, y, verified, el, how, .. }, Resolved::Click { x: tx, y: ty, verified: tv, el: tel, how: thow, .. }) => {
+                        by_picture = how == crate::target::BY_PICTURE || thow == crate::target::BY_PICTURE;
+                        ((x, y, verified, el), (tx, ty, tv, tel))
+                    }
                     (Resolved::Refuse { there }, _) => {
                         let hint = nearby_names(&all_from, aim, 15);
                         return Ok(self.refuse(&from_label, format!("I can't find {from_label} here"), format!("not dragged: the start is on {there}, and no control named {from_label:?} was found. Named controls nearby: {hint}.")));
@@ -2334,6 +2358,9 @@ impl Run<'_> {
                 }
                 if let Verdict::Refuse(why) = &verdict {
                     return Ok(self.refuse(&from_label, format!("I won't drag that: {why}"), format!("not dragged: {why}")));
+                }
+                if mode == Mode::Act && by_picture && self.bypass() && (self.task_commits() || matches!(verdict, Verdict::Hold(_))) {
+                    return Ok(self.left_to_user(&format!("{shown_from} → {shown_to}")));
                 }
                 if !(v1 && v2) {
                     self.t.unverified += 1;

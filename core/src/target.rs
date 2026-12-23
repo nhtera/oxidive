@@ -104,6 +104,10 @@ fn field_words(label: &str) -> bool {
     [" field", " box", " input", "textbox", " entry", " search", " bar ", " text area", " ô ", " ô nhập", " khung", " hộp", " nhập", " tìm kiếm", " thanh tìm"].iter().any(|w| l.contains(w))
 }
 
+/// How a click was placed on a page that names nothing on it, though the
+/// label asked for something by name.
+pub const BY_PICTURE: &str = "aim only, the page names none of its controls";
+
 /// Whether the web page in view names nothing that is on it. Some pages hide
 /// all of themselves from Accessibility while a dialog or menu is open.
 pub fn silent_page(all: &[Element]) -> bool {
@@ -189,11 +193,9 @@ pub fn resolve(label: &str, aim: (f64, f64), under: Option<&Element>, all: &[Ele
             return Resolved::Click { x, y, what: e.describe(), how: "the only text field here (named in other words)", verified: true, el: Some((*e).clone()) };
         }
     }
-    // The page tells nothing of what is on it: the picture is all there is.
-    if under.is_some_and(|u| u.role == "AXWebArea") && silent_page(all) {
-        return Resolved::Click { x: aim.0, y: aim.1, what: "unknown".into(), how: "aim only, the page names none of its controls", verified: false, el: None };
-    }
     match under {
+        // The page tells nothing of what is on it: the picture is all there is.
+        Some(u) if !norm(&u.name).is_empty() && !norm(label).is_empty() && u.role == "AXWebArea" && silent_page(all) => Resolved::Click { x: aim.0, y: aim.1, what: "unknown".into(), how: BY_PICTURE, verified: false, el: None },
         Some(u) if !norm(&u.name).is_empty() && !norm(label).is_empty() => Resolved::Refuse { there: u.describe() },
         _ => Resolved::Click { x: aim.0, y: aim.1, what: "unknown".into(), how: "aim only, could not be confirmed", verified: false, el: None },
     }
