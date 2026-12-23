@@ -9,8 +9,9 @@
 - When one reply holds the same click several times, only the first is done if it changed the screen.
 - Known limit: texts that show for well under a second can still be missed.
 - Known limit: when the window of an excluded app lies behind the window in front, no text is read from pictures there. Very small text on a crowded page may not be read either.
-- Cost: 4 to 8 percent of one CPU core while a task runs, and 5 to 17 points more in Chrome, whose page is read. Nothing without a task.
-- Tested with real Claude Code. On a real screen in Chrome, five orders shown for one second each: 40 of 50 right over ten runs, before 10 of 50. On pretend screens, with the conversation cut every six looks: 137 of 140 questions right over 36 runs. Not yet tested: OpenAI, and the notes and the record in long tasks in real apps.
+- Cost: 4 to 8 percent of one CPU core while a task runs, and 5 to 17 points more in Chrome, whose page is read. Nothing without a task. The planner's notes add about 0.15 seconds to a step, some 10 percent.
+- Known limit: Gemini Live fills in the notes, but so far with the names of buttons rather than with facts. There the record of screens has to do the work.
+- Tested with real Claude Code. On a real screen in Chrome, five orders shown for one second each: 40 of 50 right over ten runs, before 10 of 50. On pretend screens, with the conversation cut every six looks: 137 of 140 questions right over 36 runs. With real Gemini Live only one short run, cut off by its cost limit: it looked things up by itself and the three answers it gave were right. Not yet tested: OpenAI, and the notes and the record in long tasks in real apps.
 
 ## 0.12.32, 2026-12-23
 
