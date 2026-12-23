@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use crate::desktop::{Desktop, View};
 use crate::live::{self, FnCall, Live, Session};
-use crate::protocol::{Event, Mode, Outcome, Receipt, State, TaskConfig, Typed, UndoStep};
+use crate::protocol::{About, Event, Mode, Outcome, Receipt, State, TaskConfig, Typed, UndoStep};
 use crate::safety::{self, Verdict};
 use crate::settle::{Policy, ms, wait_settled_masked};
 use crate::target::{Element, Resolved, match_score, resolve};
@@ -648,17 +648,65 @@ impl Run<'_> {
     fn wait_card_paying(&mut self, kind: &str, text: &str, r: [f64; 4], pay: Option<crate::pay::PayInfo>) -> Option<bool> {
         self.t.held += 1;
         let _ = self.ctl.take_hold();
-        (self.emit)(Event::Hold { kind: kind.to_string(), text: text.to_string(), x: r[0], y: r[1], w: r[2], h: r[3], pay });
-        self.state(State::Holding, text);
+        let mut kind = kind;
+        // A payment has its own line; only the dialog's question adds to it.
+        let mut about = if matches!(kind, "needs_you" | "permission") { None } else { self.about(text, r).filter(|a| pay.is_none() || !a.question.is_empty()) };
         loop {
-            if self.ctl.stopped() {
-                return None;
+            (self.emit)(Event::Hold { kind: kind.to_string(), text: text.to_string(), x: r[0], y: r[1], w: r[2], h: r[3], pay: pay.clone(), about: about.clone() });
+            self.state(State::Holding, text);
+            let go = loop {
+                if self.ctl.stopped() {
+                    return None;
+                }
+                if let Some(go) = self.ctl.take_hold() {
+                    break go;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            // The yes was to the names on the card. Something else is selected
+            // by now: that is another question.
+            if go && about.as_ref().is_some_and(|a| a.count > 0) {
+                let now = self.about(text, r);
+                if now != about {
+                    about = now;
+                    // The countdown must not answer this one, nor a second
+                    // press meant for the first.
+                    kind = "confirm_unchecked";
+                    let _ = self.ctl.take_hold();
+                    continue;
+                }
             }
-            if let Some(go) = self.ctl.take_hold() {
-                return Some(go);
-            }
-            std::thread::sleep(Duration::from_millis(20));
+            return Some(go);
         }
+    }
+
+    /// What a card is about, read from the screen when it is asked.
+    fn about(&mut self, text: &str, r: [f64; 4]) -> Option<About> {
+        // Words to type and an address say all there is to say themselves.
+        let act = ["Press ", "Click ", "Choose ", "The screen had instructions"].iter().any(|p| text.starts_with(p));
+        if !act {
+            return None;
+        }
+        let key = text.strip_prefix("Press ").filter(|k| !k.contains(' ') && safety::risky_key(k) && !k.ends_with('q'));
+        let mut a = About { deed: if key.is_some() { "delete" } else { safety::deed(text) }.into(), ..Default::default() };
+        // The dialog around a button says best what it does.
+        if key.is_none() && r[0] >= 0.0 {
+            let near = |e: &&Element| e.role == "AXStaticText" && e.name.trim_end().contains('?') && (e.x - r[0]).abs() < 420.0 && e.y < r[1] + r[3] && r[1] - e.y < 260.0;
+            a.question = self.d.elements().iter().filter(near).max_by(|p, q| p.y.total_cmp(&q.y)).map(|e| e.name.trim().chars().take(200).collect()).unwrap_or_default();
+        }
+        if a.deed.is_empty() && a.question.is_empty() {
+            return None;
+        }
+        // The list's selection is what a key deletes. A button may belong to
+        // another row, so there it counts only for Finder and for menus.
+        let list = key.is_some() || (text.starts_with("Choose ") || self.d.front_app().as_deref() == Some("Finder")) && !safety::takes_all(text);
+        if a.deed == "delete" && a.question.is_empty() && list && let Some(s) = self.d.selected() {
+            (a.items, a.count, a.place, a.mark) = (s.names, s.count, s.place, s.mark);
+        }
+        if a.place.is_empty() {
+            a.place = self.d.window_title().unwrap_or_default();
+        }
+        Some(a)
     }
 
     /// Act, then wait for the screen to answer. Returns (changed %, settle ms).

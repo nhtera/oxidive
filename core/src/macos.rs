@@ -9,6 +9,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use core_foundation::array::{CFArray, CFArrayRef};
 use core_foundation::base::{CFType, CFTypeRef, TCFType};
 use core_foundation::string::{CFString, CFStringRef};
+use core_foundation::url::{CFURL, CFURLRef};
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 
 use crate::desktop::Desktop;
@@ -953,6 +954,39 @@ impl Desktop for MacDesktop {
         }
     }
 
+    fn selected(&mut self) -> Option<crate::desktop::Selected> {
+        unsafe {
+            let app = front_app_element().ok()?;
+            let mut el = copy_attr(app.as_CFTypeRef() as AXUIElementRef, "AXFocusedUIElement")?;
+            // The keyboard may be on a row or a cell inside the list.
+            for _ in 0..6 {
+                let e = el.as_CFTypeRef() as AXUIElementRef;
+                for list in ["AXSelectedRows", "AXSelectedChildren", "AXSelectedCells"] {
+                    let Some(v) = copy_attr(e, list).filter(|v| v.instance_of::<CFArray>()) else { continue };
+                    let arr: CFArray<CFType> = CFArray::wrap_under_get_rule(v.as_CFTypeRef() as CFArrayRef);
+                    if arr.is_empty() {
+                        continue;
+                    }
+                    let first: Vec<CFType> = arr.iter().take(3).map(|x| (*x).clone()).collect();
+                    let read: Vec<(String, String, String)> = first.iter().map(|x| item_name(x.as_CFTypeRef() as AXUIElementRef, 4)).collect();
+                    if read.iter().any(|(n, ..)| n.is_empty()) {
+                        return None;
+                    }
+                    // The files' own folder, if it is the same for all of them.
+                    let place = Some(read[0].1.clone()).filter(|f| !f.is_empty() && read.iter().all(|(_, o, _)| o == f)).or_else(|| self.window_title()).unwrap_or_default();
+                    // Each takes a moment to read: a thousand, and the number of them all.
+                    let mark = crate::desktop::mark(arr.iter().take(1000).map(|x| {
+                        let (name, folder, url) = item_name(x.as_CFTypeRef() as AXUIElementRef, 4);
+                        if url.is_empty() { format!("{folder}\n{name}") } else { url }
+                    }));
+                    return Some(crate::desktop::Selected { names: read.into_iter().map(|(n, ..)| n).collect(), count: arr.len() as usize, place, mark });
+                }
+                el = copy_attr(e, "AXParent")?;
+            }
+            None
+        }
+    }
+
     fn field_text(&mut self, app: &str, window: &str) -> Option<String> {
         self.gate_open(app).ok()?;
         unsafe {
@@ -1475,6 +1509,59 @@ unsafe fn text_field(app: AXUIElementRef) -> Option<CFType> {
         let ok = role != "AXSecureTextField" && string_attr(e, "AXSubrole") != "AXSecureTextField" && (role.contains("Text") || role == "AXComboBox");
         ok.then_some(f)
     }
+}
+
+/// The name of a row, file or message, and the folder it is in if it is a
+/// file: its own, or the first one inside it.
+unsafe fn item_name(el: AXUIElementRef, deep: usize) -> (String, String, String) {
+    unsafe {
+        let own = copy_attr(el, "AXURL").filter(|u| u.instance_of::<CFURL>()).map(|u| CFURL::wrap_under_get_rule(u.as_CFTypeRef() as CFURLRef));
+        let mut folder = own.as_ref().map(folder_of).unwrap_or_default();
+        let mut url = own.map(|u| u.get_string().to_string()).unwrap_or_default();
+        let role = string_attr(el, "AXRole");
+        let mut keys = vec!["AXFilename", "AXTitle"];
+        if matches!(role.as_str(), "AXTextField" | "AXStaticText") {
+            keys.push("AXValue");
+        }
+        let mut name = keys.iter().map(|k| string_attr(el, k).trim().to_string()).find(|n| !n.is_empty()).unwrap_or_default();
+        if deep > 0 && (name.is_empty() || folder.is_empty()) && let Some(v) = copy_attr(el, "AXChildren").filter(|v| v.instance_of::<CFArray>()) {
+            let arr: CFArray<CFType> = CFArray::wrap_under_get_rule(v.as_CFTypeRef() as CFArrayRef);
+            for c in arr.iter().take(8) {
+                let (n, f, u) = item_name(c.as_CFTypeRef() as AXUIElementRef, deep - 1);
+                if name.is_empty() {
+                    name = n;
+                }
+                if folder.is_empty() {
+                    folder = f;
+                }
+                if url.is_empty() {
+                    url = u;
+                }
+                if !name.is_empty() {
+                    break;
+                }
+            }
+        }
+        (name.chars().take(80).collect(), folder, url)
+    }
+}
+
+/// The name of the folder a file is in; empty for a page's address. Finder
+/// gives a file's number ("file:///.file/id=…"), not its path.
+fn folder_of(url: &CFURL) -> String {
+    if !url.get_string().to_string().starts_with("file:") {
+        return String::new();
+    }
+    let real = unsafe {
+        let r = CFURLCreateFilePathURL(std::ptr::null(), url.as_concrete_TypeRef(), std::ptr::null_mut());
+        (!r.is_null()).then(|| CFURL::wrap_under_create_rule(r))
+    };
+    let path = real.and_then(|u| u.to_path()).unwrap_or_default();
+    path.parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
+}
+
+unsafe extern "C" {
+    fn CFURLCreateFilePathURL(allocator: *const std::ffi::c_void, url: CFURLRef, error: *mut *mut std::ffi::c_void) -> CFURLRef;
 }
 
 unsafe fn string_attr(el: AXUIElementRef, name: &str) -> String {
@@ -2084,5 +2171,35 @@ mod corner_tests {
         assert_eq!(off_corner(0, 500, s), (0, 500));
         assert_eq!(off_corner(700, 981, s), (700, 981));
         assert_eq!(off_corner(700, 400, s), (700, 400));
+    }
+}
+
+#[cfg(test)]
+mod folder_tests {
+    use super::*;
+
+    unsafe extern "C" {
+        fn CFURLCreateFileReferenceURL(allocator: *const std::ffi::c_void, url: CFURLRef, error: *mut *mut std::ffi::c_void) -> CFURLRef;
+    }
+
+    #[test]
+    fn a_file_known_by_its_number_is_in_its_real_folder() {
+        let dir = std::env::temp_dir().join(format!("oxidive folder ư {}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a b.txt");
+        std::fs::write(&file, "x").unwrap();
+        let plain = CFURL::from_path(&file, false).unwrap();
+        let number = unsafe {
+            let r = CFURLCreateFileReferenceURL(std::ptr::null(), plain.as_concrete_TypeRef(), std::ptr::null_mut());
+            assert!(!r.is_null());
+            CFURL::wrap_under_create_rule(r)
+        };
+        assert!(number.get_string().to_string().contains("/.file/"), "as Finder tells it");
+        // The disk may write ư in two parts; compare the plain ones.
+        let ends = |u: &CFURL| folder_of(u).ends_with(&std::process::id().to_string()) && folder_of(u).starts_with("oxidive folder");
+        assert!(ends(&plain) && ends(&number), "{:?}", folder_of(&number));
+        std::fs::remove_file(&file).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+        assert_eq!(folder_of(&number), "", "gone: nothing made up");
     }
 }

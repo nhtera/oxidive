@@ -20,6 +20,8 @@ jobs:
         run: cargo test --release -p oxidive-core
       - name: Build the core
         run: cargo build --release -p oxidive-core
+      - name: Tests of the iPhone link
+        run: swift test --package-path link
       - name: Build the app (Swift)
         run: cd app && swift build -c release
       - name: End-to-end run on the pretend screen

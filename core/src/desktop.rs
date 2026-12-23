@@ -86,6 +86,27 @@ pub enum View {
     Hidden,
 }
 
+/// The selected rows, files or messages of the list in use.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Selected {
+    /// The first few.
+    pub names: Vec<String>,
+    pub count: usize,
+    pub place: String,
+    /// The same only while the same things are selected, in any order.
+    pub mark: u64,
+}
+
+/// One number for a selection; the order of its items does not matter.
+pub fn mark(items: impl Iterator<Item = String>) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    items.fold(0u64, |sum, i| {
+        let mut h = DefaultHasher::new();
+        i.hash(&mut h);
+        sum.wrapping_add(h.finish())
+    })
+}
+
 pub trait Desktop {
     /// The last look before input is sent. None for a desktop that is only a
     /// page of its own (no system input).
@@ -409,6 +430,11 @@ pub trait Desktop {
     /// its window-server layer, and whether it belongs to the front app.
     /// A click there reaches that window, whatever the last look showed.
     fn top_window_at(&mut self, _x: f64, _y: f64) -> Option<TopWindow> {
+        None
+    }
+    /// What is selected in the list the keyboard is on: the first few names,
+    /// how many, and the folder or window they are in.
+    fn selected(&mut self) -> Option<Selected> {
         None
     }
     /// The text of the field in use in an app's window, brought forward

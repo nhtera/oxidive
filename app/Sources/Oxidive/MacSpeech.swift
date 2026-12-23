@@ -149,7 +149,7 @@ final class MacVoice {
 
     func say(_ text: String) {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !t.isEmpty else { return }
+        guard !t.isEmpty, Talking.elsewhere?(.words(t)) != true else { return }
         let u = AVSpeechUtterance(string: t)
         u.voice = AVSpeechSynthesisVoice(language: MacVoice.isVietnamese(t) ? "vi-VN" : "en-US")
         synth.stopSpeaking(at: .immediate)

@@ -58,6 +58,7 @@ struct SettingsView: View {
         ("voice", "Voice", "waveform"),
         ("actions", "Actions & Safety", "hand.raised"),
         ("automation", "Automation", "clock.arrow.circlepath"),
+        ("iphone", "iPhone", "iphone"),
     ]
 
     var body: some View {
@@ -86,6 +87,7 @@ struct SettingsView: View {
             Divider()
             Form {
                 switch tab {
+                case "iphone": PhoneSettings()
                 case "planner":
                 Section(L("Planner")) {
                     Picker(L("Provider"), selection: $provider) {

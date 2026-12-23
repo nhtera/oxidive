@@ -62,6 +62,7 @@ enum VoiceModeNotice {
         p.hidesOnDeactivate = false
         p.isReleasedWhenClosed = false
         p.ignoresMouseEvents = true
+        PhoneHand.Own.passesThrough(p)
         p.sharingType = Windows.sharing
         p.contentView = NSHostingView(rootView: VoiceModeView(model: model))
         return p

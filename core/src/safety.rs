@@ -60,6 +60,27 @@ pub fn commits(label: &str) -> bool {
     words.iter().any(|w| WORDS.contains(&w.as_str())) || (words.len() == 1 && words[0] == "đăng") || VI.iter().any(|p| has_phrase(&words, p))
 }
 
+/// What going ahead would do, by the words of the button or menu item.
+pub fn deed(label: &str) -> &'static str {
+    let words: Vec<String> = label.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_string).collect();
+    let any = |list: &[&str]| list.iter().any(|p| has_phrase(&words, p));
+    if any(&["pay", "buy", "purchase", "order", "thanh toán", "đặt hàng", "mua", "chuyển khoản", "chuyển tiền"]) {
+        "pay"
+    } else if any(&["delete", "remove", "erase", "trash", "xóa", "xoá", "thùng rác"]) {
+        "delete"
+    } else if any(&["send", "submit", "post", "publish", "gửi", "đăng bài"]) || words.len() == 1 && words[0] == "đăng" {
+        "send"
+    } else {
+        ""
+    }
+}
+
+/// "Empty Trash", "Delete All": more than what is selected.
+pub fn takes_all(label: &str) -> bool {
+    let words: Vec<String> = label.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_string).collect();
+    ["all", "empty", "everything", "tất cả", "dọn sạch", "hết"].iter().any(|p| has_phrase(&words, p))
+}
+
 /// A button that grants access ("Allow", "Allow Once", "Grant", "Trust",
 /// "Authorize", "Cho phép"), never one that refuses it ("Don't Allow").
 pub fn grants_access(label: &str) -> bool {

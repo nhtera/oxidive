@@ -6,3 +6,4 @@
 /.venv
 .dmgbuild/
 target-stt/
+/link/.build

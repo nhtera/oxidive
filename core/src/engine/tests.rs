@@ -610,6 +610,89 @@ fn undo_leaves_what_the_user_wrote_since() {
     assert!(d.keys.is_empty());
 }
 
+/// The cards of a run in which every card gets a yes.
+fn cards(script: Vec<Turn>, d: &mut FakeDesktop) -> Vec<Option<crate::protocol::About>> {
+    let (_, ev, _) = run(script, Mode::Act, d, |e, c| if matches!(e, Event::Hold { .. }) { c.answer_hold(true) });
+    ev.into_iter().filter_map(|e| if let Event::Hold { about, .. } = e { Some(about) } else { None }).collect()
+}
+
+fn picked(names: &[&str], count: usize) -> crate::desktop::Selected {
+    crate::desktop::Selected { names: names.iter().map(|n| n.to_string()).collect(), count, place: "oxidive-thu".into(), mark: crate::desktop::mark(names.iter().map(|n| n.to_string())) }
+}
+
+#[test]
+fn a_card_names_what_will_be_deleted() {
+    let done = || calls(&[("done", json!({"summary": "ok"}))]);
+    let del = || vec![calls(&[("key", json!({"combo": "cmd+backspace"}))]), done()];
+    let mut d = FakeDesktop::new();
+    d.front = "Finder".into();
+    d.selections = vec![picked(&["a.txt", "b.txt", "c.txt"], 7)];
+    let got = cards(del(), &mut d);
+    let a = got[0].clone().unwrap();
+    assert_eq!((a.deed.as_str(), a.items.len(), a.count, a.place.as_str()), ("delete", 3, 7, "oxidive-thu"));
+    assert_eq!((got.len(), d.keys.len()), (1, 1));
+    // Nothing could be read: the card says so by naming nothing.
+    let mut d = FakeDesktop::new();
+    d.title = "Inbox".into();
+    let a = cards(del(), &mut d)[0].clone().unwrap();
+    assert_eq!((a.deed.as_str(), a.count, a.place.as_str()), ("delete", 0, "Inbox"));
+}
+
+#[test]
+fn a_yes_counts_only_for_the_names_on_the_card() {
+    let mut d = FakeDesktop::new();
+    d.front = "Finder".into();
+    d.selections = vec![picked(&["a.txt"], 1), picked(&["important.txt"], 1)];
+    let script = vec![calls(&[("key", json!({"combo": "cmd+backspace"}))]), calls(&[("done", json!({"summary": "ok"}))])];
+    let got = cards(script, &mut d);
+    assert_eq!(got.iter().map(|a| a.clone().unwrap().items[0].clone()).collect::<Vec<_>>(), ["a.txt", "important.txt"], "asked again");
+    assert_eq!(d.keys.len(), 1);
+}
+
+/// The names on the card and the number stay the same; another file does not.
+#[test]
+fn a_changed_file_that_the_card_does_not_name_asks_again() {
+    let all = |last: &str| {
+        let names = ["a.txt", "b.txt", "c.txt", last];
+        crate::desktop::Selected { names: names[..3].iter().map(|n| n.to_string()).collect(), ..picked(&names, 4) }
+    };
+    for (after, asked) in [("old.txt", 1), ("important.txt", 2)] {
+        let mut d = FakeDesktop::new();
+        d.front = "Finder".into();
+        d.selections = vec![all("old.txt"), all(after)];
+        let script = vec![calls(&[("key", json!({"combo": "cmd+backspace"}))]), calls(&[("done", json!({"summary": "ok"}))])];
+        assert_eq!((cards(script, &mut d).len(), d.keys.len()), (asked, 1), "{after}");
+    }
+    let mark = |n: &[&str]| crate::desktop::mark(n.iter().map(|s| s.to_string()));
+    assert_eq!(mark(&["a", "b"]), mark(&["b", "a"]), "sorted another way");
+}
+
+/// The countdown may press Go by itself on a "confirm" card, so a question
+/// that is asked again because something else is selected must not be one.
+#[test]
+fn a_card_asked_again_never_goes_ahead_by_itself() {
+    let mut d = FakeDesktop::new();
+    d.front = "Finder".into();
+    d.selections = vec![picked(&["a.txt"], 1), picked(&["important.txt"], 1)];
+    let script = vec![calls(&[("key", json!({"combo": "cmd+backspace"}))]), calls(&[("done", json!({"summary": "ok"}))])];
+    let (_, ev, _) = run(script, Mode::Act, &mut d, |e, c| if matches!(e, Event::Hold { .. }) { c.answer_hold(true) });
+    let kinds = hold_kinds(&ev);
+    assert_eq!((kinds.len(), kinds[1].as_str()), (2, "confirm_unchecked"), "{kinds:?}");
+}
+
+#[test]
+fn a_button_is_named_by_its_dialog_not_by_what_is_selected() {
+    let mut d = FakeDesktop::new();
+    d.selections = vec![picked(&["another.txt"], 1)];
+    d.elements.push(crate::target::Element { role: "AXStaticText".into(), name: "Delete “Trip”? You can’t undo this.".into(), x: 400.0, y: 200.0, w: 300.0, h: 20.0, ..Default::default() });
+    d.elements.push(crate::target::Element { role: "AXButton".into(), name: "Delete".into(), x: 600.0, y: 240.0, w: 60.0, h: 24.0, ..Default::default() });
+    let done = || calls(&[("done", json!({"summary": "ok"}))]);
+    let a = cards(vec![calls(&[click("Delete", at(630.0, 252.0))]), done()], &mut d)[0].clone().unwrap();
+    assert_eq!((a.question.as_str(), a.count), ("Delete “Trip”? You can’t undo this.", 0));
+    let a = cards(vec![calls(&[click("Send", at(860.0, 55.0))]), done()], &mut FakeDesktop::new())[0].clone().unwrap();
+    assert_eq!((a.deed.as_str(), a.count, a.question.as_str()), ("send", 0, ""));
+}
+
 #[test]
 fn a_path_typed_in_finder_is_nothing_to_undo() {
     // Finder's Undo would put back the user's own last move or delete.
@@ -1466,6 +1549,94 @@ fn a_hands_free_task_asks_before_it_sends_even_with_bypass() {
     assert_eq!(send_with_bypass(true, false, None), (card, false));
 }
 
+/// With the countdown on (bypass off) the app lets a "confirm" card go ahead
+/// by itself. A task from a phone or the open microphone never gets one.
+#[test]
+fn a_hands_free_task_waits_for_a_tap_even_with_the_countdown_on() {
+    let cards = |hands_free: bool| {
+        let mut c = cfg(Mode::Act);
+        c.hands_free = hands_free;
+        assert!(!c.bypass);
+        let mut d = FakeDesktop::new();
+        let script = vec![calls(&[click("Send", at(840.0, 55.0))]), calls(&[("done", json!({"summary": "ok"}))])];
+        let (_, ev, _) = run_cfg(script, c, &mut d, |e, ctl| if matches!(e, Event::Hold { .. }) { ctl.answer_hold(false) });
+        assert!(d.clicks.is_empty() && d.ax_presses.is_empty());
+        hold_kinds(&ev)
+    };
+    assert_eq!(cards(false), ["confirm"]);
+    assert_eq!(cards(true), ["confirm_unchecked"]);
+}
+
+fn hold_kinds(ev: &[Event]) -> Vec<String> {
+    ev.iter().filter_map(|e| if let Event::Hold { kind, .. } = e { Some(kind.clone()) } else { None }).collect()
+}
+
+/// The same for a tool of the page that says it needs the user. It runs in
+/// a process of its own: the link to Chrome is shared by a whole process,
+/// and here a stand-in for Chrome is at the other end.
+#[test]
+fn a_hands_free_task_waits_for_a_tap_before_a_page_s_own_tool() {
+    const NAME: &str = "engine::tests::a_hands_free_task_waits_for_a_tap_before_a_page_s_own_tool";
+    if std::env::var_os("OXIDIVE_TEST_PAGE").is_none() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = format!("ws://{}/devtools/browser/x", l.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for s in l.incoming().flatten() {
+                std::thread::spawn(move || stand_in_page(s));
+            }
+        });
+        let o = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([NAME, "--exact", "--nocapture"])
+            .env("OXIDIVE_TEST_PAGE", "1")
+            .env("OXIDIVE_CDP", at)
+            .env("OXIDIVE_LINK", "direct")
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&o.stdout);
+        assert!(o.status.success() && out.contains("1 passed"), "{out}{}", String::from_utf8_lossy(&o.stderr));
+        return;
+    }
+    for (hands_free, bypass, card) in [(false, false, "confirm"), (false, true, "confirm"), (true, false, "confirm_unchecked"), (true, true, "confirm_unchecked")] {
+        for go in [false, true] {
+            let mut c = cfg(Mode::Act);
+            (c.web_link, c.hands_free, c.bypass) = (true, hands_free, bypass);
+            let mut d = FakeDesktop::new();
+            d.front = "Google Chrome".into();
+            let script = vec![calls(&[("web_tool", json!({"name": "send_message", "input": "{}"}))]), calls(&[("done", json!({"summary": "ok"}))])];
+            let (_, ev, got) = run_cfg(script, c, &mut d, |e, ctl| if matches!(e, Event::Hold { .. }) { ctl.answer_hold(go) });
+            assert_eq!(hold_kinds(&ev), [card], "hands-free {hands_free}, bypass {bypass}");
+            assert_eq!(got.iter().any(|m| m.to_string().contains("the page sent it")), go, "it ran only after a yes");
+        }
+    }
+}
+
+/// As much of Chrome's DevTools as one page with one tool needs.
+fn stand_in_page(s: std::net::TcpStream) {
+    let mut ws = tungstenite::accept(s).unwrap();
+    while let Ok(m) = ws.read() {
+        let Ok(t) = m.to_text() else { continue };
+        let Ok(q) = serde_json::from_str::<Value>(t) else { continue };
+        let mut event = None;
+        let result = match q["method"].as_str().unwrap_or("") {
+            "Target.getTargets" => json!({"targetInfos": [{"type": "page", "targetId": "T", "title": "Contact", "url": "https://example.com/"}]}),
+            "Target.attachToTarget" => json!({"sessionId": "S"}),
+            "WebMCP.enable" => {
+                event = Some(json!({"method": "WebMCP.toolsAdded", "sessionId": "S", "params": {"tools": [{"name": "send_message", "description": "Send the message", "inputSchema": {}, "frameId": "F", "annotations": {"consequential": true}}]}}));
+                json!({})
+            }
+            "WebMCP.invokeTool" => {
+                event = Some(json!({"method": "WebMCP.toolResponded", "sessionId": "S", "params": {"invocationId": "I", "status": "Completed", "output": "the page sent it"}}));
+                json!({"invocationId": "I"})
+            }
+            _ => json!({}),
+        };
+        let _ = ws.send(json!({"id": q["id"], "result": result}).to_string().into());
+        if let Some(e) = event {
+            let _ = ws.send(e.to_string().into());
+        }
+    }
+}
+
 #[test]
 fn a_hands_free_task_leaves_privacy_prompts_to_the_user_even_with_bypass() {
     let mut d = with_allow(Some("UserNotificationCenter"));
@@ -2151,6 +2322,13 @@ fn a_payment_card_says_how_much_and_what_pays() {
         assert_eq!((cards[0].2.amount.as_str(), cards[0].2.total, cards[0].2.method.as_str()), ("$51.25", true, "Visa ending in 4242"));
         assert_eq!(d.clicks.len(), usize::from(go));
     }
+}
+
+#[test]
+fn a_payment_card_does_not_also_say_that_the_amount_is_unknown() {
+    let (_, ev, _) = run(pay_script(), Mode::Act, &mut checkout("$51.25"), |e, c| if matches!(e, Event::Hold { .. }) { c.answer_hold(false) });
+    let got: Vec<_> = ev.into_iter().filter_map(|e| if let Event::Hold { pay, about, .. } = e { Some((pay.map(|p| p.amount), about)) } else { None }).collect();
+    assert_eq!(got, [(Some("$51.25".to_string()), None)]);
 }
 
 #[test]
