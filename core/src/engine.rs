@@ -2093,9 +2093,12 @@ impl Run<'_> {
                 // Nothing here could read the button: the task's words, or
                 // the planner, who sees the picture, say what it may do.
                 let typing = a["for_typing"].as_bool() == Some(true);
-                let blind = !verified && !right && !typing && (a["commits"].as_bool() == Some(true) || crate::pay::orders(&self.cfg.task));
+                // On a page that hides its words a "Yes" may be the last word
+                // on deleting something: the question it answers is unread.
+                let last_word = !verified && el.is_none() && (safety::plain_commit(&label) || !label.chars().any(char::is_alphanumeric)) && crate::target::silent_page(&all);
+                let blind = !verified && !right && !typing && (a["commits"].as_bool() == Some(true) || crate::pay::orders(&self.cfg.task) || last_word);
                 if blind && verdict == Verdict::Free {
-                    verdict = Verdict::Hold(self.tell(&format!("Bấm “{shown}”? Tôi không đọc được nút này, nó có thể đặt hàng hoặc trả tiền"), &format!("Click “{shown}”? I cannot read this button; it may order or pay")));
+                    verdict = Verdict::Hold(self.tell(&format!("Bấm “{shown}”? Tôi không đọc được nút này, nó có thể gửi, xóa, đặt hàng hoặc trả tiền"), &format!("Click “{shown}”? I cannot read this button; it may send, delete, order or pay")));
                 }
                 // Not a field, a tick box or a row that only bears such a name.
                 let holds_state = matches!(role.as_str(), "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField" | "AXCheckBox" | "AXRadioButton" | "AXSwitch" | "AXPopUpButton" | "AXRow" | "AXHeading" | "AXTab");
@@ -3079,6 +3082,7 @@ impl Run<'_> {
                     let named = a["check_label"].as_str().is_some_and(|l| !l.trim().is_empty()) && a["expect"].as_str().is_some_and(|e| !e.trim().is_empty());
                     let unproven = named
                         || self.unconfirmed
+                        || self.commit.is_some()
                         || !quoted_names(&summary).is_empty()
                         || !made_up_numbers(&summary, &format!("{} {} {}", self.cfg.task, self.cfg.recent, self.notebook.known()), &self.seen_text).is_empty();
                     if unproven && self.page_stays_silent() {
@@ -3803,6 +3807,10 @@ impl Run<'_> {
         }
         let pressable = |e: &Element| matches!(e.role.as_str(), "AXButton" | "AXLink" | "AXMenuItem" | "AXMenuButton" | "AXPopUpButton" | "AXCheckBox" | "AXRadioButton" | "AXSwitch");
         let mut hits: Vec<Element> = focused.filter(|e| pressable(e)).cloned().into_iter().collect();
+        // A page that hides its words: Return could press any button of it.
+        if ret && !self.game && focused.is_none_or(|e| e.role == "AXWebArea") && is_browser(&self.d.front_app().unwrap_or_default()) && crate::target::silent_page(&self.d.elements()) {
+            return Some(Element { role: UNSEEN.into(), name: keys.into(), x: -1.0, y: -1.0, ..Default::default() });
+        }
         if ret && !self.game {
             let name = focused.map(|e| e.name.trim().to_lowercase()).unwrap_or_default();
             let search = focused.is_some_and(|e| e.role == "AXSearchField" || crate::target::editable(e) && ["search", "find", "tìm", "address and search", "smart search"].iter().any(|w| name.starts_with(w)));

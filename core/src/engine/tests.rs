@@ -3098,7 +3098,8 @@ fn a_silent_page_is_clicked_by_the_picture_but_never_called_done() {
     for (summary, expect) in [("Booked, confirmation 828806", "828806"), ("Paid 999 to “Nobody”", "999")] {
         for done in [json!({"summary": summary, "check_label": "Confirmation", "expect": expect, "x": 400, "y": 450}), json!({"summary": format!("“{summary}” shows")})] {
             let mut d = dialog_page(&[]);
-            let (r, _, got) = run(book(done, 3), Mode::Act, &mut d, say_yes);
+            d.answer = Some((Duration::ZERO, None));
+            let (r, _, got) = run_cfg(book(done, 4), as_shipped(), &mut d, say_yes);
             let text = format!("{got:?}");
             assert!(!text.contains("not clicked"), "{text}");
             assert!(text.contains("not confirmed: this page"), "looks again first: {text}");
@@ -3113,38 +3114,77 @@ fn a_silent_page_is_clicked_by_the_picture_but_never_called_done() {
     assert!(text.contains("not clicked") && text.contains("not done: you expected"), "{text}");
 }
 
+/// The settings of the app as it comes: strict mode is off there.
+fn as_shipped() -> TaskConfig {
+    let mut c = cfg(Mode::Act);
+    c.strict = false;
+    c
+}
+
 #[test]
-fn a_silent_page_still_asks_before_an_order() {
-    let mut d = dialog_page(&[]);
-    let script = vec![calls(&[("click", json!({"label": "Finish", "x": 700, "y": 800, "commits": true}))]), calls(&[("done", json!({"summary": "ok"}))])];
-    let held = std::sync::atomic::AtomicBool::new(false);
-    run(script, Mode::Act, &mut d, |e, c| {
-        if matches!(e, Event::Hold { .. }) {
-            held.store(true, Ordering::SeqCst);
-            c.answer_hold(false);
+fn a_silent_page_asks_before_it_sends_deletes_or_orders() {
+    // (what is done, whether the user is asked first)
+    let click = |label: &str| ("click", json!({"label": label, "x": 700, "y": 800}));
+    let steps = [
+        (click("Send"), true),
+        (click("Gửi"), true),
+        (click("Delete"), true),
+        (click("Xóa"), true),
+        // The last word on a question nothing here can read.
+        (click("Yes"), true),
+        (click("Confirm"), true),
+        (click("Đồng ý"), true),
+        (click(""), true),
+        (("click", json!({"label": "Finish booking now for these two people", "x": 700, "y": 800, "commits": true})), true),
+        (("key", json!({"combo": "return"})), true),
+        (("key", json!({"combo": "cmd+return"})), true),
+        // Plain steps go ahead.
+        (click("Two seats"), false),
+        (("key", json!({"combo": "down"})), false),
+    ];
+    for (step, asks) in steps {
+        let mut d = dialog_page(&[]);
+        d.focused_role = "AXWebArea".into();
+        let held = std::sync::atomic::AtomicBool::new(false);
+        let script = vec![calls(&[step.clone()]), calls(&[("done", json!({"summary": "ok"}))])];
+        run_cfg(script, as_shipped(), &mut d, |e, c| {
+            if matches!(e, Event::Hold { .. }) {
+                held.store(true, Ordering::SeqCst);
+                c.answer_hold(false);
+            }
+        });
+        let acted = !(d.clicks.is_empty() && d.ax_presses.is_empty() && d.keys.is_empty());
+        assert_eq!((held.load(Ordering::SeqCst), acted), (asks, !asks), "{step:?}");
+    }
+}
+
+#[test]
+fn what_was_sent_or_deleted_on_a_silent_page_is_never_called_done() {
+    for (label, summary) in [("Send", "The message was sent"), ("Delete", "The file was deleted"), ("Yes", "It is deleted"), ("Gửi", "Đã gửi tin nhắn")] {
+        let turns = || {
+            let mut t = vec![calls(&[("click", json!({"label": label, "x": 700, "y": 800}))])];
+            t.extend((0..3).map(|_| calls(&[("done", json!({"summary": summary}))])));
+            t
+        };
+        // The picture changes, or nothing does.
+        for still in [false, true] {
+            let mut d = dialog_page(&[]);
+            d.static_screen = still;
+            d.answer = (!still).then_some((Duration::ZERO, None));
+            let (r, _, _) = run_cfg(turns(), as_shipped(), &mut d, say_yes);
+            assert_eq!((d.clicks.len() + d.ax_presses.len(), r.outcome), (1, Outcome::NeedsYou), "{label} {still}: {}", r.summary);
+            assert!(["couldn't confirm", "did not see the page change", "chưa xác nhận"].iter().any(|t| r.summary.contains(t)), "{label} {still}: {}", r.summary);
         }
-    });
-    assert!(held.load(Ordering::SeqCst) && d.clicks.is_empty(), "{:?}", d.clicks);
+    }
 }
 
 #[test]
 fn a_page_silent_only_while_it_loads_is_checked_by_its_text() {
     let go = |shows: &str| {
         let mut d = dialog_page(&[]);
-        d.elements_after_hold = Some(dialog_page(&["Confirmation", shows]).elements);
-        let shown = d.hold_shown.clone();
-        let once = std::sync::atomic::AtomicBool::new(false);
+        d.answer = Some((Duration::from_millis(600), Some(dialog_page(&["Confirmation", shows]).elements)));
         let done = json!({"summary": "Booked, confirmation 828806", "check_label": "Confirmation", "expect": "828806", "x": 400, "y": 450});
-        let (r, _, got) = run(book(done, 2), Mode::Act, &mut d, |e, c| {
-            say_yes(e, c);
-            if matches!(e, Event::Step { entry } if entry["action"] == "click") && !once.swap(true, Ordering::SeqCst) {
-                let shown = shown.clone();
-                std::thread::spawn(move || {
-                    std::thread::sleep(Duration::from_millis(900));
-                    shown.store(true, Ordering::SeqCst);
-                });
-            }
-        });
+        let (r, _, got) = run_cfg(book(done, 3), as_shipped(), &mut d, say_yes);
         (r, format!("{got:?}"))
     };
     let (r, text) = go("828806");
