@@ -3073,6 +3073,22 @@ fn a_wait_with_seconds_lasts_until_something_changes() {
 }
 
 #[test]
+fn a_late_answer_of_a_silent_conversation_is_dropped() {
+    let mut d = FakeDesktop::new();
+    let (first, late) = (click("Appearance", at(50.0, 110.0)), click("Wi-Fi", at(50.0, 60.0)));
+    let line = |c: &(&str, Value)| json!({"type": "assistant", "message": {"model": "x", "content": [{"type": "text", "text": json!({"say": "", "calls": [{"name": c.0, "args": c.1}]}).to_string()}]}}).to_string();
+    let end = r#"{"type":"result","is_error":false,"result":""}"#;
+    // Answers once, then goes silent and answers long after it was given up.
+    let sh = format!("read a; echo '{}'; echo '{end}'; read b; sleep 2; echo '{}'; echo '{end}'; sleep 5", line(&first), line(&late));
+    NEXT_SESSION.with(|n| n.replace(Some(Box::new(crate::cli_planner::CliSession::scripted(&sh)))));
+    let script = vec![calls(&[("wait", json!({"seconds": 3}))]), calls(&[("done", json!({"summary": "ok"}))]), calls(&[("done", json!({"summary": "ok"}))])];
+    d.static_screen = true;
+    let (r, _, _) = run(script, Mode::Act, &mut d, nothing);
+    assert_eq!((r.outcome, r.reconnects), (Outcome::Done, 1), "{}", r.summary);
+    assert_eq!(d.clicks.len() + d.ax_presses.len(), 1, "{:?} {:?}", d.clicks, d.ax_presses);
+}
+
+#[test]
 fn next_pressed_through_new_pages_goes_on_and_through_the_same_ones_ends() {
     let page = |n: usize| {
         let mut e = FakeDesktop::new().elements;

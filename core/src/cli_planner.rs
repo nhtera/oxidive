@@ -407,9 +407,49 @@ pub struct CliSession {
     /// Tool results waiting to go with the next screenshot.
     pending: Vec<String>,
     turn: usize,
+    /// The longest an answer has taken in this conversation; None before the first.
+    slowest: Option<Duration>,
+}
+
+/// No silence shorter than this is taken for a lost answer.
+const LEAST_PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 12 });
+
+/// How long to wait for an answer. A CLI now and then goes silent for good,
+/// in a conversation that answered within seconds until then: that shows
+/// long before `limit`. A conversation without an answer yet, a new one
+/// after such a silence too, gets all of `limit`.
+fn patience(slowest: Option<Duration>, limit: Duration) -> Duration {
+    slowest.map_or(limit, |s| (s * 4).max(LEAST_PATIENCE).min(limit))
 }
 
 impl CliSession {
+    /// A conversation with a shell script in place of Claude Code.
+    #[cfg(test)]
+    pub fn scripted(sh: &str) -> Self {
+        let mut child = Command::new("/bin/sh").args(["-c", sh]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let (tx, replies) = channel();
+        let exact = Arc::new(Mutex::new(String::new()));
+        let (out, e) = (child.stdout.take().unwrap(), exact.clone());
+        std::thread::spawn(move || read_claude(out, tx, &e));
+        Self {
+            kind: Kind::Claude,
+            stdin: Arc::new(Mutex::new(child.stdin.take().unwrap())),
+            child,
+            replies,
+            thread: String::new(),
+            next_id: Arc::new(Mutex::new(1)),
+            model: None,
+            exact,
+            dir: std::env::temp_dir(),
+            frame: None,
+            waiting_frame: false,
+            inflight: false,
+            pending: Vec::new(),
+            turn: 0,
+            slowest: None,
+        }
+    }
+
     pub fn new(url: &str, system: &str, declarations: &Value) -> Result<Self> {
         let (kind, model) = parse(url).ok_or_else(|| anyhow!("not a command-line planner: {url}"))?;
         let bin = find_binary(kind).ok_or_else(|| {
@@ -462,6 +502,7 @@ impl CliSession {
             inflight: false,
             pending: Vec::new(),
             turn: 0,
+            slowest: None,
         };
         match kind {
             Kind::Claude => {
@@ -707,6 +748,7 @@ impl Session for CliSession {
             return Ok(vec![Event::Closed]);
         }
         let start = Instant::now();
+        let limit = patience(self.slowest, limit);
         let text = loop {
             if cancel() {
                 return Ok(vec![Event::Interrupted]);
@@ -721,6 +763,7 @@ impl Session for CliSession {
             }
         };
         self.inflight = false;
+        self.slowest = self.slowest.max(Some(start.elapsed()));
         let (calls, said) = parse_answer(&text, self.turn);
         if calls.is_empty() && said.is_empty() && !text.trim().is_empty() {
             self.pending.push("Your last reply had no action that could be read, so nothing was done. Reply with exactly one JSON object, as described under How to answer.".into());
@@ -763,6 +806,15 @@ mod tests {
         assert_eq!(parse("cli:codex:gpt-6.1-sol"), Some((Kind::Codex, Some("gpt-6.1-sol".into()))));
         assert_eq!(parse("https://x"), None);
         assert_eq!(parse("cli:other"), None);
+    }
+
+    #[test]
+    fn a_silence_is_cut_short_only_after_quick_answers() {
+        let s = Duration::from_secs;
+        assert_eq!(patience(None, s(45)), s(45), "the first answer gets all the time");
+        assert_eq!(patience(Some(Duration::from_millis(1)), s(45)), LEAST_PATIENCE);
+        assert_eq!(patience(Some(s(6)), s(45)), s(24), "a slower model gets more");
+        assert_eq!(patience(Some(s(30)), s(45)), s(45));
     }
 
     #[test]
