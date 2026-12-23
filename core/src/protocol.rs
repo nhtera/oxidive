@@ -427,6 +427,23 @@ pub enum UndoStep {
     RemoveFolder { path: String },
 }
 
+/// What a card asks about: the thing itself, not the key or button pressed.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct About {
+    /// "delete", "send" or "pay"; empty when the label does not say.
+    pub deed: String,
+    /// The first few names of what is selected, and how many there are.
+    pub items: Vec<String>,
+    pub count: usize,
+    /// The folder or window it is in.
+    pub place: String,
+    /// What the dialog with the button asks, in its own words.
+    pub question: String,
+    /// Stands for all that is selected, also what the card does not name.
+    #[serde(skip)]
+    pub mark: u64,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "ev", rename_all = "snake_case")]
 pub enum Event {
@@ -444,7 +461,8 @@ pub enum Event {
     /// `kind` is "confirm" (Go or Cancel; "confirm_unchecked" when the
     /// target could not be checked, which never auto-confirms) or "needs_you" (the user does
     /// something only they can do, then Continue).
-    /// `pay` is there when the held click spends money.
+    /// `pay` is there when the held click spends money, `about` when it is
+    /// known or worth saying what the action is about.
     Hold {
         kind: String,
         text: String,
@@ -454,6 +472,8 @@ pub enum Event {
         h: f64,
         #[serde(skip_serializing_if = "Option::is_none")]
         pay: Option<crate::pay::PayInfo>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        about: Option<About>,
     },
     /// What the model said, as text.
     Said { text: String },

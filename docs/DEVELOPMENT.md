@@ -16,6 +16,7 @@ The shell starts the core as a child process and talks JSON lines over stdin and
 
 ```
 cargo test                     # unit tests: no network, no permissions
+swift test --package-path link # the link to an iPhone: this Mac only, over real connections
 ./scripts/bundle.sh            # dist/Oxidive.app
 ```
 

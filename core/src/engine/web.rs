@@ -127,10 +127,11 @@ impl Run<'_> {
         }
         // The site's own word that it needs the user, or a name that sends,
         // pays or deletes: ask. A card even in bypass mode when the site
-        // asked for it or the screen gave orders to an AI.
+        // asked for it or the screen gave orders to an AI, and in a
+        // hands-free run without a countdown.
         let text = format!("Use the page's tool {name}?");
         if tool.consequential || (self.injected && self.cfg.injection_guard && !tool.read_only) {
-            match self.wait_card("confirm", &text, [-1.0, -1.0, 0.0, 0.0]) {
+            match self.wait_card(if self.hands_free() { "confirm_unchecked" } else { "confirm" }, &text, [-1.0, -1.0, 0.0, 0.0]) {
                 Some(true) => {}
                 Some(false) => return Ok(Next::Failed(json!({"ok": false, "error": "the user said no to this tool"}))),
                 None => return Ok(Next::End(Outcome::Stopped, "Stopped".into())),

@@ -223,7 +223,7 @@ struct CommandBarView: View {
                 .barGlass(radius: 14, edge: Theme.amber.opacity(0.5))
             }
             if let hold = store.hold {
-                HoldCard(text: L(hold), request: store.heardText.isEmpty ? store.task : store.heardText, needsYou: store.holdKind == "needs_you", pay: store.holdPay, countdown: store.holdKind == "confirm" ? max(0, UserDefaults.standard.object(forKey: "holdCountdown") as? Int ?? -1) : 0, answer: answer)
+                HoldCard(text: L(hold), about: store.holdAbout, request: store.heardText.isEmpty ? store.task : store.heardText, needsYou: store.holdKind == "needs_you", pay: store.holdPay, countdown: HoldCard.seconds(store.holdKind), answer: answer)
             } else if let r = store.receipt, Self.showsReceipt(store) {
                 ReceiptCard(receipt: r, heard: store.correcting ? "" : store.heardText, undo: undo, details: details, saveRecipe: saveRecipe, correct: store.canCorrect && !store.correcting ? correct : nil, width: Self.cardWidth(store), ask: Self.showsBar(store) ? nil : wake, dismiss: { store.showReceipt = false })
             }
@@ -721,6 +721,8 @@ struct Pay: Equatable {
 /// something only they can do, such as a sign-in (Continue or Stop).
 struct HoldCard: View {
     var text: String
+    /// The names of what it would change.
+    var about = ""
     /// What the user asked for, in view while they decide.
     var request = ""
     var needsYou = false
@@ -730,6 +732,9 @@ struct HoldCard: View {
     /// Never applies to "needs you" cards.
     var countdown = 0
     var answer: (Bool) -> Void
+    /// Only a "confirm" card may go ahead by itself. Hands-free tasks, and so
+    /// all from a phone, ask with "confirm_unchecked".
+    static func seconds(_ kind: String, _ d: UserDefaults = .standard) -> Int { kind == "confirm" ? max(0, d.object(forKey: "holdCountdown") as? Int ?? -1) : 0 }
     @State private var left = 0
     @State private var timer: Timer?
     var body: some View {
@@ -740,6 +745,10 @@ struct HoldCard: View {
                     .lineLimit(2).truncationMode(.tail)
                 if let pay {
                     Text(pay.line).font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.amber)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if !about.isEmpty {
+                    Text(about).font(.system(size: 13, weight: .medium)).foregroundStyle(.white).lineLimit(4).truncationMode(.middle)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 if !request.isEmpty {
@@ -774,6 +783,7 @@ struct HoldCard: View {
         .onAppear { startCountdown() }
         .onChange(of: text) { _, _ in startCountdown() }
         .onChange(of: pay) { _, _ in startCountdown() }
+        .onChange(of: about) { _, _ in startCountdown() }
         .onDisappear { timer?.invalidate() }
     }
 

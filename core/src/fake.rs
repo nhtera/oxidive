@@ -113,6 +113,8 @@ pub struct FakeDesktop {
     pub opened: Vec<String>,
     /// The text of the field in use; typing goes to its end.
     pub document: Option<String>,
+    /// What is selected, read by read; the last one stays.
+    pub selections: Vec<crate::desktop::Selected>,
     /// After this many clicks, the pointer moves by itself (the user takes over).
     pub user_moves_after: Option<usize>,
     /// The user's own clicks, for Guide mode: each is (x, y) in points.
@@ -197,6 +199,7 @@ impl FakeDesktop {
             ax_inserted: Vec::new(),
             opened: Vec::new(),
             document: None,
+            selections: Vec::new(),
             user_moves_after: None,
             user_moves_on_look: None,
             grabs: 0,
@@ -332,6 +335,9 @@ impl Desktop for FakeDesktop {
         u.splice(at..at + len, with.encode_utf16());
         self.document = Some(String::from_utf16(&u)?);
         Ok(())
+    }
+    fn selected(&mut self) -> Option<crate::desktop::Selected> {
+        if self.selections.len() > 1 { Some(self.selections.remove(0)) } else { self.selections.first().cloned() }
     }
     fn window_title(&mut self) -> Option<String> {
         (!self.title.is_empty()).then(|| self.title.clone())

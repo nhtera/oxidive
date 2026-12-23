@@ -27,12 +27,24 @@ enum Recipes {
 
     @discardableResult
     static func save(name: String, run: String) -> Bool {
-        let clean = name.replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: "-").trimmingCharacters(in: .whitespacesAndNewlines)
+        let clean = file(name)
         guard !clean.isEmpty else { return false }
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let to = dir.appendingPathComponent(clean + ".jsonl")
-        try? FileManager.default.removeItem(at: to)
-        return (try? FileManager.default.copyItem(atPath: run, toPath: to.path)) != nil
+        // Written whole: when it fails, the one before is still there.
+        guard let d = FileManager.default.contents(atPath: run) else { return false }
+        return (try? d.write(to: to, options: .atomic)) != nil
+    }
+
+    private static func file(_ name: String) -> String {
+        name.replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: "-").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// A name that writes over no other recipe: "x", then "x 2".
+    static func free(_ name: String, among taken: [String] = all().map(\.name)) -> String {
+        let used = Set(taken.map { $0.lowercased() }), base = file(name)
+        guard used.contains(base.lowercased()) else { return base }
+        return (2...).lazy.map { "\(base) \($0)" }.first { !used.contains($0.lowercased()) }!
     }
 
     private static func norm(_ s: String) -> String {

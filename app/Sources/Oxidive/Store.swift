@@ -98,6 +98,8 @@ final class Store: ObservableObject {
     @Published var holdKind = "confirm"
     /// What the held click spends, when it is a payment.
     @Published var holdPay: Pay?
+    /// What it is about: the names of what will be deleted, say.
+    @Published var holdAbout = ""
     @Published var aim: Aim?
     @Published var sharing = false
     @Published var receipt: Receipt?
@@ -307,6 +309,7 @@ final class Store: ObservableObject {
         case "hold":
             holdKind = e["kind"] as? String ?? "confirm"
             holdPay = Pay(e["pay"])
+            holdAbout = HoldAbout.words(e)
             hold = e["text"] as? String
         case "planner":
             let p = Planner(model: e["model"] as? String ?? "", name: e["name"] as? String ?? "", via: e["via"] as? String ?? "")
@@ -370,9 +373,13 @@ final class Store: ObservableObject {
         }
     }
 
+    /// Tells the phones that a task starts.
+    var onBegin: ((_ text: String, _ live: Bool) -> Void)?
+
     /// `live`: the task is being said right now. `said`: it was said, and
     /// these are its words.
     func beginTask(_ text: String, live: Bool = false, said: Bool = false) {
+        onBegin?(text, live)
         task = text
         taskSpoken = live
         if !live && !said {

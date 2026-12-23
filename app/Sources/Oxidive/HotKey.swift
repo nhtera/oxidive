@@ -3,7 +3,7 @@ import Carbon.HIToolbox
 
 /// A system-wide shortcut through Carbon; needs no permission.
 final class HotKey {
-    private static var actions: [UInt32: () -> Void] = [:]
+    private static var actions: [UInt32: (code: Int, run: () -> Void)] = [:]
     private static var installed = false
     private var ref: EventHotKeyRef?
     private let id: UInt32
@@ -12,14 +12,15 @@ final class HotKey {
 
     init(id: UInt32, keyCode: UInt32, modifiers: UInt32, action: @escaping () -> Void) {
         self.id = id
-        HotKey.actions[id] = action
+        HotKey.actions[id] = (Int(keyCode), action)
         if !HotKey.installed {
             HotKey.installed = true
             var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
             InstallEventHandler(GetApplicationEventTarget(), { _, event, _ in
                 var hk = EventHotKeyID()
                 GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID), nil, MemoryLayout<EventHotKeyID>.size, nil, &hk)
-                HotKey.actions[hk.id]?()
+                // Oxidive's shortcuts answer to this Mac's keyboard only.
+                if let a = HotKey.actions[hk.id], !PhoneHand.Own.byPhone(a.code) { a.run() }
                 return noErr
             }, 1, &spec, nil, nil)
         }
@@ -42,7 +43,7 @@ final class DoubleEscape {
     /// `once`: every single Escape pressed in another app.
     init(once: @escaping (TimeInterval) -> Void = { _ in }, action: @escaping () -> Void) {
         let handle: (NSEvent) -> Void = { [weak self] e in
-            guard let self, e.keyCode == UInt16(kVK_Escape), !e.isARepeat else { return }
+            guard let self, e.keyCode == UInt16(kVK_Escape), !e.isARepeat, !PhoneHand.made(e) else { return }
             let now = Date()
             if now.timeIntervalSince(self.last) < 1 {
                 self.last = .distantPast
@@ -53,7 +54,7 @@ final class DoubleEscape {
         }
         if let g = NSEvent.addGlobalMonitorForEvents(matching: .keyDown, handler: { e in
             handle(e)
-            if e.keyCode == UInt16(kVK_Escape), !e.isARepeat { once(e.timestamp) }
+            if e.keyCode == UInt16(kVK_Escape), !e.isARepeat, !PhoneHand.made(e) { once(e.timestamp) }
         }) { monitors.append(g) }
         if let l = NSEvent.addLocalMonitorForEvents(matching: .keyDown, handler: { handle($0); return $0 }) { monitors.append(l) }
     }
@@ -71,7 +72,7 @@ final class DoubleOption {
 
     init(action: @escaping () -> Void) {
         let flags: (NSEvent) -> Void = { [weak self] e in
-            guard let self else { return }
+            guard let self, !PhoneHand.made(e) else { return }
             // The global and local monitors can both see one event.
             guard e.timestamp != self.lastEvent else { return }
             self.lastEvent = e.timestamp

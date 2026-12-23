@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.12.30, 2026-12-23
+
+- The card that asks before a deletion names what will be deleted: up to three names, how many more, and the folder. When a dialog asks, the card repeats the dialog's own question. When Oxidive cannot read it, the card says so. If something else is selected by the time you say Go, also among the files that the card does not name, a new card asks again and never counts down by itself.
+- One card can carry an amount, names or a number of files, and shows only what belongs to the question.
+- This Mac can take a connection from an iPhone. It is off by default, and the iPhone app is not available yet, so there is nothing to connect for now. Unless you turn it on, Oxidive opens no port, announces nothing on the network and asks for no new permission. To turn it on: Settings > iPhone > "Let the Oxidive iPhone app connect to this Mac", then "Show the pairing code". Both screens show the same six digits, and you say yes on the Mac.
+- What a paired iPhone cannot do: see or use this Mac while it is locked or another user has the screen (Stop still works, and the picture comes back once it is unlocked); press anything in Oxidive's own windows, cards, menus and Settings, in macOS permission questions, or type where macOS itself asks for a password; see apps that you excluded in Settings. When something it types or presses is kept back, the phone is told. While the Mac sleeps the port is closed. Removing a phone cuts it off at once.
+- Tested for the iPhone link: automated tests with a scripted phone over real connections on one Mac, floods of junk and silent connections, 20 million damaged messages, and ten minutes of pictures, video and sound with steady memory use. Not yet tested by hand in this version: a real iPhone with a real screen, locking and unlocking, sleep, and leaving out excluded apps.
+- Known limits of the iPhone link: the Mac does not show when a phone is only watching. This Mac's key for the link and the list of phones are files in `~/Library/Application Support/Oxidive/phones` that only your user can read, not in the Keychain; another program that runs as you could read them. While the link is on, a device on the same network can tell that Oxidive answers on its port. A paired phone can change System Settings where macOS asks for no password.
+
 ## 0.12.29, 2026-12-23
 
 - "Done" needs proof when a task orders, pays, sends or deletes. After such a button is pressed, Oxidive checks that the window answered: its texts, its title, its windows or, when the page cannot be read, its picture. It waits up to 6 seconds. If nothing changed it says "I pressed … but did not see the page change. Please check it", and neither it nor a stronger model that takes over presses the button again. When it could press a button only by its place, it says so.

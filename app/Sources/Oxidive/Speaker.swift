@@ -29,6 +29,10 @@ enum Talking {
         #endif
     }
     static var now: Bool { Date() < until }
+    /// The iPhone asked, so it gets the voice and this Mac stays silent:
+    /// sound (PCM16 mono at 24 kHz) or words to read out. False: say it here.
+    static var elsewhere: ((Said) -> Bool)?
+    enum Said { case begin, sound(Data), words(String) }
 }
 
 /// Plays the planner's spoken replies (PCM16 mono at 24 kHz) as they arrive.
@@ -41,7 +45,7 @@ final class Speaker {
     private var playsUntil = Date.distantPast
 
     func play(base64 data: String) {
-        guard let bytes = Data(base64Encoded: data), bytes.count >= 2 else { return }
+        guard let bytes = Data(base64Encoded: data), bytes.count >= 2, Talking.elsewhere?(.sound(bytes)) != true else { return }
         if !started {
             engine.attach(player)
             engine.connect(player, to: engine.mainMixerNode, format: format)
