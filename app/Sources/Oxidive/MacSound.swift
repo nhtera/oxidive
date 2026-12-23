@@ -42,6 +42,9 @@ final class MacSound: NSObject, ObservableObject, SCStreamOutput, SCStreamDelega
     private var stream: SCStream?
     private var wanted = false
     private var excluded: [String] = []
+    /// The processes that the recording leaves out.
+    private var leftOut: Set<pid_t> = []
+    private var running: NSKeyValueObservation?
     private var asleep = false
     private var turn: Task<Void, Never>?
     private var tries = 0
@@ -57,21 +60,42 @@ final class MacSound: NSObject, ObservableObject, SCStreamOutput, SCStreamDelega
         ws.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) { self?.asleep = false; self?.sync() }
         }
-        ws.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main) { [weak self] n in
-            guard let self, self.wanted, let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-                  PhoneScreen.excluded(app.localizedName ?? "") else { return }
-            self.renew()
-        }
+        // The list, not only the notification: macOS posts none for apps that
+        // stay out of the Dock, and a name can come after the app itself.
+        ws.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main) { [weak self] _ in self?.check() }
+        running = NSWorkspace.shared.observe(\.runningApplications) { [weak self] _, _ in DispatchQueue.main.async { self?.check() } }
         sync()
+    }
+
+    /// An excluded app that has just opened may be in the sound: hear nothing
+    /// until the recording leaves it out.
+    private func check() {
+        guard wanted, !Self.stillIn(Self.excludedNow(), leftOut).isEmpty else { return }
+        renew()
+    }
+
+    private static func excludedNow() -> [(name: String, pid: pid_t)] {
+        NSWorkspace.shared.runningApplications.compactMap { a in
+            guard let n = a.localizedName, PhoneScreen.excluded(n), !a.isTerminated, a.processIdentifier > 0, a.processIdentifier != getpid() else { return nil }
+            return (n, a.processIdentifier)
+        }
+    }
+
+    /// The excluded apps that the recording does not leave out yet.
+    static func stillIn(_ running: [(name: String, pid: pid_t)], _ out: Set<pid_t>) -> [(name: String, pid: pid_t)] {
+        running.filter { !out.contains($0.pid) }
     }
 
     private func sync() {
         let want = Self.on && !asleep, apps = Prefs.excludedApps
         guard want != wanted || (want && apps != excluded) else { return }
+        let changed = apps != excluded
         excluded = apps
         if want != wanted { tries = 0 }
         wanted = want
         renew()
+        // What a newly excluded app said before is not kept either.
+        if changed { queue.sync { ring = SoundRing(); parts = SoundParts() } }
     }
 
     /// Nothing is kept until the recording is as it should be.
@@ -100,7 +124,8 @@ final class MacSound: NSObject, ObservableObject, SCStreamOutput, SCStreamDelega
             // Also apps without a window: they can play sound too.
             let all = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
             guard let d = all.displays.first(where: { $0.displayID == CGMainDisplayID() }) ?? all.displays.first else { return retry() }
-            let out = all.applications.filter { $0.processID == getpid() || PhoneScreen.excluded($0.applicationName) }
+            let hidden = Set(Self.excludedNow().map(\.pid))
+            let out = all.applications.filter { $0.processID == getpid() || hidden.contains($0.processID) || PhoneScreen.excluded($0.applicationName) }
             let filter = SCContentFilter(display: d, excludingApplications: out, exceptingWindows: [])
             if let s = stream {
                 try await s.updateContentFilter(filter)
@@ -121,6 +146,13 @@ final class MacSound: NSObject, ObservableObject, SCStreamOutput, SCStreamDelega
                 Log.app("hearing the Mac's own sound")
             }
             guard wanted else { return }
+            leftOut = Set(out.map(\.processID))
+            // macOS lists an app a moment after it opens. Until then it cannot
+            // be left out, so nothing is heard at all.
+            if let app = Self.stillIn(Self.excludedNow(), leftOut).first {
+                problem = String(format: L("Not listening: %@ is excluded, and macOS cannot leave its sound out yet."), app.name)
+                return retry(most: 5)
+            }
             queue.async { self.deaf = false; self.resampler = Resampler() }
             tries = 0
             problem = nil
@@ -137,10 +169,10 @@ final class MacSound: NSObject, ObservableObject, SCStreamOutput, SCStreamDelega
         retry()
     }
 
-    @MainActor private func retry() {
+    @MainActor private func retry(most: Double = 60) {
         listening = false
         tries += 1
-        DispatchQueue.main.asyncAfter(deadline: .now() + min(60, pow(2, Double(tries)))) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + min(most, pow(2, Double(tries)))) { [weak self] in
             guard let self, self.wanted, !self.listening else { return }
             self.renew()
         }
@@ -295,6 +327,19 @@ struct SoundParts {
     }
 }
 
+/// What macOS's recognizer says of one sound. After a pause it starts anew, and
+/// what came before is in an earlier result that is not marked as final.
+struct SaidParts {
+    private var parts: [String] = []
+    var text: String { parts.joined(separator: " ") }
+
+    mutating func add(_ s: String) {
+        guard !s.isEmpty else { return }
+        // The same part again, now with more words.
+        if let last = parts.last, s.hasPrefix(last) { parts[parts.count - 1] = s } else { parts.append(s) }
+    }
+}
+
 /// Writes sound down on this Mac, one after the other: with a downloaded
 /// model for the language, else with macOS's own recognizer when that needs
 /// no server.
@@ -369,16 +414,20 @@ final class SoundWriter {
         for _ in 0..<40 where DispatchQueue.main.sync(execute: talking) { Thread.sleep(forTimeInterval: 0.25) }
         guard let rec = SFSpeechRecognizer(locale: Locale(identifier: locale)), rec.isAvailable, let b = Self.buffer(pcm) else { return nil }
         rec.queue = OperationQueue()
+        rec.queue.maxConcurrentOperationCount = 1
         let req = SFSpeechAudioBufferRecognitionRequest()
         req.requiresOnDeviceRecognition = true
         req.shouldReportPartialResults = false
         req.addsPunctuation = true
         let over = DispatchSemaphore(value: 0)
-        var text: String?
+        var text: String?, said = SaidParts()
         let t = rec.recognitionTask(with: req) { r, e in
-            if let r, r.isFinal { text = r.bestTranscription.formattedString; over.signal() } else if let e {
-                // 1110: no speech in it.
-                if (e as NSError).code == 1110 { text = "" }
+            if let r {
+                said.add(r.bestTranscription.formattedString)
+                if r.isFinal { text = said.text; over.signal() }
+            } else if let e {
+                // 1110: no speech in it, or none after the last pause.
+                if (e as NSError).code == 1110 { text = said.text }
                 over.signal()
             }
         }

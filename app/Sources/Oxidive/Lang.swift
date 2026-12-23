@@ -256,6 +256,7 @@ enum Lang {
         "Needs a speech model on this Mac for your language: download one below.": "Cần một model nghe trên máy cho ngôn ngữ của bạn: tải ở mục bên dưới.",
         "Allow Screen Recording for Oxidive first (under General).": "Hãy cho phép Oxidive ghi màn hình trước (ở mục Chung).",
         "This Mac's sound cannot be heard right now. Oxidive tries again.": "Hiện chưa nghe được âm thanh của máy. Oxidive sẽ thử lại.",
+        "Not listening: %@ is excluded, and macOS cannot leave its sound out yet.": "Đang tạm không nghe: %@ nằm trong danh sách loại trừ mà macOS chưa tách được âm thanh của app này.",
         "Rename or Delete in Finder…": "Đổi tên hoặc xoá trong Finder…",
         "Reopen Oxidive": "Mở lại Oxidive",
         "Replace": "Thay key",

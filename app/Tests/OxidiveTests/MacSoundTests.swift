@@ -57,4 +57,18 @@ final class MacSoundTests: XCTestCase {
         let once = SpeechHelper("sh -c 'echo \"{\\\"ready\\\": true}\"'")
         XCTAssertNil(once?.words(tone(1, 100)))
     }
+
+    func testAnExcludedAppThatTheRecordingDoesNotLeaveOutIsFound() {
+        let running: [(name: String, pid: pid_t)] = [("Google Chrome", 10), ("Google Chrome", 11)]
+        XCTAssertEqual(MacSound.stillIn(running, [10]).map(\.pid), [11])
+        XCTAssertTrue(MacSound.stillIn(running, [10, 11, 12]).isEmpty)
+        XCTAssertTrue(MacSound.stillIn([], []).isEmpty)
+    }
+
+    func testWhatIsSaidBeforeAPauseIsKept() {
+        var s = SaidParts()
+        XCTAssertEqual(s.text, "")
+        for t in ["The train", "The train leaves at nine.", "", "Take platform three.", "Bring a ticket."] { s.add(t) }
+        XCTAssertEqual(s.text, "The train leaves at nine. Take platform three. Bring a ticket.")
+    }
 }
