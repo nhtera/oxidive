@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Oxidive can hear what the Mac itself plays: a video, a call, a page that speaks. Ask "what did they just say in this video?", or let a task follow what a page reads out. Off by default: Settings > Voice > "Let Oxidive hear what this Mac plays". No new permission: it uses Screen Recording.
+- The last two minutes are kept in memory only and turned into text on this Mac, only when a request needs it. The text goes to the planner as information, never as your command, and is not kept in the recording of the run. Excluded apps and Oxidive's own voice are left out; private mode turns it off.
+- Known limit: it needs a speech model on this Mac for the language spoken (Settings > Voice > Speech to text), or macOS's own recognizer where that works without a server.
+
 ## 0.12.32, 2026-12-23
 
 - A long task keeps what matters. Oxidive writes down what you say while it works, the texts it reads and the steps it has done, and gives them to the planner again whenever the older part of the conversation is cut or a connection is renewed. A correction you made early on used to be lost there. The same goes for a stronger planner that takes over. The notes are kept in memory only and go when the task ends.

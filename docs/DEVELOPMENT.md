@@ -91,6 +91,10 @@ A task spoken straight to Gemini Live has two separate outputs: the transcript (
 
 `hands_free` on `start` and `say` marks words from the open microphone. The mark stays for the run, and `Run::bypass` in `engine.rs` then ignores the never-ask setting and the countdown. In the app, `AppDelegate.goCounts` keeps an overheard "go" from answering a card.
 
+## The Mac's own sound
+
+`app/Sources/Oxidive/MacSound.swift` keeps two minutes of it (ScreenCaptureKit, 16 kHz mono) while the `macSound` setting is on. The planner's `hear_mac` tool becomes a `hear_mac` event; the app writes the sound down on this Mac and answers with `mac_heard`. From then until the task ends, each thing said comes as `mac_said` and goes along with the next look as `between_looks` (`core/src/between.rs`), marked as data. It never goes through `say`, which is the user's.
+
 ## Voice navigation
 
 Whole requests that only move the page run in the core without the planner: one screen ("cuộn xuống", "scroll down"), on and on ("cuộn liên tục", "auto scroll"), slides, a named part ("tới phần bảng giá"), the ends of the page and words on it ("tìm chữ bảo hành"). As part of a longer request, "scroll down" stays the planner's.
