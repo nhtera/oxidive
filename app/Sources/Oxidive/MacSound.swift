@@ -48,6 +48,7 @@ final class MacSound: NSObject, ObservableObject, SCStreamOutput, SCStreamDelega
     private var asleep = false
     private var turn: Task<Void, Never>?
     private var tries = 0
+    private var again: DispatchWorkItem?
     private var watching = false
 
     /// Follow the setting from now on.
@@ -181,10 +182,14 @@ final class MacSound: NSObject, ObservableObject, SCStreamOutput, SCStreamDelega
     @MainActor private func retry(most: Double = 60) {
         listening = false
         tries += 1
-        DispatchQueue.main.asyncAfter(deadline: .now() + min(most, pow(2, Double(tries)))) { [weak self] in
+        // One at a time: every app that opens or quits meanwhile asks too.
+        again?.cancel()
+        let next = DispatchWorkItem { [weak self] in
             guard let self, self.wanted, !self.listening else { return }
             self.renew()
         }
+        again = next
+        DispatchQueue.main.asyncAfter(deadline: .now() + min(most, pow(2, Double(tries))), execute: next)
     }
 
     func stream(_ s: SCStream, didStopWithError error: Error) {
