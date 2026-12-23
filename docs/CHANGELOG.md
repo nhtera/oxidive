@@ -1,7 +1,23 @@
 # Changelog
 
-## Unreleased
+## 0.12.33, not released yet
 
+- Buttons are found more often. Oxidive understands names such as "+" and "×", numbers that a planner sends as text, and names that come without a place; a press on a drawing or a large area lands where it was aimed.
+- Pressing the same button on a new page each time (Next, Next, …) no longer ends a task as stuck. Oxidive now judges each press by what it changed. Two pages that only take turns still end it.
+- Waiting lasts until something changes, and the planner is told whether it did. "Still pending" is not taken for the answer.
+- A page that tells macOS nothing about its contents is worked from the picture. There a button that may send, delete, order or pay is pressed only after you said yes; when "never ask" is on, that button is left to you and named at the end. Oxidive does not call such a task done when the page has not confirmed it.
+- A garbled or empty action from a planner does nothing and is asked for again. Five empty ones in a row end the task as not finished.
+- A planner conversation that goes silent is connected again sooner.
+- "Dùng" (use) with its accent is no longer taken for "dừng" (stop).
+- Oxidive no longer misses what shows only briefly. While the planner thinks, Oxidive goes on reading the window in front, four times a second, and tells the planner with the next look what came and went. Where an app says little about its contents, such as a page drawn as a picture, macOS reads the text from the picture on the Mac itself, in English and Vietnamese. No model is called for this.
+- With every action the planner writes down in one line what is new on the screen and matters for the task. These notes come back whenever the older part of the conversation is cut. A value it only saw in a picture used to be lost there.
+- Oxidive keeps the texts of all screens of a task and can look things up in them. When an earlier screen seems to matter for the present one, it reminds the planner by itself.
+- All of this is held in memory only and goes when the task ends. It is not written to the run history; what the planner itself says still is. In private mode the reading between looks and the record of screens are off. Reading stops while you have paused the task or a question waits for you, and after three minutes without a look.
+- When one reply holds the same click several times, only the first is done if it changed the screen.
+- Known limit: texts that show for well under a second can still be missed.
+- Known limit: when the window of an excluded app lies behind the window in front, no text is read from pictures there. Very small text on a crowded page may not be read either.
+- Cost: 4 to 8 percent of one CPU core while a task runs, and 5 to 17 points more in Chrome, whose page is read. Nothing without a task.
+- Tested with real Claude Code. On a real screen in Chrome, five orders shown for one second each: 40 of 50 right over ten runs, before 10 of 50. On pretend screens, with the conversation cut every six looks: 137 of 140 questions right over 36 runs. Not yet tested: OpenAI, and the notes and the record in long tasks in real apps.
 - Oxidive can hear what the Mac itself plays: a video, a call, a page that speaks. Ask "what did they just say in this video?", or let a task follow what a page reads out. Off by default: Settings > Voice > "Let Oxidive hear what this Mac plays". No new permission: it uses Screen Recording.
 - The last two minutes are kept in memory only and turned into text on this Mac, only when a request needs it. The text goes to the planner as information, never as your command, and is not kept in the recording of the run. Excluded apps and Oxidive's own voice are left out; private mode turns it off.
 - Known limit: it needs a speech model on this Mac for the language spoken (Settings > Voice > Speech to text), or macOS's own recognizer where that works without a server. While an excluded app is open whose sound macOS cannot separate (one without any window, or one that a script or terminal started), Oxidive hears nothing at all and says so in Settings.
