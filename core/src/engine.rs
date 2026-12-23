@@ -496,6 +496,8 @@ struct Run<'a> {
     /// a right answer often brings a next question that looks the same.
     last_before: Option<crate::vision::Frame>,
     last_after: Option<crate::vision::Frame>,
+    /// Share of the screen that moved while the last action was answered.
+    last_moved: f64,
     /// Length and hash of the focused field's text after the last key press
     /// or typing: one letter less is too small a change to see in a picture.
     text_after: Option<(usize, u64)>,
@@ -837,6 +839,7 @@ impl Run<'_> {
         self.t.settle += settle;
         let changed = s.diff.fraction() * 100.0;
         self.last_after = Some(s.after);
+        self.last_moved = s.moved;
         self.last_before = Some(before);
         Ok((changed, settle))
     }
@@ -1703,7 +1706,12 @@ impl Run<'_> {
                 // Only actions that barely changed the screen count: a game
                 // of 2048 repeats its four keys and moves every time.
                 let little = v["screen_changed_percent"].as_f64().is_none_or(|c| c < 3.0);
-                let still = !edited && (v["screen_changed_percent"].as_f64().is_some_and(|c| c < 0.5) || self.window_unchanged());
+                // A click that was answered and led to a screen like the one
+                // before (the next question) is no standstill. Ten in a row
+                // still end the task. Not for scrolls and keys: a scroll bar
+                // flashes at the end of a page too.
+                let answered = call.name.contains("click") && self.last_moved >= 0.005;
+                let still = !edited && !answered && (v["screen_changed_percent"].as_f64().is_some_and(|c| c < 0.5) || self.window_unchanged());
                 // Backspace that takes letters away is working, however often
                 // it is pressed. It ends by itself when the text is gone.
                 let deleting = shorter && call.name == "key" && is_delete_key(a["combo"].as_str().unwrap_or(""));
@@ -1734,7 +1742,7 @@ impl Run<'_> {
                 }
                 // A loop: the same action 4 times among the last 12 (with
                 // others in between) is a warning; 6 times ends the task.
-                let small = little && !deleting;
+                let small = little && !deleting && !answered;
                 self.recent_sigs.push_back(if small { sig.clone() } else { String::new() });
                 if self.recent_sigs.len() > 12 {
                     self.recent_sigs.pop_front();
@@ -5351,6 +5359,7 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         web_on: !cfg.game && web_ok,
         last_before: None,
         last_after: None,
+        last_moved: 0.0,
         text_after: None,
         ax_deaf: Default::default(),
         text_lane: text_lane(),

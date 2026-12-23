@@ -3020,14 +3020,15 @@ fn aim_bench() {
 #[test]
 fn the_same_right_click_on_questions_that_look_alike_is_not_stuck() {
     let script = || {
-        let mut turns: Vec<Turn> = (0..3).map(|_| calls(&[("click", json!({"label": "Wi-Fi"}))])).collect();
-        turns.push(calls(&[("done", json!({"summary": "ok"}))]));
+        let mut turns: Vec<Turn> = (0..8).map(|_| calls(&[("click", json!({"label": "Wi-Fi"}))])).collect();
+        // A second done, for when the first is sent back to look again.
+        turns.extend((0..2).map(|_| calls(&[("done", json!({"summary": "ok"}))])));
         turns
     };
     let mut d = FakeDesktop::new();
     d.same_again = true;
     let (r, _, _) = run(script(), Mode::Act, &mut d, nothing);
-    assert_eq!((r.outcome, d.clicks.len()), (Outcome::Done, 3), "{}", r.summary);
+    assert_eq!((r.outcome, d.clicks.len()), (Outcome::Done, 8), "{}", r.summary);
     // Clicks that change nothing still end the task.
     let mut d = FakeDesktop::new();
     d.static_screen = true;

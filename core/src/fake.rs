@@ -105,9 +105,10 @@ pub struct FakeDesktop {
     pub quit: Vec<String>,
     /// Actions change nothing on screen (to test the stuck detector).
     pub static_screen: bool,
-    /// Every action is answered, and by the next look the screen is the one
+    /// Every action is answered, and a moment later the screen is the one
     /// from before again (a next question that looks like the last one).
     pub same_again: bool,
+    back_at: usize,
     /// VS Code: says yes to text through Accessibility, shows nothing, and
     /// reports an empty field whatever it holds.
     pub ax_deaf: bool,
@@ -201,6 +202,7 @@ impl FakeDesktop {
             quit: Vec::new(),
             static_screen: false,
             same_again: false,
+            back_at: 0,
             ax_deaf: false,
             set_values: Vec::new(),
             typed: Vec::new(),
@@ -233,7 +235,8 @@ impl FakeDesktop {
         if self.static_screen {
             return;
         }
-        self.version = if self.same_again { 120 } else { self.version.wrapping_add(1) };
+        self.version = self.version.wrapping_add(1);
+        self.back_at = self.grabs + 3;
     }
 }
 
@@ -278,6 +281,9 @@ impl Desktop for FakeDesktop {
     fn grab(&mut self) -> Result<Frame> {
         self.answer_click();
         self.grabs += 1;
+        if self.same_again && self.grabs > self.back_at {
+            self.version = 0;
+        }
         if self.user_moves_on_look == Some(self.grabs) {
             std::thread::sleep(std::time::Duration::from_millis(5));
             self.user_moved_at = Some(std::time::Instant::now());
@@ -296,9 +302,6 @@ impl Desktop for FakeDesktop {
     }
     fn elements(&mut self) -> Vec<Element> {
         self.answer_click();
-        if self.same_again {
-            self.version = 0;
-        }
         if self.hold_shown.load(std::sync::atomic::Ordering::SeqCst)
             && let Some(e) = self.elements_after_hold.take()
         {

@@ -38,12 +38,16 @@ pub fn tile_diff(a: &Frame, b: &Frame) -> Diff {
 
 /// Which tiles differ between two frames, one flag per tile, row by row.
 pub fn changed_tiles(a: &Frame, b: &Frame) -> Vec<bool> {
+    changed_tiles_masked(a, b, None)
+}
+
+/// As `changed_tiles`, without the tiles flagged in `ignore`.
+pub fn changed_tiles_masked(a: &Frame, b: &Frame, ignore: Option<&[bool]>) -> Vec<bool> {
     let (tx, ty) = (a.w.div_ceil(TILE), a.h.div_ceil(TILE));
     if a.w != b.w || a.h != b.h {
         return vec![true; tx * ty];
     }
-    let d = tile_diff_inner(a, b, None);
-    d.1
+    tile_diff_inner(a, b, ignore).1
 }
 
 /// As `tile_diff`, but tiles flagged in `ignore` (things that move on their
