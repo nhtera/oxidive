@@ -7,6 +7,7 @@
 - A planner whose connection is gone at the moment Oxidive sends it the results is connected again. That used to end the task with "Broken pipe".
 - Deleting letter by letter no longer ends a task with "nothing changed". Oxidive now checks the text in the field, not only the picture, before it says that keys did nothing.
 - Text goes into a document of a Mac app exactly as asked: macOS no longer turns "apple" into "Apple" on the way, no invisible character lands before a line end, and several lines go in at once.
+- Apps that accept inserted text without showing it (seen in VS Code), and terminals, get it typed key by key. Longer lines could be lost there.
 - When a task's result has several lines, the last check finds it. It used to say "not done" although the text was there.
 - With planners over a chat API, lists of controls from earlier screens are no longer sent again with every step.
 - Known limit: a value the planner only saw in a picture, without reading it as text, is not written down.

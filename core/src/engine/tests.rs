@@ -350,6 +350,33 @@ fn lines_go_into_a_document_in_one_piece() {
     }
 }
 
+/// VS Code said yes and showed nothing; a terminal's text changes by itself.
+#[test]
+fn an_app_that_swallows_inserted_text_gets_keys() {
+    let go = |app: &str, deaf: bool, texts: &[&str]| {
+        let mut d = FakeDesktop::new();
+        d.elements = vec![Element { role: "AXTextArea".into(), name: "Body".into(), x: 100.0, y: 100.0, w: 400.0, h: 300.0, value: String::new() }];
+        d.focused_role = "AXTextArea".into();
+        d.front = app.into();
+        d.ax_deaf = deaf;
+        let mut script: Vec<Turn> = texts.iter().map(|t| calls(&[("type_text", json!({"text": t}))])).collect();
+        script.extend((0..2).map(|_| calls(&[("done", json!({"summary": "ok"}))])));
+        let (r, _, sent) = run(script, Mode::Act, &mut d, |e, c| if matches!(e, Event::Hold { .. }) { c.answer_hold(true) });
+        (d.ax_inserted, d.typed, r.outcome, format!("{sent:?}"))
+    };
+    let two = ["hello there my friend", "ls -la\n"];
+    let own = |t: &[&str]| t.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    // Tried once, then keys at once; each text typed once, with its Return.
+    let (ax, typed, outcome, sent) = go("Code", true, &two);
+    assert_eq!((ax, typed, outcome), (own(&two[..1]), own(&two), Outcome::Done));
+    assert!(!sent.contains("did not go in") && sent.contains("does not report what its field holds"));
+    let (ax, typed, _, _) = go("Terminal", false, &two);
+    assert_eq!((ax, typed), (vec![], own(&two)));
+    // An app that shows it gets nothing twice.
+    let (ax, typed, _, _) = go("TextEdit", false, &two[..1]);
+    assert_eq!((ax, typed), (own(&two[..1]), vec![]));
+}
+
 #[test]
 fn a_text_of_several_lines_is_found_when_done_is_checked() {
     let v = json!({"texts_nearby": ["apple\nbanana"], "more": {"a": "cherry", "b": null, "c": 4}});

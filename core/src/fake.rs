@@ -103,6 +103,9 @@ pub struct FakeDesktop {
     pub quit: Vec<String>,
     /// Actions change nothing on screen (to test the stuck detector).
     pub static_screen: bool,
+    /// VS Code: says yes to text through Accessibility, shows nothing, and
+    /// reports an empty field whatever it holds.
+    pub ax_deaf: bool,
     pub set_values: Vec<(i32, i32, f64)>,
     pub typed: Vec<String>,
     pub keys: Vec<String>,
@@ -191,6 +194,7 @@ impl FakeDesktop {
             quit_after_types: None,
             quit: Vec::new(),
             static_screen: false,
+            ax_deaf: false,
             set_values: Vec::new(),
             typed: Vec::new(),
             keys: Vec::new(),
@@ -384,6 +388,9 @@ impl Desktop for FakeDesktop {
         self.default_button.clone().into_iter().collect()
     }
     fn focused_value(&mut self) -> Option<String> {
+        if self.ax_deaf {
+            return Some(String::new());
+        }
         if let Some(f) = &self.field {
             return Some(f.clone());
         }
@@ -523,6 +530,9 @@ impl Desktop for FakeDesktop {
     fn ax_insert(&mut self, text: &str) -> Result<bool> {
         self.gate(crate::guard::To::Keys)?;
         self.ax_inserted.push(text.into());
+        if self.ax_deaf {
+            return Ok(true);
+        }
         if let Some(f) = &mut self.field {
             if std::mem::take(&mut self.selected) {
                 f.clear();
