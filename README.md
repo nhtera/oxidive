@@ -97,7 +97,7 @@ Oxidive's own extras: it finds buttons by their Accessibility names before looki
 
 ## Privacy
 
-While a task runs, Oxidive sends screenshots (512 px wide) and the names of on-screen controls to the planner you chose (Gemini by default), and only then; the menu bar shows when the screen is being shared. Oxidive's own windows are never in those screenshots. Private mode limits what is sent to one app's windows. Recordings of each run stay on your Mac in `~/Library/Application Support/Oxidive/runs/`. Your API keys stay in the Keychain.
+While a task runs, Oxidive sends screenshots (512 px wide) and the names of on-screen controls to the planner you chose (Gemini by default), and only then; the menu bar shows when the screen is being shared. Oxidive's own windows are never in those screenshots. Private mode limits what is sent to one app's windows. So that a task can refer to the ones before it, your last five requests of the past 30 minutes and their results go along with a new one; they are kept in memory only, never in private mode, and Settings > Actions & Safety turns this off. Recordings of each run stay on your Mac in `~/Library/Application Support/Oxidive/runs/`. Your API keys stay in the Keychain.
 
 Oxidive never types into password fields, and hands sign-ins and verification codes to you.
 

@@ -76,6 +76,7 @@ enum Prefs {
             "speed": "balanced",
             "excludedApps": defaultExcluded,
             "instructions": "",
+            "recentTasks": true,
             "overlay": true,
             "model": "gemini-3.8-live",
         ])

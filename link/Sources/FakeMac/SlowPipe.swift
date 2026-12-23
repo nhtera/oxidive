@@ -78,8 +78,13 @@ public final class SlowPipe {
                 return pass(a, b, slow: slow, last: at)
             }
             let secs = slow && _rate > 0 ? Double(d.count) / _rate : 0
-            queue.asyncAfter(deadline: .now() + secs) {
-                b.send(content: d, completion: .contentProcessed { [self] _ in pass(a, b, slow: slow) })
+            // Counted from when the piece before was due, not from when a busy
+            // Mac got round to it: that lateness added up over the pieces and
+            // made the pipe slower than its rate. After a rest it starts afresh.
+            let now = DispatchTime.now()
+            let due = (last + 0.1 > now ? min(last, now) : now) + secs
+            queue.asyncAfter(deadline: due) {
+                b.send(content: d, completion: .contentProcessed { [self] _ in pass(a, b, slow: slow, last: due) })
             }
         }
     }

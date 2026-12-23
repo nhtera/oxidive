@@ -125,6 +125,17 @@ pub struct TaskConfig {
     /// That was a while ago: "hoàn tác" asks first which undo is meant.
     #[serde(skip)]
     pub last_files_old: bool,
+    /// Tell the planner the last few requests and their results, so a task
+    /// can refer to them. The user can turn it off.
+    #[serde(default = "yes")]
+    pub recent_tasks: bool,
+    /// Those requests as text (`recent.rs`). Filled in by the core.
+    #[serde(skip)]
+    pub recent: String,
+    /// What an earlier pass of this task wrote down, for the planner that
+    /// takes over. Filled in by the core.
+    #[serde(skip)]
+    pub notebook: crate::notebook::Notebook,
     /// Play the model's voice; the transcript is shown either way.
     #[serde(default)]
     pub speak: bool,

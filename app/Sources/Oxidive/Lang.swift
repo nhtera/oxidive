@@ -244,6 +244,8 @@ enum Lang {
         "Read replies aloud": "Đọc câu trả lời thành tiếng",
         "Ready. Hold Right Option, or click the microphone, and speak.": "Sẵn sàng. Giữ Option phải, hoặc bấm nút micro, rồi nói.",
         "Recent Tasks": "Tác vụ gần đây",
+        "Remember the last 5 requests for 30 minutes": "Nhớ 5 yêu cầu gần nhất trong 30 phút",
+        "So you can say “now send it to Lan too”. They go to the planner with your next request. Kept in memory only, never in private mode, and gone when Oxidive quits.": "Để bạn nói tiếp được như “gửi cả cho Lan nữa”. Chúng được gửi cho AI lập kế hoạch cùng yêu cầu kế tiếp. Chỉ giữ trong bộ nhớ tạm, không dùng ở chế độ riêng tư, và mất khi thoát Oxidive.",
         "Recipes": "Công thức",
         "Recordings": "Bản ghi",
         "Remove": "Gỡ",

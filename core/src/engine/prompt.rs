@@ -283,6 +283,9 @@ pub(super) fn opening(cfg: &TaskConfig) -> String {
     } else {
         format!("Task: {}", cfg.task.trim())
     };
+    if !cfg.recent.is_empty() {
+        s.push_str(&format!("\n{}", cfg.recent));
+    }
     if !cfg.instructions.trim().is_empty() {
         s.push_str(&format!("\nStanding instructions from the user: {}", cfg.instructions.trim()));
     }

@@ -27,10 +27,12 @@ pub mod platformer;
 #[cfg(target_os = "macos")]
 pub mod macos;
 pub mod nav;
+pub mod notebook;
 pub mod page_nav;
 pub mod pay;
 pub mod pointer;
 pub mod protocol;
+pub mod recent;
 pub mod reflex;
 pub mod runner;
 pub mod redact;
