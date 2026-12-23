@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Real-planner test of PR 9 on Oxidive's PRETEND desktop: no screen, mouse or
 keyboard is used and nothing can be sent. Needs a debug build of the core.
-  run.py <oxidive-core debug binary> [--planner cli:claude] [--only follow|fresh|long] [--limit N]
+  run.py <oxidive-core debug binary> [--planner cli:claude] [--only follow|other|fresh|long] [--limit N]
 Results: one line per case, then totals; full events in ./out-<time>.jsonl"""
 import argparse, json, os, subprocess, threading, time, unicodedata
 
@@ -18,6 +18,20 @@ FOLLOW = [
  ('Chép đúng chữ này vào clipboard rồi kết thúc: cam, táo', 'thêm xoài vào cuối danh sách đó', 'cam, táo, xoài'),
  ('Chép đúng chữ này vào clipboard rồi kết thúc: mèo đen', 'viết hoa hết chữ đó', 'MÈO ĐEN'),
  ('Chép đúng chữ này vào clipboard rồi kết thúc: 50', 'cộng thêm 25 rồi chép kết quả', '75'),
+]
+# Written after the first wording was measured, to check a new one on cases it
+# was not made from.
+OTHER = [
+ (PUT + 'red, green', 'put blue in front of those', 'blue, red, green'),
+ (PUT + 'Dinner on Friday', 'actually Saturday', 'Dinner on Saturday'),
+ (PUT + '90', 'take 15 off and copy what is left', '75'),
+ (PUT + 'Dear Anna', 'same thing but for Peter', 'Dear Peter'),
+ (PUT + 'one two three', 'without the last word', 'one two'),
+ ('Chép đúng chữ này vào clipboard rồi kết thúc: bút, vở, thước', 'bỏ cái cuối đi', 'bút, vở'),
+ ('Chép đúng chữ này vào clipboard rồi kết thúc: Hẹn thứ hai', 'à nhầm, thứ ba', 'Hẹn thứ ba'),
+ ('Chép đúng chữ này vào clipboard rồi kết thúc: 200', 'chia đôi số đó rồi chép lại', '100'),
+ ('Chép đúng chữ này vào clipboard rồi kết thúc: Cảm ơn chị Mai', 'gửi cho anh Tú thì viết sao, chép giúp mình', 'Cảm ơn anh Tú'),
+ ('Chép đúng chữ này vào clipboard rồi kết thúc: nhà xanh', 'đổi màu thành đỏ', 'nhà đỏ'),
 ]
 # The second request has nothing to do with the first.
 FRESH = [(a, PUT + b, b) for (a, _, _), b in zip(FOLLOW, ['green lamp', 'Lunch at noon', 'bread', '7', 'Good night', 'ghế gỗ', 'trời mưa', 'sữa', 'chó trắng', '900'])]
@@ -47,6 +61,8 @@ class Core:
                 clip.append(e['entry']['args']['text']); n += 1
                 if n == say_at: self.send({'cmd': 'say', 'text': say})
                 if n in drop_at: self.drop_planner()
+            # Asking the user back is an answer: nobody is here to reply.
+            if e['ev'] == 'hold': self.send({'cmd': 'stop'})
             if e['ev'] == 'done':
                 stop.cancel(); time.sleep(.3)
                 return clip, e, time.time() - t0
@@ -64,6 +80,7 @@ def pairs(name, cases, recent):
         score(name, norm(got) == norm(want), f'{second!r}: want {want!r}, got {clip!r} ({s:.0f} s, {e.get("outcome")}: {e.get("summary")!r})')
 if a.only in ('', 'follow'):
     pairs('follow-up, memory on', FOLLOW, True); pairs('follow-up, memory off', FOLLOW, False)
+if a.only in ('', 'other'): pairs('other follow-ups, memory on', OTHER, True)
 if a.only in ('', 'fresh'): pairs('new request, memory on', FRESH, True)
 if a.only in ('', 'long'):
     for i in range(min(3, a.limit)):
