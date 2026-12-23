@@ -158,7 +158,7 @@ impl Desktop for MacDesktop {
             let elements = ax_snapshot(pid).elements;
             let mut texts = crate::watch::texts(&elements, screen);
             if crate::watch::poor(&elements) {
-                texts.extend(picture.texts(pid, screen, &excluded)?.into_iter().map(|t| (t, true)));
+                texts.extend(picture.texts(pid, screen, &excluded).unwrap_or_default().into_iter().map(|t| (t, true)));
             }
             Some(texts)
         }))

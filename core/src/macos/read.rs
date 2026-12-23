@@ -58,14 +58,16 @@ pub struct Picture {
 
 impl Picture {
     /// The texts in the front window now. None when it can't be looked at: a
-    /// window of an app that must not be read lies on the screen too.
+    /// window of an app that must not be read lies in the same place.
     pub fn texts(&mut self, pid: i32, screen: (f64, f64), excluded: &[String]) -> Option<Vec<String>> {
         let all = super::windows(pid);
-        if all.iter().any(|(_, w, _)| crate::safety::is_excluded(&w.owner, excluded)) {
+        let r = all.iter().find(|(_, w, _)| w.front && w.layer == 0 && w.rect[2] > 80.0 && w.rect[3] > 80.0)?.1.rect;
+        // (A password manager's sign in the menu bar is a window as well.)
+        let over = |o: [f64; 4]| o[2] > 40.0 && o[3] > 40.0 && o[0] < r[0] + r[2] && r[0] < o[0] + o[2] && o[1] < r[1] + r[3] && r[1] < o[1] + o[3];
+        if all.iter().any(|(_, w, _)| crate::safety::is_excluded(&w.owner, excluded) && over(w.rect)) {
             *self = Self::default();
             return None;
         }
-        let r = all.iter().find(|(_, w, _)| w.front && w.layer == 0 && w.rect[2] > 80.0 && w.rect[3] > 80.0)?.1.rect;
         let img = xcap::Monitor::all().ok()?.into_iter().find(|m| m.is_primary().unwrap_or(false))?.capture_image().ok()?;
         let f = Frame { w: img.width() as usize, h: img.height() as usize, data: img.into_raw(), bgra: false };
         let s = f.w as f64 / screen.0;
