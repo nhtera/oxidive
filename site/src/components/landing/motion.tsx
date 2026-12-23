@@ -20,16 +20,19 @@ export function useLandingMotion() {
       (list) => {
         for (const e of list) {
           if (!e.isIntersecting) continue;
-          e.target.classList.add("is-in");
-          io.unobserve(e.target);
+          const el = e.target as HTMLElement;
+          el.classList.add("is-in");
+          io.unobserve(el);
+          // Once in, the element is plain again (hover transitions work as usual).
+          el.addEventListener("animationend", (ev) => ev.target === el && el.classList.remove("reveal", "is-in"));
         }
       },
-      { rootMargin: "0px 0px -8% 0px" },
+      { rootMargin: "0px 0px -4% 0px" },
     );
     for (const el of els) {
       const sibs = el.parentElement ? Array.from(el.parentElement.children).filter((c) => c.matches(REVEAL)) : [];
       const i = Math.max(0, sibs.indexOf(el));
-      el.style.transitionDelay = `${Math.min(i, 6) * 70}ms`;
+      el.style.animationDelay = `${Math.min(i, 4) * 60}ms`;
       el.classList.add("reveal");
       io.observe(el);
     }
