@@ -9,15 +9,24 @@ use anyhow::{Context, Result, anyhow, bail};
 use core_foundation::array::{CFArray, CFArrayRef};
 use core_foundation::base::{CFType, CFTypeRef, TCFType};
 use core_foundation::string::{CFString, CFStringRef};
+use core_foundation::url::{CFURL, CFURLRef};
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 
 use crate::desktop::Desktop;
+
+mod nav;
+mod view;
 use crate::target::Element;
 use crate::vision::Frame;
 
 pub struct MacDesktop {
     monitor: xcap::Monitor,
     enigo: Enigo,
+    /// The scroll bar of the area found by `scroll_area`, and the headings
+    /// found by `headings`.
+    bar: Option<CFType>,
+    heads: Vec<CFType>,
+    guard: Guard,
 }
 
 pub fn accessibility_trusted() -> bool {
@@ -28,11 +37,13 @@ pub fn screen_recording_allowed() -> bool {
     unsafe { CGPreflightScreenCaptureAccess() }
 }
 
+use crate::guard::{Guard, Receiver, To};
+
 impl MacDesktop {
     pub fn open() -> Result<Self> {
         let monitor = xcap::Monitor::all()?.into_iter().find(|m| m.is_primary().unwrap_or(false)).context("no primary monitor")?;
         let enigo = Enigo::new(&Settings::default()).map_err(|e| anyhow!("input: {e}"))?;
-        Ok(Self { monitor, enigo })
+        Ok(Self { monitor, enigo, bar: None, heads: Vec::new(), guard: Guard::from_env() })
     }
 }
 
@@ -40,6 +51,7 @@ impl MacDesktop {
     /// Move the pointer and wait until it has arrived: a click goes where
     /// the pointer is at that moment, and the move lands asynchronously.
     fn move_to(&mut self, x: i32, y: i32) -> Result<()> {
+        self.gate(To::Point(x as f64, y as f64))?;
         let (x, y) = if corner_guard_on() {
             let (w, h) = self.points();
             off_corner(x, y, (w as i32, h as i32))
@@ -60,7 +72,29 @@ impl MacDesktop {
     }
 }
 
+impl MacDesktop {
+    /// A mouse button at the point the pointer is at, after one more look at
+    /// what is there: the move took a moment.
+    fn button(&mut self, b: Button, d: Direction, x: i32, y: i32) -> Result<()> {
+        self.gate(To::Point(x as f64, y as f64))?;
+        self.enigo.button(b, d).map_err(|e| anyhow!("{e}"))
+    }
+}
+
 impl Desktop for MacDesktop {
+    fn guard(&mut self) -> Option<&mut Guard> {
+        Some(&mut self.guard)
+    }
+
+    fn receiver(&mut self, to: To) -> Receiver {
+        receiver(to, self.points())
+    }
+
+    fn front_window(&mut self) -> Option<[f64; 4]> {
+        let w = self.receiver(To::Keys).window;
+        windows(front_pid().unwrap_or(-1)).iter().find(|l| w != 0 && l.0 == w).map(|l| l.1.rect)
+    }
+
     fn grab(&mut self) -> Result<Frame> {
         let img = self.monitor.capture_image()?;
         let (w, h) = (img.width() as usize, img.height() as usize);
@@ -138,6 +172,33 @@ impl Desktop for MacDesktop {
         }
     }
 
+    fn owner_at(&mut self, x: f64, y: f64) -> Option<String> {
+        unsafe {
+            if !AXIsProcessTrusted() {
+                return None;
+            }
+            let sys = CFType::wrap_under_create_rule(AXUIElementCreateSystemWide() as CFTypeRef);
+            let mut hit: AXUIElementRef = std::ptr::null_mut();
+            if AXUIElementCopyElementAtPosition(sys.as_CFTypeRef() as AXUIElementRef, x as f32, y as f32, &mut hit) != kAXErrorSuccess || hit.is_null() {
+                return None;
+            }
+            let h = CFType::wrap_under_create_rule(hit as CFTypeRef);
+            let mut pid = 0;
+            if AXUIElementGetPid(h.as_CFTypeRef() as AXUIElementRef, &mut pid) != kAXErrorSuccess || pid <= 0 {
+                return None;
+            }
+            let app = CFType::wrap_under_create_rule(AXUIElementCreateApplication(pid) as CFTypeRef);
+            let t = string_attr(app.as_CFTypeRef() as AXUIElementRef, "AXTitle");
+            if !t.is_empty() {
+                return Some(t);
+            }
+            // Background helpers often have no title: their process name.
+            let out = std::process::Command::new("ps").args(["-p", &pid.to_string(), "-o", "comm="]).output().ok()?;
+            let comm = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            comm.rsplit('/').next().map(str::to_string).filter(|c| !c.is_empty())
+        }
+    }
+
     fn hit_ok(&mut self, x: f64, y: f64, el: &Element) -> Option<bool> {
         unsafe {
             if !AXIsProcessTrusted() {
@@ -158,6 +219,27 @@ impl Desktop for MacDesktop {
                 return Some(false);
             }
             Some(crate::target::hit_matches(&describe(h.as_CFTypeRef() as AXUIElementRef), el))
+        }
+    }
+
+    fn bring_into_view(&mut self, el: &Element) -> crate::desktop::View {
+        unsafe {
+            if !AXIsProcessTrusted() {
+                return crate::desktop::View::Seen;
+            }
+            let Ok(app) = front_app_element() else { return crate::desktop::View::Seen };
+            let app = app.as_CFTypeRef() as AXUIElementRef;
+            let Some(w) = copy_attr(app, "AXFocusedWindow").or_else(|| copy_attr(app, "AXMainWindow")) else { return crate::desktop::View::Seen };
+            view::bring(&w, el, |x, y| self.gate(To::Point(x, y)).is_ok())
+        }
+    }
+
+    fn select_field(&mut self) -> Result<bool> {
+        self.gate(To::Keys)?;
+        unsafe {
+            let Ok(app) = front_app_element() else { return Ok(false) };
+            let Some(f) = copy_attr(app.as_CFTypeRef() as AXUIElementRef, "AXFocusedUIElement") else { return Ok(false) };
+            Ok(view::select_all(f.as_CFTypeRef() as AXUIElementRef))
         }
     }
 
@@ -205,6 +287,50 @@ impl Desktop for MacDesktop {
         }
     }
 
+    fn return_buttons(&mut self) -> Vec<Element> {
+        let mut out = Vec::new();
+        unsafe {
+            let Ok(app) = front_app_element() else { return out };
+            let app = app.as_CFTypeRef() as AXUIElementRef;
+            let focused = copy_attr(app, "AXFocusedUIElement");
+            if focused.as_ref().is_some_and(|f| string_attr(f.as_CFTypeRef() as AXUIElementRef, "AXSubrole") == "AXSearchField") {
+                return out;
+            }
+            // The sheet or window around the focus, and its default button.
+            let top = focused.as_ref().and_then(|f| copy_attr(f.as_CFTypeRef() as AXUIElementRef, "AXTopLevelUIElement"));
+            for w in [top, copy_attr(app, "AXFocusedWindow")].into_iter().flatten() {
+                if let Some(b) = copy_attr(w.as_CFTypeRef() as AXUIElementRef, "AXDefaultButton") {
+                    out.push(describe(b.as_CFTypeRef() as AXUIElementRef));
+                    return out;
+                }
+            }
+            // A web page has no default button to read: take the buttons of
+            // the smallest part of the page that holds both the field and one.
+            let Some(field) = focused.filter(|f| matches!(string_attr(f.as_CFTypeRef() as AXUIElementRef, "AXRole").as_str(), "AXTextField" | "AXTextArea" | "AXComboBox" | "AXCheckBox" | "AXRadioButton")) else { return out };
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(150);
+            let (mut chain, mut at, mut web) = (Vec::new(), field, false);
+            while chain.len() < 40 && !web {
+                let Some(p) = copy_attr(at.as_CFTypeRef() as AXUIElementRef, "AXParent") else { break };
+                web = string_attr(p.as_CFTypeRef() as AXUIElementRef, "AXRole") == "AXWebArea";
+                chain.push(p.clone());
+                at = p;
+            }
+            if !web {
+                return out;
+            }
+            for part in chain {
+                let mut found = Vec::new();
+                let mut budget = 400;
+                collect_multi(part.as_CFTypeRef() as AXUIElementRef, &mut found, &mut budget, deadline, true);
+                out.extend(found.into_iter().filter(|e| e.role == "AXButton" && !e.name.trim().is_empty()));
+                if !out.is_empty() || std::time::Instant::now() > deadline {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
     fn focused_value(&mut self) -> Option<String> {
         unsafe {
             let app = front_app_element().ok()?;
@@ -227,8 +353,7 @@ impl Desktop for MacDesktop {
 
     fn click(&mut self, x: i32, y: i32) -> Result<()> {
         self.move_to(x, y)?;
-        self.enigo.button(Button::Left, Direction::Click).map_err(|e| anyhow!("{e}"))?;
-        Ok(())
+        self.button(Button::Left, Direction::Click, x, y)
     }
 
 
@@ -238,7 +363,7 @@ impl Desktop for MacDesktop {
         for _ in 0..count.max(1) {
             // enigo counts presses inside the system double-click interval,
             // so the app sees a real double click.
-            self.enigo.button(b, Direction::Click).map_err(|e| anyhow!("{e}"))?;
+            self.button(b, Direction::Click, x, y)?;
         }
         Ok(())
     }
@@ -258,6 +383,7 @@ impl Desktop for MacDesktop {
                 _ => None,
             })
             .collect();
+        self.gate(To::Point(x as f64, y as f64))?;
         for k in &keys {
             self.enigo.key(*k, Direction::Press).map_err(|e| anyhow!("{e}"))?;
         }
@@ -268,8 +394,8 @@ impl Desktop for MacDesktop {
         };
         let mut r = Ok(());
         for _ in 0..count.max(1) {
-            if let Err(e) = self.enigo.button(b, Direction::Click) {
-                r = Err(anyhow!("{e}"));
+            if let Err(e) = self.button(b, Direction::Click, x, y) {
+                r = Err(e);
                 break;
             }
         }
@@ -320,6 +446,7 @@ impl Desktop for MacDesktop {
     }
 
     fn place_window(&mut self, app: &str, place: &str) -> Result<String> {
+        self.gate_open(app)?;
         let (w, h) = self.points();
         // The menu bar takes the top 25 points.
         let (top, hh) = (25.0, h - 25.0);
@@ -374,13 +501,14 @@ impl Desktop for MacDesktop {
 
     fn scroll_x(&mut self, x: i32, y: i32, dx: i32) -> Result<()> {
         self.move_to(x, y)?;
+        self.gate(To::Point(x as f64, y as f64))?;
         self.enigo.scroll(dx, Axis::Horizontal).map_err(|e| anyhow!("{e}"))
     }
 
     fn mouse_button(&mut self, x: i32, y: i32, down: bool) -> Result<()> {
         if down {
             self.move_to(x, y)?;
-            self.enigo.button(Button::Left, Direction::Press).map_err(|e| anyhow!("{e}"))
+            self.button(Button::Left, Direction::Press, x, y)
         } else {
             // Move while pressed in steps, so apps see a drag, then release.
             if let Some((cx, cy)) = self.cursor() {
@@ -395,7 +523,7 @@ impl Desktop for MacDesktop {
 
     fn drag(&mut self, from: (i32, i32), to: (i32, i32)) -> Result<()> {
         self.move_to(from.0, from.1)?;
-        self.enigo.button(Button::Left, Direction::Press).map_err(|e| anyhow!("{e}"))?;
+        self.button(Button::Left, Direction::Press, from.0, from.1)?;
         // Apps start a drag only after the pointer moves a little while
         // pressed; move in steps so drop targets see the pointer arrive.
         std::thread::sleep(std::time::Duration::from_millis(60));
@@ -412,7 +540,21 @@ impl Desktop for MacDesktop {
     }
 
     fn type_text(&mut self, text: &str) -> Result<()> {
-        self.enigo.text(text).map_err(|e| anyhow!("{e}"))
+        // A few words at a time, with a look before each: a dialog that opens
+        // in the middle of a long text gets none of the rest.
+        for part in pieces(text) {
+            self.gate(To::Keys)?;
+            // enigo types an invisible U+200B before a line end or tab that
+            // a text begins with: press those as keys.
+            let rest = part.trim_start_matches(['\n', '\t']);
+            for c in part[..part.len() - rest.len()].chars() {
+                self.press_combo(if c == '\n' { "return" } else { "tab" }, Press::Click)?;
+            }
+            if !rest.is_empty() {
+                self.enigo.text(rest).map_err(|e| anyhow!("{e}"))?;
+            }
+        }
+        Ok(())
     }
 
     fn key(&mut self, combo: &str) -> Result<()> {
@@ -469,6 +611,7 @@ impl Desktop for MacDesktop {
     }
 
     fn set_value(&mut self, x: f64, y: f64, value: f64) -> Result<Option<f64>> {
+        self.gate(To::Point(x, y))?;
         unsafe {
             let sys = CFType::wrap_under_create_rule(AXUIElementCreateSystemWide() as CFTypeRef);
             let mut hit: AXUIElementRef = std::ptr::null_mut();
@@ -528,6 +671,9 @@ impl Desktop for MacDesktop {
     }
 
     fn raise_front_window(&mut self) -> bool {
+        if self.gate(To::Keys).is_err() {
+            return false;
+        }
         unsafe {
             let Ok(app) = front_app_element() else { return false };
             let appr = app.as_CFTypeRef() as AXUIElementRef;
@@ -564,6 +710,9 @@ impl Desktop for MacDesktop {
     }
 
     fn focus_page(&mut self) -> bool {
+        if self.gate(To::Keys).is_err() {
+            return false;
+        }
         unsafe {
             let Ok(app) = front_app_element() else { return false };
             let appr = app.as_CFTypeRef() as AXUIElementRef;
@@ -581,11 +730,16 @@ impl Desktop for MacDesktop {
     fn draw_path(&mut self, pts: &[(i32, i32)]) -> Result<()> {
         let Some(&(x0, y0)) = pts.first() else { return Ok(()) };
         self.move_to(x0, y0)?;
-        self.enigo.button(Button::Left, Direction::Press).map_err(|e| anyhow!("{e}"))?;
+        self.button(Button::Left, Direction::Press, x0, y0)?;
         std::thread::sleep(std::time::Duration::from_millis(40));
         // Each segment in small steps, so canvases see a smooth line.
         let mut at = (x0, y0);
+        let mut ok = Ok(());
         for &(x, y) in &pts[1..] {
+            ok = self.gate(To::Point(x as f64, y as f64));
+            if ok.is_err() {
+                break;
+            }
             let n = (((x - at.0).abs().max((y - at.1).abs())) / 6).clamp(1, 60);
             for i in 1..=n {
                 let _ = self.enigo.move_mouse(at.0 + (x - at.0) * i / n, at.1 + (y - at.1) * i / n, Coordinate::Abs);
@@ -594,10 +748,12 @@ impl Desktop for MacDesktop {
             at = (x, y);
         }
         std::thread::sleep(std::time::Duration::from_millis(30));
-        self.enigo.button(Button::Left, Direction::Release).map_err(|e| anyhow!("{e}"))
+        self.enigo.button(Button::Left, Direction::Release).map_err(|e| anyhow!("{e}"))?;
+        ok
     }
 
     fn choose_menu(&mut self, path: &[String]) -> Result<std::result::Result<(), Vec<String>>> {
+        self.gate(To::Keys)?;
         unsafe {
             let app = front_app_element()?;
             let appr = app.as_CFTypeRef() as AXUIElementRef;
@@ -637,6 +793,7 @@ impl Desktop for MacDesktop {
     }
 
     fn ax_press(&mut self, x: f64, y: f64) -> Result<bool> {
+        self.gate(To::Point(x, y))?;
         unsafe {
             let sys = CFType::wrap_under_create_rule(AXUIElementCreateSystemWide() as CFTypeRef);
             let mut hit: AXUIElementRef = std::ptr::null_mut();
@@ -670,6 +827,7 @@ impl Desktop for MacDesktop {
     }
 
     fn focus_field(&mut self, x: f64, y: f64) -> Result<bool> {
+        self.gate(To::Point(x, y))?;
         unsafe {
             let sys = CFType::wrap_under_create_rule(AXUIElementCreateSystemWide() as CFTypeRef);
             let mut hit: AXUIElementRef = std::ptr::null_mut();
@@ -698,6 +856,7 @@ impl Desktop for MacDesktop {
     }
 
     fn ax_insert(&mut self, text: &str) -> Result<bool> {
+        self.gate(To::Keys)?;
         unsafe {
             let Ok(app) = front_app_element() else { return Ok(false) };
             let Some(f) = copy_attr(app.as_CFTypeRef() as AXUIElementRef, "AXFocusedUIElement") else { return Ok(false) };
@@ -789,6 +948,11 @@ impl Desktop for MacDesktop {
         }
     }
 
+    fn top_window_at(&mut self, x: f64, y: f64) -> Option<crate::desktop::TopWindow> {
+        let list: Vec<_> = windows(front_pid().ok()?).into_iter().map(|w| w.1).collect();
+        crate::desktop::top_window_in(&list, x, y, self.points())
+    }
+
     fn window_title(&mut self) -> Option<String> {
         unsafe {
             let app = front_app_element().ok()?;
@@ -798,24 +962,95 @@ impl Desktop for MacDesktop {
         }
     }
 
+    fn selected(&mut self) -> Option<crate::desktop::Selected> {
+        unsafe {
+            let app = front_app_element().ok()?;
+            let mut el = copy_attr(app.as_CFTypeRef() as AXUIElementRef, "AXFocusedUIElement")?;
+            // The keyboard may be on a row or a cell inside the list.
+            for _ in 0..6 {
+                let e = el.as_CFTypeRef() as AXUIElementRef;
+                for list in ["AXSelectedRows", "AXSelectedChildren", "AXSelectedCells"] {
+                    let Some(v) = copy_attr(e, list).filter(|v| v.instance_of::<CFArray>()) else { continue };
+                    let arr: CFArray<CFType> = CFArray::wrap_under_get_rule(v.as_CFTypeRef() as CFArrayRef);
+                    if arr.is_empty() {
+                        continue;
+                    }
+                    let first: Vec<CFType> = arr.iter().take(3).map(|x| (*x).clone()).collect();
+                    let read: Vec<(String, String, String)> = first.iter().map(|x| item_name(x.as_CFTypeRef() as AXUIElementRef, 4)).collect();
+                    if read.iter().any(|(n, ..)| n.is_empty()) {
+                        return None;
+                    }
+                    // The files' own folder, if it is the same for all of them.
+                    let place = Some(read[0].1.clone()).filter(|f| !f.is_empty() && read.iter().all(|(_, o, _)| o == f)).or_else(|| self.window_title()).unwrap_or_default();
+                    // Each takes a moment to read: a thousand, and the number of them all.
+                    let mark = crate::desktop::mark(arr.iter().take(1000).map(|x| {
+                        let (name, folder, url) = item_name(x.as_CFTypeRef() as AXUIElementRef, 4);
+                        if url.is_empty() { format!("{folder}\n{name}") } else { url }
+                    }));
+                    return Some(crate::desktop::Selected { names: read.into_iter().map(|(n, ..)| n).collect(), count: arr.len() as usize, place, mark });
+                }
+                el = copy_attr(e, "AXParent")?;
+            }
+            None
+        }
+    }
+
+    fn field_text(&mut self, app: &str, window: &str) -> Option<String> {
+        self.gate_open(app).ok()?;
+        unsafe {
+            let a = CFType::wrap_under_create_rule(AXUIElementCreateApplication(pid_of(app)?) as CFTypeRef);
+            let a = a.as_CFTypeRef() as AXUIElementRef;
+            AXUIElementSetMessagingTimeout(a, 1.0);
+            raise_window(a, window).ok()?;
+            let f = text_field(a)?;
+            copy_attr(f.as_CFTypeRef() as AXUIElementRef, "AXValue").filter(|v| v.instance_of::<CFString>()).map(|v| CFString::wrap_under_get_rule(v.as_CFTypeRef() as CFStringRef).to_string())
+        }
+    }
+
+    fn replace_text(&mut self, app: &str, at: usize, len: usize, with: &str) -> Result<()> {
+        self.gate_open(app)?;
+        let pid = pid_of(app).with_context(|| format!("{app} is not running"))?;
+        unsafe {
+            let a = CFType::wrap_under_create_rule(AXUIElementCreateApplication(pid) as CFTypeRef);
+            let f = text_field(a.as_CFTypeRef() as AXUIElementRef).context("no text field in use")?;
+            let f = f.as_CFTypeRef() as AXUIElementRef;
+            let units = || string_attr(f, "AXValue").encode_utf16().collect::<Vec<u16>>();
+            let mut want = units();
+            if at + len > want.len() {
+                bail!("the text is shorter now");
+            }
+            want.splice(at..at + len, with.encode_utf16());
+            let range = core_foundation::base::CFRange { location: at as isize, length: len as isize };
+            let v = accessibility_sys::AXValueCreate(accessibility_sys::kAXValueTypeCFRange, &range as *const _ as *const std::ffi::c_void);
+            if v.is_null() {
+                bail!("no text range");
+            }
+            let v = CFType::wrap_under_create_rule(v as CFTypeRef);
+            // Never write before the right words are the selected ones.
+            let picked = AXUIElementSetAttributeValue(f, CFString::new("AXSelectedTextRange").as_concrete_TypeRef(), v.as_CFTypeRef()) == kAXErrorSuccess;
+            let now = units();
+            if !picked || at + len > now.len() || string_attr(f, "AXSelectedText").encode_utf16().ne(now[at..at + len].iter().copied()) {
+                bail!("{app} did not select the words");
+            }
+            AXUIElementSetAttributeValue(f, CFString::new("AXSelectedText").as_concrete_TypeRef(), CFString::new(with).as_CFTypeRef());
+            for _ in 0..10 {
+                if units() == want {
+                    return Ok(());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(30));
+            }
+            bail!("{app} did not change the text")
+        }
+    }
+
     fn undo_in(&mut self, app: &str, window: &str) -> Result<()> {
+        self.gate_open(app)?;
         let pid = pid_of(app).with_context(|| format!("{app} is not running"))?;
         unsafe {
             let a = CFType::wrap_under_create_rule(AXUIElementCreateApplication(pid) as CFTypeRef);
             let a = a.as_CFTypeRef() as AXUIElementRef;
             AXUIElementSetMessagingTimeout(a, 1.0);
-            // Bring the exact window forward inside its app.
-            if !window.is_empty() {
-                if let Some(ws) = copy_attr(a, "AXWindows").filter(|v| v.instance_of::<CFArray>()) {
-                    let arr: CFArray<CFType> = CFArray::wrap_under_get_rule(ws.as_CFTypeRef() as CFArrayRef);
-                    let found = arr.iter().find(|w| string_attr(w.as_CFTypeRef() as AXUIElementRef, "AXTitle") == window);
-                    let Some(w) = found else { bail!("the window {window:?} is gone") };
-                    let w = w.as_CFTypeRef() as AXUIElementRef;
-                    AXUIElementPerformAction(w, CFString::new("AXRaise").as_concrete_TypeRef());
-                    let yes = core_foundation::boolean::CFBoolean::true_value();
-                    AXUIElementSetAttributeValue(w, CFString::new("AXMain").as_concrete_TypeRef(), yes.as_CFTypeRef());
-                }
-            }
+            raise_window(a, window)?;
             // Find Edit > Undo… in the app's own menu bar and press it.
             let bar = copy_attr(a, "AXMenuBar").context("the app has no menu bar")?;
             let mut items = Vec::new();
@@ -836,6 +1071,7 @@ impl Desktop for MacDesktop {
     }
 
     fn scroll(&mut self, x: i32, y: i32, dy: i32) -> Result<()> {
+        self.gate(To::Point(x as f64, y as f64))?;
         // Move the scroll area's own scroll bar through Accessibility first:
         // it reaches the right list whatever the pointer and focus are doing.
         if unsafe { ax_scroll(x as f64, y as f64, dy) } {
@@ -844,10 +1080,12 @@ impl Desktop for MacDesktop {
         // Wait for the pointer to arrive, so the wheel goes to the right
         // list and the run does not take its late arrival for the user.
         self.move_to(x, y)?;
+        self.gate(To::Point(x as f64, y as f64))?;
         self.enigo.scroll(dy, Axis::Vertical).map_err(|e| anyhow!("{e}"))
     }
 
     fn open_app(&mut self, name: &str) -> Result<()> {
+        self.gate_open(name)?;
         let ok = std::process::Command::new("open").arg("-a").arg(name).stderr(std::process::Stdio::null()).status()?.success();
         // A running app that LaunchServices cannot find by name (a build
         // outside the Applications folders): bring it forward through
@@ -870,6 +1108,7 @@ impl Desktop for MacDesktop {
     }
 
     fn open_url(&mut self, url: &str) -> Result<()> {
+        self.gate_open(url)?;
         // Chrome in front with a tab already showing this address: go to
         // that tab instead of opening another (never navigates a tab away
         // from what it shows).
@@ -899,6 +1138,39 @@ impl Desktop for MacDesktop {
             bail!("could not open {url:?}");
         }
         Ok(())
+    }
+
+    fn scroll_area(&mut self) -> Option<crate::desktop::Area> {
+        self.nav_area()
+    }
+    fn scroll_pos(&mut self) -> Option<f64> {
+        self.nav_pos()
+    }
+    fn set_scroll_pos(&mut self, to: f64) -> bool {
+        if self.gate(To::Keys).is_err() {
+            return false;
+        }
+        self.nav_set_pos(to)
+    }
+    fn wheel(&mut self, area: &crate::desktop::Area) -> Option<Box<dyn crate::desktop::Wheel>> {
+        self.nav_wheel(area)
+    }
+    fn inputs(&mut self) -> crate::desktop::Inputs {
+        nav::inputs()
+    }
+    fn headings(&mut self, name: &str) -> Vec<crate::nav::Part> {
+        self.nav_headings(name)
+    }
+    fn show_heading(&mut self, i: usize) -> Option<f64> {
+        self.gate(To::Keys).ok()?;
+        self.nav_show(i)
+    }
+    fn find_count(&mut self) -> Option<(u32, u32)> {
+        nav::find_count()
+    }
+    fn slideshow(&mut self) -> Option<bool> {
+        let app = self.front_app()?;
+        nav::slideshow(&app)
     }
 
     fn mouse_presses(&mut self) -> u64 {
@@ -973,6 +1245,10 @@ impl MacDesktop {
             }
         }
         let main = main.context("no main key")?;
+        // Letting go is always allowed.
+        if !matches!(hold, Press::Up) {
+            self.gate(To::Keys)?;
+        }
         for m in &mods {
             self.enigo.key(*m, Direction::Press).map_err(|e| anyhow!("{e}"))?;
         }
@@ -982,9 +1258,15 @@ impl MacDesktop {
             Press::Up => self.enigo.key(main, Direction::Release).map_err(|e| anyhow!("{e}")),
             Press::Hold(ms) => {
                 let r = self.enigo.key(main, Direction::Press).map_err(|e| anyhow!("{e}"));
-                std::thread::sleep(std::time::Duration::from_millis(ms));
+                // Held only while the same rule still allows it.
+                let t = std::time::Instant::now();
+                let mut ok = Ok(());
+                while ok.is_ok() && t.elapsed().as_millis() < ms as u128 {
+                    std::thread::sleep(std::time::Duration::from_millis((ms - (t.elapsed().as_millis() as u64).min(ms)).min(50)));
+                    ok = self.gate(To::Keys);
+                }
                 let _ = self.enigo.key(main, Direction::Release);
-                r
+                r.and(ok)
             }
         };
         for m in mods.iter().rev() {
@@ -994,6 +1276,86 @@ impl MacDesktop {
     }
 }
 
+
+/// The windows on the screen, front to back, Oxidive's own left out: number,
+/// what it is, process.
+fn windows(front: i32) -> Vec<(u32, crate::desktop::WindowInfo, i32)> {
+    use core_foundation::dictionary::CFDictionary;
+    use core_foundation::number::CFNumber;
+    unsafe extern "C" {
+        fn CGWindowListCopyWindowInfo(option: u32, relative_to: u32) -> CFArrayRef;
+    }
+    let mut out = Vec::new();
+    unsafe {
+        // kCGWindowListOptionOnScreenOnly | ExcludeDesktopElements.
+        let raw = CGWindowListCopyWindowInfo(1 | 16, 0);
+        if raw.is_null() {
+            return out;
+        }
+        let list: CFArray<CFDictionary<CFString, CFType>> = CFArray::wrap_under_create_rule(raw);
+        let num = |d: &CFDictionary<CFString, CFType>, k: &str| d.find(CFString::new(k)).and_then(|v| v.downcast::<CFNumber>()).and_then(|n| n.to_f64());
+        let text = |d: &CFDictionary<CFString, CFType>, k: &str| d.find(CFString::new(k)).and_then(|v| v.downcast::<CFString>()).map(|s| s.to_string()).unwrap_or_default();
+        for d in list.iter() {
+            if num(&d, "kCGWindowAlpha").is_some_and(|a| a <= 0.01) {
+                continue;
+            }
+            let Some(b) = d.find(CFString::new("kCGWindowBounds")).and_then(|v| v.downcast::<CFDictionary>()) else { continue };
+            let b: CFDictionary<CFString, CFType> = CFDictionary::wrap_under_get_rule(b.as_concrete_TypeRef());
+            let rect = ["X", "Y", "Width", "Height"].map(|k| num(&b, k).unwrap_or(0.0));
+            let owner = text(&d, "kCGWindowOwnerName");
+            if owner == "Oxidive" {
+                continue;
+            }
+            let pid = num(&d, "kCGWindowOwnerPID").unwrap_or(-1.0) as i32;
+            let id = num(&d, "kCGWindowNumber").unwrap_or(0.0) as u32;
+            out.push((id, crate::desktop::WindowInfo { owner, layer: num(&d, "kCGWindowLayer").unwrap_or(0.0) as i64, front: pid == front, rect }, pid));
+        }
+    }
+    out
+}
+
+/// Pieces of a text of about three words each, cut after a space.
+fn pieces(text: &str) -> Vec<&str> {
+    let (mut out, mut from, mut n) = (Vec::new(), 0, 0);
+    for (i, c) in text.char_indices() {
+        n += 1;
+        if n >= 16 && c == ' ' {
+            out.push(&text[from..=i]);
+            (from, n) = (i + 1, 0);
+        }
+    }
+    if from < text.len() {
+        out.push(&text[from..]);
+    }
+    out
+}
+
+/// Who would get an input sent now, from the window server's list (about a
+/// millisecond).
+fn receiver(to: To, screen: (f64, f64)) -> Receiver {
+    let front = front_pid().unwrap_or(-1);
+    let list = windows(front);
+    let dialog = list.iter().map(|w| &w.1.owner).find(|o| crate::safety::system_dialog(o)).cloned();
+    let hit = match to {
+        // The front app's window, not a tooltip or a status line of it.
+        To::Keys => list.iter().find(|w| w.1.front && w.1.layer == 0 && w.1.rect[2] >= 200.0 && w.1.rect[3] >= 120.0).or_else(|| list.iter().find(|w| w.1.front)),
+        To::Point(x, y) => {
+            let infos: Vec<_> = list.iter().map(|w| w.1.clone()).collect();
+            crate::desktop::top_window_in(&infos, x, y, screen).and_then(|t| list.iter().find(|w| w.1.owner == t.owner && w.1.layer == t.layer && x >= w.1.rect[0] && x < w.1.rect[0] + w.1.rect[2] && y >= w.1.rect[1] && y < w.1.rect[1] + w.1.rect[3]))
+        }
+    };
+    match (hit, to) {
+        (Some(w), _) => Receiver { app: w.1.owner.clone(), pid: w.2, window: w.0, dialog },
+        // No window of its own (the menu bar, the desktop).
+        (None, To::Keys) => Receiver { app: comm_of(front), pid: front, window: 0, dialog },
+        (None, _) => Receiver { app: "the desktop".into(), pid: -1, window: 0, dialog },
+    }
+}
+
+fn comm_of(pid: i32) -> String {
+    let out = std::process::Command::new("ps").args(["-p", &pid.to_string(), "-o", "comm="]).output();
+    out.map(|o| String::from_utf8_lossy(&o.stdout).trim().rsplit('/').next().unwrap_or("").to_string()).unwrap_or_default()
+}
 
 /// Oxidive's own windows (the overlay covers the whole screen) must never
 /// stand in for what is under a point: the app shell is our parent process.
@@ -1125,6 +1487,89 @@ fn web_engine(pid: i32) -> bool {
     let (c, e) = engine_of(pid);
     seen.push((pid, c || e));
     c || e
+}
+
+/// Bring the exact window forward inside its app.
+unsafe fn raise_window(app: AXUIElementRef, title: &str) -> Result<()> {
+    if title.is_empty() {
+        return Ok(());
+    }
+    unsafe {
+        if let Some(ws) = copy_attr(app, "AXWindows").filter(|v| v.instance_of::<CFArray>()) {
+            let arr: CFArray<CFType> = CFArray::wrap_under_get_rule(ws.as_CFTypeRef() as CFArrayRef);
+            let found = arr.iter().find(|w| string_attr(w.as_CFTypeRef() as AXUIElementRef, "AXTitle") == title);
+            let Some(w) = found else { bail!("the window {title:?} is gone") };
+            let w = w.as_CFTypeRef() as AXUIElementRef;
+            AXUIElementPerformAction(w, CFString::new("AXRaise").as_concrete_TypeRef());
+            let yes = core_foundation::boolean::CFBoolean::true_value();
+            AXUIElementSetAttributeValue(w, CFString::new("AXMain").as_concrete_TypeRef(), yes.as_CFTypeRef());
+        }
+    }
+    Ok(())
+}
+
+/// The text field an app has in use, never one for a password.
+unsafe fn text_field(app: AXUIElementRef) -> Option<CFType> {
+    unsafe {
+        let f = copy_attr(app, "AXFocusedUIElement")?;
+        let e = f.as_CFTypeRef() as AXUIElementRef;
+        let role = string_attr(e, "AXRole");
+        let ok = role != "AXSecureTextField" && string_attr(e, "AXSubrole") != "AXSecureTextField" && (role.contains("Text") || role == "AXComboBox");
+        ok.then_some(f)
+    }
+}
+
+/// The name of a row, file or message, and the folder it is in if it is a
+/// file: its own, or the first one inside it.
+unsafe fn item_name(el: AXUIElementRef, deep: usize) -> (String, String, String) {
+    unsafe {
+        let own = copy_attr(el, "AXURL").filter(|u| u.instance_of::<CFURL>()).map(|u| CFURL::wrap_under_get_rule(u.as_CFTypeRef() as CFURLRef));
+        let mut folder = own.as_ref().map(folder_of).unwrap_or_default();
+        let mut url = own.map(|u| u.get_string().to_string()).unwrap_or_default();
+        let role = string_attr(el, "AXRole");
+        let mut keys = vec!["AXFilename", "AXTitle"];
+        if matches!(role.as_str(), "AXTextField" | "AXStaticText") {
+            keys.push("AXValue");
+        }
+        let mut name = keys.iter().map(|k| string_attr(el, k).trim().to_string()).find(|n| !n.is_empty()).unwrap_or_default();
+        if deep > 0 && (name.is_empty() || folder.is_empty()) && let Some(v) = copy_attr(el, "AXChildren").filter(|v| v.instance_of::<CFArray>()) {
+            let arr: CFArray<CFType> = CFArray::wrap_under_get_rule(v.as_CFTypeRef() as CFArrayRef);
+            for c in arr.iter().take(8) {
+                let (n, f, u) = item_name(c.as_CFTypeRef() as AXUIElementRef, deep - 1);
+                if name.is_empty() {
+                    name = n;
+                }
+                if folder.is_empty() {
+                    folder = f;
+                }
+                if url.is_empty() {
+                    url = u;
+                }
+                if !name.is_empty() {
+                    break;
+                }
+            }
+        }
+        (name.chars().take(80).collect(), folder, url)
+    }
+}
+
+/// The name of the folder a file is in; empty for a page's address. Finder
+/// gives a file's number ("file:///.file/id=…"), not its path.
+fn folder_of(url: &CFURL) -> String {
+    if !url.get_string().to_string().starts_with("file:") {
+        return String::new();
+    }
+    let real = unsafe {
+        let r = CFURLCreateFilePathURL(std::ptr::null(), url.as_concrete_TypeRef(), std::ptr::null_mut());
+        (!r.is_null()).then(|| CFURL::wrap_under_create_rule(r))
+    };
+    let path = real.and_then(|u| u.to_path()).unwrap_or_default();
+    path.parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
+}
+
+unsafe extern "C" {
+    fn CFURLCreateFilePathURL(allocator: *const std::ffi::c_void, url: CFURLRef, error: *mut *mut std::ffi::c_void) -> CFURLRef;
 }
 
 unsafe fn string_attr(el: AXUIElementRef, name: &str) -> String {
@@ -1346,7 +1791,15 @@ unsafe fn has_action(el: AXUIElementRef, action: &str) -> bool {
 }
 
 /// Pid of a running app by its name, through `lsappinfo`.
+/// Of two running apps of one name (two Chromes) the one in front is meant:
+/// asking by name alone gave the windows of the other one.
 fn pid_of(app: &str) -> Option<i32> {
+    if let Ok(pid) = front_pid() {
+        let front = unsafe { CFType::wrap_under_create_rule(AXUIElementCreateApplication(pid) as CFTypeRef) };
+        if !app.is_empty() && unsafe { string_attr(front.as_CFTypeRef() as AXUIElementRef, "AXTitle") } == app {
+            return Some(pid);
+        }
+    }
     let out = std::process::Command::new("lsappinfo").args(["info", "-only", "pid", app]).output().ok()?;
     String::from_utf8_lossy(&out.stdout).rsplit('=').next().and_then(|v| v.trim().parse().ok())
 }
@@ -1693,7 +2146,29 @@ pub fn off_corner(x: i32, y: i32, screen: (i32, i32)) -> (i32, i32) {
 
 #[cfg(test)]
 mod corner_tests {
+    use super::{To, pieces, receiver};
     use super::off_corner;
+
+    /// Reads only: what would get a key or a click now.
+    #[test]
+    #[ignore = "reads this Mac's windows"]
+    fn who_gets_the_input_here() {
+        let t = std::time::Instant::now();
+        for _ in 0..50 {
+            receiver(To::Keys, (1440.0, 900.0));
+        }
+        println!("one look {:.2} ms", t.elapsed().as_secs_f64() * 20.0);
+        println!("keys: {:?}", receiver(To::Keys, (1440.0, 900.0)));
+        println!("point: {:?}", receiver(To::Point(400.0, 400.0), (1440.0, 900.0)));
+    }
+
+    #[test]
+    fn a_long_text_goes_in_pieces_and_loses_nothing() {
+        let t = "Xin chào các bạn, hôm nay trời đẹp quá nhỉ\nvà mai cũng vậy 👨‍👩‍👧 nhé";
+        assert!(pieces(t).len() > 2);
+        assert_eq!(pieces(t).concat(), t);
+        assert!(pieces("").is_empty());
+    }
 
     #[test]
     fn corners_are_avoided_edges_are_not() {
@@ -1704,5 +2179,35 @@ mod corner_tests {
         assert_eq!(off_corner(0, 500, s), (0, 500));
         assert_eq!(off_corner(700, 981, s), (700, 981));
         assert_eq!(off_corner(700, 400, s), (700, 400));
+    }
+}
+
+#[cfg(test)]
+mod folder_tests {
+    use super::*;
+
+    unsafe extern "C" {
+        fn CFURLCreateFileReferenceURL(allocator: *const std::ffi::c_void, url: CFURLRef, error: *mut *mut std::ffi::c_void) -> CFURLRef;
+    }
+
+    #[test]
+    fn a_file_known_by_its_number_is_in_its_real_folder() {
+        let dir = std::env::temp_dir().join(format!("oxidive folder ư {}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a b.txt");
+        std::fs::write(&file, "x").unwrap();
+        let plain = CFURL::from_path(&file, false).unwrap();
+        let number = unsafe {
+            let r = CFURLCreateFileReferenceURL(std::ptr::null(), plain.as_concrete_TypeRef(), std::ptr::null_mut());
+            assert!(!r.is_null());
+            CFURL::wrap_under_create_rule(r)
+        };
+        assert!(number.get_string().to_string().contains("/.file/"), "as Finder tells it");
+        // The disk may write ư in two parts; compare the plain ones.
+        let ends = |u: &CFURL| folder_of(u).ends_with(&std::process::id().to_string()) && folder_of(u).starts_with("oxidive folder");
+        assert!(ends(&plain) && ends(&number), "{:?}", folder_of(&number));
+        std::fs::remove_file(&file).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+        assert_eq!(folder_of(&number), "", "gone: nothing made up");
     }
 }

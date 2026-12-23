@@ -862,6 +862,11 @@ pub fn run(host: &mut dyn Host, cfg: &Config, area: Rect, cancel: &dyn Fn() -> b
         let mut tapped = 0.0;
         let mut first: Option<Frame> = None;
         for i in 0..36 {
+            // Stopped while still looking for the player: no key after that.
+            if cancel() {
+                games.push(GameStats { ended: "stopped".into(), ..Default::default() });
+                return Ok(games);
+            }
             // A press now and then keeps it in the air, with time between
             // them to see it fall.
             if i == 0 || host.now() - tapped >= 0.5 {

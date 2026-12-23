@@ -24,20 +24,26 @@ struct SettingsView: View {
     @AppStorage("verifyDone") private var verifyDone = false
     @AppStorage("checkRisky") private var checkRisky = true
     @AppStorage("actWhileSpeaking") private var actWhileSpeaking = true
-    @AppStorage("gameMode") private var gameMode = false
+    @AppStorage("gameChoice") private var gameChoice = "auto"
     @AppStorage("webLink") private var webLink = false
+    @AppStorage("bgWeb") private var bgWeb = false
     @AppStorage("maxActions") private var maxActions = 0
     @AppStorage("routeHard") private var routeHard = true
     @AppStorage("autoUpdate") private var autoUpdate = true
     @AppStorage("updateChannel") private var updateChannel = "stable"
     @AppStorage("barShortcut") private var barShortcut = "both"
+    @AppStorage("voiceTapKey") private var voiceTapKey = true
+    @AppStorage("voiceOffKey") private var voiceOffKey = true
+    @ObservedObject private var keys = KeyStatus.shared
     @AppStorage("uiLanguage") private var uiLanguage = "system"
     @AppStorage("hardModel") private var hardModel = "gemini-3.8-flash"
     @AppStorage("pointerCmd") private var pointerCmd = ""
     @AppStorage("speed") private var speed = "balanced"
     @AppStorage("excludedApps") private var excluded = Prefs.defaultExcluded
     @AppStorage("instructions") private var instructions = ""
+    @AppStorage("recentTasks") private var recentTasks = true
     @AppStorage("overlay") private var overlay = true
+    @AppStorage("autoShrink") private var autoShrink = true
     @AppStorage("model") private var model = "gemini-3.8-live"
     @State private var key = ""
     @State private var keySaved = Keychain.read(UserDefaults.standard.string(forKey: "provider") ?? "gemini") != nil
@@ -53,6 +59,7 @@ struct SettingsView: View {
         ("voice", "Voice", "waveform"),
         ("actions", "Actions & Safety", "hand.raised"),
         ("automation", "Automation", "clock.arrow.circlepath"),
+        ("iphone", "iPhone", "iphone"),
     ]
 
     var body: some View {
@@ -81,6 +88,7 @@ struct SettingsView: View {
             Divider()
             Form {
                 switch tab {
+                case "iphone": PhoneSettings()
                 case "planner":
                 Section(L("Planner")) {
                     Picker(L("Provider"), selection: $provider) {
@@ -228,9 +236,17 @@ struct SettingsView: View {
                     }
                     TextField(L("Standing instructions"), text: $instructions, axis: .vertical).lineLimit(2...4)
                     TextField(L("Notes for one app, one per line (Mail: sign emails with Best, Alex)"), text: $appNotes, axis: .vertical).lineLimit(2...6)
+                    Toggle(L("Remember the last 5 requests for 30 minutes"), isOn: $recentTasks)
+                    Text(L("So you can say “now send it to Lan too”. They go to the planner with your next request. Kept in memory only, never in private mode, and gone when Oxidive quits."))
+                        .font(.caption).foregroundStyle(.secondary)
                     Toggle(L("Work in the background: act through Accessibility, your pointer stays free"), isOn: $background)
                     Toggle(L("Show the watch overlay"), isOn: $overlay)
-                    Toggle(L("Game mode: react to real-time games on the Mac itself (holds keys, presses as things arrive)"), isOn: $gameMode)
+                    Toggle(L("Keep the bar small when it isn't needed"), isOn: $autoShrink)
+                    Picker(L("Game mode: react to real-time games on the Mac itself (holds keys, presses as things arrive)"), selection: Binding(get: { gameChoice }, set: { GameChoice(rawValue: $0).map(GameChoice.set) })) {
+                        Text(L("Auto: when a task plays a real-time game")).tag("auto")
+                        Text(L("On for every request to play")).tag("on")
+                        Text(L("Off")).tag("off")
+                    }
                 }
                 Section(L("Safety")) {
                     Picker(L("When Oxidive asks before send, delete or pay"), selection: $holdCountdown) {
@@ -241,7 +257,7 @@ struct SettingsView: View {
                         Text(L("Never ask (bypass)")).tag(-1)
                     }
                     if holdCountdown == -1 {
-                        Text(L("Oxidive will send, delete, pay, allow and click unchecked spots without asking. Password fields are still never touched. Stop with Esc twice."))
+                        Text(L("Oxidive will send, delete, pay, allow and click unchecked spots without asking. Password fields are still never touched. Stop with Esc twice. Hands-free requests always ask: click Go to allow one."))
                             .font(.caption).foregroundStyle(.orange)
                     }
                     Toggle(L("Second look at plain buttons (OK, Continue, Confirm): ask first if the text around them means send, pay or delete (about +0.3 s, Gemini key)"), isOn: $checkRisky)
@@ -264,7 +280,11 @@ struct SettingsView: View {
                 }
                 Section(L("Chrome link (beta)")) {
                     Toggle(L("In Chrome, use the web page's own tools (WebMCP) and click and fill pages by name"), isOn: $webLink)
-                    Text(L("Turn it on in Chrome too: open chrome://inspect/#remote-debugging and allow remote debugging. Chrome asks you once to allow the connection."))
+                    Text(L("Turn it on in Chrome too: open chrome://inspect/#remote-debugging and allow remote debugging. Chrome asks you to allow the connection the first time a task uses it, and again after Chrome restarts."))
+                        .font(.caption).foregroundStyle(.secondary)
+                    Toggle(L("Run web tasks in a background Chrome window"), isOn: $bgWeb)
+                        .disabled(!webLink)
+                    Text(L("A task that only needs web pages runs in a Chrome window of its own behind your work, so you keep the mouse and keyboard. Other tasks run as usual, and so does every web task until Chrome has allowed the link."))
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Section(L("Recordings")) {
@@ -291,8 +311,19 @@ struct SettingsView: View {
                         Text(L("Option+Space or double-tap Option")).tag("both")
                         Text(L("Option+Space")).tag("option_space")
                         Text(L("Double-tap Left Option")).tag("double_option")
+                        Text("Control+Space").tag("control_space")
                     }
-                    Text(L("Hold Right Option to speak a task. Esc hides the bar; during a task the same shortcut shrinks it to a corner pill. Up and Down recall earlier tasks. Text you have selected goes with the task."))
+                    .onChange(of: barShortcut) { _, _ in NotificationCenter.default.post(name: Notification.Name("barShortcutChanged"), object: nil) }
+                    if keys.barTaken {
+                        BarKeyTaken(shortcut: barShortcut)
+                    }
+                    Toggle(L("Double-tap Right Option switches hands free on and off"), isOn: $voiceTapKey)
+                    Toggle(L("Option+Shift+Space turns voice off, and on again"), isOn: $voiceOffKey)
+                        .onChange(of: voiceOffKey) { _, _ in NotificationCenter.default.post(name: Notification.Name("voiceKeysChanged"), object: nil) }
+                    if keys.offTaken {
+                        Text(L("Another app or macOS already uses Option+Shift+Space.")).font(.caption).foregroundStyle(.orange)
+                    }
+                    Text(L("Hold Right Option to speak a task, or press Command+D in the bar and again to send; Esc drops it. Esc twice stops a running task, Return continues a paused one. Esc hides the bar; during a task the same shortcut shrinks it to a corner pill. Up and Down recall earlier tasks. Text you have selected goes with the task."))
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Section(L("Interface language")) {
@@ -304,11 +335,12 @@ struct SettingsView: View {
                 }
                 Section(L("Permissions")) {
                     permission("Accessibility", ok: AXIsProcessTrusted(), core: store.accessibility, pane: "Privacy_Accessibility") {
+                        guard Fence.open("permission prompt") else { return }
                         let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
                         _ = AXIsProcessTrustedWithOptions(opts)
                     }
                     permission("Screen Recording", ok: CGPreflightScreenCaptureAccess(), core: store.screenRecording, pane: "Privacy_ScreenCapture") {
-                        _ = CGRequestScreenCaptureAccess()
+                        if Fence.open("permission prompt") { _ = CGRequestScreenCaptureAccess() }
                     }
                     Button(L("Check again"), action: recheck)
                 }
@@ -382,16 +414,40 @@ struct CLIStatusRow: View {
 /// (asked from the CLI or the API's /models), or any name typed in.
 struct ModelField: View {
     enum Filter { case all, geminiLive, geminiText }
+    struct Offered {
+        var id: String
+        var name: String
+        /// The exact model `id` stands for today; empty when not known.
+        var exact: String
+        var isDefault: Bool
+    }
     let title: String
     let listURL: String
     let keyAccount: String
     let filter: Filter
     @Binding var model: String
-    @State private var models: [(id: String, name: String, isDefault: Bool)] = []
+    @State private var models: [Offered] = []
     @State private var loading = false
     @State private var problem = ""
 
+    /// "Claude Sonnet 5.6 (claude-sonnet-5-6)": what the choice runs today,
+    /// for Claude Code and Codex, whose choice can be an alias or empty.
+    static func runs(_ model: String, _ models: [Offered]) -> String? {
+        let m = model.trimmingCharacters(in: .whitespaces)
+        guard let o = models.first(where: { m.isEmpty ? $0.isDefault : $0.id == m || $0.exact == m }), !o.exact.isEmpty else { return nil }
+        return o.name == o.exact ? o.exact : "\(o.name) (\(o.exact))"
+    }
+
     var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            field
+            if listURL.hasPrefix("cli:"), let r = Self.runs(model, models) {
+                Text(L("Runs now: ") + r).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+            }
+        }
+    }
+
+    private var field: some View {
         HStack {
             TextField(title, text: $model, prompt: Text(models.first(where: { $0.isDefault }).map { "\($0.name) (\(L("default")))" } ?? L("Default")))
             Menu {
@@ -435,14 +491,14 @@ struct ModelField: View {
             let out = Pipe()
             p.standardOutput = out
             p.standardError = Pipe()
-            var list: [(id: String, name: String, isDefault: Bool)] = []
+            var list: [Offered] = []
             if (try? p.run()) != nil {
                 let data = out.fileHandleForReading.readDataToEndOfFile()
                 p.waitUntilExit()
                 if let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
                     list = arr.compactMap { d in
                         guard let id = d["id"] as? String else { return nil }
-                        return (id, (d["name"] as? String) ?? id, (d["default"] as? Bool) ?? false)
+                        return Offered(id: id, name: (d["name"] as? String) ?? id, exact: (d["exact"] as? String) ?? "", isDefault: (d["default"] as? Bool) ?? false)
                     }
                 }
             }
@@ -454,6 +510,8 @@ struct ModelField: View {
             }
             list.sort { a, b in a.isDefault != b.isDefault ? a.isDefault : (f == .all ? false : a.id > b.id) }
             DispatchQueue.main.async {
+                // Another provider was picked while this list loaded.
+                guard url == listURL else { return }
                 models = list
                 loading = false
                 if list.isEmpty { problem = L("Could not get the list (key or connection): type a model name") }
@@ -625,14 +683,20 @@ struct VoiceModePicker: View {
     @Binding var voice: Bool
     @AppStorage("handsFree") private var handsFree = false
 
+    @ObservedObject private var mic = MicStatus.shared
+
     private var mode: String { !voice ? "off" : handsFree ? "hands" : "push" }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Text(L("Mode")).font(.headline).padding(.bottom, 6)
-            row("push", L("Push to talk"), L("Hold Right Option to speak, let go to send."))
+            row("push", L("Push to talk"), L("Hold Right Option to speak, let go to send. Or click the microphone on the bar, and click again to send."))
             Divider().padding(.leading, 28)
             row("hands", L("Hands free"), L("Just speak; a short pause sends it. Best in quiet places: in a noisy room, other voices can be taken for a request."))
+            if mode == "hands", mic.lost {
+                Text(L("Hands free hears nothing now: the microphone gives no sound. Oxidive keeps trying."))
+                    .font(.caption).foregroundStyle(.orange).padding(.leading, 28).padding(.bottom, 7)
+            }
             Divider().padding(.leading, 28)
             row("off", L("Off"), L("No voice input. Type in the bar instead."))
         }
@@ -640,9 +704,7 @@ struct VoiceModePicker: View {
 
     private func row(_ id: String, _ title: String, _ detail: String) -> some View {
         Button {
-            voice = id != "off"
-            handsFree = id == "hands"
-            NotificationCenter.default.post(name: Notification.Name("handsFreeChanged"), object: nil)
+            VoiceMode(rawValue: id).map(VoiceMode.set)
         } label: {
             HStack(alignment: .top, spacing: 10) {
                 Image(systemName: "checkmark").font(.system(size: 12, weight: .semibold))
@@ -662,3 +724,16 @@ struct VoiceModePicker: View {
     }
 }
 
+/// The key chosen for the bar does not arrive: who has it, and where to free it.
+struct BarKeyTaken: View {
+    let shortcut: String
+
+    var body: some View {
+        HStack {
+            Text(L(shortcut == "control_space" ? "macOS uses Control+Space to switch the input language, so it cannot open the bar yet. The key from before still works. To free it, turn it off under Keyboard Shortcuts > Input Sources." : "Another app or macOS already uses this key, so it cannot open the bar yet. The key from before still works."))
+                .font(.caption).foregroundStyle(.orange)
+            Spacer()
+            Button(L("Open Keyboard Shortcuts…")) { SystemKeys.openSettings() }
+        }
+    }
+}

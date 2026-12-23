@@ -33,6 +33,8 @@ pub enum Event {
     /// What the user said, when the task is spoken straight to the planner.
     Heard(String),
     TurnComplete,
+    /// Calls the server took back (the user went on speaking), by id.
+    Cancelled(Vec<String>),
     /// The server will close the connection soon.
     GoAway,
     Closed,
@@ -64,9 +66,33 @@ fn set_read_timeout(s: &MaybeTlsStream<TcpStream>, d: Duration) {
     }
 }
 
+/// Test builds: OXIDIVE_TRACE_LIVE=<file> notes what went over the planner's
+/// connection and when, without sound, pictures or the key.
+#[cfg(not(debug_assertions))]
+fn trace(_: &str, _: &Value) {}
+#[cfg(debug_assertions)]
+fn trace(way: &str, v: &Value) {
+    use std::io::Write as _;
+    let Ok(path) = std::env::var("OXIDIVE_TRACE_LIVE") else { return };
+    fn small(v: &Value) -> Value {
+        match v {
+            Value::String(s) if s.len() > 300 => json!(format!("<{}>", s.len())),
+            Value::Array(a) => a.iter().map(small).collect(),
+            Value::Object(o) => o.iter().map(|(k, v)| (k.clone(), small(v))).collect::<serde_json::Map<_, _>>().into(),
+            v => v.clone(),
+        }
+    }
+    let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{}", json!({"t": at, way: small(v)}));
+    }
+}
+
 /// The setup message: model, voice-only replies with a transcript, tools,
 /// resumable session, and a sliding context window for long tasks.
-pub fn setup_message(model: &str, system: &str, declarations: Value, resume: Option<&str>) -> Value {
+/// `language` is what the user speaks (BCP 47, or empty): without the hint
+/// a short Vietnamese request was written down as Chinese.
+pub fn setup_message(model: &str, system: &str, declarations: Value, resume: Option<&str>, language: &str) -> Value {
     let mut resumption = json!({});
     if let Some(h) = resume {
         resumption["handle"] = json!(h);
@@ -75,12 +101,30 @@ pub fn setup_message(model: &str, system: &str, declarations: Value, resume: Opt
         "model": format!("models/{}", model.trim_start_matches("models/")),
         "generationConfig": {"responseModalities": ["AUDIO"]},
         "outputAudioTranscription": {},
-        "inputAudioTranscription": {},
+        "inputAudioTranscription": hint(language),
         "systemInstruction": {"parts": [{"text": system}]},
         "tools": [{"functionDeclarations": declarations}],
         "sessionResumption": resumption,
         "contextWindowCompression": {"slidingWindow": {}},
     }})
+}
+
+/// Transcription settings with the user's language, and English for the
+/// commands and names said in it.
+pub fn hint(language: &str) -> Value {
+    // To compare settings on the same recordings; not in release builds.
+    #[cfg(debug_assertions)]
+    if let Ok(c) = std::env::var("OXIDIVE_LANGUAGE_CODES") {
+        return if c == "none" { json!({}) } else { json!({"languageCodes": c.split(',').collect::<Vec<_>>()}) };
+    }
+    if language.is_empty() {
+        return json!({});
+    }
+    let mut codes = vec![language];
+    if !language.starts_with("en") {
+        codes.push("en-US");
+    }
+    json!({"languageCodes": codes})
 }
 
 /// Turn one server message into events (a message can carry several).
@@ -98,6 +142,9 @@ pub fn parse_server(v: &Value) -> Vec<Event> {
         if !calls.is_empty() {
             out.push(Event::Calls(calls));
         }
+    }
+    if let Some(ids) = v["toolCallCancellation"]["ids"].as_array() {
+        out.push(Event::Cancelled(ids.iter().filter_map(|i| i.as_str().map(str::to_string)).collect()));
     }
     let sc = &v["serverContent"];
     if let Some(parts) = sc["modelTurn"]["parts"].as_array() {
@@ -148,6 +195,14 @@ pub trait Session: Send {
     fn send_frame(&mut self, jpeg: &[u8]) -> Result<()>;
     fn send_text(&mut self, text: &str) -> Result<()>;
     fn send_results(&mut self, results: &[(FnCall, Value)], jpeg: Option<&[u8]>) -> Result<()>;
+    /// Something the model should know that is no turn of its own: it must
+    /// not answer yet. With `jpeg`, the screen as it is now.
+    fn send_context(&mut self, text: &str, jpeg: Option<&[u8]>) -> Result<()> {
+        if let Some(j) = jpeg {
+            self.send_frame(j)?;
+        }
+        self.send_text(text)
+    }
     /// Whether a turn can go with text only, no screenshot (the text lane).
     fn text_turns(&self) -> bool {
         false
@@ -164,11 +219,34 @@ pub trait Session: Send {
     fn end_audio(&mut self) -> Result<()> {
         Ok(())
     }
+    /// The task's notebook as it is now. Sessions that cut their own
+    /// history put it where the cut was.
+    fn set_notebook(&mut self, _text: &str) {}
+    /// Whether the other side drops or shortens old turns without saying
+    /// so: the notebook is then repeated now and then.
+    fn forgets_unseen(&self) -> bool {
+        false
+    }
+    /// Think harder (or less) from the next turn on: a reasoning effort
+    /// such as "high". Planners without an effort setting keep theirs and
+    /// return false.
+    fn set_reasoning(&mut self, _effort: &str) -> bool {
+        false
+    }
     fn next_events(&mut self, limit: Duration, cancel: &dyn Fn() -> bool) -> Result<Vec<Event>>;
     /// Whatever the model sent in the next moment (at most one read, about
     /// 0.1 s), without waiting for more: the user's words as they are heard.
     fn poll_events(&mut self) -> Result<Vec<Event>> {
         Ok(Vec::new())
+    }
+    /// Everything that is already here, without waiting (about 1 ms): used
+    /// while the user is still speaking.
+    fn arrived(&mut self) -> Result<Vec<Event>> {
+        Ok(Vec::new())
+    }
+    /// The exact model that answers, when the planner itself reports it.
+    fn model(&self) -> Option<String> {
+        None
     }
     /// A token to resume the conversation on a new connection, if any.
     fn handle(&self) -> Option<String>;
@@ -182,6 +260,15 @@ impl Session for Live {
     fn send_text(&mut self, text: &str) -> Result<()> {
         Live::send_text(self, text)
     }
+    fn send_context(&mut self, text: &str, jpeg: Option<&[u8]>) -> Result<()> {
+        let (text, _) = crate::redact::text(text);
+        let mut parts = Vec::new();
+        if let Some(j) = jpeg {
+            parts.push(json!({"inlineData": {"mimeType": "image/jpeg", "data": base64::engine::general_purpose::STANDARD.encode(j)}}));
+        }
+        parts.push(json!({"text": text}));
+        self.send(&json!({"clientContent": {"turns": [{"role": "user", "parts": parts}], "turnComplete": false}}))
+    }
     fn send_results(&mut self, results: &[(FnCall, Value)], jpeg: Option<&[u8]>) -> Result<()> {
         Live::send_results(self, results, jpeg)
     }
@@ -190,6 +277,10 @@ impl Session for Live {
     }
     fn end_audio(&mut self) -> Result<()> {
         Live::end_audio(self)
+    }
+    /// The server's sliding window.
+    fn forgets_unseen(&self) -> bool {
+        true
     }
     fn next_events(&mut self, limit: Duration, cancel: &dyn Fn() -> bool) -> Result<Vec<Event>> {
         Live::next_events(self, limit, cancel)
@@ -205,11 +296,125 @@ impl Session for Live {
             _ => Ok(Vec::new()),
         }
     }
+    fn arrived(&mut self) -> Result<Vec<Event>> {
+        let mut all = Vec::new();
+        set_read_timeout(self.ws.get_ref(), Duration::from_millis(1));
+        let r = loop {
+            match self.read_json() {
+                Ok(Some(v)) if v.get("__closed").is_some() => {
+                    all.push(Event::Closed);
+                    break Ok(());
+                }
+                Ok(Some(v)) => {
+                    if let Some(h) = parse_handle(&v) {
+                        self.handle = Some(h);
+                    }
+                    all.extend(parse_server(&v));
+                }
+                Ok(None) => break Ok(()),
+                Err(e) => break Err(e),
+            }
+        };
+        set_read_timeout(self.ws.get_ref(), POLL);
+        r.map(|_| all)
+    }
     fn handle(&self) -> Option<String> {
         self.handle.clone()
     }
     fn close(self: Box<Self>) {
         Live::close(*self)
+    }
+}
+
+/// How long an address may take to answer, and the server to shake hands.
+/// Without a bound a network that takes connections and says nothing (a
+/// sign-in page, a router that lost its line) held hands-free voice for good.
+const OPEN: Duration = Duration::from_secs(6);
+
+#[cfg(target_os = "macos")]
+pub(crate) fn open(req: impl tungstenite::client::IntoClientRequest) -> Result<(WebSocket<MaybeTlsStream<TcpStream>>, tungstenite::handshake::client::Response)> {
+    use std::net::ToSocketAddrs;
+    let req = req.into_client_request()?;
+    let host = req.uri().host().unwrap_or("").trim_matches(['[', ']']).to_string();
+    let port = req.uri().port_u16().unwrap_or(if req.uri().scheme_str() == Some("wss") { 443 } else { 80 });
+    let start = Instant::now();
+    let mut tcp = None;
+    let mut why = "no address".to_string();
+    for a in (host.as_str(), port).to_socket_addrs()? {
+        let left = OPEN.saturating_sub(start.elapsed());
+        if left.is_zero() {
+            break;
+        }
+        match TcpStream::connect_timeout(&a, left.min(OPEN / 2)) {
+            Ok(t) => {
+                tcp = Some(t);
+                break;
+            }
+            Err(e) => why = e.to_string(),
+        }
+    }
+    let Some(tcp) = tcp else { bail!("{why}") };
+    let _ = tcp.set_nodelay(true);
+    let _ = tcp.set_read_timeout(Some(OPEN));
+    let _ = tcp.set_write_timeout(Some(OPEN));
+    let bounds = tcp.try_clone()?;
+    let ws = tungstenite::client_tls(req, tcp).map_err(|e| match e {
+        tungstenite::HandshakeError::Failure(f) => anyhow!("{f}"),
+        tungstenite::HandshakeError::Interrupted(_) => anyhow!("timed out"),
+    })?;
+    // From here on the caller says how long a read may take.
+    let _ = bounds.set_read_timeout(None);
+    let _ = bounds.set_write_timeout(None);
+    Ok(ws)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn open(req: impl tungstenite::client::IntoClientRequest) -> Result<(WebSocket<MaybeTlsStream<TcpStream>>, tungstenite::handshake::client::Response)> {
+    Ok(tungstenite::connect(req)?)
+}
+
+/// The internet or the planner's server cannot be reached.
+pub const NO_CONNECTION: &str = "No connection to the planner. Check the internet, then try again.";
+
+/// What to tell the user when the planner failed in a way that trying again
+/// cannot mend: signed out, a refused key, a limit used up. None for a
+/// failure that may pass by itself.
+pub fn needs_the_user(error: &str) -> Option<String> {
+    let t = error.to_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| t.contains(w));
+    let cli = if t.contains("codex") { Some(("Codex", "codex login")) } else if t.contains("claude code") { Some(("Claude Code", "claude")) } else { None };
+    if let Some((name, _)) = cli.filter(|_| has(&["usage limit", "hit your limit", "limit reached", "rate limit", "quota", "credit balance"])) {
+        return Some(format!("The limit of your {name} plan is used up. Try again later, or choose another planner in Settings."));
+    }
+    if let Some((name, run)) = cli.filter(|_| has(&["401", "unauthorized", "not logged in", "/login", "authenticat", "invalid api key", "token has expired"])) {
+        return Some(format!("{name} is not signed in. Run {run} in Terminal and sign in, then try again."));
+    }
+    if has(&["is not installed", "not your claude plan", "refused the api key"]) {
+        return Some(error.to_string());
+    }
+    if has(&["spending cap", "spend cap", "quota", "billing", "resource_exhausted"]) {
+        return Some(if t.contains("quota is used up") { error.to_string() } else { "The planner's quota or spending cap is used up. Raise it with your provider, or choose another planner in Settings.".into() });
+    }
+    None
+}
+
+/// When a connection was opened. `Instant` stands still while the Mac sleeps,
+/// so the clock on the wall counts as well.
+#[derive(Clone, Copy)]
+pub struct Opened(Instant, std::time::SystemTime);
+
+impl Opened {
+    pub fn now() -> Self {
+        Self(Instant::now(), std::time::SystemTime::now())
+    }
+
+    #[cfg(test)]
+    pub fn before_sleep(d: Duration) -> Self {
+        Self(Instant::now(), std::time::SystemTime::now() - d)
+    }
+
+    pub fn within(&self, d: Duration) -> bool {
+        self.0.elapsed() < d && self.1.elapsed().is_ok_and(|e| e < d)
     }
 }
 
@@ -233,13 +438,24 @@ impl Live {
                     if t.to_lowercase().contains("api key") {
                         bail!("The planner refused the API key. Check the key in Settings > Planner.");
                     }
+                    // Nobody answers: asking twice more only doubles the wait.
+                    let slow = t.contains("timed out") || t.contains("temporarily unavailable");
+                    // Nor does a used-up spending cap come back in a second.
+                    let slow = slow || needs_the_user(&t).is_some();
                     last = Some(e);
+                    if slow {
+                        break;
+                    }
                 }
             }
         }
         let e = last.unwrap();
         if e.to_string().contains("429") {
             bail!("The planner's rate limit or quota is used up (429). Try again in a minute, or check your plan's quota.");
+        }
+        if e.to_string().starts_with("connect to the planner") {
+            eprintln!("{e:#}");
+            bail!(NO_CONNECTION);
         }
         Err(e)
     }
@@ -254,7 +470,7 @@ impl Live {
             Some(k) if !k.is_empty() => e.replace(k, "<key>"),
             _ => e,
         };
-        let (ws, _) = tungstenite::connect(&full).map_err(|e| anyhow!("connect to the planner: {}", hide(e.to_string())))?;
+        let (ws, _) = open(&full).map_err(|e| anyhow!("connect to the planner: {}", hide(e.to_string())))?;
         set_read_timeout(ws.get_ref(), POLL);
         let mut live = Self { ws, handle: None };
         live.send(setup)?;
@@ -285,6 +501,11 @@ impl Live {
         self.send(v)
     }
 
+    /// How long a read waits for something to arrive.
+    pub fn patience(&self, d: Duration) {
+        set_read_timeout(self.ws.get_ref(), d);
+    }
+
     /// The next server message, `None` when nothing arrived within the poll
     /// interval; a closed connection comes back as `{"__closed": true}`.
     pub fn read_raw(&mut self) -> Result<Option<Value>> {
@@ -292,6 +513,7 @@ impl Live {
     }
 
     fn send(&mut self, v: &Value) -> Result<()> {
+        trace("send", v);
         self.ws.send(Message::Text(v.to_string().into())).context("send to the planner")?;
         Ok(())
     }
@@ -313,7 +535,9 @@ impl Live {
             Err(tungstenite::Error::Io(_)) => return Ok(Some(json!({"__closed": true}))),
             Err(e) => return Err(anyhow!("read from the planner: {e}")),
         };
-        Ok(Some(serde_json::from_str(&text).context("planner sent non-JSON")?))
+        let v: Value = serde_json::from_str(&text).context("planner sent non-JSON")?;
+        trace("recv", &v);
+        Ok(Some(v))
     }
 
     /// Block until the model does something we act on, `cancel` returns
@@ -329,6 +553,10 @@ impl Live {
             }
             let Some(v) = self.read_json()? else { continue };
             if v.get("__closed").is_some() {
+                // A used-up spending cap closes the session with its reason.
+                if let Some(m) = v["reason"].as_str().and_then(needs_the_user) {
+                    bail!(m);
+                }
                 return Ok(vec![Event::Closed]);
             }
             if let Some(h) = parse_handle(&v) {
@@ -381,9 +609,11 @@ impl Live {
 }
 
 /// One model turn of the stand-in: the calls it makes, or `close` to drop
-/// the connection instead of answering (to test reconnecting).
+/// the connection instead of answering (to test reconnecting). `Heard` is the
+/// transcript of the user's voice; it goes out before the turn after it.
 #[derive(Clone)]
 pub enum Turn {
+    Heard(String),
     Calls(Vec<(String, Value)>),
     Close,
 }
@@ -444,66 +674,116 @@ pub fn replay_script(jsonl: &str) -> Result<(String, Vec<Turn>)> {
 }
 
 pub fn mock_server(script: Vec<Turn>, think: Duration) -> Result<MockServer> {
+    mock_server_with(script, think, "")
+}
+
+/// With `second`, what a separate transcription of the same audio gives.
+pub fn mock_server_with(script: Vec<Turn>, think: Duration, second: &str) -> Result<MockServer> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let addr = listener.local_addr()?;
     let received = Arc::new(Mutex::new(Vec::new()));
     let rec = received.clone();
+    // (turns given, calls made): shared, because a spoken task has a second
+    // connection open for the transcript.
+    let at = Arc::new(Mutex::new((0usize, 0usize)));
+    let (script, second) = (Arc::new(script), second.to_string());
     std::thread::spawn(move || {
-        let mut turn = 0;
-        let mut n = 0;
-        let mut conn = 0;
-        for stream in listener.incoming() {
+        for (conn, stream) in listener.incoming().enumerate() {
             let Ok(stream) = stream else { return };
-            let Ok(mut ws) = tungstenite::accept(stream) else { continue };
-            conn += 1;
-            while let Ok(msg) = ws.read() {
-                let Message::Text(t) = msg else { continue };
-                let Ok(v) = serde_json::from_str::<Value>(&t) else { continue };
-                if let Ok(mut r) = rec.lock() {
-                    r.push(v.clone());
-                }
-                if v.get("setup").is_some() {
-                    let _ = ws.send(Message::Binary(json!({"setupComplete": {}}).to_string().into_bytes().into()));
-                    let upd = json!({"sessionResumptionUpdate": {"newHandle": format!("handle-{conn}"), "resumable": true}});
-                    let _ = ws.send(Message::Text(upd.to_string().into()));
-                    continue;
-                }
-                let asks = v["realtimeInput"]["text"].is_string() || v.get("toolResponse").is_some();
-                if !asks {
-                    continue;
-                }
-                std::thread::sleep(think);
-                match script.get(turn).cloned() {
-                    None => {
-                        let _ = ws.send(Message::Text(json!({"serverContent": {"turnComplete": true}}).to_string().into()));
-                    }
-                    Some(Turn::Close) => {
-                        turn += 1;
-                        let _ = ws.close(None);
-                        let _ = ws.flush();
-                        break;
-                    }
-                    Some(Turn::Calls(list)) => {
-                        turn += 1;
-                        let calls: Vec<Value> = list
-                            .iter()
-                            .map(|(name, args)| {
-                                n += 1;
-                                json!({"id": format!("call-{n}"), "name": name, "args": args})
-                            })
-                            .collect();
-                        let _ = ws.send(Message::Binary(json!({"toolCall": {"functionCalls": calls}}).to_string().into_bytes().into()));
-                    }
-                }
-            }
+            let (rec, at, script, second) = (rec.clone(), at.clone(), script.clone(), second.clone());
+            std::thread::spawn(move || {
+                let Ok(ws) = tungstenite::accept(stream) else { return };
+                mock_talk(ws, conn + 1, &rec, &at, &script, think, &second);
+            });
         }
     });
     Ok(MockServer { url: format!("ws://{addr}"), received })
 }
 
+fn mock_talk(mut ws: WebSocket<TcpStream>, conn: usize, rec: &Mutex<Vec<Value>>, at: &Mutex<(usize, usize)>, script: &[Turn], think: Duration, second: &str) {
+    let heard = |t: &str| Message::Text(json!({"serverContent": {"inputTranscription": {"text": t}}}).to_string().into());
+    let over = || Message::Text(json!({"serverContent": {"turnComplete": true}}).to_string().into());
+    let mut transcribes = false;
+    while let Ok(msg) = ws.read() {
+        let Message::Text(t) = msg else { continue };
+        let Ok(v) = serde_json::from_str::<Value>(&t) else { continue };
+        if let Some(s) = v.get("setup") {
+            transcribes = s["model"].as_str().is_some_and(|m| m.contains("transcribe"));
+        }
+        // What the transcription is sent is not the planner's.
+        if !transcribes && let Ok(mut r) = rec.lock() {
+            r.push(v.clone());
+        }
+        if v.get("setup").is_some() {
+            let _ = ws.send(Message::Binary(json!({"setupComplete": {}}).to_string().into_bytes().into()));
+            let upd = json!({"sessionResumptionUpdate": {"newHandle": format!("handle-{conn}"), "resumable": true}});
+            let _ = ws.send(Message::Text(upd.to_string().into()));
+            continue;
+        }
+        let input = &v["realtimeInput"];
+        if transcribes {
+            if input.get("activityEnd").is_some() {
+                if !second.is_empty() {
+                    let _ = ws.send(heard(second));
+                }
+                let _ = ws.send(over());
+            }
+            continue;
+        }
+        let spoke = input.get("audioStreamEnd").is_some() || input.get("activityEnd").is_some();
+        if !(spoke || input["text"].is_string() || v.get("toolResponse").is_some()) {
+            continue;
+        }
+        std::thread::sleep(think);
+        let Ok(mut g) = at.lock() else { return };
+        if let Some(Turn::Heard(t)) = script.get(g.0) {
+            g.0 += 1;
+            let _ = ws.send(heard(t));
+        }
+        match script.get(g.0) {
+            None | Some(Turn::Heard(_)) => {
+                let _ = ws.send(over());
+            }
+            Some(Turn::Close) => {
+                g.0 += 1;
+                let _ = ws.close(None);
+                let _ = ws.flush();
+                break;
+            }
+            Some(Turn::Calls(list)) => {
+                g.0 += 1;
+                let calls: Vec<Value> = list
+                    .iter()
+                    .map(|(name, args)| {
+                        g.1 += 1;
+                        json!({"id": format!("call-{}", g.1), "name": name, "args": args})
+                    })
+                    .collect();
+                let _ = ws.send(Message::Binary(json!({"toolCall": {"functionCalls": calls}}).to_string().into_bytes().into()));
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_only_the_user_can_mend_is_told_apart() {
+        for (error, says) in [
+            ("Codex: unexpected status 401 Unauthorized: Missing bearer", "codex login"),
+            ("Claude Code: Not logged in · Please run /login", "Run claude in"),
+            ("Codex: You've hit your usage limit", "Codex plan is used up"),
+            ("closed during setup: 1011 Your project has exceeded its monthly spending cap", "spending cap is used up"),
+            ("The planner refused the API key (401/403). Check the key in Settings > Planner.", "Check the key"),
+        ] {
+            assert!(needs_the_user(error).is_some_and(|m| m.contains(says)), "{error}");
+        }
+        for error in ["Codex: stream disconnected", "Claude Code sent nothing for 45 s", NO_CONNECTION, "closed during setup: 1011 internal error"] {
+            assert_eq!(needs_the_user(error), None, "{error}");
+        }
+    }
 
     #[test]
     fn replay_keeps_only_the_steps_that_worked() {
@@ -553,12 +833,12 @@ mod tests {
 
     #[test]
     fn setup_names_the_model_once_and_carries_the_handle() {
-        let a = setup_message("gemini-3.8-live", "s", json!([]), None);
-        let b = setup_message("models/gemini-3.8-live", "s", json!([]), None);
+        let a = setup_message("gemini-3.8-live", "s", json!([]), None, "");
+        let b = setup_message("models/gemini-3.8-live", "s", json!([]), None, "");
         assert_eq!(a["setup"]["model"], "models/gemini-3.8-live");
         assert_eq!(a, b);
         assert!(a["setup"]["sessionResumption"].get("handle").is_none());
-        let r = setup_message("m", "s", json!([]), Some("tok"));
+        let r = setup_message("m", "s", json!([]), Some("tok"), "");
         assert_eq!(r["setup"]["sessionResumption"]["handle"], "tok");
     }
 
@@ -566,7 +846,7 @@ mod tests {
     fn a_session_against_the_stand_in_runs_its_script_then_ends() {
         let script = vec![calls(&[("click", json!({"x": 5}))]), calls(&[("done", json!({}))])];
         let m = mock_server(script, Duration::from_millis(1)).unwrap();
-        let mut live = Live::connect(&m.url, None, &setup_message("m", "s", json!([]), None)).unwrap();
+        let mut live = Live::connect(&m.url, None, &setup_message("m", "s", json!([]), None, "")).unwrap();
         live.send_frame(&[0xFF, 0xD8]).unwrap(); // a frame alone asks nothing
         live.send_text("go").unwrap();
         let ev = live.next_events(Duration::from_secs(5), NEVER).unwrap();
@@ -581,10 +861,21 @@ mod tests {
         assert_eq!(live.next_events(Duration::from_secs(5), NEVER).unwrap(), vec![Event::TurnComplete]);
     }
 
+    /// A network that takes the connection and never answers.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_silent_network_is_given_up_on() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let t = Instant::now();
+        let e = Live::connect(&format!("ws://{}", l.local_addr().unwrap()), None, &json!({})).err().unwrap();
+        assert!(t.elapsed() < Duration::from_secs(9), "{:?}", t.elapsed());
+        assert!(e.to_string().contains("Check the internet"), "{e}");
+    }
+
     #[test]
     fn waiting_can_be_cancelled_and_a_dropped_connection_is_seen() {
         let m = mock_server(vec![Turn::Close], Duration::from_millis(300)).unwrap();
-        let mut live = Live::connect(&m.url, None, &setup_message("m", "s", json!([]), None)).unwrap();
+        let mut live = Live::connect(&m.url, None, &setup_message("m", "s", json!([]), None, "")).unwrap();
         live.send_text("go").unwrap();
         assert_eq!(live.next_events(Duration::from_secs(5), &|| true).unwrap(), vec![Event::Interrupted]);
         assert_eq!(live.next_events(Duration::from_secs(5), NEVER).unwrap(), vec![Event::Closed]);

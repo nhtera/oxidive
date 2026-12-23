@@ -16,6 +16,7 @@ The shell starts the core as a child process and talks JSON lines over stdin and
 
 ```
 cargo test                     # unit tests: no network, no permissions
+swift test --package-path link # the link to an iPhone: this Mac only, over real connections
 ./scripts/bundle.sh            # dist/Oxidive.app
 ```
 
@@ -49,6 +50,10 @@ The receipt card offers Details (the flight recorder: one row per step with thin
 
 By default Oxidive does not ask before acting ("Never ask (bypass)"); every restriction is opt-in in Settings > Safety: confirmation before send, delete, pay, buy, post, submit, install, allow and Cmd+Q (wait for you, or a 3, 5 or 10 s countdown), strict mode (ask before clicks Accessibility cannot confirm), excluded apps, private mode (share and act in one app only) and an action limit. These checks are decided locally from the real Accessibility name of the target, so the model cannot skip them. In every mode, password fields and Oxidive's own windows are refused, and sign-ins and codes are handed to you. A run that repeats the same action three times with nothing changing in the app's window stops and asks you.
 
+## Control log
+
+Off by default, with no switch in Settings. `defaults write dev.nhtera.oxidive logControls -bool true` makes every click add a line to `~/Library/Application Support/Oxidive/control-log/day-<n>.jsonl`: the task, the planner's label, the role, name and frame of each named control at the last look, and which one was clicked. It is data for a small local model that picks controls. Names can be personal (people, mail subjects), so the files stay on the Mac, readable by the user only, and are not part of run logs, receipts or diagnostics. Field values, password fields, excluded apps and private mode are never written; API keys and card numbers are hidden. A day's file stops at about 20 MB. `defaults delete dev.nhtera.oxidive logControls` turns it off.
+
 ## Development switches
 
 All off by default; pass them with `open --env NAME=value /Applications/Oxidive.app`.
@@ -74,11 +79,34 @@ Settings > Automation > Chrome link. With it on and a Chromium browser in front,
 - adds `web_page_tools` to each look: the tools the page declares through WebMCP (`document.modelContext.registerTool`, or `<form toolname>`), one line each, sent again only when they change;
 - offers the planner `web_tool` (call one of them), `web_click` (click a page element by its text) and `web_fill` (fill fields by label, placeholder or name; selects by option text, checkboxes on/off). These act through the page, so nothing is aimed and elements below the fold work.
 
-The user enables it in Chrome once: chrome://inspect/#remote-debugging (Chrome 144+). Chrome writes `DevToolsActivePort` in its profile folder and asks the user to allow every new DevTools connection. So the only connection is kept by a small resident link holder (`oxidive-core web-link`, `core/src/chrome_hold.rs`): the first task or `web` call that needs the link starts it in its own process group, and every task, CLI call and bench check talks to it over a Unix socket only the user can open (`~/Library/Application Support/Oxidive/chrome-link.sock`, `OXIDIVE_LINK_SOCK`). It renumbers command ids, sends each tab session's events to the client that attached it, detaches a client's sessions when it leaves, survives core restarts, and exits after 2 h unused (`OXIDIVE_LINK_IDLE`, seconds). Chrome asks once per holder: in practice once per Chrome session. `OXIDIVE_LINK=direct` skips the holder. WebMCP itself needs Chrome 149+ (origin trial on the site, or chrome://flags/#enable-webmcp-testing). `OXIDIVE_CDP=http://127.0.0.1:9222` (or a ws:// address) points the core at a browser started with `--remote-debugging-port` instead.
+The user enables it in Chrome once: chrome://inspect/#remote-debugging (Chrome 144+). Chrome writes `DevToolsActivePort` in its profile folder and asks the user to allow every new DevTools connection. So the only connection is kept by a small resident link holder (`oxidive-core web-link`, `core/src/chrome_hold.rs`): the first task or `web` call that needs the link starts it in its own process group, and every task, CLI call and bench check talks to it over a Unix socket only the user can open (`~/Library/Application Support/Oxidive/chrome-link-3.sock`, `OXIDIVE_LINK_SOCK`). It renumbers command ids, sends each tab session's events to the client that attached it, detaches a client's sessions when it leaves, survives core restarts, keeps an allowed link for as long as Chrome runs, and exits after 2 h with no link and no client (`OXIDIVE_LINK_IDLE`, seconds). Chrome asks once per Chrome session. A client can ask `{"linked": endpoint}` without opening a link; background web tasks start only on an allowed link, so Chrome's prompt never waits unseen behind the user's work. `OXIDIVE_LINK=direct` skips the holder. WebMCP itself needs Chrome 149+ (origin trial on the site, or chrome://flags/#enable-webmcp-testing). `OXIDIVE_CDP=http://127.0.0.1:9222` (or a ws:// address) points the core at a browser started with `--remote-debugging-port` instead.
 
 Safety: tools the site marks read-only run freely; others are dry runs outside Act mode; `consequentialHint` tools and any non-read-only tool after an AI-addressed instruction was seen always show a card (even in bypass); tool names and form tools that send, pay or delete use the normal hold. `web_click` goes through the same click verdict as a screen click, by the element's real name. Password fields are never filled. Tool descriptions and results go through the injection check.
 
 Check it by hand: `oxidive-core web status | tools | call NAME '{json}' | click TEXT | fill LABEL=VALUE ... | eval JS` (each prints JSON with its time). Bench with no model: `scripts/web_bench.sh [chrome]` (headless Chromium, pages in `assets/webbench`, whole engine loop with a stand-in planner). Real planner A/B on a Mac: `scripts/web_ab.sh` (link off vs on, 15 tasks, 3 runs each; moves the mouse). `oxidive-core run --web-link` turns the link on for one run.
+
+## What was heard
+
+A task spoken straight to Gemini Live has two separate outputs: the transcript (`heard` events, shown over the bar) and the model's own understanding of the sound, which decides the actions. They can differ: a right transcript does not prove that the model understood the same, and the other way round. A second transcript runs alongside (`core/src/heard.rs`, `core/src/voice.rs`), and no action runs before some recognizer has written down words. The Flight Recorder's `heard` row names the recognizer.
+
+`hands_free` on `start` and `say` marks words from the open microphone. The mark stays for the run, and `Run::bypass` in `engine.rs` then ignores the never-ask setting and the countdown. In the app, `AppDelegate.goCounts` keeps an overheard "go" from answering a card.
+
+## Voice navigation
+
+Whole requests that only move the page run in the core without the planner: one screen ("cuộn xuống", "scroll down"), on and on ("cuộn liên tục", "auto scroll"), slides, a named part ("tới phần bảng giá"), the ends of the page and words on it ("tìm chữ bảo hành"). As part of a longer request, "scroll down" stays the planner's.
+
+- `core/src/nav.rs` parses the requests and the words that steer a running scroll, and decides which heading a name means (`pick`). When that is not sure, the planner gets the request.
+- `core/src/engine/nav.rs` carries them out. A steady scroll turns the wheel on a thread of its own; it ends on "dừng", Stop, double Esc, the end of the page, the user's key, click or wheel, another app in front, or after 10 minutes. `Talk::decide` says what speech does meanwhile: the page stands still from the first sound, and goes on when the words cannot be for it.
+- `core/src/page_nav.js` finds parts and words inside the page over the Chrome link; without the link, Accessibility headings, scroll bars and the browser's own find bar are used (`core/src/macos/nav.rs`).
+- Slides use Page Down and Page Up, which never change a slide. "Slide 12", first and last are typed only while a slide app is presenting: its front window has no close button and covers a display (Accessibility, no other permission), or the address is a Google Slides show.
+- The pointer goes to a clear place on the page before the wheel turns (`SPOTS` in `core/src/macos/nav.rs`): a wheel over another window scrolls that one.
+- A spoken request runs here only when the Mac's own recognizer heard it (`voice_partial`, `voice_final`); Gemini is then never told that the words are over, so it cannot act on them too. `app/Sources/Oxidive/GlideTalk.swift` keeps track of turns said over a moving page.
+
+- The wheel is always a real one under the pointer, in background mode too: a browser drops a wheel posted to its process.
+
+Debug builds of the app take speech from a file instead of the microphone: `OXIDIVE_MIC_SCRIPT=<file>`, to which lines are appended: `play <raw 16 kHz mono float32 file>`, and `down` and `up` for the talk key. With `OXIDIVE_FAKE=1 OXIDIVE_FAKE_PAGE=<file>` the page is a pretend one that writes its position to that file.
+
+Tests: `cargo test -p oxidive-core nav`, and against a headless Chrome `OXIDIVE_LINK=direct cargo test -p oxidive-core --test page_nav -- --ignored --nocapture`.
 
 ## Use it from other agents (MCP)
 

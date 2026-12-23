@@ -5,7 +5,194 @@ use anyhow::Result;
 use crate::target::Element;
 use crate::vision::Frame;
 
+/// What a click at a point would reach first, from the window server.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TopWindow {
+    pub owner: String,
+    pub layer: i64,
+    pub front: bool,
+    /// Other apps' windows over the point that span the whole display (an
+    /// overlay, a screen dimmer), passed over to find the real one.
+    pub skipped_overlay: Vec<String>,
+}
+
+/// One on-screen window as the window server lists it, front to back.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WindowInfo {
+    pub owner: String,
+    pub layer: i64,
+    pub front: bool,
+    /// x, y, width, height in points.
+    pub rect: [f64; 4],
+}
+
+/// The mouse pointer is at times a window of its own, right over what it
+/// points at. It covers nothing.
+pub const POINTER_LAYER: i64 = 2147483630;
+
+/// The window a click at (x, y) reaches first, from a front-to-back list
+/// (Oxidive's own windows already left out). The Dock is passed over: once
+/// shown its window spans the screen, though it takes clicks only on its
+/// icons, and stopping there would hide a real cover under it. So is
+/// another app's window that spans the whole display (an overlay), which
+/// is named in skipped_overlay.
+pub fn top_window_in(list: &[WindowInfo], x: f64, y: f64, screen: (f64, f64)) -> Option<TopWindow> {
+    let mut skipped = Vec::new();
+    for w in list {
+        let [bx, by, bw, bh] = w.rect;
+        if !(x >= bx && x < bx + bw && y >= by && y < by + bh) || w.owner == "Dock" || w.layer >= POINTER_LAYER {
+            continue;
+        }
+        if !w.front && bx <= 0.5 && by <= 0.5 && bx + bw >= screen.0 - 0.5 && by + bh >= screen.1 - 0.5 {
+            skipped.push(w.owner.clone());
+            continue;
+        }
+        return Some(TopWindow { owner: w.owner.clone(), layer: w.layer, front: w.front, skipped_overlay: skipped });
+    }
+    None
+}
+
+/// The part of the front window that scrolls: what of it is visible, in
+/// points, and whether it is a web page.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Area {
+    pub rect: [f64; 4],
+    pub web: bool,
+}
+
+/// Turns the scroll wheel at one place, from a thread of its own.
+pub trait Wheel: Send {
+    /// Scroll by `dy` points; positive goes down.
+    fn by(&mut self, dy: i32);
+}
+
+/// Input the system has counted so far: key presses, mouse presses and
+/// wheel turns. Oxidive's own wheel turns may be among them.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Inputs {
+    pub keys: u64,
+    pub clicks: u64,
+    pub wheel: u64,
+}
+
+/// Whether a control can be seen where Accessibility says it is.
+#[derive(Debug, Clone, PartialEq)]
+pub enum View {
+    /// In view, or nothing says otherwise.
+    Seen,
+    /// Now in view, at this place.
+    Moved(Element),
+    /// Out of view, and it could not be scrolled there.
+    Hidden,
+}
+
+/// The selected rows, files or messages of the list in use.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Selected {
+    /// The first few.
+    pub names: Vec<String>,
+    pub count: usize,
+    pub place: String,
+    /// The same only while the same things are selected, in any order.
+    pub mark: u64,
+}
+
+/// One number for a selection; the order of its items does not matter.
+pub fn mark(items: impl Iterator<Item = String>) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    items.fold(0u64, |sum, i| {
+        let mut h = DefaultHasher::new();
+        i.hash(&mut h);
+        sum.wrapping_add(h.finish())
+    })
+}
+
 pub trait Desktop {
+    /// The last look before input is sent. None for a desktop that is only a
+    /// page of its own (no system input).
+    fn guard(&mut self) -> Option<&mut crate::guard::Guard> {
+        None
+    }
+    /// Who would get an input sent now.
+    fn receiver(&mut self, _to: crate::guard::To) -> crate::guard::Receiver {
+        Default::default()
+    }
+    /// The window the keys would go to, in points, by the window server: by
+    /// name alone, two running copies of one app are mixed up.
+    fn front_window(&mut self) -> Option<[f64; 4]> {
+        None
+    }
+    /// Asked right before every input. An error means it was not sent.
+    fn gate(&mut self, to: crate::guard::To) -> Result<()> {
+        if self.guard().is_none() {
+            return Ok(());
+        }
+        let began = std::time::Instant::now();
+        let r = self.receiver(to);
+        self.guard().map_or(Ok(()), |g| {
+            let said = g.check(to, &r);
+            if g.only.is_some() {
+                // A test copy also measures what the look costs.
+                eprintln!("gate {:.2} ms", began.elapsed().as_secs_f64() * 1000.0);
+            }
+            said
+        })
+    }
+    /// Asked before an app or a page is opened, or a window placed.
+    fn gate_open(&mut self, what: &str) -> Result<()> {
+        self.guard().map_or(Ok(()), |g| g.check_open(what))
+    }
+    /// The largest scrolling part of the front app's focused window.
+    fn scroll_area(&mut self) -> Option<Area> {
+        None
+    }
+    /// How far down that part is, 0 to 1, when its scroll bar says so.
+    fn scroll_pos(&mut self) -> Option<f64> {
+        None
+    }
+    /// Move its scroll bar there. False when it has none.
+    fn set_scroll_pos(&mut self, _to: f64) -> bool {
+        false
+    }
+    /// A wheel over that part. The pointer moves there only when it is
+    /// elsewhere.
+    fn wheel(&mut self, _area: &Area) -> Option<Box<dyn Wheel>> {
+        None
+    }
+    fn inputs(&mut self) -> Inputs {
+        Inputs::default()
+    }
+    /// The headings of the page or document in front, in order, through
+    /// Accessibility, with how far each is under the top of the view.
+    fn headings(&mut self, _name: &str) -> Vec<crate::nav::Part> {
+        Vec::new()
+    }
+    /// Bring one of the headings just listed into view. Returns how far it
+    /// is under the top of the view then.
+    fn show_heading(&mut self, _i: usize) -> Option<f64> {
+        None
+    }
+    /// What the browser's open find bar counts: the match it is at (0 when it
+    /// is at none yet) and how many there are. None when it does not say.
+    fn find_count(&mut self) -> Option<(u32, u32)> {
+        None
+    }
+    /// Whether the app in front is showing slides full screen now. None when
+    /// it cannot be told: then nothing may be typed.
+    fn slideshow(&mut self) -> Option<bool> {
+        None
+    }
+    /// Run JavaScript in the page this desktop drives, when it is a
+    /// browser lane (tests and benches check results this way).
+    fn page_eval(&mut self, _expr: &str) -> Option<serde_json::Value> {
+        None
+    }
+    /// The browser and DevTools target of the page this desktop drives, when
+    /// the Chrome link can reach it (a background window): the web_* tools
+    /// then act on that page, whatever is in front.
+    fn web_page(&self) -> Option<(String, String)> {
+        None
+    }
     fn grab(&mut self) -> Result<Frame>;
     /// Screen size in points, the unit clicks and Accessibility use.
     fn points(&self) -> (f64, f64);
@@ -31,6 +218,20 @@ pub trait Desktop {
     fn hit_ok(&mut self, _x: f64, _y: f64, _el: &Element) -> Option<bool> {
         None
     }
+    /// The home folder the files tool works in; None: no files here.
+    fn files_root(&mut self) -> Option<std::path::PathBuf> {
+        Some(crate::files::home())
+    }
+    /// A control that its list or page has scrolled out of view still has a
+    /// place, where a click would hit something else: scroll it into view.
+    fn bring_into_view(&mut self, _el: &Element) -> View {
+        View::Seen
+    }
+    /// Select everything in the focused one-line field, and say whether it is
+    /// selected. False when the field does not tell.
+    fn select_field(&mut self) -> Result<bool> {
+        Ok(false)
+    }
     fn elements_near(&mut self, _x: f64, _y: f64) -> Vec<Element> {
         self.elements()
     }
@@ -39,8 +240,24 @@ pub trait Desktop {
     fn window_elements(&mut self) -> Vec<Element> {
         self.elements()
     }
+    /// Every short text and control the window shows, with its place, for
+    /// reading what a payment page says. Defaults to elements().
+    fn window_texts(&mut self) -> Vec<Element> {
+        self.elements()
+    }
+    /// The app (process) that owns the element at a point: a privacy prompt
+    /// belongs to a system helper, not to the app in front.
+    fn owner_at(&mut self, _x: f64, _y: f64) -> Option<String> {
+        None
+    }
     /// The element that has keyboard focus.
     fn focused(&mut self) -> Option<Element>;
+    /// The buttons Return may press while `focused` has the focus: the default
+    /// button of its window or sheet and, on a web page, those of the form
+    /// around a one-line field.
+    fn return_buttons(&mut self) -> Vec<Element> {
+        Vec::new()
+    }
     /// The text in the focused field (never a password field).
     fn focused_value(&mut self) -> Option<String> {
         None
@@ -208,6 +425,26 @@ pub trait Desktop {
     /// Title of the frontmost app's focused window.
     fn window_title(&mut self) -> Option<String> {
         None
+    }
+    /// The window on top at a point (Oxidive's own skipped): whose it is,
+    /// its window-server layer, and whether it belongs to the front app.
+    /// A click there reaches that window, whatever the last look showed.
+    fn top_window_at(&mut self, _x: f64, _y: f64) -> Option<TopWindow> {
+        None
+    }
+    /// What is selected in the list the keyboard is on: the first few names,
+    /// how many, and the folder or window they are in.
+    fn selected(&mut self) -> Option<Selected> {
+        None
+    }
+    /// The text of the field in use in an app's window, brought forward
+    /// inside its app first (never a password field).
+    fn field_text(&mut self, _app: &str, _window: &str) -> Option<String> {
+        None
+    }
+    /// Put `with` in place of `len` UTF-16 units from `at` in that field.
+    fn replace_text(&mut self, app: &str, _at: usize, _len: usize, _with: &str) -> Result<()> {
+        anyhow::bail!("{app} does not take text this way")
     }
     /// Undo in a given app and window by the app's own Edit > Undo, so the
     /// command reaches that window whatever has keyboard focus. Falls back

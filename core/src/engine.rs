@@ -1,26 +1,34 @@
 //! One task, end to end: the model plans from a screenshot, the Mac finds
 //! and checks each named target, the safety gate decides, the action runs,
 //! the screen settles, and the model gets the result with a fresh look.
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+use crate::heard::Said;
 
 use anyhow::Result;
 use serde_json::{Value, json};
 
-use crate::desktop::Desktop;
+use crate::desktop::{Desktop, View};
 use crate::live::{self, FnCall, Live, Session};
-use crate::protocol::{Event, Mode, Outcome, Receipt, State, TaskConfig, UndoStep};
+use crate::notebook::Notebook;
+use crate::protocol::{About, Event, Mode, Outcome, Receipt, State, TaskConfig, Typed, UndoStep};
 use crate::safety::{self, Verdict};
 use crate::settle::{Policy, ms, wait_settled_masked};
 use crate::target::{Element, Resolved, match_score, resolve};
 use crate::vision;
 
+mod commit;
 pub mod early;
+mod game;
 mod grid;
 mod names;
+pub mod nav;
 mod prompt;
 mod web;
+pub use game::{Hands, Watch};
 use names::*;
 use prompt::*;
 pub use prompt::{declarations, declarations_for};
@@ -29,6 +37,8 @@ pub use prompt::{declarations, declarations_for};
 /// reader and the task thread.
 pub struct Control {
     stop: AtomicBool,
+    /// It has told its result; only its thread is still ending.
+    over: AtomicBool,
     pause: AtomicBool,
     hold: Mutex<Option<bool>>,
     said: Mutex<Vec<String>>,
@@ -36,15 +46,37 @@ pub struct Control {
     audio: Mutex<(Vec<String>, bool)>,
     /// The words of a spoken task heard so far, from the Mac's recognizer.
     partial: Mutex<String>,
+    /// The recognizer's final words of a spoken task.
+    last_words: Mutex<Option<String>>,
+    /// What the English recognizer made of the same speech, once it was
+    /// asked, and whether the words are in.
+    also: Mutex<Option<(String, bool)>>,
+    /// The page scrolls by itself now (engine/nav.rs), what the user is
+    /// saying meanwhile, and whether that keeps it still.
+    gliding: AtomicBool,
+    talk: Mutex<nav::Talk>,
+    talk_hold: AtomicBool,
+    /// Words from the open microphone reached this run.
+    hands_free: AtomicBool,
+    /// Files changed since the user was last asked about files; see
+    /// `ask_files`. Kept here, so that a new connection to the planner does
+    /// not start the count again.
+    files_unasked: AtomicUsize,
     pub own_rects: Arc<Mutex<Vec<[f64; 4]>>>,
 }
 
 impl Control {
     pub fn new(own_rects: Arc<Mutex<Vec<[f64; 4]>>>) -> Self {
-        Self { stop: AtomicBool::new(false), pause: AtomicBool::new(false), hold: Mutex::new(None), said: Mutex::new(Vec::new()), audio: Mutex::new((Vec::new(), false)), partial: Mutex::new(String::new()), own_rects }
+        Self { stop: AtomicBool::new(false), over: AtomicBool::new(false), pause: AtomicBool::new(false), hold: Mutex::new(None), said: Mutex::new(Vec::new()), audio: Mutex::new((Vec::new(), false)), partial: Mutex::new(String::new()), last_words: Mutex::new(None), also: Mutex::new(None), gliding: AtomicBool::new(false), talk: Mutex::new(nav::Talk::default()), talk_hold: AtomicBool::new(false), hands_free: AtomicBool::new(false), files_unasked: AtomicUsize::new(0), own_rects }
     }
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
+    }
+    pub fn over(&self) {
+        self.over.store(true, Ordering::SeqCst);
+    }
+    pub fn is_over(&self) -> bool {
+        self.over.load(Ordering::SeqCst)
     }
     /// The user's voice for a spoken task, as it arrives.
     pub fn push_audio(&self, chunk: String) {
@@ -65,6 +97,9 @@ impl Control {
         if let Ok(mut a) = self.audio.lock() {
             a.1 = true;
         }
+    }
+    fn audio_ended(&self) -> bool {
+        self.audio.lock().is_ok_and(|a| a.1)
     }
     fn take_audio(&self) -> (Vec<String>, bool) {
         self.audio.lock().map(|mut a| (std::mem::take(&mut a.0), a.1)).unwrap_or_default()
@@ -88,6 +123,11 @@ impl Control {
     }
     fn take_hold(&self) -> Option<bool> {
         self.hold.lock().ok().and_then(|mut h| h.take())
+    }
+    /// Words nobody held a key for were added to this run: from here on it
+    /// asks before risky steps, whoever started it.
+    pub fn heard_hands_free(&self) {
+        self.hands_free.store(true, Ordering::SeqCst);
     }
     pub fn say(&self, text: &str) {
         if let Ok(mut s) = self.said.lock() {
@@ -114,9 +154,9 @@ pub struct Planner {
 
 /// A Gemini Live session opened ahead of time (when the command bar opens),
 /// so the next task skips the connection and setup. Used once, and only
-/// for the same address and model, within 30 s (an idle session may close).
+/// for the same address, model and language, within 30 s (an idle session may close).
 /// The flag says whether it carries the Chrome link's tools.
-type Prewarmed = (Instant, String, String, bool, Box<dyn Session>);
+type Prewarmed = (live::Opened, String, String, bool, String, Box<dyn Session>);
 static PREWARMED: Mutex<Option<Prewarmed>> = Mutex::new(None);
 
 /// Whether a task may offer the Chrome link's tools: the setting is on and
@@ -137,35 +177,60 @@ fn tools_with(game: bool, web: bool) -> (String, Value) {
     (system, decls)
 }
 
-pub fn prewarm(planner: &Planner, model: &str, web_link: bool) {
+pub fn prewarm(planner: &Planner, model: &str, web_link: bool, language: &str) {
     if !planner.url.starts_with("ws") {
         return;
     }
     let web = web_ready(web_link);
     if let Ok(g) = PREWARMED.lock() {
-        if g.as_ref().is_some_and(|(at, u, m, w, _)| at.elapsed() < Duration::from_secs(25) && *u == planner.url && m == model && *w == web) {
+        if g.as_ref().is_some_and(|(at, u, m, w, l, _)| at.within(Duration::from_secs(25)) && *u == planner.url && m == model && *w == web && l == language) {
             return;
         }
     }
     let (system, decls) = tools_with(false, web);
-    let setup = live::setup_message(model, &system, decls, None);
+    let setup = live::setup_message(model, &system, decls, None, language);
     if let Ok(live) = Live::connect(&planner.url, planner.key.as_deref(), &setup) {
         if let Ok(mut g) = PREWARMED.lock() {
-            if let Some((_, _, _, _, old)) = g.replace((Instant::now(), planner.url.clone(), model.to_string(), web, Box::new(live))) {
+            if let Some((_, _, _, _, _, old)) = g.replace((live::Opened::now(), planner.url.clone(), model.to_string(), web, language.to_string(), Box::new(live))) {
                 old.close();
             }
         }
     }
 }
 
-fn take_prewarmed(url: &str, model: &str, web: bool) -> Option<Box<dyn Session>> {
-    let (at, u, m, w, s) = PREWARMED.lock().ok()?.take()?;
-    if at.elapsed() < Duration::from_secs(30) && u == url && m == model && w == web {
+/// The Mac woke up or its network changed: a session made before may be dead.
+pub fn drop_prewarmed() {
+    if let Some((.., s)) = PREWARMED.lock().ok().and_then(|mut g| g.take()) {
+        // Saying goodbye to a dead one can take a while.
+        std::thread::spawn(move || s.close());
+    }
+}
+
+fn take_prewarmed(url: &str, model: &str, web: bool, language: &str) -> Option<Box<dyn Session>> {
+    let (at, u, m, w, l, s) = PREWARMED.lock().ok()?.take()?;
+    if at.within(Duration::from_secs(30)) && u == url && m == model && w == web && l == language {
         Some(s)
     } else {
         s.close();
         None
     }
+}
+
+/// Peak (of 32768) under which a microphone gave nothing at all.
+const STILL: u16 = 330;
+
+/// Calls the server took back never run and need no answer.
+fn drop_cancelled(events: &mut Vec<live::Event>) {
+    let gone: Vec<String> = events.iter().filter_map(|e| if let live::Event::Cancelled(ids) = e { Some(ids.clone()) } else { None }).flatten().collect();
+    if gone.is_empty() {
+        return;
+    }
+    for e in events.iter_mut() {
+        if let live::Event::Calls(c) = e {
+            c.retain(|c| !gone.contains(&c.id));
+        }
+    }
+    events.retain(|e| !matches!(e, live::Event::Cancelled(_)) && !matches!(e, live::Event::Calls(c) if c.is_empty()));
 }
 
 /// What happened to one action, for the loop.
@@ -190,6 +255,11 @@ struct Totals {
     refused: usize,
     held: usize,
     unverified: usize,
+    /// The button that orders, pays, sends or deletes which was pressed
+    /// with no answer on the screen.
+    unsure: Option<String>,
+    /// One was pressed by its place only, and the screen changed.
+    unread: bool,
     undo: Vec<UndoStep>,
     undo_partial: bool,
     reconnects: usize,
@@ -199,6 +269,18 @@ struct Totals {
     guard_stops: usize,
     /// Replies dropped because the screen changed while the planner thought.
     fence_drops: usize,
+    /// Clicks refused because another window was on top at the point.
+    point_refusals: usize,
+    /// "done" calls whose evidence all read back as claimed.
+    evidenced_dones: usize,
+    /// A navigation request was carried out here: there is no planner's
+    /// "done" to check.
+    local: bool,
+    /// Files changed directly, which no screenshot has to show.
+    files: Vec<String>,
+    file_calls: usize,
+    /// What the task wrote down, for a planner that takes over.
+    notebook: Notebook,
 }
 
 impl Totals {
@@ -212,10 +294,21 @@ impl Totals {
         self.refused += o.refused;
         self.held += o.held;
         self.unverified += o.unverified;
+        self.unsure = self.unsure.take().or_else(|| o.unsure.clone());
+        self.unread |= o.unread;
         self.user_pauses += o.user_pauses;
         self.guard_stops += o.guard_stops;
         self.fence_drops += o.fence_drops;
-        self.undo.extend(o.undo.iter().cloned());
+        self.point_refusals += o.point_refusals;
+        self.evidenced_dones += o.evidenced_dones;
+        self.local |= o.local;
+        // Newest first, across passes too: a file leaves a folder before the
+        // folder goes.
+        self.undo.splice(0..0, o.undo.iter().cloned());
+        self.files.extend(o.files.iter().cloned());
+        self.file_calls += o.file_calls;
+        // The later pass began with the earlier one's.
+        self.notebook = o.notebook.clone();
         self.undo_partial |= o.undo_partial;
         self.reconnects += o.reconnects;
     }
@@ -228,6 +321,13 @@ struct Run<'a> {
     ctl: &'a Control,
     emit: &'a dyn Fn(Event),
     policy: Policy,
+    /// Game mode is on now, and the waits of the other mode.
+    game: bool,
+    other_policy: Policy,
+    /// The Game mode setting; words can change it during the task.
+    choice: crate::game::Choice,
+    /// The Chrome link may be used (outside Game mode).
+    web_ok: bool,
     /// From the last action to the first change on screen (for idea I's "too early" rate).
     last_reaction: Option<f64>,
     points: (f64, f64),
@@ -238,6 +338,9 @@ struct Run<'a> {
     /// The frontmost app's controls from the last look, reused to resolve
     /// clicks when the control is still where it was.
     cached: Vec<crate::target::Element>,
+    /// Controls of exactly the last name looked for whose place is off the
+    /// screen: their list has scrolled them there.
+    off_view: Vec<crate::target::Element>,
     /// Controls read moments ago (by the instant click check), reused by
     /// the first look so the check costs no second read.
     fresh: Option<(Instant, Vec<crate::target::Element>)>,
@@ -275,10 +378,13 @@ struct Run<'a> {
     /// Every text read_text returned this task: the evidence a result in
     /// "done" can be checked against.
     seen_text: String,
+    /// What must outlive the planner's conversation.
+    notebook: Notebook,
     quotes_checked: bool,
     /// Text typed this task that no field showed afterwards (the click
     /// before it missed the field): a done is sent back once while it is set.
     typed_missing: Option<String>,
+    commit: Option<commit::Commit>,
     /// An open_app or open_url is running: its settle watches the whole screen.
     opening: bool,
     /// The controls of the last look, by their row number minus one.
@@ -346,6 +452,12 @@ struct Run<'a> {
     /// whether the app's window changed.
     last_after: Option<crate::vision::Frame>,
     prev_after: Option<crate::vision::Frame>,
+    /// Length and hash of the focused field's text after the last key press
+    /// or typing: one letter less is too small a change to see in a picture.
+    text_after: Option<(usize, u64)>,
+    /// Apps that said yes to text through Accessibility and showed nothing
+    /// (VS Code): they get keys from then on.
+    ax_deaf: std::collections::HashSet<String>,
     /// The text lane (OXIDIVE_TEXT_LANE=1): a grid of short texts in the
     /// front window goes to the planner as text, and turns after key-only
     /// replies go without a screenshot.
@@ -354,6 +466,16 @@ struct Run<'a> {
     /// The grid as last read, and in which window ("app: title").
     grid_now: Option<String>,
     grid_window: String,
+    /// Whether a window ("app: title") is a sliding number tile game played
+    /// with the arrow keys (2048): the only grid the key-only lane is for.
+    tile_game: std::collections::HashMap<String, bool>,
+    /// The task's kind (look-ahead, tile game), asked of Decision 2 at the
+    /// start, in the background; the window it was asked about.
+    kind_rx: Option<(String, std::sync::mpsc::Receiver<Result<crate::decision::TaskKind>>)>,
+    /// The planner's reasoning effort, when it was raised for this task.
+    effort_raised: Option<String>,
+    /// The planner model the app was last told of.
+    planner_shown: String,
     /// Text-only turns since the last full look.
     fast_turns: u32,
     /// The look of the turn now being planned (ms) and whether it was a fast one.
@@ -361,8 +483,34 @@ struct Run<'a> {
     turn_fast: bool,
     /// Move keys pressed so far (for the trace: replaying a seeded game checks every grid sent).
     moves_sent: usize,
+    /// A spoken task's words were already tried as a navigation request.
+    nav_tried: bool,
+    /// What a spoken task said, as far as it is known.
+    heard: String,
+    /// The words are final; a late piece of the transcript only adds to them.
+    heard_all: bool,
+    /// They came from another recognizer than the planner's own.
+    heard_whole: bool,
+    /// A spoken task's audio, for a second look when the planner wrote
+    /// nothing down. Only in memory, for this task.
+    voice: Vec<String>,
+    /// What the planner sent while the user was still speaking.
+    early: Vec<live::Event>,
+    /// The local player the first look chose, with its key.
+    player: Option<(String, String)>,
+    /// That player found nothing to play: what the planner should know.
+    game_miss: Option<String>,
     t: Totals,
     start: Instant,
+}
+
+/// How a spoken request ended.
+enum Spoken {
+    /// There was a voice: the planner answers.
+    Voice,
+    Silence,
+    /// It was a navigation request, carried out here.
+    Done((Outcome, String)),
 }
 
 fn skipped(why: &str) -> Value {
@@ -422,35 +570,164 @@ impl Run<'_> {
         }
     }
 
+    /// The open microphone hears everyone in the room, so a run that took
+    /// words from it asks first, whatever the settings say.
+    fn hands_free(&self) -> bool {
+        self.cfg.hands_free || self.ctl.hands_free.load(Ordering::SeqCst)
+    }
+
+    /// Whether risky steps go ahead unasked: the user's setting, for what
+    /// they typed or held the talk key for.
+    fn bypass(&self) -> bool {
+        self.cfg.bypass && !self.hands_free()
+    }
+
     /// Wait for Go or Cancel. `None` when the user stopped the run. A hold
     /// never times out into going ahead.
     /// `sure`: the target was confirmed by name. Only then may the app's
     /// optional countdown go ahead by itself ("confirm"); a hold on a spot
-    /// nothing could check ("confirm_unchecked") always waits for the user.
+    /// nothing could check ("confirm_unchecked") always waits for the user,
+    /// and so does every hold of a hands-free run.
     fn wait_hold(&mut self, text: &str, r: [f64; 4], sure: bool) -> Option<bool> {
-        if self.cfg.bypass {
+        if self.bypass() {
             // Bypass: recorded, shown in the caption, not asked.
             self.t.held += 1;
             self.state(State::Acting, format!("{text} (not asked: bypass is on)"));
             return Some(true);
         }
-        self.wait_card(if sure { "confirm" } else { "confirm_unchecked" }, text, r)
+        self.wait_card(if sure && !self.hands_free() { "confirm" } else { "confirm_unchecked" }, text, r)
+    }
+
+    /// Before files are changed. Up to `files::UNASKED` files a task goes
+    /// ahead; the call that passes that number waits for the user, whatever
+    /// the settings say (bypass, hands-free, the countdown), because one
+    /// misheard sentence could move a whole folder. Small calls add up, and
+    /// after a no every further change in the task asks.
+    fn ask_files(&mut self, b: &crate::files::Bulk) -> Option<bool> {
+        let before = self.ctl.files_unasked.load(Ordering::SeqCst);
+        if before + b.files <= crate::files::UNASKED {
+            self.ctl.files_unasked.store(before + b.files, Ordering::SeqCst);
+            return Some(true);
+        }
+        let n = b.count();
+        let (from_vi, from_en) = if b.from.is_empty() { Default::default() } else { (format!(" từ {}", b.from), format!(" from {}", b.from)) };
+        let to = &b.to;
+        let (some, names) = (b.some(true), b.some(false));
+        let text = match b.op.as_str() {
+            "new_folder" => self.tell(&format!("Tạo {n} thư mục: {some}"), &format!("Make {n} folders: {names}")),
+            "copy" => self.tell(&format!("Chép {n} file{from_vi} vào {to}: {some}"), &format!("Copy {n} files{from_en} to {to}: {names}")),
+            "move" => self.tell(&format!("Chuyển {n} file{from_vi} vào {to}: {some}"), &format!("Move {n} files{from_en} to {to}: {names}")),
+            _ => self.tell(&format!("Đổi tên {some} thành {to}"), &format!("Rename {names} to {to}")),
+        };
+        // Small calls that add up: the card says what is done already.
+        let text = if b.files > crate::files::UNASKED { text } else { self.tell(&format!("{text} (việc này đã đổi nhiều file)"), &format!("{text} (this task changed many files already)")) };
+        let go = self.wait_card("confirm_unchecked", &text, [0.0; 4]);
+        // A yes covers this call; the next ones count from nothing again.
+        self.ctl.files_unasked.store(if go == Some(true) { 0 } else { crate::files::UNASKED }, Ordering::SeqCst);
+        go
+    }
+
+    /// `wait_hold` for a click. When the button spends money the card also
+    /// says how much and what pays, and a yes covers only that: if the page
+    /// shows another amount or method by the time the user says Go, a new
+    /// card asks again, and that one never goes ahead by itself.
+    fn wait_click(&mut self, text: &str, names: &[&str], r: [f64; 4], sure: bool) -> Option<bool> {
+        if self.bypass() {
+            return self.wait_hold(text, r, sure);
+        }
+        let at = (r[2] > 0.0).then(|| (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0));
+        let Some(mut pay) = crate::pay::read(names, at, &self.d.window_texts()) else {
+            return self.wait_hold(text, r, sure);
+        };
+        let mut kind = if sure && !self.hands_free() { "confirm" } else { "confirm_unchecked" };
+        let mut ask = text.to_string();
+        loop {
+            if !self.wait_card_paying(kind, &ask, r, Some(pay.clone()))? {
+                return Some(false);
+            }
+            // A page may redraw its total for a moment: one more reading
+            // before asking again.
+            let mut now = crate::pay::read(names, at, &self.d.window_texts()).unwrap_or_default();
+            if !pay.covers(&now) {
+                std::thread::sleep(Duration::from_millis(200));
+                now = crate::pay::read(names, at, &self.d.window_texts()).unwrap_or_default();
+            }
+            if pay.covers(&now) {
+                return Some(true);
+            }
+            kind = "confirm_unchecked";
+            ask = if pay.amount == now.amount { format!("The payment method changed. {text}") } else { format!("The amount changed. {text}") };
+            now.was = if pay.amount == now.amount { String::new() } else { std::mem::take(&mut pay.amount) };
+            pay = now;
+        }
     }
 
     fn wait_card(&mut self, kind: &str, text: &str, r: [f64; 4]) -> Option<bool> {
+        self.wait_card_paying(kind, text, r, None)
+    }
+
+    fn wait_card_paying(&mut self, kind: &str, text: &str, r: [f64; 4], pay: Option<crate::pay::PayInfo>) -> Option<bool> {
         self.t.held += 1;
         let _ = self.ctl.take_hold();
-        (self.emit)(Event::Hold { kind: kind.to_string(), text: text.to_string(), x: r[0], y: r[1], w: r[2], h: r[3] });
-        self.state(State::Holding, text);
+        let mut kind = kind;
+        // A payment has its own line; only the dialog's question adds to it.
+        let mut about = if matches!(kind, "needs_you" | "permission") { None } else { self.about(text, r).filter(|a| pay.is_none() || !a.question.is_empty()) };
         loop {
-            if self.ctl.stopped() {
-                return None;
+            (self.emit)(Event::Hold { kind: kind.to_string(), text: text.to_string(), x: r[0], y: r[1], w: r[2], h: r[3], pay: pay.clone(), about: about.clone() });
+            self.state(State::Holding, text);
+            let go = loop {
+                if self.ctl.stopped() {
+                    return None;
+                }
+                if let Some(go) = self.ctl.take_hold() {
+                    break go;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            // The yes was to the names on the card. Something else is selected
+            // by now: that is another question.
+            if go && about.as_ref().is_some_and(|a| a.count > 0) {
+                let now = self.about(text, r);
+                if now != about {
+                    about = now;
+                    // The countdown must not answer this one, nor a second
+                    // press meant for the first.
+                    kind = "confirm_unchecked";
+                    let _ = self.ctl.take_hold();
+                    continue;
+                }
             }
-            if let Some(go) = self.ctl.take_hold() {
-                return Some(go);
-            }
-            std::thread::sleep(Duration::from_millis(20));
+            return Some(go);
         }
+    }
+
+    /// What a card is about, read from the screen when it is asked.
+    fn about(&mut self, text: &str, r: [f64; 4]) -> Option<About> {
+        // Words to type and an address say all there is to say themselves.
+        let act = ["Press ", "Click ", "Choose ", "The screen had instructions"].iter().any(|p| text.starts_with(p));
+        if !act {
+            return None;
+        }
+        let key = text.strip_prefix("Press ").filter(|k| !k.contains(' ') && safety::risky_key(k) && !k.ends_with('q'));
+        let mut a = About { deed: if key.is_some() { "delete" } else { safety::deed(text) }.into(), ..Default::default() };
+        // The dialog around a button says best what it does.
+        if key.is_none() && r[0] >= 0.0 {
+            let near = |e: &&Element| e.role == "AXStaticText" && e.name.trim_end().contains('?') && (e.x - r[0]).abs() < 420.0 && e.y < r[1] + r[3] && r[1] - e.y < 260.0;
+            a.question = self.d.elements().iter().filter(near).max_by(|p, q| p.y.total_cmp(&q.y)).map(|e| e.name.trim().chars().take(200).collect()).unwrap_or_default();
+        }
+        if a.deed.is_empty() && a.question.is_empty() {
+            return None;
+        }
+        // The list's selection is what a key deletes. A button may belong to
+        // another row, so there it counts only for Finder and for menus.
+        let list = key.is_some() || (text.starts_with("Choose ") || self.d.front_app().as_deref() == Some("Finder")) && !safety::takes_all(text);
+        if a.deed == "delete" && a.question.is_empty() && list && let Some(s) = self.d.selected() {
+            (a.items, a.count, a.place, a.mark) = (s.names, s.count, s.place, s.mark);
+        }
+        if a.place.is_empty() {
+            a.place = self.d.window_title().unwrap_or_default();
+        }
+        Some(a)
     }
 
     /// Act, then wait for the screen to answer. Returns (changed %, settle ms).
@@ -458,7 +735,7 @@ impl Run<'_> {
         let before = self.d.grab()?;
         // Game mode: what moves on its own in the next 30 ms (the game's
         // world) is not the answer to this action, so it is masked.
-        let ambient = if self.cfg.game {
+        let ambient = if self.game {
             std::thread::sleep(Duration::from_millis(30));
             Some(vision::changed_tiles(&before, &self.d.grab()?))
         } else if !self.opening && std::env::var("OXIDIVE_SETTLE_REGION").map_or(true, |v| v != "0") {
@@ -496,7 +773,7 @@ impl Run<'_> {
         };
         // Idea I (MuseDive, OXIDIVE_SETTLE3=1): up to 0.6 s for the first
         // change, 0.25 s of quiet is settled, 2.5 s at most.
-        let policy = if settle3_on() && !self.cfg.game {
+        let policy = if settle3_on() && !self.game {
             Policy { react: Duration::from_millis(600), quiet: Duration::from_millis(250), timeout: Duration::from_millis(2500), patience: policy.patience.min(Duration::from_millis(600)), ..policy }
         } else {
             policy
@@ -632,6 +909,7 @@ impl Run<'_> {
     /// look, then a fresh Accessibility search, then the local pointing model.
     /// Also returns the controls searched, for refusal hints.
     fn locate(&mut self, label: &str, aim: (f64, f64), entry: &mut Value) -> (Resolved, Vec<Element>) {
+        self.off_view.clear();
         let under = self.d.element_at(aim.0, aim.1);
         let on_target = under.as_ref().is_some_and(|u| match_score(label, &u.name) > 0);
         // Try the controls seen at the last look first, and keep the
@@ -653,11 +931,9 @@ impl Run<'_> {
                     all = self.d.elements_near(aim.0, aim.1);
                     // A control scrolled out of view has a frame off screen:
                     // clicking there would hit something else.
-                    let (sw, sh) = self.points;
-                    all.retain(|e| {
-                        let (cx, cy) = e.center();
-                        cx >= 0.0 && cy >= 0.0 && cx <= sw && cy <= sh
-                    });
+                    let (here, off): (Vec<_>, Vec<_>) = all.into_iter().partition(|e| self.on_screen(e.center()));
+                    all = here;
+                    self.off_view = off.into_iter().filter(|e| e.w > 0.0 && e.h > 0.0 && match_score(label, &e.name) == 2).collect();
                 }
                 resolve(label, aim, under.as_ref(), &all)
             }
@@ -680,6 +956,52 @@ impl Run<'_> {
         (r, all)
     }
 
+    fn on_screen(&self, (x, y): (f64, f64)) -> bool {
+        x >= 0.0 && y >= 0.0 && x <= self.points.0 && y <= self.points.1
+    }
+
+    /// `bring_into_view`, asked only when what is at the control's place is
+    /// not plainly the control itself.
+    fn into_view(&mut self, e: &crate::target::Element, at: (f64, f64)) -> View {
+        if self.on_screen(at) && self.d.element_at(at.0, at.1).is_some_and(|h| h.name == e.name && !h.name.is_empty()) {
+            return View::Seen;
+        }
+        let v = self.d.bring_into_view(e);
+        if v != View::Seen {
+            self.own_input_at = Some(Instant::now());
+        }
+        v
+    }
+
+    /// Whether typing over a field's text only added to it: what it holds now
+    /// is the old text with the new put in.
+    fn only_added(old: &str, new: &str, now: &str) -> bool {
+        !old.trim().is_empty() && !new.is_empty() && now != old && now.match_indices(new).any(|(i, _)| format!("{}{}", &now[..i], &now[i + new.len()..]) == old)
+    }
+
+    /// After typing over a field in a native app: when the old text is still
+    /// there, select it and type once more. Err holds what the field reads
+    /// when that did not help either.
+    fn replaced(&mut self, old: &str, new: &str) -> Result<std::result::Result<bool, String>> {
+        for again in [false, true] {
+            // The app may still be taking the keys in.
+            let t = Instant::now();
+            let mut now = self.d.focused_value().unwrap_or_default();
+            while now != new && t.elapsed() < Duration::from_millis(400) {
+                std::thread::sleep(Duration::from_millis(40));
+                now = self.d.focused_value().unwrap_or_default();
+            }
+            if !Self::only_added(old, new, &now) {
+                return Ok(Ok(again));
+            }
+            if again || !self.d.select_field()? {
+                return Ok(Err(now));
+            }
+            self.d.type_text(new)?;
+        }
+        Ok(Ok(true))
+    }
+
     fn glide(&self, find_ms: f64) {
         let wait = self.cfg.speed.glide_ms() as f64 - find_ms;
         if wait > 0.0 {
@@ -694,6 +1016,89 @@ impl Run<'_> {
         // (a grid of short texts) it once took ordinary tasks: its first turn
         // now carries START_GATE, and a "no" hands the task to the planner.
         std::env::var("OXIDIVE_FREE_START").map_or(true, |v| v.trim() != "0") && self.text_lane && crate::lean::free_batch().is_some() && !self.cfg.spoken && self.cfg.mode == Mode::Act && self.planner.url.starts_with("http") && self.planner.key.is_some()
+    }
+
+    /// The Gemini key for Decision 2, if there is one.
+    fn decision_key(&self) -> Option<String> {
+        self.cfg.decision_key.clone().or_else(|| self.cfg.key.clone()).or_else(|| std::env::var("GEMINI_API_KEY").ok()).filter(|k| !k.is_empty())
+    }
+
+    /// At the start of a task (Act mode): one Decision 2 pass on the task and
+    /// the first screen (or, without a Gemini key, one short question to the
+    /// planner), in the background, so the planner's first turn does not
+    /// wait. OXIDIVE_TASK_KIND=0 turns it off.
+    fn start_kind_check(&mut self, jpeg: &[u8]) {
+        if self.cfg.mode != Mode::Act || std::env::var("OXIDIVE_TASK_KIND").is_ok_and(|v| v.trim() == "0") {
+            return;
+        }
+        let (jpeg, task) = (jpeg.to_vec(), self.cfg.task.clone());
+        let (tx, rx) = std::sync::mpsc::channel();
+        if let Some(key) = self.decision_key() {
+            let url = std::env::var("OXIDIVE_DECISION_URL").unwrap_or_else(|_| crate::decision::URL.to_string());
+            std::thread::spawn(move || {
+                let _ = tx.send(crate::decision::task_kind(&url, &key, &jpeg, &task));
+            });
+        } else if self.planner.url.starts_with("http") && crate::cli_planner::parse(&self.planner.url).is_none() {
+            // No Gemini key: the planner answers the same two questions (about
+            // 1.3 s with Terra, in the background like Decision 2).
+            let (base, key, model) = (self.planner.url.clone(), self.planner.key.clone(), self.cfg.model.clone());
+            std::thread::spawn(move || {
+                let _ = tx.send(crate::http_planner::task_kind(&base, key.as_deref(), &model, &jpeg, &task));
+            });
+        } else {
+            return;
+        }
+        self.kind_rx = Some((self.grid_window.clone(), rx));
+    }
+
+    /// The start check's answer, once it is in: a task that needs look-ahead
+    /// (and is not a tile game, which the fast key lane plays) gets a planner
+    /// that thinks harder from the next turn on, for this task only (the
+    /// saved setting is not changed). The tile answer is kept for the window.
+    fn take_kind(&mut self, live: &mut Box<dyn Session>) {
+        let Some((window, rx)) = &self.kind_rx else { return };
+        let Ok(answer) = rx.try_recv() else { return };
+        let window = window.clone();
+        self.kind_rx = None;
+        let kind = match answer {
+            Ok(k) => k,
+            Err(e) => {
+                eprintln!("task kind check: {e:#}");
+                return;
+            }
+        };
+        let tile = kind.tile_game >= 0.5;
+        if !window.is_empty() {
+            self.tile_game.insert(window, tile);
+        }
+        if let Some(effort) = raised_effort(&self.cfg.reasoning, kind, tile) {
+            if live.set_reasoning(&effort) {
+                self.state(State::Thinking, &format!("Thinking harder ({effort}): this task needs looking ahead"));
+                self.effort_raised = Some(effort);
+            }
+        }
+    }
+
+    /// Whether the grid's window is a tile game for the key lane: Decision 2
+    /// once a window (asked at the start, or now with this screen), or,
+    /// without a Gemini key, a grid of numbers only.
+    fn tile_game_here(&mut self) -> bool {
+        let window = self.grid_window.clone();
+        if let Some(&t) = self.tile_game.get(&window) {
+            return t;
+        }
+        let numbers = self.grid_now.as_deref().is_some_and(numbers_grid);
+        let Some(key) = self.decision_key().filter(|_| std::env::var("OXIDIVE_TASK_KIND").map_or(true, |v| v.trim() != "0")) else { return numbers };
+        let url = std::env::var("OXIDIVE_DECISION_URL").unwrap_or_else(|_| crate::decision::URL.to_string());
+        let t = match self.look().map_err(anyhow::Error::from).and_then(|jpeg| crate::decision::task_kind(&url, &key, &jpeg, &self.cfg.task)) {
+            Ok(k) => k.tile_game >= 0.5,
+            Err(e) => {
+                eprintln!("tile game check: {e:#}");
+                numbers
+            }
+        };
+        self.tile_game.insert(window, t);
+        t
     }
 
     /// The text lane: the grid in the front window now, read from that
@@ -954,11 +1359,40 @@ impl Run<'_> {
     }
 
     fn execute(&mut self, call: &FnCall, think_ms: f64) -> Result<Next> {
+        // Answering a system dialog is the user's. Only a click meant for its
+        // Allow opens the way, under bypass (see "click"); the desktop asks
+        // right before it sends.
+        if let Some(g) = self.d.guard() {
+            g.dialogs_ok = false;
+            g.refused = None;
+        }
+        if let Some(g) = self.d.guard() {
+            let _ = g.check_tool(&call.name);
+        }
+        self.before_tool(&call.name);
+        let barred = self.d.guard().is_some_and(|g| g.refused.is_some());
+        let r = if barred { Ok(Next::Failed(json!({"ok": false}))) } else { self.execute_call(call, think_ms) };
+        let refused = self.d.guard().and_then(|g| {
+            g.dialogs_ok = false;
+            g.refused.take()
+        });
+        Ok(match refused {
+            None => return r,
+            Some(crate::guard::Refused::Dialog(who)) => {
+                self.state(State::Acting, self.tell("macOS đang hỏi bạn một điều: bạn trả lời nhé", "macOS is asking you something: please answer it"));
+                Next::Failed(json!({"ok": false, "error": format!("not done: a macOS dialog ({who}) is on the screen, and only the user answers it. Call ask_user and ask them to answer it, then go on")}))
+            }
+            Some(crate::guard::Refused::LeftGame(who)) => Next::Failed(json!({"ok": false, "error": format!("play stopped: {who} came to the front, not the game's window. The keys are up")})),
+            Some(crate::guard::Refused::Outside(who)) => Next::End(Outcome::Stopped, format!("Stopped: this test copy may act only on its test window ({who})")),
+        })
+    }
+
+    fn execute_call(&mut self, call: &FnCall, think_ms: f64) -> Result<Next> {
         self.opening = false;
         // type_text with a label: click that field first, then type. One
         // call instead of two for every field of a form.
         if call.name == "type_text" && a_label(&call.args).is_some() {
-            let click = FnCall { id: call.id.clone(), name: "click".into(), args: json!({"label": call.args["label"], "x": call.args["x"], "y": call.args["y"]}) };
+            let click = FnCall { id: call.id.clone(), name: "click".into(), args: json!({"label": call.args["label"], "x": call.args["x"], "y": call.args["y"], "for_typing": true}) };
             match self.execute(&click, think_ms)? {
                 Next::Ok(_) => {}
                 other => return Ok(other),
@@ -1088,6 +1522,8 @@ impl Run<'_> {
                 return Ok(Next::Failed(v));
             }
         }
+        // The controls as the planner saw them, before the click changes them.
+        let seen = (!self.cfg.control_log.is_empty() && call.name == "click" && self.cfg.mode == Mode::Act && self.private().is_none()).then(|| self.cached.clone());
         let next = self.execute_inner(call, a, &mut entry)?;
         if let Some(c) = self.cmd_to_act.take() {
             entry["cmd_to_act_ms"] = json!(c.round());
@@ -1111,6 +1547,29 @@ impl Run<'_> {
             }
         }
         let mut next = next;
+        // What the last keys did to the text of the focused field.
+        let (mut edited, mut shorter) = (false, false);
+        if matches!(call.name.as_str(), "key" | "type_text") && !self.game && matches!(next, Next::Ok(_)) {
+            let now = self.d.focused_value().map(|t| {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                t.hash(&mut h);
+                (t.len(), h.finish())
+            });
+            if let (Some(was), Some(now)) = (self.text_after, now) {
+                edited = was != now;
+                shorter = now.0 < was.0;
+            }
+            self.text_after = now;
+        } else {
+            self.text_after = None;
+        }
+        if let Next::Ok(v) = &mut next
+            && edited
+            && v["screen_changed_percent"].as_f64().is_some_and(|c| c < 0.5)
+        {
+            v["text_changed"] = json!(true);
+        }
         // Stuck: the same action three times in a row with the screen not
         // changing. With no action limit, this is what ends a run that goes
         // nowhere.
@@ -1119,15 +1578,18 @@ impl Run<'_> {
             // Arrow keys in a key-played game (2048) repeat on purpose; a move
             // that did nothing gets a hint instead of ending the game.
             let arrow = call.name == "key" && is_move_key(a["combo"].as_str().unwrap_or(""));
-            if !self.cfg.game && !arrow && !matches!(call.name.as_str(), "wait" | "read_text" | "draw" | "ask_user") {
+            if !self.game && !arrow && !matches!(call.name.as_str(), "wait" | "read_text" | "draw" | "ask_user" | "files") {
                 let sig = format!("{}{}", call.name, a);
                 // "Nothing changed" is judged inside the app's own windows:
                 // another app animating (a video, a chat streaming) must not
                 // hide that this one is going nowhere.
                 // Only actions that barely changed the screen count: a game
                 // of 2048 repeats its four keys and moves every time.
-                let small = v["screen_changed_percent"].as_f64().is_none_or(|c| c < 3.0);
-                let still = v["screen_changed_percent"].as_f64().is_some_and(|c| c < 0.5) || self.window_unchanged();
+                let little = v["screen_changed_percent"].as_f64().is_none_or(|c| c < 3.0);
+                let still = !edited && (v["screen_changed_percent"].as_f64().is_some_and(|c| c < 0.5) || self.window_unchanged());
+                // Backspace that takes letters away is working, however often
+                // it is pressed. It ends by itself when the text is gone.
+                let deleting = shorter && call.name == "key" && is_delete_key(a["combo"].as_str().unwrap_or(""));
                 if still && self.last_sig.as_deref() == Some(sig.as_str()) {
                     self.repeats += 1;
                 } else {
@@ -1136,7 +1598,7 @@ impl Run<'_> {
                 // The same action again and again with small changes each
                 // time (a scroll bar flashing) is going nowhere too: say so
                 // at 4, stop at 10.
-                if self.last_sig.as_deref() == Some(sig.as_str()) {
+                if !deleting && self.last_sig.as_deref() == Some(sig.as_str()) {
                     self.same_in_a_row += 1;
                 } else {
                     self.same_in_a_row = 0;
@@ -1155,6 +1617,7 @@ impl Run<'_> {
                 }
                 // A loop: the same action 4 times among the last 12 (with
                 // others in between) is a warning; 6 times ends the task.
+                let small = little && !deleting;
                 self.recent_sigs.push_back(if small { sig.clone() } else { String::new() });
                 if self.recent_sigs.len() > 12 {
                     self.recent_sigs.pop_front();
@@ -1257,6 +1720,17 @@ impl Run<'_> {
             }
         }
         entry["result"] = result;
+        if let Some(seen) = seen {
+            let app = entry["app"].as_str().unwrap_or("").to_string();
+            if !safety::is_excluded(&app, &self.cfg.excluded_apps) {
+                // A spoken task has no text of its own: the words this Mac heard.
+                let heard = self.ctl.partial();
+                let task = if self.cfg.task.trim().is_empty() { heard } else { self.cfg.task.clone() };
+                let row = crate::control_log::row(&task, &app, &seen, self.points, &entry);
+                // Never in the way of the task: a full disk only loses the line.
+                let _ = crate::control_log::append(std::path::Path::new(&self.cfg.control_log), &row);
+            }
+        }
         (self.emit)(Event::Step { entry });
         Ok(next)
     }
@@ -1318,6 +1792,17 @@ impl Run<'_> {
                 // A row number from visible_controls names the control
                 // exactly: no guess at a point, no name to match.
                 let row = a["row"].as_u64().and_then(|n| self.rows.get((n as usize).checked_sub(1)?)).cloned();
+                // A row whose name is not the label the planner gave (row
+                // numbers shift when a board or list changes: "c3" sent with
+                // the row of b3) is not trusted: the label is.
+                let row = row.filter(|e| {
+                    let (l, n) = (label.trim().to_lowercase(), e.name.trim().to_lowercase());
+                    let fits = l.is_empty() || l == n || if l.chars().count() <= 3 { n.split(|c: char| !c.is_alphanumeric()).any(|w| w == l) } else { n.contains(&l) || l.contains(&n) || match_score(&label, &e.name) > 0 };
+                    if !fits {
+                        entry["row_mismatch"] = json!(e.name);
+                    }
+                    fits
+                });
                 let label = match &row {
                     Some(e) if label.trim().is_empty() => e.name.clone(),
                     _ => label,
@@ -1339,7 +1824,16 @@ impl Run<'_> {
                         entry["row"] = a["row"].clone();
                         (Resolved::Click { x, y, what: e.describe(), how: "row", verified: true, el: Some(e) }, Vec::new())
                     }
-                    None => self.locate(&label, aim, entry),
+                    None => match self.locate(&label, aim, entry) {
+                        // Nothing by that name in view, but one in a list
+                        // that has scrolled it off the screen.
+                        (r, all) if mode == Mode::Act && self.off_view.len() == 1 && !matches!(r, Resolved::Click { verified: true, .. }) => {
+                            let e = self.off_view.remove(0);
+                            let (x, y) = e.center();
+                            (Resolved::Click { x, y, what: e.describe(), how: "found by name, scrolled out of view", verified: true, el: Some(e) }, all)
+                        }
+                        found => found,
+                    },
                 };
                 let find = ms(t.elapsed());
                 self.t.find += find;
@@ -1356,12 +1850,31 @@ impl Run<'_> {
                     }
                     Resolved::Click { x, y, what, how, verified, el } => (x, y, what, how, verified, el),
                 };
+                // A row that its list has scrolled out of view still has a
+                // place, over or under the list: scroll it there first.
+                let (x, y, el) = match el {
+                    Some(e) if mode == Mode::Act && how != "on target" && e.w * e.h < 40_000.0 => match self.into_view(&e, (x, y)) {
+                        View::Seen if self.on_screen((x, y)) => (x, y, Some(e)),
+                        View::Moved(n) if self.on_screen(n.center()) => {
+                            entry["scrolled_into_view"] = json!(true);
+                            let (x, y) = n.center();
+                            (x, y, Some(n))
+                        }
+                        _ => {
+                            entry["out_of_view"] = json!(true);
+                            return Ok(self.refuse(&label, format!("{label} is scrolled out of view"), format!("not clicked: {label} is scrolled out of view and could not be brought into view. Scroll the list or page it is in with scroll, then look again.")));
+                        }
+                    },
+                    el => (x, y, el),
+                };
                 // Jarhead trick B: before a click on a control found by name,
                 // check that the control is what a click there would reach (a
                 // sheet, a popover or another app may cover it). If not, look
                 // again once; still covered, do not click.
                 let (x, y, what, how, verified, el) = match &el {
-                    Some(e) if click_check_on() && mode == Mode::Act && how != "on target" && self.d.hit_ok(x, y, e) == Some(false) => {
+                    // Not for a large area (a game canvas, a picture): what lies
+                    // on it (a Play button over a game) is what the click is for.
+                    Some(e) if click_check_on() && mode == Mode::Act && how != "on target" && e.w * e.h < 40_000.0 && self.d.hit_ok(x, y, e) == Some(false) => {
                         entry["hit_check"] = json!("covered");
                         let mut fresh = self.d.elements_near(x, y);
                         let (sw, sh) = self.points;
@@ -1386,6 +1899,29 @@ impl Run<'_> {
                 if safety::inside(&self.ctl.own_rects(), x, y) {
                     return Ok(self.refuse(&label, "That is Oxidive's own control".into(), "not clicked: that is Oxidive's own control, which only the user can press".into()));
                 }
+                // NOCA's observation-bound click, for a click nothing could
+                // name (aim only, the local pointing model): the window on
+                // top at that point must be the front app's. Another app's
+                // window or a notification banner there would take the
+                // click. Logged always; refuses with OXIDIVE_POINT_CHECK=1.
+                if el.is_none() && mode == Mode::Act && y > 30.0
+                    && let Some(top) = self.d.top_window_at(x, y)
+                {
+                    entry["top_window"] = json!({"owner": top.owner, "layer": top.layer, "front": top.front});
+                    if !top.skipped_overlay.is_empty() {
+                        entry["top_window"]["skipped_overlay"] = json!(top.skipped_overlay);
+                    }
+                    if covers_click(&top) {
+                        entry["point_check"] = json!("covered");
+                        if point_check_on() {
+                            self.t.point_refusals += 1;
+                            return Ok(self.refuse(&label, format!("{label} is covered"), format!(
+                                "not clicked: at that point {}'s window is on top, not the app you work in, so the click would land there. Close or move what covers it, bring the right app forward with open_app, or look again.",
+                                top.owner
+                            )));
+                        }
+                    }
+                }
                 let (name, role, rect) = match &el {
                     Some(e) => (e.name.clone(), e.role.clone(), [e.x, e.y, e.w, e.h]),
                     None => (String::new(), String::new(), [x - 12.0, y - 12.0, 24.0, 24.0]),
@@ -1394,6 +1930,19 @@ impl Run<'_> {
                 let mut verdict = safety::click_verdict(&label, &name, &role, verified, self.cfg.strict);
                 if self.cfg.confirm_all && verdict == Verdict::Free {
                     verdict = Verdict::Hold(format!("Click “{shown}”"));
+                }
+                // Nothing here could read the button: the task's words, or
+                // the planner, who sees the picture, say what it may do.
+                let typing = a["for_typing"].as_bool() == Some(true);
+                let blind = !verified && !right && !typing && (a["commits"].as_bool() == Some(true) || crate::pay::orders(&self.cfg.task));
+                if blind && verdict == Verdict::Free {
+                    verdict = Verdict::Hold(self.tell(&format!("Bấm “{shown}”? Tôi không đọc được nút này, nó có thể đặt hàng hoặc trả tiền"), &format!("Click “{shown}”? I cannot read this button; it may order or pay")));
+                }
+                // Not a field, a tick box or a row that only bears such a name.
+                let holds_state = matches!(role.as_str(), "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField" | "AXCheckBox" | "AXRadioButton" | "AXSwitch" | "AXPopUpButton" | "AXRow" | "AXHeading" | "AXTab");
+                let commits = !right && !typing && !holds_state && (a["commits"].as_bool() == Some(true) || self.commits(&[&label, &name]));
+                if mode == Mode::Act && self.repeats_commit(Some((x, y)), commits) {
+                    return Ok(Next::Failed(self.not_again()));
                 }
                 if verdict == Verdict::Free && mode == Mode::Act && (safety::plain_commit(&label) || safety::plain_commit(&name)) && self.risky_click(&shown, (x, y), &all, entry) {
                     verdict = Verdict::Hold(format!("Click “{shown}”"));
@@ -1425,8 +1974,65 @@ impl Run<'_> {
                     Mode::DryRun => Ok(Next::Ok(json!({"ok": true, "dry_run": true, "would_click": what, "how": how, "verified": verified, "would_hold": matches!(verdict, Verdict::Hold(_))}))),
                     Mode::Guide => Ok(Next::Ok(self.wait_for_user_click(&caption, rect)?)),
                     Mode::Act => {
-                        if let Verdict::Hold(text) = &verdict {
-                            match self.wait_hold(text, rect, verified) {
+                        // A privacy or security prompt (a system helper's
+                        // dialog, or a button that grants access the task
+                        // did not ask for): the user answers it, unless bypass
+                        // is on (the user's choice: Tien, 2026-12-21). Every
+                        // prompt answered under bypass is written to the run
+                        // log with its owner and button, so it can be checked.
+                        // Chrome asking to allow Oxidive's own link: never
+                        // dismissed by the model (the page tools would be
+                        // lost for the whole Chrome session); Allow goes by
+                        // the permission rule below.
+                        let low = |t: &str| t.trim().trim_end_matches(['.', '?', '!']).to_lowercase();
+                        let dismiss = |t: &str| matches!(low(t).as_str(), "cancel" | "deny" | "dont allow" | "don't allow" | "block" | "not now" | "hủy" | "huỷ" | "không cho phép");
+                        let answers = dismiss(&label) || dismiss(&name) || low(&label) == "allow" || low(&name) == "allow";
+                        let says = |els: &[crate::target::Element]| els.iter().any(|e| e.name.to_lowercase().contains("remote debugging"));
+                        let link_prompt = answers && (says(&all) || says(&self.cached) || says(&self.d.elements()));
+                        if link_prompt && (dismiss(&label) || dismiss(&name)) {
+                            return Ok(self.refuse(&label, "Chrome's link prompt is the user's".into(), "not clicked: this is Chrome asking to allow Oxidive's own link (remote debugging). Never dismiss it: leave it to the user and go on with the task, or ask the user to answer it.".into()));
+                        }
+                        let owner = self.d.owner_at(x, y).unwrap_or_default();
+                        let grants = safety::grants_access(&label) || safety::grants_access(&name) || (link_prompt && (low(&label) == "allow" || low(&name) == "allow"));
+                        let prompt = (safety::system_prompt_owner(&owner) && owner != self.d.front_app().unwrap_or_default()) || (grants && !safety::task_grants(&self.cfg.task));
+                        let system = safety::system_dialog(&owner);
+                        // Bypass presses Allow on purpose, and nothing else on
+                        // a system dialog; never when it is about Oxidive or
+                        // Claude, or when what it is about cannot be read.
+                        let mine = |t: &str| safety::own_permission(t);
+                        let theirs = system && {
+                            let near = self.d.elements_near(x, y);
+                            let text: Vec<&str> = near.iter().filter(|e| e.role != "AXButton").map(|e| e.name.trim()).filter(|n| !n.is_empty()).collect();
+                            !grants || text.is_empty() || near.iter().any(|e| mine(&e.name))
+                        };
+                        // Their switches in the privacy settings, too.
+                        let switch = safety::system_prompt_owner(&owner) && matches!(role.as_str(), "AXCheckBox" | "AXSwitch") && (mine(&label) || mine(&name));
+                        if prompt && self.bypass() && !theirs && !switch {
+                            if system && let Some(g) = self.d.guard() {
+                                g.dialogs_ok = true;
+                            }
+                            let who = if owner.is_empty() { "the app".to_string() } else { owner.clone() };
+                            entry["permission_prompt"] = json!({"owner": who, "button": shown, "answered": "auto-allowed (bypass is on)"});
+                            self.t.held += 1;
+                            self.state(State::Acting, format!("Allowing a permission prompt of {who}: “{shown}” (bypass is on)"));
+                        } else if system || switch {
+                            // Not even with a card: the user's own click there
+                            // is as quick, and it is theirs.
+                            entry["permission_prompt"] = json!({"owner": owner, "button": shown, "answered": "left to the user"});
+                            if let Some(g) = self.d.guard() {
+                                g.refused = Some(crate::guard::Refused::Dialog(owner));
+                            }
+                            return Ok(Next::Failed(json!({"ok": false})));
+                        } else if prompt {
+                            entry["permission_prompt"] = json!({"owner": if owner.is_empty() { "the app".to_string() } else { owner.clone() }, "button": shown, "answered": "asked the user"});
+                            let text = format!("A permission prompt asks for access. Click “{shown}”?");
+                            match self.wait_card("permission", &text, rect) {
+                                None => return Ok(Next::End(Outcome::Stopped, "Stopped".into())),
+                                Some(false) => return Ok(Next::Failed(json!({"ok": false, "error": "the user did not allow it: leave permission prompts to the user and go on with the task"}))),
+                                Some(true) => {}
+                            }
+                        } else if let Verdict::Hold(text) = &verdict {
+                            match self.wait_click(text, &[&label, &name], rect, verified) {
                                 None => return Ok(Next::End(Outcome::Stopped, "Stopped".into())),
                                 Some(false) => return Ok(Next::Failed(json!({"ok": false, "error": "the user said no to this action"}))),
                                 Some(true) => {}
@@ -1447,6 +2053,7 @@ impl Run<'_> {
                         let page_field = is_browser(&app) && matches!(role.as_str(), "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField");
                         let background = self.cfg.background && !needs_real_input(&app) && !page_field;
                         let mut by_ax = false;
+                        let pressing = if commits || blind { self.before_commit(&shown, Some((x, y)), verified, !commits) } else { None };
                         let fancy = button == "middle" || !mods.is_empty();
                         let plain = !right && count == 1 && !fancy;
                         let (changed, settle) = self.act(at, self.policy, |d| {
@@ -1489,7 +2096,9 @@ impl Run<'_> {
                         entry["pointer_after"] = json!(self.d.cursor());
                         entry["settle_ms"] = json!(settle.round());
                         entry["reaction_ms"] = json!(self.last_reaction.map(|r| r.round()));
-                        Ok(Next::Ok(json!({"ok": true, "clicked": what, "how": how, "verified": verified, "screen_changed_percent": round1(changed)})))
+                        let mut result = json!({"ok": true, "clicked": what, "how": how, "verified": verified, "screen_changed_percent": round1(changed)});
+                        self.after_commit(pressing, &mut result);
+                        Ok(Next::Ok(result))
                     }
                 }
             }
@@ -1699,6 +2308,19 @@ impl Run<'_> {
                         entry["raised_window"] = json!(focused.is_some());
                     }
                 }
+                // Typing on a web page with no field focused (the focus left the
+                // field after Return): when the page has one text field only,
+                // put the cursor in it first. Run a4 lost a typed chess move so.
+                if typing && mode == Mode::Act && is_browser(&self.d.front_app().unwrap_or_default()) && focused.as_ref().is_none_or(|e| e.role == "AXWebArea" || !crate::target::editable(e)) {
+                    let fields: Vec<Element> = self.d.window_elements().into_iter().filter(crate::target::page_field).collect();
+                    if let [f] = fields.as_slice() {
+                        let (cx, cy) = f.center();
+                        let ok = self.d.focus_field(cx, cy).unwrap_or(false) || self.d.click(cx.round() as i32, cy.round() as i32).is_ok();
+                        std::thread::sleep(Duration::from_millis(60));
+                        focused = self.d.focused();
+                        entry["focused_only_field"] = json!(if ok { f.describe() } else { "failed".into() });
+                    }
+                }
                 // A one-letter shortcut (Excalidraw's "r") while a browser's
                 // address bar has the focus would be typed into the address:
                 // give the page the focus first.
@@ -1707,6 +2329,34 @@ impl Run<'_> {
                     focused = self.d.focused();
                 }
                 let mut verdict = if typing { safety::type_verdict(focused.as_ref().map_or("", |e| e.role.as_str()), &v) } else { safety::key_verdict(&v) };
+                // A key can press a button too: the one with the focus, or
+                // the one Return stands for in its form or window. It asks
+                // what a click on that button asks.
+                let t = Instant::now();
+                let button = self.key_button(&v, typing, focused.as_ref(), entry);
+                entry["key_check_ms"] = json!(round1(ms(t.elapsed())));
+                if let (Some(b), false) = (&button, matches!(verdict, Verdict::Refuse(_))) {
+                    let shown = safety::short(&b.name).to_string();
+                    entry["presses"] = json!(shown);
+                    verdict = Verdict::Hold(if b.role == UNSEEN { format!("Press {shown}") } else { format!("Click “{shown}”") });
+                    if mode == Mode::Act && self.cfg.injection_guard && self.injected && safety::risky(&b.name) {
+                        let text = format!("The screen had instructions written for an AI. Click “{shown}”? Check that this is what you asked for.");
+                        match self.wait_card("injection", &text, [b.x, b.y, b.w, b.h]) {
+                            Some(true) => verdict = Verdict::Free,
+                            Some(false) => return Ok(Next::Failed(json!({"ok": false, "error": "the user said no: this may have come from text on screen, not from the user"}))),
+                            None => return Ok(Next::End(Outcome::Stopped, "Stopped".into())),
+                        }
+                    }
+                }
+                // Unseen: a browser that says nothing about its page.
+                let commits = match &button {
+                    Some(b) if b.role == UNSEEN => self.commits(&["OK"]),
+                    Some(b) => self.commits(&[&b.name]),
+                    None => false,
+                };
+                if mode == Mode::Act && self.repeats_commit(None, commits) {
+                    return Ok(Next::Failed(self.not_again()));
+                }
                 if self.cfg.confirm_all && verdict == Verdict::Free {
                     verdict = Verdict::Hold(if typing { format!("Type “{}”", v.trim_end()) } else { format!("Press {v}") });
                 }
@@ -1715,7 +2365,7 @@ impl Run<'_> {
                     return Ok(self.refuse(&label, format!("I won't type there: {why}"), format!("not typed: {why}")));
                 }
                 let caption = if typing { format!("Type “{}”", v.trim_end()) } else { format!("Press {v}") };
-                let r = match (&focused, typing) {
+                let r = match (button.as_ref().or(focused.as_ref()), typing || button.is_some()) {
                     (Some(e), true) => [e.x, e.y, e.w, e.h],
                     _ => [-1.0, -1.0, 0.0, 0.0],
                 };
@@ -1725,7 +2375,8 @@ impl Run<'_> {
                     Mode::Guide => Ok(Next::Ok(self.wait_for_user(&caption)?)),
                     Mode::Act => {
                         if let Verdict::Hold(text) = &verdict {
-                            match self.wait_hold(text, r, true) {
+                            let names: Vec<&str> = button.iter().filter(|b| b.role != UNSEEN).map(|b| b.name.as_str()).collect();
+                            match self.wait_click(text, &names, r, true) {
                                 None => return Ok(Next::End(Outcome::Stopped, "Stopped".into())),
                                 Some(false) => return Ok(Next::Failed(json!({"ok": false, "error": "the user said no to this action"}))),
                                 Some(true) => {}
@@ -1744,13 +2395,21 @@ impl Run<'_> {
                             entry["replace_ignored"] = json!("the focused element is not a one-line field");
                         }
                         // Web pages ignore text set through Accessibility: keys.
-                        let background = self.cfg.background && !needs_real_input(&app) && !is_browser(&app);
+                        let takes_ax = !needs_real_input(&app) && !is_browser(&app) && !is_terminal(&app) && !self.ax_deaf.contains(&app);
+                        let background = self.cfg.background && takes_ax;
+                        // In a native document also short words and several lines:
+                        // typed key by key, macOS offers a correction after each
+                        // word and the next Return takes it ("apple" became
+                        // "Apple"). Line ends at the very end stay a real Return,
+                        // which may send or run something.
+                        let lines = v.trim_end_matches('\n');
+                        let in_document = focused.as_ref().is_some_and(|e| e.role == "AXTextArea") && lines.trim().chars().count() >= 2;
                         // Text of a few words goes straight into a native app's
                         // text field through Accessibility in the foreground too,
                         // instead of key by key (cua-driver sets fields directly).
                         // Measured: the typing scenarios 8/8 either way, TextEdit
                         // 14 s to 9 s, a save dialog 65 s to 35 s. OXIDIVE_AX_TYPE=0 turns it off.
-                        let ax_type = typing && std::env::var("OXIDIVE_AX_TYPE").map_or(true, |v| v != "0") && !needs_real_input(&app) && !is_browser(&app) && v.chars().count() >= 8 && !v.contains('\n');
+                        let ax_type = typing && std::env::var("OXIDIVE_AX_TYPE").map_or(true, |v| v != "0") && takes_ax && ((v.chars().count() >= 8 && !v.contains('\n')) || in_document);
                         // A game move (an arrow key) shows within a short
                         // animation: wait less for it than for a window.
                         let arrow = !typing && matches!(v.trim().to_lowercase().as_str(), "up" | "down" | "left" | "right" | "space" | "w" | "a" | "s" | "d");
@@ -1763,21 +2422,45 @@ impl Run<'_> {
                         if by_grid {
                             entry["grid_settle"] = json!(true);
                         }
+                        // A native field is selected through Accessibility: in an
+                        // app without an Edit menu Cmd+A selects nothing, and the
+                        // new name went behind the old one in a save panel.
+                        let native = replace && !is_browser(&app);
+                        let old = if native { self.d.focused_value().unwrap_or_default() } else { String::new() };
+                        let pressing = if commits { self.before_commit(&button.as_ref().filter(|b| b.role != UNSEEN).map_or(v.clone(), |b| safety::short(&b.name)), None, button.as_ref().is_some_and(|b| b.role != UNSEEN), false) } else { None };
+                        // Undo takes out exactly what this typing put in. An
+                        // app joins typed runs into one step of its own Undo,
+                        // the ones of earlier tasks and the user's own too.
+                        let in_text = typing && app != "Finder" && !needs_real_input(&app) && !is_browser(&app) && focused.as_ref().is_some_and(|e| e.role.contains("Text") || e.role == "AXComboBox");
+                        let before = if in_text { self.d.focused_value().filter(|t| t.len() <= UNDO_TEXT) } else { None };
+                        let mut deaf = false;
                         let pressed = if by_grid {
                             self.key_by_grid(&v)
                         } else {
                             self.act((-9999, -9999), policy, |d| {
-                            if replace {
+                            if replace && !(native && d.select_field()?) {
                                 d.key("cmd+a")?;
                             }
                             // Background typing goes straight into the focused
                             // field; keystrokes only if it will not take it.
-                            if typing && (background || ax_type) && d.ax_insert(&v)? {
+                            if ax_type && in_document && !background && !deaf && ax_insert_seen(d, lines, &mut deaf)? {
+                                for _ in lines.len()..v.len() {
+                                    d.key("return")?;
+                                }
+                                return Ok(());
+                            }
+                            if typing && (background || ax_type) && !deaf && ax_insert_seen(d, &v, &mut deaf)? {
                                 return Ok(());
                             }
                             if typing { d.type_text(&v) } else { d.key(&v) }
                             })
                         };
+                        if deaf {
+                            self.ax_deaf.insert(app.clone());
+                            entry["typed_by_keys"] = json!("the app took the text through Accessibility and did not show it");
+                        }
+                        // Its field says it is empty whatever it holds.
+                        let mute = typing && self.ax_deaf.contains(&app) && self.d.focused_value().is_none_or(|t| t.trim().is_empty());
                         if arrow {
                             self.moves_sent += 1;
                         }
@@ -1785,9 +2468,15 @@ impl Run<'_> {
                             Ok(r) => r,
                             Err(e) => return Ok(Next::Failed(json!({"ok": false, "error": format!("{e:#}")}))),
                         };
-                        if typing {
+                        if typing && app == "Finder" {
+                            // A path or a search there is nothing to undo, and
+                            // Finder's Undo would put back the user's own last
+                            // move or delete.
+                            self.t.undo_partial = true;
+                        } else if typing {
                             // Apps undo a typed run in one step, in the window it went to.
-                            self.t.undo.insert(0, UndoStep::Keys { app: app.clone(), combo: "cmd+z".into(), window });
+                            let text = before.and_then(|before| self.d.focused_value().filter(|t| t.len() <= UNDO_TEXT && *t != before).map(|after| Typed { before, after }));
+                            self.t.undo.insert(0, UndoStep::Keys { app: app.clone(), combo: "cmd+z".into(), window, text });
                         } else if safety::risky_key(&v) || v.contains("return") || v.contains("enter") {
                             self.t.undo_partial = true;
                         }
@@ -1797,12 +2486,24 @@ impl Run<'_> {
                         }
                         entry["settle_ms"] = json!(settle.round());
                         entry["reaction_ms"] = json!(self.last_reaction.map(|r| r.round()));
+                        if native {
+                            match self.replaced(&old, &v)? {
+                                Ok(again) => {
+                                    if again {
+                                        entry["replaced_again"] = json!(true);
+                                    }
+                                }
+                                // Ends this reply: Return would save the wrong name.
+                                Err(now) => return Ok(Next::Failed(json!({"ok": false, "field_now_reads": now.chars().take(160).collect::<String>(), "error": format!("the old text is still in the field: it reads “{}”, not “{}”. Clear the field first, check what it reads, and only then press return or a button", safety::short(&now), safety::short(&v))}))),
+                            }
+                        }
                         // Shortcuts keeps a new name only after Return.
                         if typing && replace && app == "Shortcuts" && focused.as_ref().is_some_and(|e| e.name.contains("Name")) {
                             let _ = self.d.key("return");
                             entry["pressed_return"] = json!(true);
                         }
                         let mut result = json!({"ok": true, "screen_changed_percent": round1(changed)});
+                        self.after_commit(pressing, &mut result);
                         // Typing that went nowhere: nothing that takes text had
                         // the focus and the screen barely moved (a new document
                         // whose window was not focused yet).
@@ -1830,7 +2531,7 @@ impl Run<'_> {
                         // Did the text go in? Read the focused field back: a
                         // click that missed the field leaves it empty, and the
                         // model would press Search and call it done.
-                        if typing && v.trim().chars().count() >= 2 && !v.contains('\n') && !v.contains('\t') {
+                        if typing && v.trim().chars().count() >= 2 && (!v.contains('\n') || (in_document && !v.ends_with('\n'))) && !v.contains('\t') {
                             let now = self.d.focused();
                             let norm = |t: &str| t.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect::<String>();
                             let field = now.as_ref().is_some_and(|e| matches!(e.role.as_str(), "AXTextField" | "AXComboBox" | "AXSearchField" | "AXTextArea"));
@@ -1849,7 +2550,10 @@ impl Run<'_> {
                             } else {
                                 browser && now.as_ref().map_or(true, |e| e.role == "AXWebArea")
                             };
-                            if missing {
+                            if missing && mute && !in_address {
+                                result["note"] = json!(format!("{app} does not report what its field holds: check in the new screenshot that the text is there, once"));
+                                self.typed_missing = None;
+                            } else if missing {
                                 result["warning"] = json!(if in_address {
                                     format!("the text went into the browser's address bar, not into “{}” (put back with Escape). Click that field by its name and type again", self.last_field.clone().unwrap_or_default())
                                 } else if field {
@@ -1997,7 +2701,7 @@ impl Run<'_> {
                     Some(true) => {
                         // The user had the mouse: forget where we left it.
                         self.pointer = None;
-                        let reply = self.ctl.take_said().join(" ");
+                        let reply = self.added(&q).join(" ");
                         let mut r = json!({"ok": true, "note": "the user says they are done; look at the new screenshot before going on"});
                         if !reply.is_empty() {
                             r["user_says"] = json!(reply);
@@ -2028,6 +2732,38 @@ impl Run<'_> {
                     std::thread::sleep(Duration::from_millis(500));
                 }
                 Ok(Next::Ok(json!({"ok": false, "appeared": false, "note": format!("{want:?} did not appear in {} s", limit.as_secs())})))
+            }
+            "files" => {
+                self.t.file_calls += 1;
+                let listing = a["op"].as_str() == Some("list");
+                if mode != Mode::Act && !listing {
+                    return Ok(Next::Ok(json!({"ok": true, "dry_run": true})));
+                }
+                if !crate::files::on() || self.private().is_some() || safety::is_excluded("Finder", &self.cfg.excluded_apps) {
+                    return Ok(Next::Failed(json!({"ok": false, "error": "not done: the user's settings keep Oxidive away from files here"})));
+                }
+                if !listing {
+                    self.state(State::Acting, self.tell("Đang sắp xếp file", "Working on files"));
+                }
+                let ctl = self.ctl;
+                let mut undo = Vec::new();
+                let Some(root) = self.d.files_root() else {
+                    return Ok(Next::Failed(json!({"ok": false, "error": "not done: there are no files here"})));
+                };
+                let r = crate::files::run(a, &root, &|| ctl.stopped(), &mut |b| self.ask_files(b), &mut undo);
+                if ctl.stopped() && undo.is_empty() && r.is_err() {
+                    return Ok(Next::End(Outcome::Stopped, "Stopped".into()));
+                }
+                self.t.undo.splice(0..0, undo.into_iter().rev());
+                Ok(match r {
+                    Ok((v, said)) => {
+                        if !said.is_empty() {
+                            self.t.files.push(said);
+                        }
+                        Next::Ok(v)
+                    }
+                    Err(e) => Next::Failed(json!({"ok": false, "error": format!("{e:#}")})),
+                })
             }
             "clipboard" => {
                 let write = a["text"].as_str();
@@ -2082,28 +2818,59 @@ impl Run<'_> {
             }
             "done" => {
                 let summary = a["summary"].as_str().unwrap_or("").to_string();
+                if mode == Mode::Act && self.answered_late() {
+                    return Ok(Next::Failed(json!({"ok": false, "error": "not yet: the screen has changed since you last looked. Look again, then call done and say what it shows now. Do not press the button again."})));
+                }
+                // NOCA's evidence-gated completion: one {label, expect} per
+                // part of the request, each read back by Oxidive. All of
+                // them showing is the proof, so the part-by-part bounce and
+                // the screen check are skipped; any part missing goes back
+                // with what the screen really reads there.
+                let mut evidenced = false;
+                if mode == Mode::Act
+                    && evidence_on()
+                    && let Some(parts) = a["evidence"].as_array().filter(|p| !p.is_empty())
+                {
+                    let mut report: Vec<Value> = Vec::new();
+                    let mut missing = 0;
+                    for p in parts.iter().take(8) {
+                        let (Some(label), Some(expect)) = (p["label"].as_str().filter(|l| !l.trim().is_empty()), p["expect"].as_str().filter(|e| !e.trim().is_empty())) else { continue };
+                        let (seen, shown, weak) = self.shows(label, expect, &p["x"], &p["y"])?;
+                        // The control just clicked naming itself proves
+                        // nothing; said once, then taken at its word.
+                        let weak_block = weak && !self.weak_done_asked;
+                        if seen && !weak_block {
+                            report.push(json!({"label": label, "expect": expect, "ok": true}));
+                        } else {
+                            missing += 1;
+                            let why = if weak_block { "that is the control you just clicked: its own name shows nothing new; cite the result itself" } else { "it does not read that" };
+                            report.push(json!({"label": label, "expect": expect, "ok": false, "why": why, "reads": shown.chars().take(300).collect::<String>()}));
+                        }
+                    }
+                    entry["evidence"] = json!(report);
+                    if missing > 0 {
+                        if report.iter().any(|r| r["why"].as_str().is_some_and(|w| w.starts_with("that is"))) {
+                            self.weak_done_asked = true;
+                        }
+                        return Ok(Next::Failed(json!({"ok": false, "error": format!("not done: {missing} of {} parts of your evidence do not show on screen. Fix what is wrong (or report what the screen really shows), then call done again with evidence.", report.len()), "evidence": report})));
+                    }
+                    if !report.is_empty() {
+                        evidenced = true;
+                        self.t.evidenced_dones += 1;
+                    }
+                }
                 // A result the Mac can check itself: the model names where
                 // the result shows and what it should read; Oxidive reads it.
                 // A match ends the task at once, with no extra look; a
                 // mismatch goes back with what the screen really reads.
                 if let (Some(where_), Some(expect)) = (a["check_label"].as_str().filter(|l| !l.trim().is_empty()), a["expect"].as_str().filter(|e| !e.trim().is_empty())) {
                     if mode == Mode::Act {
-                        let probe = FnCall { id: String::new(), name: "read_text".into(), args: json!({"label": where_, "x": a["x"], "y": a["y"]}) };
-                        let pa = probe.args.clone();
-                        let mut scratch = json!({});
-                        let read = match self.execute_inner(&probe, &pa, &mut scratch)? {
-                            Next::Ok(v) | Next::Failed(v) => v,
-                            _ => json!({}),
-                        };
-                        let shown = format!("{} {} {}", read["text"].as_str().unwrap_or(""), read["texts_nearby"], read["longer_texts_in_window"]);
+                        let (seen, shown, weak) = self.shows(where_, expect, &a["x"], &a["y"])?;
                         let norm = |t: &str| t.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect::<String>();
-                        // Idea H: the control just clicked reading its own name
-                        // shows only that it is there, not that the task is done.
-                        let weak = strict_done_on() && !self.last_click.is_empty() && (norm(where_) == norm(&self.last_click) || norm(expect) == norm(&self.last_click));
                         if weak {
                             entry["weak_evidence"] = json!(format!("{where_} is the control just clicked"));
                         }
-                        if !weak && norm(&shown).contains(&norm(expect)) {
+                        if !weak && seen {
                             entry["checked"] = json!(format!("{where_} reads {expect}"));
                             // The checked text is the answer: make sure the user sees it.
                             if !norm(&summary).contains(&norm(expect)) && norm(expect) != norm(where_) {
@@ -2139,15 +2906,23 @@ impl Run<'_> {
                 // Skipped when the model already read the result back after
                 // its last change: the check would only repeat that (and on a
                 // rename once argued for a minute over a name it had read).
-                if mode == Mode::Act && self.t.actions >= 5 && !self.requirements_checked && !self.read_since_change {
+                // Nor when all of it was direct file work, whose results are
+                // exact (this done is an action too).
+                let only_files = !self.t.files.is_empty() && self.t.file_calls + 1 >= self.t.actions;
+                if mode == Mode::Act && self.t.actions >= 5 && !only_files && !self.requirements_checked && !self.read_since_change && !evidenced {
                     self.requirements_checked = true;
-                    return Ok(Next::Failed(json!({"ok": false, "error": "not finished yet: first check the task part by part. For each thing the user asked for (every value, name, setting, file and answer), confirm it on the current screen or with read_text. If the screen already shows everything, call done again at once. Otherwise do whatever is missing, then call done again, giving the answer the user asked for in the summary."})));
+                    let how = if evidence_on() {
+                        "If the screen already shows everything, call done again at once with evidence: one {label, expect} per part, where it shows now and what it reads."
+                    } else {
+                        "If the screen already shows everything, call done again at once."
+                    };
+                    return Ok(Next::Failed(json!({"ok": false, "error": format!("not finished yet: first check the task part by part. For each thing the user asked for (every value, name, setting, file and answer), confirm it on the current screen or with read_text. {how} Otherwise do whatever is missing, then call done again, giving the answer the user asked for in the summary.")})));
                 }
                 // A number in the answer that the task did not give and no
                 // text read on screen showed was made up (a model once read
                 // "1×56 = 56" and reported "1234 × 56 = 69104"). Ask once.
                 if !self.numbers_checked && !self.seen_text.trim().is_empty() {
-                    let unseen = made_up_numbers(&summary, &self.cfg.task, &self.seen_text);
+                    let unseen = made_up_numbers(&summary, &format!("{} {} {}", self.cfg.task, self.cfg.recent, self.notebook.known()), &self.seen_text);
                     if !unseen.is_empty() {
                         self.numbers_checked = true;
                         let recent: String = self.seen_text.split_whitespace().rev().take(25).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join(" ");
@@ -2203,6 +2978,10 @@ impl Run<'_> {
                             "not done: the text you typed (“{t}”) never showed in a field, so what came after it ran without it. Click the field by its name, type it again, check the field shows it, then finish the step."
                         )})));
                     }
+                }
+                if evidenced {
+                    entry["done_by_evidence"] = json!(true);
+                    return Ok(Next::Done(summary));
                 }
                 if let Some(why) = self.doubt_done(&summary, entry) {
                     return Ok(Next::Failed(json!({"ok": false, "error": why})));
@@ -2317,6 +3096,10 @@ impl Run<'_> {
                 if mode != Mode::Act {
                     return Ok(Next::Ok(json!({"ok": true, "dry_run": mode == Mode::DryRun})));
                 }
+                let commits = safety::commits(&last);
+                if self.repeats_commit(None, commits) {
+                    return Ok(Next::Failed(self.not_again()));
+                }
                 if safety::risky(&last) {
                     match self.wait_hold(&format!("Choose {}", path.join(" › ")), [-1.0, -1.0, 0.0, 0.0], true) {
                         None => return Ok(Next::End(Outcome::Stopped, "Stopped".into())),
@@ -2326,6 +3109,7 @@ impl Run<'_> {
                 }
                 self.state(State::Acting, caption);
                 let mut found = Ok(());
+                let pressing = if commits { self.before_commit(&last, None, true, false) } else { None };
                 let (changed, settle) = self.act((-9999, -9999), self.policy, |d| {
                     found = d.choose_menu(&path)?;
                     Ok(())
@@ -2335,7 +3119,9 @@ impl Run<'_> {
                 match found {
                     Ok(()) => {
                         self.t.undo_partial = true;
-                        Ok(Next::Ok(json!({"ok": true, "chosen": path.join(" > "), "screen_changed_percent": round1(changed)})))
+                        let mut result = json!({"ok": true, "chosen": path.join(" > "), "screen_changed_percent": round1(changed)});
+                        self.after_commit(pressing, &mut result);
+                        Ok(Next::Ok(result))
                     }
                     Err(names) => Ok(Next::Failed(json!({"ok": false, "error": format!("no such menu item; at that level the menu has: {}", names.join(", "))}))),
                 }
@@ -2442,6 +3228,10 @@ impl Run<'_> {
                 if let Verdict::Refuse(why) | Verdict::Hold(why) = safety::key_verdict(&combo) {
                     return Ok(Next::Failed(json!({"ok": false, "error": format!("not held: {why}")})));
                 }
+                let focused = self.d.focused();
+                if let Some(b) = self.key_button(&combo, false, focused.as_ref(), entry) {
+                    return Ok(Next::Failed(json!({"ok": false, "error": format!("not held: it would press “{}”; click that button instead, so the user can be asked", safety::short(&b.name))})));
+                }
                 (self.emit)(Event::Aim { kind: "key".into(), caption: format!("Hold {combo}"), x: -1.0, y: -1.0, w: 0.0, h: 0.0 });
                 if mode != Mode::Act {
                     return Ok(Next::Ok(json!({"ok": true, "dry_run": true})));
@@ -2455,10 +3245,20 @@ impl Run<'_> {
                         entry["reaction_ms"] = json!(self.last_reaction.map(|r| r.round()));
                 Ok(Next::Ok(json!({"ok": true, "screen_changed_percent": round1(changed)})))
             }
-            "runner" if self.cfg.game => {
+            "game_mode" => {
+                let on = a["on"].as_bool().unwrap_or(true);
+                if on && self.choice == crate::game::Choice::Off {
+                    return Ok(Next::Failed(json!({"ok": false, "error": "the user has turned Game mode off: call done and say that \"turn game mode on\" allows it"})));
+                }
+                if mode == Mode::Act {
+                    self.set_game(on);
+                }
+                Ok(Next::Ok(json!({"ok": true, "game_mode": on, "note": if on { "you have the game tools now: they start the game themselves, so press no key first" } else { "back to ordinary work" }})))
+            }
+            "runner" if self.game => {
                 // An endless runner (Chrome's Dino): track each obstacle and
                 // jump by time to contact; see `runner.rs`.
-                let key_of = |k: &str, d: Option<&str>| a[k].as_str().filter(|v| !v.is_empty()).or(d).map(str::to_string);
+                let key_of = |k: &str, d: Option<&str>| a[k].as_str().filter(|v| !v.is_empty()).or(d).map(game_key);
                 let cfg = crate::runner::Config {
                     jump_key: key_of("jump_key", Some("space")).unwrap_or_default(),
                     drop_key: key_of("drop_key", None),
@@ -2472,9 +3272,8 @@ impl Run<'_> {
                         return Ok(Next::Failed(json!({"ok": false, "error": format!("not in game mode: {why}")})));
                     }
                 }
-                let (pw, ph) = self.points;
                 let front = self.d.front_app().unwrap_or_default();
-                let area = self.d.app_windows(&front).first().map(|w| (w[0].max(0.0), w[1].max(0.0), w[2].min(pw), w[3].min(ph))).unwrap_or((0.0, 0.0, pw, ph));
+                let area = self.game_window(&front);
                 let caption = "Playing: jumping each obstacle as it comes".to_string();
                 (self.emit)(Event::Aim { kind: "guide".into(), caption: caption.clone(), x: area.0, y: area.1, w: area.2, h: area.3 });
                 if mode != Mode::Act {
@@ -2482,22 +3281,31 @@ impl Run<'_> {
                 }
                 self.state(State::Acting, caption);
                 let ctl = self.ctl;
-                let mut host = crate::runner::DesktopHost { d: &mut *self.d, start: Instant::now() };
-                let games = match crate::runner::run(&mut host, &cfg, area, &|| ctl.stopped()) {
+                let mut host = crate::runner::DesktopHost::new(&mut *self.d);
+                let hands = host.hands();
+                let leave = || ctl.stopped() || ctl.has_said() || hands.get() != game::Hands::Off;
+                let games = match crate::runner::run(&mut host, &cfg, area, &leave) {
                     Ok(g) => g,
                     Err(e) => return Ok(Next::Failed(json!({"ok": false, "error": format!("{e:#}")}))),
                 };
                 let list: Vec<Value> = games.iter().map(|g| json!({"seconds_survived": round1(g.secs), "obstacles_passed": g.jumps, "ended": g.ended, "looked_every_ms": round1(g.tick_ms), "key_lag_ms": round1(g.lag_ms)})).collect();
                 entry["runner"] = json!(list);
+                drop(host);
                 let _ = self.act((-9999, -9999), self.policy, |_| Ok(()));
                 if games.last().is_some_and(|g| g.ended == "stopped") {
-                    return Ok(Next::End(Outcome::Stopped, "Stopped".into()));
+                    // "Dừng", then "ván nữa": the same game again.
+                    if games.iter().any(|g| g.secs > 0.0) && hands.get() != game::Hands::Front {
+                        self.remember_game(call);
+                    }
+                    return Ok(self.game_left(hands.get(), json!(list)));
                 }
+                self.remember_game(call);
                 Ok(Next::Ok(json!({"ok": true, "games": list, "note": "the score is on screen: read it from the next look"})))
             }
-            "flyer" | "tapper" if self.cfg.game => {
-                // Fly through gaps (`flyer.rs`) or press notes in time (`tapper.rs`).
-                let text = |k: &str| a[k].as_str().filter(|v| !v.is_empty()).map(str::to_string);
+            "flyer" | "tapper" | "platformer" if self.game => {
+                // Fly through gaps (`flyer.rs`), press notes in time (`tapper.rs`)
+                // or plan each jump over the path ahead (`platformer.rs`).
+                let text = |k: &str| a[k].as_str().filter(|v| !v.is_empty()).map(game_key);
                 let keys: Vec<String> = match &a["keys"] {
                     Value::Array(v) => v.iter().filter_map(|k| k.as_str()).map(str::to_string).collect(),
                     Value::String(v) => v.split([',', ' ']).filter(|k| !k.is_empty()).map(str::to_string).collect(),
@@ -2511,38 +3319,55 @@ impl Run<'_> {
                     }
                 }
                 let secs = a["seconds"].as_f64().unwrap_or(600.0).clamp(5.0, 1800.0);
-                let (pw, ph) = self.points;
                 let front = self.d.front_app().unwrap_or_default();
-                let area = self.d.app_windows(&front).first().map(|w| (w[0].max(0.0), w[1].max(0.0), w[2].min(pw), w[3].min(ph))).unwrap_or((0.0, 0.0, pw, ph));
-                let caption = if call.name == "flyer" { "Playing: flying through each gap" } else { "Playing: pressing each note on time" }.to_string();
+                let window = self.game_window(&front);
+                // A game in a web page: its canvas, not the page around it
+                // (headers, footers and bars read as part of the level).
+                let elements = self.d.elements();
+                let area = canvas_in(&elements, window).unwrap_or(window);
+                let caption = game_caption(&call.name).to_string();
                 (self.emit)(Event::Aim { kind: "guide".into(), caption: caption.clone(), x: area.0, y: area.1, w: area.2, h: area.3 });
                 if mode != Mode::Act {
                     return Ok(Next::Ok(json!({"ok": true, "dry_run": true})));
                 }
                 self.state(State::Acting, caption);
                 let ctl = self.ctl;
-                let mut host = crate::runner::DesktopHost { d: &mut *self.d, start: Instant::now() };
+                let mut host = crate::runner::DesktopHost::new(&mut *self.d);
+                let hands = host.hands();
+                let leave = || ctl.stopped() || ctl.has_said() || hands.get() != game::Hands::Off;
                 let (result, stopped) = if call.name == "flyer" {
                     let cfg = crate::flyer::Config { key, start_key: start, games: a["games"].as_u64().unwrap_or(1).clamp(1, 10) as usize, max_secs: secs, ..Default::default() };
-                    match crate::flyer::run(&mut host, &cfg, area, &|| ctl.stopped()) {
+                    match crate::flyer::run(&mut host, &cfg, area, &leave) {
                         Ok(g) => (json!(g.iter().map(|g| json!({"seconds_survived": round1(g.secs), "gates_passed": g.gates, "ended": g.ended, "looked_every_ms": round1(g.tick_ms)})).collect::<Vec<_>>()), g.last().is_some_and(|g| g.ended == "stopped")),
+                        Err(e) => return Ok(Next::Failed(json!({"ok": false, "error": format!("{e:#}")}))),
+                    }
+                } else if call.name == "platformer" {
+                    let cfg = crate::platformer::Config { key, games: a["games"].as_u64().unwrap_or(1).clamp(1, 10) as usize, max_secs: secs, ..Default::default() };
+                    match crate::platformer::run(&mut host, &cfg, area, &leave) {
+                        Ok(g) => (json!(g.iter().map(|g| json!({"seconds_survived": round1(g.secs), "jumps": g.jumps, "ended": g.ended, "looked_every_ms": round1(g.look_ms), "key_lag_ms": round1(g.lag_ms)})).collect::<Vec<_>>()), g.last().is_some_and(|g| g.ended == "stopped")),
                         Err(e) => return Ok(Next::Failed(json!({"ok": false, "error": format!("{e:#}")}))),
                     }
                 } else {
                     let cfg = crate::tapper::Config { keys, start_key: start, max_secs: secs, ..Default::default() };
-                    match crate::tapper::run(&mut host, &cfg, area, &|| ctl.stopped()) {
+                    match crate::tapper::run(&mut host, &cfg, area, &leave) {
                         Ok(g) => (json!({"seconds": round1(g.secs), "notes_pressed": g.presses, "ended": g.ended, "looked_every_ms": round1(g.tick_ms), "key_lag_ms": round1(g.lag_ms)}), g.ended == "stopped"),
                         Err(e) => return Ok(Next::Failed(json!({"ok": false, "error": format!("{e:#}")}))),
                     }
                 };
+                drop(host);
                 entry[call.name.as_str()] = result.clone();
                 let _ = self.act((-9999, -9999), self.policy, |_| Ok(()));
                 if stopped {
-                    return Ok(Next::End(Outcome::Stopped, "Stopped".into()));
+                    let secs = |v: &Value| v["seconds_survived"].as_f64().or_else(|| v["seconds"].as_f64()).unwrap_or(0.0);
+                    if (secs(&result) > 0.0 || result.as_array().is_some_and(|l| l.iter().any(|g| secs(g) > 0.0))) && hands.get() != game::Hands::Front {
+                        self.remember_game(call);
+                    }
+                    return Ok(self.game_left(hands.get(), result));
                 }
+                self.remember_game(call);
                 Ok(Next::Ok(json!({"ok": true, "result": result, "note": "the score is on screen: read it from the next look"})))
             }
-            "reflex" if self.cfg.game => {
+            "reflex" if self.game => {
                 let g = |k: &str, d: f64| a[k].as_f64().unwrap_or(d);
                 let (pw, ph) = self.points;
                 let mut alive = None;
@@ -2610,7 +3435,21 @@ impl Run<'_> {
                 }
                 self.state(State::Acting, caption);
                 let ctl = self.ctl;
-                let st = match crate::reflex::run(&mut *self.d, &rule, &|| ctl.stopped()) {
+                let watch = std::cell::RefCell::new(game::Watch::new(&mut *self.d));
+                let to = self.d.receiver(crate::guard::To::Keys);
+                if let Some(g) = self.d.guard() {
+                    g.game = Some((to.pid, to.window));
+                }
+                let hands = watch.borrow().state.clone();
+                let st = crate::reflex::run(&mut *self.d, &rule, &mut |d, pressed| {
+                    let mut w = watch.borrow_mut();
+                    if pressed { w.own_key() } else { w.look(d) }
+                    ctl.stopped() || ctl.has_said() || hands.get() != game::Hands::Off
+                });
+                if let Some(g) = self.d.guard() {
+                    g.game = None;
+                }
+                let st = match st {
                     Ok(s) => s,
                     Err(e) => return Ok(Next::Failed(json!({"ok": false, "error": format!("{e:#}")}))),
                 };
@@ -2622,7 +3461,10 @@ impl Run<'_> {
                     r["note"] = json!(if st.max_fill < rule.fill { "nothing ever entered the box: move it to where obstacles pass, or lower fill" } else { "nothing pressed" });
                 }
                 if st.ended == "stopped" {
-                    return Ok(Next::End(Outcome::Stopped, "Stopped".into()));
+                    return Ok(self.game_left(hands.get(), r));
+                }
+                if st.presses > 0 {
+                    self.remember_game(call);
                 }
                 Ok(Next::Ok(r))
             }
@@ -2682,8 +3524,92 @@ impl Run<'_> {
     /// Whether a click on a plain button ("OK", "Continue") commits
     /// something, judged by Gemini Decision 2 from the text nearest to it.
     /// Any error (no key, no network) leaves the click as it was.
+    /// The button that this key, or this typed text, would press and that a
+    /// click would ask about. A game's keys only look at the focused button,
+    /// which has been read already.
+    fn key_button(&mut self, keys: &str, typing: bool, focused: Option<&Element>, entry: &mut Value) -> Option<Element> {
+        let (mut ret, mut space, mut sends, mut line) = (false, false, false, false);
+        if typing {
+            (ret, space) = (keys.contains(['\n', '\r']), keys.contains(' '));
+        } else {
+            for combo in keys.to_lowercase().split(',') {
+                let parts: Vec<&str> = combo.split('+').map(str::trim).collect();
+                let command = parts.iter().any(|p| matches!(*p, "cmd" | "command" | "meta" | "super" | "ctrl" | "control"));
+                match parts.last() {
+                    Some(&"return" | &"enter") => {
+                        ret = true;
+                        sends |= command;
+                        line |= !command && parts.contains(&"shift");
+                    }
+                    Some(&"space") => space |= !command,
+                    _ => {}
+                }
+            }
+        }
+        if !ret && !space {
+            return None;
+        }
+        // A browser says nothing about its page for the first second or two
+        // that anyone asks: wait for it, or a form would be sent unasked.
+        let late;
+        let mut focused = focused;
+        if focused.is_none() && (ret || !typing) && !self.game && is_browser(&self.d.front_app().unwrap_or_default()) {
+            let until = Instant::now() + Duration::from_secs(3);
+            let mut seen = None;
+            while seen.is_none() && Instant::now() < until && !self.ctl.stopped() {
+                std::thread::sleep(Duration::from_millis(50));
+                seen = self.d.focused();
+            }
+            late = seen;
+            focused = late.as_ref();
+            if focused.is_none() && ret {
+                return Some(Element { role: UNSEEN.into(), name: keys.into(), x: -1.0, y: -1.0, ..Default::default() });
+            }
+        }
+        let pressable = |e: &Element| matches!(e.role.as_str(), "AXButton" | "AXLink" | "AXMenuItem" | "AXMenuButton" | "AXPopUpButton" | "AXCheckBox" | "AXRadioButton" | "AXSwitch");
+        let mut hits: Vec<Element> = focused.filter(|e| pressable(e)).cloned().into_iter().collect();
+        if ret && !self.game {
+            let name = focused.map(|e| e.name.trim().to_lowercase()).unwrap_or_default();
+            let search = focused.is_some_and(|e| e.role == "AXSearchField" || crate::target::editable(e) && ["search", "find", "tìm", "address and search", "smart search"].iter().any(|w| name.starts_with(w)));
+            let text = focused.is_some_and(|e| e.role == "AXTextArea");
+            // Return is a new line in a text area; Command+Return sends.
+            if sends {
+                hits.extend(self.d.window_elements().into_iter().filter(|e| e.role == "AXButton" && safety::risky(&e.name)));
+            }
+            if !search && (!text || sends) {
+                hits.extend(self.d.return_buttons());
+            } else if text && !line && self.hands_free() {
+                // Hands-free always asks before sending: Return in a chat box
+                // sends, though it is a text area like a document.
+                hits.extend(self.d.return_buttons().into_iter().filter(|e| safety::sends(&e.name)));
+            }
+            if !search && !line && self.hands_free() && !hits.iter().any(|e| safety::risky(&e.name)) {
+                let app = self.d.front_app().unwrap_or_default();
+                let field = focused.filter(|e| crate::target::editable(e));
+                let chat = if is_browser(&app) {
+                    field.is_some_and(|e| safety::message_box(&e.name)) || field.is_some() && safety::messenger(&self.d.window_title().unwrap_or_default())
+                } else {
+                    safety::messenger(&app) || field.is_some_and(|e| safety::message_box(&e.name))
+                };
+                if chat {
+                    let at = focused.cloned().unwrap_or(Element { x: -1.0, y: -1.0, ..Default::default() });
+                    hits.push(Element { role: "AXButton".into(), name: "Send".into(), value: String::new(), ..at });
+                }
+            }
+        }
+        if let Some(e) = hits.iter().find(|e| safety::risky(&e.name)) {
+            return Some(e.clone());
+        }
+        let ok = hits.into_iter().find(|e| safety::plain_commit(&e.name))?;
+        if !self.cfg.check_risky || self.bypass() {
+            return None;
+        }
+        let all = self.d.window_elements();
+        self.risky_click(&ok.name, ok.center(), &all, entry).then_some(ok)
+    }
+
     fn risky_click(&mut self, button: &str, at: (f64, f64), all: &[Element], entry: &mut Value) -> bool {
-        if !self.cfg.check_risky || self.cfg.bypass {
+        if !self.cfg.check_risky || self.bypass() {
             return false;
         }
         let Some(key) = self.cfg.decision_key.clone().or_else(|| self.cfg.key.clone()).or_else(|| std::env::var("GEMINI_API_KEY").ok()).filter(|k| !k.is_empty()) else {
@@ -2725,6 +3651,23 @@ impl Run<'_> {
         }
     }
 
+    /// Read `label` back and whether it shows `expect`: (shows, what it
+    /// read, weak). Weak: the control just clicked, whose own name is no
+    /// evidence of a result (idea H, OXIDIVE_STRICT_DONE=1, or evidence).
+    fn shows(&mut self, label: &str, expect: &str, x: &Value, y: &Value) -> Result<(bool, String, bool)> {
+        let probe = FnCall { id: String::new(), name: "read_text".into(), args: json!({"label": label, "x": x, "y": y}) };
+        let pa = probe.args.clone();
+        let mut scratch = json!({});
+        let read = match self.execute_inner(&probe, &pa, &mut scratch)? {
+            Next::Ok(v) | Next::Failed(v) => v,
+            _ => json!({}),
+        };
+        let shown = [&read["text"], &read["texts_nearby"], &read["longer_texts_in_window"]].map(plain).join(" ");
+        let norm = |t: &str| t.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect::<String>();
+        let weak = (strict_done_on() || evidence_on()) && !self.last_click.is_empty() && (norm(label) == norm(&self.last_click) || norm(expect) == norm(&self.last_click));
+        Ok((norm(&shown).contains(&norm(expect)), shown, weak))
+    }
+
     /// Before trusting a "done" after actions, ask Gemini Decision 2 whether
     /// the screen shows the task complete. Once per run: a second "done"
     /// stands. Any error (no key, no network) trusts the model.
@@ -2737,7 +3680,7 @@ impl Run<'_> {
         let jpeg = self.look().ok()?;
         let t = Instant::now();
         let context = format!("A screenshot of a Mac taken right after an assistant worked on this task for the user: {}
-The assistant reports: {summary}", self.cfg.task.trim());
+The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.files));
         let p = crate::decision::yes_probability(&url, &key, &jpeg, &context, "Does this screen show that the task has been completed as asked (or, for a question, that the answer is on screen)?");
         entry["done_check_ms"] = json!(ms(t.elapsed()).round());
         let p = p.map_err(|e| entry["done_check_error"] = json!(format!("{e:#}"))).ok()?;
@@ -2867,7 +3810,7 @@ The assistant reports: {summary}", self.cfg.task.trim());
     fn fast_picks(&mut self) -> Vec<String> {
         let mut done: Vec<String> = Vec::new();
         let mode = std::env::var("OXIDIVE_FAST_PICK").unwrap_or_default();
-        if !(mode == "1" || mode == "2") || self.cfg.mode != Mode::Act || self.cfg.spoken || self.cfg.game {
+        if !(mode == "1" || mode == "2") || self.cfg.mode != Mode::Act || self.cfg.spoken || self.game {
             return done;
         }
         let Some(key) = self.cfg.decision_key.clone().or_else(|| self.cfg.key.clone()).or_else(|| std::env::var("GEMINI_API_KEY").ok()).filter(|k| !k.is_empty()) else { return done };
@@ -3054,7 +3997,7 @@ The assistant reports: {summary}", self.cfg.task.trim());
 
     /// Oxidive's tools, then the tools of the user's MCP servers.
     fn declarations(&self) -> Value {
-        let mut v = tools_with(self.cfg.game, self.web_on).1;
+        let mut v = tools_with(self.game, self.web_on).1;
         if let Some(a) = v.as_array_mut() {
             a.extend(self.mcp.declarations().iter().cloned());
         }
@@ -3062,22 +4005,27 @@ The assistant reports: {summary}", self.cfg.task.trim());
     }
 
     fn system(&self) -> String {
-        tools_with(self.cfg.game, self.web_on).0
+        tools_with(self.game, self.web_on).0
     }
 
     /// The planner session: Gemini Live for a ws:// address, an
     /// OpenAI-compatible chat API for an http(s):// one.
     fn connect(&self, handle: Option<&str>) -> Result<Box<dyn Session>> {
+        #[cfg(test)]
+        if let Some(s) = tests::NEXT_SESSION.with(|n| n.take()) {
+            return Ok(s);
+        }
         // A prewarmed session has the ordinary tools (with the Chrome
         // link's when it was ready then), not the game ones.
         let decls = self.declarations();
-        if handle.is_none() && !self.cfg.game && self.mcp.is_empty() {
-            if let Some(s) = take_prewarmed(&self.planner.url, &self.cfg.model, self.web_on) {
+        if handle.is_none() && !self.game && self.mcp.is_empty() {
+            if let Some(s) = take_prewarmed(&self.planner.url, &self.cfg.model, self.web_on, &self.cfg.language) {
                 return Ok(s);
             }
         }
         if crate::cli_planner::parse(&self.planner.url).is_some() {
-            return Ok(Box::new(crate::cli_planner::CliSession::new(&self.planner.url, &self.system(), &decls)?));
+            let s = crate::cli_planner::CliSession::new(&self.planner.url, &self.system(), &decls);
+            return Ok(Box::new(s.map_err(|e| live::needs_the_user(&format!("{e:#}")).map_or(e, |m| anyhow::anyhow!(m)))?));
         }
         if self.planner.url.starts_with("http://") || self.planner.url.starts_with("https://") {
             let reasoning = Some(self.cfg.reasoning.clone()).filter(|r| !r.is_empty());
@@ -3092,7 +4040,7 @@ The assistant reports: {summary}", self.cfg.task.trim());
             h.reasoning = Some(self.cfg.reasoning.clone()).filter(|r| !r.is_empty());
             return Ok(Box::new(h));
         }
-        let setup = live::setup_message(&self.cfg.model, &self.system(), decls, handle);
+        let setup = live::setup_message(&self.cfg.model, &self.system(), decls, handle, &self.cfg.language);
         Ok(Box::new(Live::connect(&self.planner.url, self.planner.key.as_deref(), &setup)?))
     }
 
@@ -3102,11 +4050,14 @@ The assistant reports: {summary}", self.cfg.task.trim());
     /// Returns whether the audio had a voice in it: at least 0.3 s of
     /// 100 ms windows louder than quiet-room noise. Silence or a hum once
     /// made the planner invent a task of its own.
-    fn stream_spoken_task(&mut self, live: &mut Box<dyn Session>) -> Result<bool> {
+    /// A whole request that is a navigation one ("cuộn xuống") is carried
+    /// out here and the planner never hears its end, so it cannot act too.
+    fn stream_spoken_task(&mut self, live: &mut Box<dyn Session>) -> Result<Spoken> {
         self.state(State::Thinking, "Listening");
         let start = Instant::now();
         let mut sent = 0usize;
         let mut loud_windows = 0usize;
+        let (mut top, mut bytes, mut answered_at) = (0u16, 0usize, 0usize);
         // Act while speaking (OXIDIVE_EARLY=0 turns it off, to compare).
         let early_on = self.cfg.mode == Mode::Act && std::env::var("OXIDIVE_EARLY").map(|v| v != "0").unwrap_or(true);
         let mut heard = String::new();
@@ -3121,7 +4072,7 @@ The assistant reports: {summary}", self.cfg.task.trim());
         let mut pre: Option<(Instant, Vec<crate::target::Element>, Option<crate::target::Element>, bool)> = None;
         loop {
             if self.ctl.stopped() {
-                return Ok(true);
+                return Ok(Spoken::Voice);
             }
             // The words heard so far, from the Mac's recognizer (Gemini's
             // own transcript only arrives once the talk key is up).
@@ -3189,11 +4140,41 @@ The assistant reports: {summary}", self.cfg.task.trim());
                 let pcm = base64::engine::general_purpose::STANDARD.decode(c).unwrap_or_default();
                 for w in pcm.chunks(3200) {
                     let peak = w.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]).unsigned_abs()).max().unwrap_or(0);
+                    top = top.max(peak);
                     if peak > 1500 {
                         loud_windows += 1;
                     }
                 }
+                bytes += pcm.len();
             }
+            // What the planner sent meanwhile: its transcript shows the words
+            // as they come. A call can answer a pause in the speech; it only
+            // stands when no more was said after it.
+            for e in live.arrived()? {
+                match e {
+                    live::Event::Heard(t) => self.heard_piece(&t),
+                    e => {
+                        if matches!(e, live::Event::Calls(_)) {
+                            answered_at = loud_windows;
+                        }
+                        self.early.push(e);
+                    }
+                }
+            }
+            drop_cancelled(&mut self.early);
+            if !self.early.is_empty() && loud_windows >= answered_at + 2 {
+                for e in std::mem::take(&mut self.early) {
+                    match e {
+                        live::Event::Calls(c) => {
+                            let r: Vec<_> = c.into_iter().map(|c| (c, skipped("the user was still speaking, so this did not run: listen to the whole request first"))).collect();
+                            live.send_results(&r, None)?;
+                        }
+                        e @ (live::Event::GoAway | live::Event::Closed) => self.early.push(e),
+                        _ => {}
+                    }
+                }
+            }
+            self.voice.extend(chunks.iter().cloned());
             // OXIDIVE_DUMP_AUDIO=file keeps what was sent, to check the microphone path.
             if let Ok(path) = std::env::var("OXIDIVE_DUMP_AUDIO") {
                 use base64::Engine as _;
@@ -3207,6 +4188,11 @@ The assistant reports: {summary}", self.cfg.task.trim());
             sent += chunks.len();
             if done || start.elapsed() > Duration::from_secs(30) {
                 // The last clause is final now: a strict "click <name>" goes at once.
+                if done && done_early.is_empty() {
+                    if let Some(r) = self.spoken_nav()? {
+                        return Ok(Spoken::Done(r));
+                    }
+                }
                 let cl = early::clauses(&heard);
                 if instant && handled + 1 == cl.len() {
                     let t = Instant::now();
@@ -3229,12 +4215,15 @@ The assistant reports: {summary}", self.cfg.task.trim());
                     }
                 }
                 if !done_early.is_empty() {
-                    live.send_text(&format!("While the user was still speaking, these parts of the request were already done; do not do them again, go on with the rest: {}", done_early.join("; ")))?;
+                    self.note(live, &format!("While the user was still speaking, these parts of the request were already done; do not do them again, go on with the rest: {}", done_early.join("; ")))?;
                 }
                 live.end_audio()?;
-                (self.emit)(Event::Step { entry: json!({"action": "listen", "args": {}, "result": {"ok": sent > 0, "audio_chunks": sent, "ms": ms(start.elapsed()).round()}}) });
-                self.state(State::Thinking, "Looking at the screen");
-                return Ok(loud_windows >= 3);
+                let level = f64::from(top) / 32768.0;
+                (self.emit)(Event::Step { entry: json!({"action": "listen", "args": {"seconds": (bytes as f64 / 3200.0).round() / 10.0, "level": (level * 1000.0).round() / 1000.0, "language": self.cfg.language}, "result": {"ok": sent > 0, "audio_chunks": sent, "loud_windows": loud_windows, "ms": ms(start.elapsed()).round()}}) });
+                self.state(State::Thinking, self.looking());
+                // A quiet voice is for the transcripts to judge; only a
+                // microphone with nothing in it is not worth asking about.
+                return Ok(if top >= STILL { Spoken::Voice } else { Spoken::Silence });
             }
             std::thread::sleep(Duration::from_millis(15));
         }
@@ -3251,8 +4240,32 @@ The assistant reports: {summary}", self.cfg.task.trim());
         old.close();
         let jpeg = self.look()?;
         live.send_frame(&jpeg)?;
-        live.send_text(&format!("The connection was renewed. {}\n{note}\nContinue from the screen as it is now.", opening(self.cfg)))?;
+        // A spoken task is over by now: the planner gets its words.
+        let mut cfg = self.cfg.clone();
+        if cfg.spoken && !self.heard.trim().is_empty() {
+            cfg.spoken = false;
+            cfg.task = self.heard.clone();
+        }
+        let notebook = self.notebook.text();
+        live.set_notebook(&notebook);
+        live.send_text(&format!("The connection was renewed. {}\n{notebook}\n{note}\nContinue from the screen as it is now.", opening(&cfg)))?;
         Ok(())
+    }
+
+    /// Tell the app which model plans, once and again when it changes. A CLI
+    /// names its model itself, Claude Code only with its first answer; an
+    /// API uses the one it was asked for. A replay (ws://) has none.
+    fn show_planner(&mut self, live: &dyn Session) {
+        let cli = crate::cli_planner::parse(&self.planner.url);
+        let model = match cli {
+            Some(_) => live.model(),
+            None => Some(self.cfg.model.trim().to_string()).filter(|m| !m.is_empty() && !self.planner.url.starts_with("ws://")),
+        };
+        let Some(model) = model.filter(|m| *m != self.planner_shown) else { return };
+        let via = cli.map(|(k, _)| crate::cli_planner::label(k)).unwrap_or_default();
+        eprintln!("planner model: {model}{}", if via.is_empty() { String::new() } else { format!(" ({via})") });
+        (self.emit)(Event::Planner { model: model.clone(), name: crate::cli_planner::pretty(&model), via: via.into() });
+        self.planner_shown = model;
     }
 
     /// Run an instant command's actions through the same gate as the
@@ -3289,10 +4302,209 @@ The assistant reports: {summary}", self.cfg.task.trim());
         Some(self.run_instant(vec![("click".into(), json!({"label": e.name, "x": g(x, self.points.0), "y": g(y, self.points.1)}))]))
     }
 
+    /// The planner's transcript of the user's voice comes in pieces; what is
+    /// shown is all of it so far.
+    fn heard_piece(&mut self, piece: &str) {
+        // Another recognizer wrote the whole sentence down already: the late
+        // pieces are the same words again.
+        if self.heard_whole {
+            return;
+        }
+        self.heard.push_str(piece);
+        (self.emit)(Event::Heard { text: self.heard.trim().to_string(), done: self.heard_all, command: None, task: true, why: None });
+    }
+
+    /// Something for the planner to know. In a spoken task it must not be a
+    /// turn, which would be answered before the request is heard.
+    fn note(&self, live: &mut Box<dyn Session>, text: &str) -> Result<()> {
+        if self.cfg.spoken { live.send_context(text, None) } else { live.send_text(text) }
+    }
+
+    /// After the talk key: nothing the planner sends runs before the words of
+    /// the request are known. Usually they are there first and this costs
+    /// nothing. The transcript is a separate output that can come late or not
+    /// at all, so without a clear one the Mac's own words count, and the same
+    /// audio goes through the voice lane as well, while the planner's words
+    /// may still come. Returns what the planner sent so far, or None when no
+    /// request was heard.
+    fn hear_out(&mut self, live: &mut Box<dyn Session>) -> Result<Option<Vec<live::Event>>> {
+        let up = Instant::now();
+        let mut got = std::mem::take(&mut self.early);
+        let mut second: Option<Receiver<String>> = None;
+        let mut words: Option<String> = None;
+        loop {
+            if self.ctl.stopped() {
+                return Ok(Some(Vec::new()));
+            }
+            let said = crate::heard::judge(&self.heard);
+            // One word that the planner acts on by name: what it wrote down
+            // and what it understood are separate, and they agree.
+            let agreed = said == Said::Perhaps && got.iter().any(|e| matches!(e, live::Event::Calls(c) if c.iter().any(|c| crate::heard::names(&c.args, &self.heard))));
+            if said == Said::Clear || agreed {
+                self.words_known("planner", up);
+                return Ok(Some(got));
+            }
+            let mac = self.ctl.partial();
+            if crate::heard::judge(&mac) != Said::Nothing {
+                self.heard = mac;
+                self.words_known("mac", up);
+                return Ok(Some(got));
+            }
+            if let Some(Ok(w)) = second.as_ref().map(Receiver::try_recv) {
+                words = Some(w);
+            }
+            if let Some(w) = &words {
+                let sure = crate::heard::judge(w);
+                if sure != Said::Nothing {
+                    self.heard = w.clone();
+                    self.words_known("second transcript", up);
+                    // The planner did not notice the voice: it gets the words.
+                    if !got.iter().any(|e| matches!(e, live::Event::Calls(_) | live::Event::TurnComplete | live::Event::Closed)) {
+                        live.send_text(&format!("The user said: {}", self.heard))?;
+                    }
+                    return Ok(Some(got));
+                }
+                // Two transcripts of the same audio without a request in it.
+                if up.elapsed() > Duration::from_millis(1200) {
+                    return Ok(None);
+                }
+            }
+            if up.elapsed() > Duration::from_millis(6000) {
+                return Ok(None);
+            }
+            let ended = got.iter().any(|e| matches!(e, live::Event::Calls(_) | live::Event::TurnComplete | live::Event::Closed));
+            if second.is_none() && (ended || said == Said::Perhaps || up.elapsed() > Duration::from_millis(400)) {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let (url, key, language, audio) = (self.planner.url.clone(), self.planner.key.clone(), self.cfg.language.clone(), self.voice.clone());
+                std::thread::spawn(move || {
+                    let _ = tx.send(crate::voice::transcribe(&url, key.as_deref(), &language, &audio).unwrap_or_else(|e| {
+                        eprintln!("second transcript: {e:#}");
+                        String::new()
+                    }));
+                });
+                second = Some(rx);
+            }
+            if !got.iter().any(|e| matches!(e, live::Event::Closed)) {
+                for e in live.arrived()? {
+                    match e {
+                        live::Event::Heard(t) => self.heard_piece(&t),
+                        e => got.push(e),
+                    }
+                }
+                drop_cancelled(&mut got);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// What the user said or typed to the running task, with a row for each;
+    /// `question` when they were asked one.
+    fn added(&mut self, question: &str) -> Vec<String> {
+        let said = self.ctl.take_said();
+        for t in &said {
+            self.notebook.user_said(t, question);
+            (self.emit)(Event::Step { entry: json!({"action": "user_adds", "args": {"text": t}, "result": {"ok": true}}) });
+        }
+        said
+    }
+
+    fn words_known(&mut self, by: &str, up: Instant) {
+        self.heard_all = true;
+        self.heard_whole = by != "planner";
+        let text = self.heard.trim().to_string();
+        (self.emit)(Event::Heard { text: text.clone(), done: true, command: None, task: true, why: None });
+        (self.emit)(Event::Step { entry: json!({"action": "heard", "args": {"text": text}, "result": {"ok": true, "by": by, "ms_after_key_up": ms(up.elapsed()).round()}}) });
+    }
+
+    /// Once the talk key is up: whether the words are a navigation request,
+    /// carried out here. Tried once. The recognizer's last words can come a
+    /// moment after the key: worth a short wait when what it heard so far is
+    /// such a request, or when it has said nothing yet about a short one.
+    fn spoken_nav(&mut self) -> Result<Option<(Outcome, String)>> {
+        if !self.cfg.local_words || self.nav_tried || self.game {
+            return Ok(None);
+        }
+        self.nav_tried = true;
+        let t = Instant::now();
+        let partial = self.ctl.partial();
+        let wait = if crate::nav::parse(&partial).is_some() || crate::instant::spoken(&partial).is_some() {
+            700
+        } else if partial.trim().is_empty() {
+            400
+        } else if partial.split_whitespace().count() <= 6 {
+            250
+        } else {
+            0
+        };
+        let words = nav::spoken_words(self.ctl, Duration::from_millis(wait));
+        if let Some(r) = self.spoken_game(&words)? {
+            self.t.local = true;
+            return Ok(Some(r));
+        }
+        if let Some(r) = self.undo_question(&words)? {
+            self.t.local = true;
+            return Ok(Some(r));
+        }
+        let mut words = words;
+        // No command in the user's language: perhaps one said in English.
+        if crate::nav::parse(&words).is_none()
+            && crate::instant::spoken(&words).is_none()
+            && let Some(w) = nav::also_words(self.ctl, &words)
+        {
+            words = w;
+            if let Some(r) = self.spoken_game(&words)? {
+                self.t.local = true;
+                return Ok(Some(r));
+            }
+        }
+        let parsed = crate::nav::parse(&words);
+        let waited = ms(t.elapsed()).round();
+        (self.emit)(Event::Step { entry: json!({"action": "local_words", "args": {"words": &words}, "result": {"ok": parsed.is_some(), "waited_ms": waited}}) });
+        let Some(n) = parsed else {
+            let Some(combo) = crate::instant::spoken(&words) else { return Ok(None) };
+            self.heard = words;
+            let r = self.spoken_shortcut(combo)?;
+            self.t.local = true;
+            return Ok(Some(r));
+        };
+        self.heard = words;
+        let r = self.run_nav(&n)?;
+        self.t.local |= r.is_some();
+        Ok(r)
+    }
+
+    /// A short spoken request need not wait for the planner's connection:
+    /// while that is made in the background, the words may already be in and
+    /// be a navigation request.
+    fn before_connecting(&mut self) -> Result<Option<(Outcome, String)>> {
+        if !self.cfg.spoken || !self.cfg.local_words || self.game || !self.mcp.is_empty() || !self.planner.url.starts_with("ws") {
+            return Ok(None);
+        }
+        let (url, key, model, web, language) = (self.planner.url.clone(), self.planner.key.clone(), self.cfg.model.clone(), self.web_on, self.cfg.language.clone());
+        let warm = std::thread::spawn(move || prewarm(&Planner { url, key }, &model, web, &language));
+        self.state(State::Thinking, "Listening");
+        while !warm.is_finished() && !self.ctl.stopped() {
+            if self.ctl.audio_ended() {
+                let r = self.spoken_nav()?;
+                // The planner gets it: with the connection already half made.
+                if r.is_none() {
+                    let _ = warm.join();
+                }
+                return Ok(r);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(None)
+    }
+
     fn drive(&mut self) -> Result<(Outcome, String)> {
+        if let Some(r) = self.before_connecting()? {
+            return Ok(r);
+        }
         let mut live = self.connect(None)?;
+        self.show_planner(&*live);
         (self.emit)(Event::Sharing { on: true });
-        self.state(State::Thinking, "Looking at the screen");
+        self.state(State::Thinking, self.looking());
         // The free lane starts at once when the front window shows a grid:
         // its first turn has the screen and the task, and a reply that is not
         // keys hands the task to the planner as usual. The planner's first
@@ -3307,7 +4519,7 @@ The assistant reports: {summary}", self.cfg.task.trim());
         let mut lean_first = None;
         if self.free_start_ok() {
             self.context();
-            if let Some(g) = self.grid_now.clone() {
+            if let Some(g) = self.grid_now.clone().filter(|g| numbers_grid(g)) {
                 match self.lean_lane(g, true)? {
                     Ok(line) => lean_first = Some(line),
                     Err((o, s)) => return Ok((o, s)),
@@ -3320,16 +4532,29 @@ The assistant reports: {summary}", self.cfg.task.trim());
         // before a second message arrives.
         let pointer = self.pointer_note().map(|n| format!("\n{n}")).unwrap_or_default();
         let jpeg = self.look()?;
-        live.send_frame(&jpeg)?;
+        if !self.cfg.spoken {
+            live.send_frame(&jpeg)?;
+        }
         let ctx = self.context();
-        live.send_text(&(format!(
-            "{}\nThe frontmost app is {}; use what is already open instead of launching it again.\nIts visible controls, by name: {}{}{}",
+        self.start_kind_check(&jpeg);
+        // Only when another planner worked on this task before.
+        let before = if self.notebook.is_empty() { String::new() } else { format!("\n{}", self.notebook.text()) };
+        let intro = format!(
+            "{}{before}\nThe frontmost app is {}; use what is already open instead of launching it again.\nIts visible controls, by name: {}{}{}",
             opening(self.cfg),
             ctx["frontmost_app"].as_str().unwrap_or("unknown"),
             ctx["visible_controls"].as_str().unwrap_or(""),
             ctx["notes_for_this_app"].as_str().map(|n| format!("\nThe user's notes for this app: {n}")).unwrap_or_default(),
             ctx["grid_text"].as_str().map(|g| format!("\nA grid of texts in the front window, read exactly (grid_text: rows top to bottom, cells left to right, '.' empty):\n{g}")).unwrap_or_default()
-        ) + &pointer))?;
+        ) + &pointer;
+        // A spoken task: this is only what the planner should know. Sent as a
+        // turn, it was answered at once, before a word was said, and that
+        // answer waited to be carried out when the talk key came up.
+        if self.cfg.spoken {
+            live.send_context(&intro, Some(&jpeg))?;
+        } else {
+            live.send_text(&intro)?;
+        }
         // Experiment (OXIDIVE_FAST_PICK=1, after Hover): clicks the planner
         // would surely make are picked by one Decision 2 pass each (about
         // 0.4 s) before the planner's first look; anything unclear, risky or
@@ -3338,18 +4563,62 @@ The assistant reports: {summary}", self.cfg.task.trim());
         // with the mouse on a control names that control for the planner and
         // marks it on screen.
         if !picked.is_empty() {
-            live.send_text(&format!("Already done for this task before this look (clicked by a quick picker; check the screen): {}", picked.join(", then ")))?;
+            self.note(&mut live, &format!("Already done for this task before this look (clicked by a quick picker; check the screen): {}", picked.join(", then ")))?;
+        }
+        if let Some(line) = self.game_miss.take() {
+            self.note(&mut live, &line)?;
         }
         if let Some(line) = lean_first.filter(|l| !l.is_empty()) {
-            live.send_text(&format!("Already done for this task before this look: {line}"))?;
+            self.note(&mut live, &format!("Already done for this task before this look: {line}"))?;
         }
-        if self.cfg.spoken && !self.stream_spoken_task(&mut live)? {
-            let msg = if self.cfg.language.starts_with("vi") {
-                "Mình chưa nghe thấy yêu cầu. Giữ phím Option bên phải, nói việc cần làm rồi thả ra."
-            } else {
-                "I didn't hear a task. Hold Right Option, say what to do, then let go."
-            };
-            return Ok((Outcome::NeedsYou, msg.into()));
+        let spoken = if self.cfg.spoken { self.stream_spoken_task(&mut live)? } else { Spoken::Voice };
+        if let Spoken::Done(r) = spoken {
+            live.close();
+            return Ok(r);
+        }
+        let mut first = None;
+        if self.cfg.spoken {
+            first = if matches!(spoken, Spoken::Silence) { None } else { self.hear_out(&mut live)? };
+            self.voice = Vec::new();
+            if first.is_none() {
+                live.close();
+                (self.emit)(Event::Heard { text: String::new(), done: true, command: None, task: true, why: None });
+                (self.emit)(Event::Step { entry: json!({"action": "heard", "args": {"text": ""}, "result": {"ok": false, "error": "no clear words, so nothing was done"}}) });
+                let msg = if self.cfg.language.starts_with("vi") {
+                    "Mình không nghe rõ yêu cầu nên chưa làm gì. Bạn nói lại giúp mình nhé."
+                } else {
+                    "I didn't hear a clear request, so I did nothing. Please say it again."
+                };
+                return Ok((Outcome::NeedsYou, msg.into()));
+            }
+            let words = self.heard.clone();
+            let asked = self.undo_question(&words)?;
+            if let Some(r) = if asked.is_some() { asked } else { self.spoken_game(&words)? } {
+                live.close();
+                return Ok(r);
+            }
+            // What the planner answered so far was chosen without the game's
+            // tools and has not been carried out: it starts afresh with them.
+            if self.game_wanted(&words) {
+                self.set_game(true);
+                if let Some(r) = self.play_seen(&words)? {
+                    live.close();
+                    (self.emit)(Event::Heard { text: words.trim().into(), done: true, command: None, task: true, why: None });
+                    return Ok(r);
+                }
+                first = None;
+                let old = std::mem::replace(&mut live, self.connect(None)?);
+                old.close();
+                let jpeg = self.look()?;
+                let mut c = self.cfg.clone();
+                (c.spoken, c.task) = (false, words);
+                // In one message, picture and words: sent apart, the planner
+                // answered the words before it saw the picture, and asked for
+                // a screenshot instead of a game tool.
+                let miss = self.game_miss.take().map(|m| format!("\n{m}")).unwrap_or_default();
+                live.send_context("The screen now:", Some(&jpeg))?;
+                live.send_text(&format!("{}\nThe frontmost app is {}.{miss}", opening(&c), self.d.front_app().unwrap_or_default()))?;
+            }
         }
         let mut waiting_since = Instant::now();
         let mut said = String::new();
@@ -3361,14 +4630,24 @@ The assistant reports: {summary}", self.cfg.task.trim());
             // A long task outlives connections: a silent or dropped planner is
             // reconnected with growing pauses (1, 2, 4… up to 30 s), and only
             // eight failures in a row with no progress between end the task.
-            let events = match live.next_events(Duration::from_secs(45), &|| ctl.stopped()) {
+            let next = match first.take().filter(|e: &Vec<live::Event>| !e.is_empty()) {
+                Some(ev) => Ok(ev),
+                None => live.next_events(Duration::from_secs(45), &|| ctl.stopped()),
+            };
+            let events = match next {
                 Ok(ev) => ev,
-                Err(e) if !e.to_string().contains("refused the API key") && !e.to_string().contains("quota") => {
-                    eprintln!("planner: {e:#}; reconnecting");
+                Err(e) => {
+                    let why = format!("{e:#}");
+                    // Signed out, or a limit used up: said at once.
+                    if let Some(m) = live::needs_the_user(&why) {
+                        eprintln!("planner: {why}");
+                        anyhow::bail!(m);
+                    }
+                    eprintln!("planner: {why}; reconnecting");
                     vec![live::Event::Closed]
                 }
-                Err(e) => return Err(e),
             };
+            self.show_planner(&*live);
             let mut acted = false;
             for ev in events {
                 match ev {
@@ -3377,21 +4656,29 @@ The assistant reports: {summary}", self.cfg.task.trim());
                         said.push_str(&t);
                         (self.emit)(Event::Said { text: t });
                     }
-                    live::Event::Heard(t) => (self.emit)(Event::Heard { text: t, done: false }),
+                    live::Event::Heard(t) => self.heard_piece(&t),
                     live::Event::Audio(data) => {
                         if self.cfg.speak {
                             (self.emit)(Event::Speech { data });
                         }
                     }
+                    // A call is carried out as it is read; one taken back
+                    // while the user spoke never got this far.
+                    live::Event::Cancelled(_) => {}
                     live::Event::GoAway => renew = true,
                     live::Event::Closed => {
                         reconnects += 1;
-                        if reconnects > 8 {
-                            anyhow::bail!("the planner connection kept closing");
+                        // A task that has not begun has nothing to lose: it
+                        // says so within seconds. One under way is worth
+                        // a couple of minutes.
+                        let most = if self.t.looks == 0 { 2 } else { 8 };
+                        if reconnects > most {
+                            anyhow::bail!(live::NO_CONNECTION);
                         }
                         let pause = Duration::from_secs((1u64 << (reconnects - 1).min(5)).min(30));
                         if reconnects > 1 {
-                            self.state(State::Thinking, format!("Planner connection lost; trying again in {} s", pause.as_secs()));
+                            let again = pause.as_secs();
+                            self.state(State::Thinking, if self.cfg.language.starts_with("vi") { format!("Mất kết nối, thử lại sau {again} giây") } else { format!("Connection lost, trying again in {again} s") });
                             let t = Instant::now();
                             while t.elapsed() < pause {
                                 if self.ctl.stopped() {
@@ -3402,7 +4689,10 @@ The assistant reports: {summary}", self.cfg.task.trim());
                         }
                         if let Err(e) = self.reconnect(&mut live, "") {
                             eprintln!("reconnect: {e:#}");
-                            if reconnects >= 8 {
+                            if let Some(m) = live::needs_the_user(&format!("{e:#}")) {
+                                anyhow::bail!(m);
+                            }
+                            if reconnects >= most {
                                 return Err(e);
                             }
                         }
@@ -3442,6 +4732,7 @@ The assistant reports: {summary}", self.cfg.task.trim());
                         let settle_before = self.t.settle;
                         let keys_in_reply: usize = calls.iter().filter(|c| c.name == "key").map(|c| c.args["combo"].as_str().unwrap_or("").split(',').filter(|k| !k.trim().is_empty()).count()).sum();
                         let keys_only = calls.iter().all(|c| c.name == "key");
+                        let game_then = self.game;
                         let mut results: Vec<(FnCall, Value)> = Vec::new();
                         let mut finished = None;
                         let mut paused = false;
@@ -3554,6 +4845,13 @@ The assistant reports: {summary}", self.cfg.task.trim());
                                         break;
                                     }
                                 }
+                                // The game tools come with the next connection: a key
+                                // pressed now starts a round nobody plays.
+                                Next::Ok(v) if call.name == "game_mode" && self.game => {
+                                    results.push((call.clone(), v));
+                                    results.extend(calls[i + 1..].iter().map(|c| (c.clone(), skipped("you have the game tools only from now on: let the game's own tool start it"))));
+                                    break;
+                                }
                                 Next::Ok(v) => results.push((call.clone(), v)),
                                 Next::Failed(v) => {
                                     results.push((call.clone(), v));
@@ -3563,7 +4861,9 @@ The assistant reports: {summary}", self.cfg.task.trim());
                                 // A done that follows actions in the same reply was
                                 // decided before their effect was seen: make the
                                 // model look first.
-                                Next::Done(_) if i > 0 && self.cfg.mode != Mode::DryRun => {
+                                // (Direct file work says exactly what it did, and a
+                                // failure ends the reply before its done.)
+                                Next::Done(_) if i > 0 && self.cfg.mode != Mode::DryRun && !calls[..i].iter().all(|c| c.name == "files" && c.args["op"].as_str() != Some("list")) => {
                                     results.push((call.clone(), json!({"ok": false, "error": "not finished yet: check the new screenshot first, then call done only if the request is really complete"})));
                                     break;
                                 }
@@ -3587,8 +4887,16 @@ The assistant reports: {summary}", self.cfg.task.trim());
                         if self.text_lane {
                             turn_trace(&json!({"think_ms": think.round(), "look_ms": self.turn_look_ms.round(), "fast": self.turn_fast, "keys": keys_in_reply, "calls": calls.len(), "settle_ms": (self.t.settle - settle_before).round()}));
                         }
-                        self.state(State::Thinking, "Looking at the screen");
-                        let more = self.ctl.take_said();
+                        let app = self.d.front_app().unwrap_or_default();
+                        for (c, r) in &results {
+                            self.notebook.acted(c, r, &app);
+                        }
+                        self.state(State::Thinking, self.looking());
+                        if let Some(r) = self.game_said()? {
+                            live.close();
+                            return Ok(r);
+                        }
+                        let more = self.added("");
                         // The text lane: after a reply of keys only, with the grid
                         // known and its lattice settled, the next keys come from
                         // lean, stateless text turns (lean.rs) until the model asks
@@ -3596,7 +4904,9 @@ The assistant reports: {summary}", self.cfg.task.trim());
                         // then this conversation gets one line of what was pressed
                         // and a full look.
                         let look_started = Instant::now();
-                        let lean_ok = self.text_lane && keys_only && self.grid_now.is_some() && !paused && more.is_empty() && !renew && self.cfg.mode == Mode::Act && self.planner.url.starts_with("http") && self.planner.key.is_some();
+                        self.take_kind(&mut live);
+                        let move_keys_only = keys_only && calls.iter().all(|c| c.args["combo"].as_str().unwrap_or("").split(',').filter(|k| !k.trim().is_empty()).all(is_move_key));
+                        let lean_ok = self.text_lane && move_keys_only && self.grid_now.is_some() && self.tile_game_here() && !paused && more.is_empty() && !renew && self.cfg.mode == Mode::Act && self.planner.url.starts_with("http") && self.planner.key.is_some();
                         if let Some(g) = if lean_ok { self.read_grid().filter(|_| self.lattice.stable()) } else { None } {
                             match self.lean_lane(g, false)? {
                                 Ok(line) => {
@@ -3633,12 +4943,19 @@ The assistant reports: {summary}", self.cfg.task.trim());
                                 first.1["user_adds"] = json!(more.join(" "));
                                 first.1["user_adds_note"] = json!("The user said this just now, while you were working. It comes before your earlier plan: follow it (a change of target, a correction, a new step) from the screen as it is now.");
                             }
+                            if live.forgets_unseen() && self.t.looks % NOTEBOOK_EVERY == 0 && !self.notebook.is_empty() {
+                                let task = if self.cfg.spoken { &self.heard } else { &self.cfg.task };
+                                first.1["notebook"] = json!(format!("The task is still: {}\n{}", task.trim(), self.notebook.text()));
+                            }
                             if paused {
                                 first.1["note"] = json!("The user paused the run and may have changed the screen. Look again before acting.");
                             }
                         }
-                        if renew {
+                        if renew || self.game != game_then {
                             renew = false;
+                            if !more.is_empty() {
+                                results.push((FnCall { id: String::new(), name: "user_adds".into(), args: Value::Null }, json!({"user_adds": more.join(" "), "note": "The user said this just now: it comes before your earlier plan."})));
+                            }
                             let note = format!("Results of your last actions: {}", Value::Array(results.iter().map(|(c, r)| json!({"action": c.name, "result": r})).collect()));
                             self.reconnect(&mut live, &note)?;
                         } else {
@@ -3658,11 +4975,18 @@ The assistant reports: {summary}", self.cfg.task.trim());
                                 eprintln!("slow: grabbing the screen took {:.1} s", phase.elapsed().as_secs_f64());
                             }
                             let phase = Instant::now();
-                            if self.cfg.frame_in_stream {
-                                live.send_results(&results, None)?;
-                                live.send_frame(&jpeg)?;
+                            live.set_notebook(&self.notebook.text());
+                            let sent = if self.cfg.frame_in_stream {
+                                live.send_results(&results, None).and_then(|_| live.send_frame(&jpeg))
                             } else {
-                                live.send_results(&results, Some(&jpeg))?;
+                                live.send_results(&results, Some(&jpeg))
+                            };
+                            // The connection went while the actions ran: the
+                            // same as one that drops while the planner thinks.
+                            if let Err(e) = sent {
+                                eprintln!("sending to the planner: {e:#}; reconnecting");
+                                first = Some(vec![live::Event::Closed]);
+                                break;
                             }
                             if phase.elapsed() > Duration::from_secs(3) {
                                 eprintln!("slow: sending to the planner took {:.1} s", phase.elapsed().as_secs_f64());
@@ -3677,6 +5001,14 @@ The assistant reports: {summary}", self.cfg.task.trim());
     }
 }
 
+/// Looks between two repeats of the notebook to a planner that forgets
+/// unseen: a look takes 1,000 to 2,000 tokens, and the least such a planner
+/// keeps is about 50,000.
+const NOTEBOOK_EVERY: usize = 12;
+
+/// The longest field text kept to undo typing, in bytes.
+const UNDO_TEXT: usize = 400_000;
+
 /// Reverse a run's changes, newest first. A toggle is clicked again only if
 /// the same control is still under that point. Returns what was done.
 pub fn run_undo(steps: &[UndoStep], d: &mut dyn Desktop, emit: &dyn Fn(Event)) -> Result<String> {
@@ -3684,11 +5016,23 @@ pub fn run_undo(steps: &[UndoStep], d: &mut dyn Desktop, emit: &dyn Fn(Event)) -
     let mut skipped = 0;
     for s in steps {
         match s {
-            UndoStep::Keys { app, window, .. } => {
+            UndoStep::MoveBack { .. } | UndoStep::RemoveCopy { .. } | UndoStep::RemoveFolder { .. } => {
+                if d.files_root().is_some_and(|root| crate::files::undo(s, &root)) { done += 1 } else { skipped += 1 }
+                // Nothing on the screen to wait for.
+                continue;
+            }
+            UndoStep::Keys { app, window, text, .. } => {
                 emit(Event::State { state: State::Acting, text: format!("Undo in {app}"), step: done + 1, elapsed_ms: 0 });
-                match d.undo_in(app, window) {
-                    Ok(()) => done += 1,
-                    Err(_) => skipped += 1,
+                let ok = match text.as_ref().and_then(|t| Some((t, d.field_text(app, window)?))) {
+                    // The app's own Undo could take more with it, so it is not
+                    // used where the text itself can be read.
+                    Some((t, now)) => t.reverse(&now).is_some_and(|(at, len, old)| d.replace_text(app, at, len, &old).is_ok()),
+                    None => d.undo_in(app, window).is_ok(),
+                };
+                if ok {
+                    done += 1;
+                } else {
+                    skipped += 1;
                 }
             }
             UndoStep::Toggle { app, name, x, y } => {
@@ -3801,6 +5145,9 @@ pub const ESCALATE_URL: &str = "https://generativelanguage.googleapis.com/v1beta
 fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Control, policy: Policy, emit: &dyn Fn(Event)) -> (Outcome, String, Totals) {
     let points = d.points();
     let scale = d.grab().map(|f| f.w as f64 / points.0.max(1.0)).unwrap_or(1.0);
+    let own_page = d.web_page().is_some();
+    let ordinary = Policy { near: (150.0 * scale) as i32, first_change: cfg.settle_first, ..policy };
+    let web_ok = own_page || web_ready(cfg.web_link);
     let mut run = Run {
         cfg,
         planner,
@@ -3808,12 +5155,17 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         ctl,
         emit,
         last_reaction: None,
-        policy: if cfg.game { Policy::game() } else { Policy { near: (150.0 * scale) as i32, first_change: cfg.settle_first, ..policy } },
+        policy: if cfg.game { Policy::game() } else { ordinary },
+        other_policy: if cfg.game { ordinary } else { Policy::game() },
+        game: cfg.game,
+        choice: cfg.game_choice.unwrap_or(if cfg.game { crate::game::Choice::On } else if cfg.auto_game { crate::game::Choice::Auto } else { crate::game::Choice::Off }),
+        web_ok,
         points,
         scale,
         pointer: None,
         refusals: Vec::new(),
         cached: Vec::new(),
+        off_view: Vec::new(),
         fresh: None,
         call_started: Instant::now(),
         cmd_to_act: None,
@@ -3829,8 +5181,10 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         requirements_checked: false,
         read_since_change: false,
         seen_text: String::new(),
+        notebook: cfg.notebook.clone(),
         quotes_checked: false,
         typed_missing: None,
+        commit: None,
         last_field: None,
         last_click: String::new(),
         weak_done_asked: false,
@@ -3858,20 +5212,76 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         mcp: crate::mcp_client::McpClients::default(),
         web_sent: String::new(),
         web_error: String::new(),
-        web_on: !cfg.game && web_ready(cfg.web_link),
+        web_on: !cfg.game && web_ok,
         last_after: None,
         prev_after: None,
+        text_after: None,
+        ax_deaf: Default::default(),
         text_lane: text_lane(),
         lattice: Default::default(),
         grid_now: None,
         grid_window: String::new(),
+        tile_game: Default::default(),
+        kind_rx: None,
+        effort_raised: None,
+        planner_shown: String::new(),
         fast_turns: 0,
         turn_look_ms: 0.0,
         turn_fast: false,
         moves_sent: 0,
+        nav_tried: false, heard: String::new(), heard_all: false, heard_whole: false, voice: Vec::new(), early: Vec::new(), player: cfg.game_player.clone(), game_miss: None,
         t: Totals::default(),
         start: Instant::now(),
     };
+    // Game mode's own switch, and another round of the game just played.
+    if !cfg.spoken {
+        if let Some(c) = crate::game::command(&cfg.task) {
+            let s = run.game_command(c);
+            run.t.local = true;
+            return (Outcome::Done, s, run.t);
+        }
+        if crate::game::unclear(&cfg.task) {
+            run.t.local = true;
+            return (Outcome::NeedsYou, run.which_game(), run.t);
+        }
+        match run.play_again(&cfg.task) {
+            Ok(None) => {}
+            Ok(Some((o, s))) => {
+                run.t.local = true;
+                return (o, s, run.t);
+            }
+            Err(e) => return (Outcome::Failed, format!("{e:#}"), run.t),
+        }
+    }
+    if cfg.game && !cfg.spoken {
+        match run.play_seen(&cfg.task) {
+            Ok(None) => {}
+            Ok(Some((o, s))) => {
+                run.t.local = true;
+                return (o, s, run.t);
+            }
+            Err(e) => return (Outcome::Failed, format!("{e:#}"), run.t),
+        }
+    }
+    if !cfg.spoken && crate::instant::is_undo(&cfg.task) && run.undoes_files() {
+        run.t.local = true;
+        let (o, s) = run.undo_files(false).unwrap_or_else(|e| (Outcome::Failed, format!("{e:#}")));
+        return (o, s, run.t);
+    }
+    // Voice navigation: here and at once, or handed over when unsure.
+    if let Some(n) = crate::nav::parse(&cfg.task).filter(|_| !cfg.spoken && !cfg.game) {
+        match run.run_nav(&n) {
+            Ok(Some((o, s))) => {
+                run.t.local = true;
+                return (o, s, run.t);
+            }
+            Ok(None) => {}
+            Err(e) => return (Outcome::Failed, format!("{e:#}"), run.t),
+        }
+        if planner.url.is_empty() && crate::instant::parse(&cfg.task).is_none() {
+            return (Outcome::Failed, "no Gemini API key: add it in Oxidive settings".into(), run.t);
+        }
+    }
     if crate::instant::parse(&cfg.task).is_none() && !crate::mcp_client::servers_in(&cfg.mcp_servers).is_empty() {
         run.state(State::Thinking, "Starting your MCP servers");
         let (m, notes) = crate::mcp_client::McpClients::start(&cfg.mcp_servers);
@@ -3882,14 +5292,24 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
     }
     // Instant commands run without the planner: no network, no key.
     let result = match crate::instant::parse(&cfg.task) {
-        Some(list) => run.run_instant(list),
+        Some(list) => {
+            run.note_scroll(&list);
+            run.run_instant(list)
+        }
         None if instant_click_on() && !cfg.spoken && cfg.mode != Mode::Guide => match run.instant_click(&cfg.task) {
             Some(Ok((o, s))) if o != Outcome::Failed => Ok((o, s)),
             _ => run.drive(),
         },
         None => run.drive(),
     };
-    let (outcome, summary) = result.unwrap_or_else(|e| (Outcome::Failed, format!("{e:#}")));
+    let (outcome, summary) = match result {
+        Ok(r) => r,
+        // Stopped by the user while something was failing: that is a stop.
+        Err(_) if run.ctl.stopped() => (Outcome::Stopped, "Stopped".into()),
+        Err(e) => (Outcome::Failed, format!("{e:#}")),
+    };
+    let (outcome, summary) = run.end_commit(outcome, summary);
+    run.t.notebook = std::mem::take(&mut run.notebook);
     (outcome, summary, run.t)
 }
 
@@ -3921,6 +5341,26 @@ fn handback_on() -> bool {
     std::env::var("OXIDIVE_HANDBACK").is_ok_and(|v| v == "1")
 }
 
+/// Refuse a click nothing could name when another app's window or a banner
+/// is on top at its point. On by default; OXIDIVE_POINT_CHECK=0 turns it off.
+fn point_check_on() -> bool {
+    !std::env::var("OXIDIVE_POINT_CHECK").is_ok_and(|v| v == "0")
+}
+
+/// OXIDIVE_EVIDENCE=1: done may carry evidence, one {label, expect} per part
+/// of the request; Oxidive reads each back, and all matching ends the task
+/// without the part-by-part bounce or the screen check.
+pub(crate) fn evidence_on() -> bool {
+    std::env::var("OXIDIVE_EVIDENCE").is_ok_and(|v| v == "1")
+}
+
+/// Whether the window on top at a click's point would take a click meant
+/// for the front app: another app's ordinary window, or a banner. The Dock,
+/// menus and status items (other layers) are left alone.
+fn covers_click(top: &crate::desktop::TopWindow) -> bool {
+    !top.front && (top.layer == 0 || matches!(top.owner.as_str(), "Notification Center" | "NotificationCenter" | "Spotlight"))
+}
+
 /// OXIDIVE_FENCE=1: the window guard also checks the first action of a
 /// reply against the window list of the look it was planned on (rival idea 3).
 fn fence_on() -> bool {
@@ -3929,7 +5369,17 @@ fn fence_on() -> bool {
 
 /// Ask the stronger model whether the screen shows the task complete.
 /// Some(what is missing) when it is not; None when it is, or the check failed.
-fn strong_check(cfg: &TaskConfig, d: &mut dyn Desktop, summary: &str) -> Option<String> {
+/// What was done to files directly, for a check that sees only the screen.
+fn files_note(files: &[String]) -> String {
+    if files.is_empty() { String::new() } else { format!("\nThese file changes are certain, whatever the screen shows: {}", files.join("; ")) }
+}
+
+/// The request, with the recent ones it may refer to.
+fn about_task(cfg: &TaskConfig) -> String {
+    if cfg.recent.is_empty() { cfg.task.clone() } else { format!("{}\n{}\n", cfg.task, cfg.recent) }
+}
+
+fn strong_check(cfg: &TaskConfig, d: &mut dyn Desktop, summary: &str, files: &[String]) -> Option<String> {
     use base64::Engine as _;
     let f = d.grab().ok()?;
     let jpeg = vision::encode_jpeg(&f, None, 1280, 70).ok()?;
@@ -3940,9 +5390,9 @@ fn strong_check(cfg: &TaskConfig, d: &mut dyn Desktop, summary: &str) -> Option<
         "response_format": {"type": "json_object"},
         "messages": [{"role": "user", "content": [
             {"type": "text", "text": format!(
-                "A Mac assistant was asked: {}\nIt says it finished: {summary}\nLook at the screenshot of the Mac now. Is every part of the request visibly done, and is the answer it gave supported by what is on screen? \
+                "A Mac assistant was asked: {}\nIt says it finished: {summary}{}\nLook at the screenshot of the Mac now. Is every part of the request visibly done, and is the answer it gave supported by what is on screen? \
                  Reply as JSON: {{\"complete\": true or false, \"missing\": \"what is not done or not supported, in a few words\"}}. Say complete only when the screen shows it.",
-                cfg.task)},
+                about_task(cfg), files_note(files))},
             {"type": "image_url", "image_url": {"url": img}}
         ]}]
     });
@@ -3959,7 +5409,7 @@ fn strong_check(cfg: &TaskConfig, d: &mut dyn Desktop, summary: &str) -> Option<
 /// up, failed), so a stronger planner should take over from the screen as it is.
 fn went_nowhere(outcome: &Outcome, summary: &str) -> bool {
     match outcome {
-        Outcome::Failed => !summary.contains("API key") && !summary.contains("quota"),
+        Outcome::Failed => summary != live::NO_CONNECTION && live::needs_the_user(summary).is_none() && !summary.contains("is not signed in") && !summary.contains("is used up"),
         Outcome::NeedsYou => {
             summary.starts_with("I tried ") || summary.starts_with("I repeated ") || summary.starts_with("The planner stopped") || summary.contains("nothing changed") || summary.starts_with("Stopped at the limit")
         }
@@ -3976,15 +5426,36 @@ pub fn run_task(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &
     }
     crate::pointer::warm(&cfg.pointer_cmd);
     let start = Instant::now();
+    // Game mode for a typed request to play. A spoken one is looked at once
+    // its words are known; every other task is an ordinary one, whatever the
+    // setting, until the planner meets a game.
+    let mut game_cfg = cfg.clone();
+    use crate::game::{Choice, may_be_play};
+    let choice = if cfg.game { Choice::On } else if cfg.auto_game { Choice::Auto } else { Choice::Off };
+    game_cfg.game_choice = Some(choice);
+    if !cfg.spoken && cfg.mode != Mode::Guide && choice != Choice::Off && crate::nav::parse(&cfg.task).is_none() && may_be_play(&cfg.task) {
+        let seen = if cfg.mode == Mode::Act && !game::known(d, &cfg.task) { game::game_seen(cfg, d, &cfg.task) } else { Default::default() };
+        game_cfg.game = choice == Choice::On || seen.game >= 0.5;
+        game_cfg.game_player = seen.player;
+    } else {
+        game_cfg.game = false;
+    }
+    if game_cfg.game {
+        emit(Event::GameMode { active: true, choice, changed: false });
+    }
+    let cfg = &game_cfg;
     let (mut outcome, mut summary, mut t) = run_once(cfg, planner, d, ctl, policy, emit);
     // Escalation: Gemini Live goes first; only if it gets nowhere does the
     // stronger planner take over, from the screen as it is now.
+    // Neither after a press that orders, pays, sends or deletes and that
+    // nothing on the screen answered: a second planner would press it again.
     // A recipe replays a recorded run step by step, each target found again
     // by name. If the screen is not what it expects, Gemini Live takes over.
-    if cfg.recipe_fallback && cfg.planner_url.starts_with("replay:") && outcome != Outcome::Done && !ctl.stopped() {
+    if cfg.recipe_fallback && cfg.planner_url.starts_with("replay:") && outcome != Outcome::Done && t.unsure.is_none() && !ctl.stopped() {
         let mut live_cfg = cfg.clone();
         live_cfg.planner_url = String::new();
         live_cfg.recipe_fallback = false;
+        live_cfg.notebook = t.notebook.clone();
         live_cfg.task = format!(
             "{}\n\n(A saved recipe for this task stopped with: \"{summary}\". Some of it may already be done: check the screen and continue from it.)",
             cfg.task
@@ -4002,13 +5473,13 @@ pub fn run_task(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &
     // saved file and a feed title it never had.
     let mut doubt = String::new();
     let cli_escalate = crate::cli_planner::parse(&cfg.escalate_model).is_some();
-    if cfg.verify_done && !cli_escalate && !cfg.escalate_model.trim().is_empty() && !ctl.stopped() && outcome == Outcome::Done && cfg.mode == Mode::Act {
+    if !t.local && cfg.verify_done && !cli_escalate && !cfg.escalate_model.trim().is_empty() && !ctl.stopped() && outcome == Outcome::Done && cfg.mode == Mode::Act {
         emit(Event::State { state: State::Thinking, text: format!("Checking the result with {}", cfg.escalate_model), step: t.actions, elapsed_ms: start.elapsed().as_millis() as u64 });
-        if let Some(missing) = strong_check(cfg, d, &summary) {
+        if let Some(missing) = strong_check(cfg, d, &summary, &t.files) {
             doubt = missing;
         }
     }
-    if !cfg.escalate_model.trim().is_empty() && !ctl.stopped() && (went_nowhere(&outcome, &summary) || !doubt.is_empty()) {
+    if !t.local && t.unsure.is_none() && !cfg.escalate_model.trim().is_empty() && !ctl.stopped() && (went_nowhere(&outcome, &summary) || !doubt.is_empty()) {
         if !doubt.is_empty() {
             summary = format!("{summary} (a check found this not finished: {doubt})");
         }
@@ -4016,6 +5487,7 @@ pub fn run_task(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &
         strong.planner_url = if cli_escalate { cfg.escalate_model.clone() } else { ESCALATE_URL.into() };
         strong.model = if cli_escalate { String::new() } else { cfg.escalate_model.clone() };
         strong.escalate_model = String::new();
+        strong.notebook = t.notebook.clone();
         strong.task = format!(
             "{}\n\n(A faster assistant started this task and stopped with: \"{summary}\". Some of it may already be done: check the screen, continue from it as it is now, and do not redo finished parts.)",
             cfg.task
@@ -4030,6 +5502,7 @@ pub fn run_task(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &
         t.add(&t2);
     }
     let run_t = t;
+    let summary = plain_text(&summary);
     emit(Event::Sharing { on: false });
     let t = &run_t;
     let receipt = Receipt {
@@ -4058,6 +5531,9 @@ pub fn run_task(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &
 mod tests;
 
 
+/// The role of what a key would press when the browser does not say.
+const UNSEEN: &str = "unseen";
+
 /// A web browser, by the name the Mac shows in front ("Chrome", "Safari").
 pub(crate) fn is_browser(app: &str) -> bool {
     let a = app.to_lowercase();
@@ -4072,15 +5548,84 @@ pub(crate) fn text_lane() -> bool {
 /// One line per planner turn in ~/Library/Logs/Oxidive/turn-trace.log (only
 /// when that file exists): model time, settle, look, fast or full, keys.
 fn turn_trace(v: &Value) {
+    // Tests run in the user's account: their turns do not go into that log.
+    if cfg!(test) {
+        return;
+    }
     let file = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Library/Logs/Oxidive/turn-trace.log");
     if file.exists() {
         let _ = std::fs::OpenOptions::new().append(true).open(&file).and_then(|mut f| std::io::Write::write_all(&mut f, format!("{v}\n").as_bytes()));
     }
 }
 
+/// Terminals: their text changes by itself, and what is inserted through
+/// Accessibility does not reach the shell. They always get keys.
+fn is_terminal(app: &str) -> bool {
+    matches!(app.to_lowercase().as_str(), "terminal" | "iterm" | "iterm2" | "ghostty" | "kitty" | "wezterm" | "alacritty" | "warp" | "hyper" | "tabby" | "rio")
+}
+
+/// Insert text through Accessibility and see it arrive. VS Code says yes and
+/// shows nothing: `deaf` is then set and the text still has to be typed. An
+/// unreadable field, or one that held the same text before (it may have been
+/// selected and replaced), is taken at its word, so nothing is typed twice.
+fn ax_insert_seen(d: &mut dyn Desktop, text: &str, deaf: &mut bool) -> Result<bool> {
+    let before = d.focused_value();
+    if !d.ax_insert(text)? {
+        return Ok(false);
+    }
+    let Some(before) = before.filter(|b| !text.is_empty() && !b.contains(text)) else { return Ok(true) };
+    let t = Instant::now();
+    loop {
+        if d.focused_value().is_none_or(|now| now != before) {
+            return Ok(true);
+        }
+        if t.elapsed() > Duration::from_millis(600) {
+            *deaf = true;
+            return Ok(false);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Backspace, alone, with modifiers, or several times in one call.
+fn is_delete_key(combo: &str) -> bool {
+    combo.to_lowercase().split(',').all(|c| matches!(c.trim().rsplit('+').next().map(str::trim), Some("backspace" | "delete")))
+}
+
+/// The texts in a value as they are. Its JSON form writes a line end as \n,
+/// whose n then counted as a letter: text of several lines never matched.
+fn plain(v: &Value) -> String {
+    match v {
+        Value::Null => String::new(),
+        Value::String(s) => s.clone(),
+        Value::Array(a) => a.iter().map(plain).collect::<Vec<_>>().join(" "),
+        Value::Object(o) => o.values().map(plain).collect::<Vec<_>>().join(" "),
+        other => other.to_string(),
+    }
+}
+
 /// An arrow key or WASD: how key-played games (2048) are moved.
 pub(crate) fn is_move_key(k: &str) -> bool {
     matches!(k.trim().to_lowercase().as_str(), "up" | "down" | "left" | "right" | "w" | "a" | "s" | "d")
+}
+
+/// A grid read as text whose cells are all numbers or empty ('.'), with at
+/// least one number: a tile game's board (2048), not a chessboard of glyphs
+/// or a word grid.
+pub(crate) fn numbers_grid(g: &str) -> bool {
+    let cells: Vec<&str> = g.split_whitespace().filter(|c| *c != ".").collect();
+    !cells.is_empty() && cells.iter().all(|c| c.parse::<u64>().is_ok())
+}
+
+/// The effort a task gets when Decision 2 says it needs look-ahead: the
+/// saved effort when it is already medium or more, or for a tile game (the
+/// key lane plays those fast); else OXIDIVE_LOOKAHEAD_EFFORT or "high".
+/// Chess on Terra: effort none lost 2 games of 2 (pieces left hanging),
+/// high won by mate in 57 at a median of 5 s a move.
+pub(crate) fn raised_effort(saved: &str, kind: crate::decision::TaskKind, tile: bool) -> Option<String> {
+    let low = matches!(saved.trim(), "" | "none" | "minimal" | "low");
+    let to = std::env::var("OXIDIVE_LOOKAHEAD_EFFORT").unwrap_or_else(|_| "high".into());
+    (kind.lookahead >= 0.5 && !tile && low && to != "0" && !to.is_empty()).then_some(to)
 }
 
 /// The number a task aims for: "Reach 256 in 2048", "get to 1000 points",
@@ -4097,4 +5642,28 @@ pub(crate) fn goal_number(task: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Markdown a model may put in a reply (bold, code, headings) shown as
+/// plain text: the bar and the voice read it as written.
+pub(crate) fn plain_text(s: &str) -> String {
+    s.lines()
+        .map(|l| l.trim_start_matches(|c| c == '#').trim_start().replace("**", "").replace("__", "").replace('`', ""))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The largest picture (a canvas) inside `window` that covers a good part of
+/// it: where a web game draws. None when there is none.
+pub(crate) fn canvas_in(elements: &[crate::target::Element], window: (f64, f64, f64, f64)) -> Option<(f64, f64, f64, f64)> {
+    let (wx, wy, ww, wh) = window;
+    elements
+        .iter()
+        .filter(|e| e.role == "AXImage" && e.w * e.h >= 0.15 * ww * wh && e.w >= 200.0 && e.h >= 150.0)
+        .map(|e| {
+            let (x, y) = (e.x.max(wx), e.y.max(wy));
+            (x, y, (e.x + e.w).min(wx + ww) - x, (e.y + e.h).min(wy + wh) - y)
+        })
+        .filter(|r| r.2 > 0.0 && r.3 > 0.0)
+        .max_by(|a, b| (a.2 * a.3).total_cmp(&(b.2 * b.3)))
 }

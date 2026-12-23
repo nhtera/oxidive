@@ -1,5 +1,180 @@
 # Changelog
 
+## 0.12.32, 2026-12-23
+
+- A long task keeps what matters. Oxidive writes down what you say while it works, the texts it reads and the steps it has done, and gives them to the planner again whenever the older part of the conversation is cut or a connection is renewed. A correction you made early on used to be lost there. The same goes for a stronger planner that takes over. The notes are kept in memory only and go when the task ends.
+- Oxidive remembers your last five requests and their results for 30 minutes, so "now send it to Lan too" can be understood. In memory only, never in private mode. To turn it off: Settings > Actions & Safety > "Remember the last 5 requests for 30 minutes".
+- A planner whose connection is gone at the moment Oxidive sends it the results is connected again. That used to end the task with "Broken pipe".
+- Deleting letter by letter no longer ends a task with "nothing changed". Oxidive now checks the text in the field, not only the picture, before it says that keys did nothing.
+- Text goes into a document of a Mac app exactly as asked: macOS no longer turns "apple" into "Apple" on the way, no invisible character lands before a line end, and several lines go in at once.
+- Apps that accept inserted text without showing it (seen in VS Code and Obsidian), and terminals, get it typed key by key. Longer lines could be lost there.
+- When a task's result has several lines, the last check finds it. It used to say "not done" although the text was there.
+- With planners over a chat API, lists of controls from earlier screens are no longer sent again with every step.
+- Known limit: a value the planner only saw in a picture, without reading it as text, is not written down.
+- Known limit: Oxidive sometimes still asks which earlier thing you mean, though it was told.
+- Tested with stand-ins: 40 steps with cuts and dropped connections. With real Claude Code on a pretend screen: 35 of 40 short follow-ups understood (the other five were asked back; without the memory none of 20 was understood), 20 of 20 unrelated requests left alone, 3 of 3 long tasks kept a correction over two dropped connections. With real Codex: 15 of 15 follow-ups and 1 of 1 long task. In TextEdit on a real screen: follow-ups right with both, and a list of six lines with a correction midway in 17 to 32 seconds, before 66 and 85. With real Gemini Live: 8 of 8 follow-ups on a pretend screen, 2 of 2 in TextEdit and 1 of 1 long task. Typing was tried in TextEdit, Script Editor, Chrome, VS Code, Obsidian and Terminal. Not yet tested: OpenAI, handing a hard task to a stronger Gemini model, and the switch in Settings by hand.
+
+## 0.12.31, 2026-12-23
+
+- Speech written down by Gemini's transcription, as with an iPhone or while a page scrolls by itself, no longer gets lost when the connection to Gemini died while it waited for the next sentence. Oxidive keeps the sound of the sentence until its words are there, and sends all of it once more on a new connection when no answer comes. After sleep or a change of network it opens a new connection at once.
+- When that connection breaks in the middle of a sentence, the part that was heard is never taken for the whole ("delete the file", with more to follow). You get the whole sentence or nothing.
+- An answer that takes longer than 2.5 seconds still counts; Oxidive gives up after about 10 seconds. If you speak again before the words of a sentence are there, only the new sentence counts.
+- When there are no words because the speech service failed, Oxidive says why: no connection, no answer in time, or the sound was refused.
+- Sound that comes in small pieces reaches Gemini as fast as it is spoken. Pieces of 50 ms used to go out at half that speed.
+- iPhone link: Wi-Fi that is late now and then no longer counts as a weak network. On a network that is weak, pictures get rarer before they get smaller, and they stay large enough to read.
+- The log says how long and how loud a phone's sentence was, how many words came of it, or why there were none. It never holds the words or the sound.
+- The programs inside the app no longer hold the folder names of the Mac they were built on.
+- Tested: automated tests, and whole sentences against a stand-in for Gemini that closes, goes silent, breaks off or answers late. Not yet tested in this version: the real Gemini service with a bad connection, a real iPhone, real Wi-Fi, and a Mac that really sleeps. What 0.12.30 lists as not yet tried by hand is still open. The iPhone app is still not available.
+
+## 0.12.30, 2026-12-23
+
+- The card that asks before a deletion names what will be deleted: up to three names, how many more, and the folder. When a dialog asks, the card repeats the dialog's own question. When Oxidive cannot read it, the card says so. If something else is selected by the time you say Go, also among the files that the card does not name, a new card asks again and never counts down by itself.
+- One card can carry an amount, names or a number of files, and shows only what belongs to the question.
+- This Mac can take a connection from an iPhone. It is off by default, and the iPhone app is not available yet, so there is nothing to connect for now. Unless you turn it on, Oxidive opens no port, announces nothing on the network and asks for no new permission. To turn it on: Settings > iPhone > "Let the Oxidive iPhone app connect to this Mac", then "Show the pairing code". Both screens show the same six digits, and you say yes on the Mac.
+- What a paired iPhone cannot do: see or use this Mac while it is locked or another user has the screen (Stop still works, and the picture comes back once it is unlocked); press anything in Oxidive's own windows, cards, menus and Settings, in macOS permission questions, or type where macOS itself asks for a password; see apps that you excluded in Settings. When something it types or presses is kept back, the phone is told. While the Mac sleeps the port is closed. Removing a phone cuts it off at once.
+- Tested for the iPhone link: automated tests with a scripted phone over real connections on one Mac, floods of junk and silent connections, 20 million damaged messages, and ten minutes of pictures, video and sound with steady memory use. Not yet tested by hand in this version: a real iPhone with a real screen, locking and unlocking, sleep, and leaving out excluded apps.
+- Also not yet tried by hand in this version: real macOS dialogs and password fields, the pairing panel, and the card that names the files to delete.
+- Known limits of the iPhone link: the Mac does not show when a phone is only watching. This Mac's key for the link and the list of phones are files in `~/Library/Application Support/Oxidive/phones` that only your user can read, not in the Keychain; another program that runs as you could read them. While the link is on, a device on the same network can tell that Oxidive answers on its port. A paired phone can change System Settings where macOS asks for no password.
+
+## 0.12.29, 2026-12-23
+
+- "Done" needs proof when a task orders, pays, sends or deletes. After such a button is pressed, Oxidive checks that the window answered: its texts, its title, its windows or, when the page cannot be read, its picture. It waits up to 6 seconds. If nothing changed it says "I pressed … but did not see the page change. Please check it", and neither it nor a stronger model that takes over presses the button again. When it could press a button only by its place, it says so.
+- A button that cannot be read asks first when the task is an order or a payment, or when the model sees on the picture that the click would order, pay, send or delete. As before, "never ask" in Settings turns this question off.
+- The card for a payment says how much and what pays, read from the page on this Mac, and says so when the page is not clear. If the amount or the method changes while the card waits, a new card asks again.
+- Files are moved, copied, renamed and put in new folders directly, without clicking through Finder, and Undo puts them back. Nothing is overwritten and nothing is deleted.
+- A task that would change more than 20 files shows a card first, with the number, the folders and some of the names. This card shows even with "never ask" on, and in hands free.
+- "Undo" / "hoàn tác" right after work on files puts the files back. More than two minutes later Oxidive asks which undo you mean, instead of pressing Command+Z in the app in front.
+- Undo after typing takes out only the words the last task typed. The app's own Undo could take the text before them too. If you have changed those words since, nothing is touched and Oxidive says so. An empty line that Return made before the typing stays.
+- A path typed in Finder no longer leaves an Undo. Pressing it could have reversed your own last move or deletion there.
+- A row that its list has scrolled out of view is scrolled into view before the click.
+- A new name in a save panel replaces the old one, and Oxidive reads it back before saving.
+- A broken reply from Claude Code or Codex is asked again, no longer reported as finished.
+- "Gõ số 1 trong TextEdit" / "type hello in Notes" types only the words, not the place.
+- With two copies of a browser open, Oxidive looks at the windows of the one in front.
+- Known limits: a page that changes by itself just after the press, such as a rotating advertisement, can pass for an answer. Undo of file work is kept only until the next task or until Oxidive quits.
+
+## 0.12.28, 2026-12-23
+
+- A smaller bar. It is as wide as what it has to say: a short one to ask or to follow a task, the wide one when you type, answer or open it. After six seconds without use, or once you had time to read the answer, it folds to its mark; a click, the bar's key or your voice opens it. Folding never takes the keyboard from the app you are using. It starts to fold only after your first request. "Keep the bar small when it isn't needed" in Settings turns that off.
+- One thing at a time. A question stands alone with "Go" and "Cancel", and after a task only its answer stays. The bar's key, the "Ask something else" button or your voice bring the bar back.
+- Less on the screen while it works: the glow around the screen shows only when Oxidive waits for you, large areas get no outline, and captions say "scroll area" instead of the system's own names.
+- See the exact model behind Claude Code and Codex. The model list in Settings > Planner now comes from Claude Code itself and names versions ("Claude Sonnet 5.6" instead of "Sonnet (latest)"), and a line under the field says what your choice runs now, with its full id. For Codex, the default is the one your own Codex settings use.
+- The mark on the result names, under the pointer, the model that planned the task, as the CLI reported it, and the Flight Recorder shows its full id. When a stronger model took over, both are shown.
+- Tasks planned with Codex no longer leave screenshots on the disk. Earlier versions kept up to four per task in `~/Library/Application Support/Oxidive/cli-work`; those files are not removed for you, and you can delete them.
+
+## 0.12.27, 2026-12-23
+
+- Hands free hears more and starts less by itself. The Mac's own sound recognition tells speech from noise, the level follows the room, and quiet speech, a loud fan or music no longer decide whether you are heard. A voice as quiet as a television stays on this Mac until its words ask for something, and shows nothing. With synthetic voices on a pretend desktop, very quiet requests were heard right or nearly right 18 times of 21 (before: none), requests over louder music stayed in one piece 21 times of 21 (before: 2), a turn in noise closed 0.9 seconds after the last word (before: 10), and five minutes of television news started 1 turn in Vietnamese and none in English (before: 62 and 54). A pause of 1.2 seconds or more in the middle of a request can still split it, and a very quiet voice is sometimes misheard.
+- Talk between people near the microphone is left alone: when the words are not for Oxidive, hands free does nothing and shows nothing.
+- Hands free keeps listening after the microphone fails. One failed restart (a headset going away, the Mac waking up) used to leave it silent for good while the setting still said on. Now it keeps trying, tries at once when a device comes back or the Mac wakes, and the menu and Settings say when it hears nothing.
+- A planner that cannot work says why. When Codex or Claude Code is signed out, or a plan, quota or spending cap is used up, the task ends at once and tells you what to do, instead of reconnecting for minutes. With no connection it says so within seconds. A network that hangs no longer leaves hands free deaf.
+- "Stop" / "dừng" said while Oxidive is speaking hushes it, also when its own words reach the microphone.
+- Command+comma opens Settings from the bar.
+- The menu bar icon always shows. macOS can save it as hidden, which left no way to the menu; the update repairs that by itself.
+- A held talk key alone decides when you have finished: a pause in the middle no longer ends the request.
+- Voice mode has keys and a menu: double-tap Right Option for hands free and back, Option+Shift+Space for voice off and on. A short notice shows the mode. Both keys can be turned off in Settings.
+- Game mode listens. "Turn on Game mode" / "bật game mode" and "turn off Game mode" / "tắt game mode" switch the same setting as the menu and Settings, at once and without the planner. "Turn on game" / "bật game" and common mishearings count too; with a game's name it stays an ordinary request. "Play this" / "chơi trò này đi" starts on the game in front, also after switching games: with a Gemini key one look at the picture tells a runner, a flying game or a platform level apart and its player starts at once; the planner chooses only when the look is not sure. "Again" / "ván nữa" starts another round, also right after "stop". "Stop" works at once while Oxidive is still looking for the player. Turning it off, "stop" or your own hand lets go of every key. On a Mac with synthetic voices, "play this game" / "chơi trò này đi" started and played the game in front 6 times of 6 across three games, 2.4 to 4.5 seconds after the words. "Bật/tắt chế độ game" was understood 20 times of 20, the English words "game mode" only 11 of 20: in Vietnamese say "chế độ game".
+- macOS dialogs are yours to answer. Before every key, click and scroll Oxidive checks which window would get it: a system dialog gets none, and a game's keys stay in the game's window. When Settings says never to ask, the only thing Oxidive may still do in such a dialog is press Allow when the task needs it, and never in one about its own permissions; before, a key meant for the app behind could land in it.
+- A key that would press a button that sends, pays or deletes asks first, as a click on it does: Return, Space or typed text that ends a form. Hands free also asks before Return sends a chat message.
+- A question that appears while you type in another app no longer takes the keyboard, so your next Return cannot approve it by mistake. Return counts as "Go" only when pressed anew at least a second after the question is up, and a click on "Go" only after 0.4 seconds; before, a Return meant for another app could confirm a send, a payment or a deletion. Esc and "Cancel" work at once, wherever the keyboard is. The bar's shortcut brings the keyboard to the question. When Oxidive needs words from you, its box still gets the keyboard, but a sentence you were typing elsewhere is not sent as the answer.
+- One-word commands such as "undo" / "hoàn tác" and "next tab" run at once, without the planner. With synthetic voices on a pretend desktop, "undo" worked 19 times of 20, clean and quiet alike; "hoàn tác" 16 of 20 clean and 12 of 20 quiet, as it is often heard as "hoàn tất". For that Oxidive now asks "Bạn muốn hoàn tác?" above the bar and undoes only on a click or, with the talk key held, "ừ" / "yes". Longer forms work best: "quay lại bước trước" 20 of 20 clean and quiet, "hoàn tác bước vừa rồi" 20 and 19 of 20. "Tab tiếp" said quietly is still not recognized. None of 80 other sentences set one off.
+- Page commands understand more English ("scroll back up", "scroll all the way down", "a bit more", "show me the pricing section") and sentences that mix two languages ("scroll xuống một chút"). A short sentence that is no command in your language is heard once more in English on this Mac. With Vietnamese set and synthetic voices, English page commands handled at once went from 21 to 41 of 60, slide commands from 8 to 13 of 14. Mixed sentences improved less, on a page from 22 to 26 of 88, and three of those searched for a misheard word; the rest goes to the planner as before.
+- A paused task goes on when you say "continue", "keep going", "tiếp tục" or "làm tiếp đi", not only "resume". On a card that asks for your approval these words approve nothing.
+- When macOS keeps the key you chose for the bar, such as Control+Space, Oxidive says so, keeps the earlier key working and shows where to change it.
+- The bar: a ring that turns while it works, a wave that follows your voice, and a glow that is no longer cut off. With Reduce Motion they stand still.
+- Listening uses less processor time. On one Mac, measured twice each against 0.12.26: the app used 4 % of a core while hands free listened to a quiet room (before: 16 %), 6 % while someone spoke (before: 19 %), and 3 % as the corner pill during a task (before: 9 %).
+- Games are watched in their own window. The players used to look at the whole screen when two copies of a browser were open, so a clock or a blinking caret passed for the game: a rhythm game then scored nothing, and now hit 146 of 146 notes in 3 rounds of 3. A runner that grows right after its start, as the browser's dinosaur does, is found again: 4 rounds of 4 were still running after 30 seconds, where most ended in the first second.
+- In a browser opened a moment ago, Return waits until the page says what it would press, and asks if that button pays, sends or deletes. If the browser never says, Oxidive asks before pressing Return.
+- "Press Enter once" / "bấm phím Enter một lần" presses the key, and "press Send" is no longer taken for the name of a key.
+- Known limits: hands free was measured with synthetic voices and simulated microphone, sleep and network faults, not yet with many real voices or headsets.
+
+## 0.12.26, 2026-12-22
+
+- See what Oxidive heard. The sentence stays above the bar while the task runs and on its result. Click it to correct it: the task starts again with your words. The Flight Recorder keeps the sentence, which recognizer wrote it down, how loud the sound was, and a button to copy it.
+- Nothing heard, nothing done. When no words were recognized, Oxidive says "Didn't catch that" and leaves the screen alone. Before, silence or a cut-off request could start a task that nobody asked for. In 60 tests with silence, hum and noise it did nothing each time; 72 of 72 recorded requests in Vietnamese and English were heard.
+- Hands-free requests always ask before they send, delete, pay or allow something, also when Settings says never to ask, because an open microphone hears everyone in the room. Click Go to allow one; a spoken "go" does not count. Requests you type, or hold the talk key for, work as before.
+- A new command bar: it moves with your voice while you speak, has a microphone button, shrinks to a corner pill while it works, and opens on a click. The question card shows what you asked for, and its buttons stay readable when another app is in front.
+- Keys: Command+D in the bar starts talking and sends, Esc drops it. Esc twice within a second stops a task. Return in the empty box continues a paused one. Control+Space can open the bar (Settings), after you turn off the macOS shortcut that uses it to switch the input language.
+- Scrolling by voice works when a window, such as Oxidive's own bar, lies over the middle of the page. A scroll that did not move the page is tried once more, and "already at the end" is said only when the page really is there.
+- Fixed a fault in microphone capture that put a wrong sample into the sound 20 times a second.
+- Control log for training a small on-device model, off by default and without a switch in Settings; it replaces the candidate logging of 0.12.25. When turned on, it writes the task's text and the names of the controls on screen to a file on this Mac. Nothing is sent anywhere.
+- Known limits: a misheard word can still start the wrong task, so look at the sentence above the bar. Someone else's words can start a task while the microphone is open. A request of one word is sometimes heard and still not acted on: "undo" worked 18 times of 20 and "hoàn tác" 15 of 20 on a pretend desktop; the other times nothing was done. English voice navigation is measured for "scroll down" and the phrases listed under 0.12.24, not beyond them.
+
+## 0.12.25, 2026-12-22
+
+- Optional, off by default: Oxidive can keep, in its local run record only, the controls it saw at each click by name and the one it chose, to help train a small on-device model. Nothing is sent anywhere. Turn it on with the hidden setting logCandidates (or OXIDIVE_LOG_CANDIDATES=1).
+
+## 0.12.24, 2026-12-22
+
+- Move around a page by voice or typing, in English or Vietnamese, without the planner. "Scroll down" / "cuộn xuống" moves one screen, "a little" / "một chút" about a third, "more" / "nữa" repeats. "Start scrolling" / "cuộn liên tục" keeps going until "stop" / "dừng"; "faster", "slower" and "scroll up" steer it, and your own key, click or wheel ends it.
+- "Jump to the ... section" / "nhảy đến phần ...", "go to the top" / "lên đầu trang", "go to the bottom", and "find ..." / "tìm chữ ..." with "next match" / "kết quả tiếp theo". What is not on the page goes to the planner as before.
+- In a playing Keynote slideshow: next and previous slide, "go to slide 12", first and last slide.
+- With hands-free on, the page reacts to "stop" while you speak, and keeps scrolling when you are talking to your audience rather than to it.
+- Voice through Gemini: words of earlier turns no longer come back in later ones, and the language set in Settings is now passed on as a hint, together with English.
+- Checked on a Mac in Chrome with synthetic speech: 100 of 100 Vietnamese and 20 of 20 English commands did the right thing once. Also checked with typed commands in Safari and Keynote. 10 of 10 existing scenarios around scrolling, short commands and ordinary tasks still pass.
+
+## 0.12.23, 2026-12-22
+
+- Clicks on boards and lists that change as you play are more accurate: when the planner names one square or item but points at the numbered row of another (the numbers shift after each move), Oxidive goes by the name. In a board game test, 3 of 13 clicks landed on the wrong square before; after the fix, 20 of 20 landed right.
+- Full test of this build: 30 of 35 ordinary scenarios on the first pass, and 4 of the 5 that failed passed 2 of 2 on a rerun (two had been blocked by a system dialog). No ordinary task turned Game mode on. Game mode turned on by itself for the dinosaur runner (300 seconds, about 300 obstacles) and a platform level (84 seconds), and stayed off for 2048 (reached 256) and chess.
+
+## 0.12.22, 2026-12-22
+
+- Game mode is now a choice in Settings: Auto (the default: on for a task that plays a real-time game, off otherwise), Always on, or Off. Every install starts on Auto.
+
+## 0.12.21, 2026-12-22
+
+- Game mode turns on by itself when a task asks to play a real-time game that is on the screen (a platform runner, an endless runner, a flying or rhythm game), for that task only; the saved setting is not changed. The check looks at the request and the first screen in about 0.7 s, and only runs when the request has a word like play, game or chơi. On 45 test screens it was right every time: action games turned it on, while board games, 2048, puzzles and ordinary tasks did not. OXIDIVE_AUTO_GAME=0 turns it off.
+- With Gemini as the planner for harder tasks, a reasoning setting of none no longer makes every request fail: it is sent as low, the lowest Gemini accepts. Refused planner requests now show the server's reason.
+
+## 0.12.20, 2026-12-22
+
+- Game mode plays a game embedded in a web page within the game itself, not the whole browser window: the page's header, footer and bars are no longer read as part of the level.
+- Platform runners: until the game's speed and jump are measured, Oxidive uses the usual values for the genre, so the first obstacle of a level, which comes before anything can be measured, is jumped too. A death in the first moments of a try is not counted as a game. On a platform level in the browser, tries went from about 1 second to 48 to 59 seconds each.
+
+## 0.12.19, 2026-12-22
+
+- Background web window: links and buttons that would open a new tab or window (links set to open in a new tab, pop-ups, cmd- or middle-clicks) now open inside the background window, so Chrome no longer jumps to the front and your typing stays in your own app. Checked on a Mac with a page of such links: right answers, and the app in front stayed in front in every sample.
+- Replies come in the language the task is written in: an English task gets an English answer even when the voice language is Vietnamese; the voice language is used when the task's language is unclear.
+- Answers are plain text: no more stray ** or # marks in the bar.
+
+## 0.12.18, 2026-12-22
+
+- Chrome link: a task no longer stops for up to a minute while Chrome asks to allow the link. The question is waited on in the background for up to an hour, the task goes on without the page tools meanwhile, and the link is made whenever Allow is answered, even late. Chrome shows one question at a time instead of one per task. Checked on a Mac: after one Allow, three web tasks in three separate runs went in the background window with no further question, and the app in front stayed in front the whole time.
+
+## 0.12.17, 2026-12-22
+
+- Chrome link: once Chrome allows the link, Oxidive keeps it for as long as Chrome runs, so Chrome asks once per Chrome session instead of again after a couple of hours unused. The Settings note now says so.
+- Background web tasks start only on a link Chrome has already allowed. Before that, the task runs in the front window, where Chrome's question can be seen and answered, instead of waiting on it unseen and then jumping to the front.
+- Chrome's question about allowing the link is never dismissed by the model. Its Allow button follows the permission rule: you are asked, or with bypass on it is allowed and written to the run log.
+- Searches use the language the task is written in: an English task searches in English even when replies are set to another language.
+
+## 0.12.16, 2026-12-22
+
+- New setting, off by default: run web tasks in a background Chrome window (Settings, under Chrome link, which must be on). A task that names a web address or asks for a web search runs in a Chrome window of its own behind your work, driven through the page itself, so the mouse, the keyboard and the app you are using stay yours. Your Chrome's sign-ins are used; your tabs are not touched. Tasks that involve another app, a file, the clipboard or a page you already have open run as before, and so does any task when the window cannot be opened. In a test of 15 web tasks run 3 times each, the background window finished 41 of 45 with a median of 4.9 s and kept the app in front every time, against 34 of 45 at 6.1 s in the front window. Long sign-up forms and heavy pages are still slow.
+- Full regression with Gemini, setting off: 29 of 35 on the first pass; the failed scenarios passed on a rerun apart from the known flaky screenshot and Shortcuts ones (two failures were dropped connections to the model).
+
+## 0.12.15, 2026-12-22
+
+- A click aimed at a spot with no named control is no longer sent when another app's window or a notification banner sits on top at that point. The click would have landed in the wrong app; instead the planner is told what covers the spot and can move it, bring the right app forward or look again. The Dock and full-screen overlays are not counted as covers. The check takes under a millisecond. In a full regression with it on and off it refused no click wrongly (31 of 35 against 30 of 35, the rest the known flaky scenarios). OXIDIVE_POINT_CHECK=0 turns it off.
+
+## 0.12.14, 2026-12-21
+
+- Oxidive now works out at the start what kind of task it has, from the request and the first screen, in the background. Tasks that need thinking several moves ahead, such as board games and puzzles, get more reasoning for that task only; the saved setting is not changed and ordinary tasks stay fast. On a test set of 37 screens this check was right 97 to 100 percent of the time. Without a Gemini key, the planner answers the same check. OXIDIVE_TASK_KIND=0 turns it off, and OXIDIVE_LOOKAHEAD_EFFORT sets the raised effort (default high, 0 for none).
+- The fast arrow-key lane starts only on sliding tile games played with the arrow keys. It no longer takes over other grids such as boards, spreadsheets, calendars and number puzzles.
+- Text fields the planner names in its own words ("move box", "search field") are found and filled. Typing on a page where nothing has focus goes into the page's only field.
+- System permission prompts: without bypass, Oxidive asks you on a card and never answers one by itself. With bypass on, it answers them and writes each one to the run log.
+- Full regression with Gemini: 32 of 35 (the typing scenario passed 2 of 2 on a rerun once test windows left open by another test were closed; the others are the known flaky ones).
+
+## 0.12.13, 2026-12-21
+
+- Game mode plays side-scrolling platform games where the character runs by itself and one key jumps: it maps the path ahead from the screen, tells blocks to land on from spikes and pits, and measures the game's speed and jump. The model picks it for such levels and keeps the endless-runner reflex for flat runners. On one well-known platform level it reached 56 to 85 percent of the level, where the runner reflex reached 5 percent.
+- The endless-runner reflex recovers in games that restart by themselves, finds the player by its colour on busy backgrounds, handles obstacles that come in clusters, and no longer takes a background that fades (day to night) for game over.
+- A click on a large area such as a game's canvas is no longer refused because something is drawn on top of it.
+- Behind a switch, off by default: voice commands for Oxidive itself (hide, show, be quiet, speak again, repeat), in English and Vietnamese.
+- Limits: the game's window must be in front with keyboard focus and the level running; levels with unusual art, moving platforms or gravity changes may not be read well.
+- Full regression with Gemini: 32 of 35 (the reading scenario passed 2 of 2 on a rerun; the others are the known flaky ones).
+
 ## 0.12.12, 2026-12-21
 
 - Ask about what the mouse is on: point at something and ask "What does this do?" or "Cái này để làm gì?". Oxidive marks the control under the pointer and answers about that control, without clicking it. Checked in System Settings, Finder and Chrome, in English and Vietnamese: 6 of 6 answers were about the item under the pointer, against 0 of 6 before (it described the whole app or clicked around). It applies only to short requests that say "this", "that", "here", "cái này", "nút này", "đây" and the like; OXIDIVE_POINTER_ASK=0 turns it off.

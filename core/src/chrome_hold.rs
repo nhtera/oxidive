@@ -4,9 +4,10 @@
 //!
 //! Chrome asks the user to allow each new DevTools connection, so without
 //! this every new process would ask again. The holder is started the first
-//! time something needs the link, outlives core restarts, and exits after
-//! being unused for a while (2 h, `OXIDIVE_LINK_IDLE` seconds). Chrome
-//! then asks once per holder, which in practice is once per Chrome session.
+//! time something needs the link and outlives core restarts. It keeps an
+//! allowed link for as long as Chrome runs, and exits after a while with no
+//! link and no client (2 h, `OXIDIVE_LINK_IDLE` seconds). Chrome so asks
+//! once per Chrome session.
 //!
 //! Clients talk to it over a Unix socket only the user can open, one JSON
 //! message per line: first `{"hello": {"endpoint": "ws://…"}}`, answered
@@ -35,7 +36,7 @@ pub fn socket_path() -> PathBuf {
         return PathBuf::from(p);
     }
     let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-    if cfg!(target_os = "macos") { home.join("Library/Application Support/Oxidive/chrome-link.sock") } else { home.join(".local/state/oxidive/chrome-link.sock") }
+    if cfg!(target_os = "macos") { home.join("Library/Application Support/Oxidive/chrome-link-3.sock") } else { home.join(".local/state/oxidive/chrome-link-3.sock") }
 }
 
 /// Read a line with a short timeout, keeping partial lines.
@@ -80,7 +81,14 @@ enum Msg {
     Gone(u64),
     Chrome(String, Value),
     ChromeGone(String),
+    /// A link Chrome allowed (or the reason it did not).
+    Up(String, std::result::Result<WebSocket<MaybeTlsStream<TcpStream>>, String>),
 }
+
+/// How long one connection waits for the user to answer Chrome's prompt.
+/// It runs on its own thread: tasks never wait on it, and an Allow given
+/// late still makes the link.
+const ASK_WAIT: Duration = Duration::from_secs(60 * 60);
 
 struct Client {
     out: UnixStream,
@@ -97,7 +105,7 @@ fn send_line(s: &mut UnixStream, v: &Value) -> std::io::Result<()> {
 /// Connect to Chrome and start a thread that reads it. The returned
 /// socket writes to Chrome; reads come on the channel. Nothing polls.
 fn open_up(ep: &str, tx: &Sender<Msg>) -> Result<WebSocket<MaybeTlsStream<TcpStream>>> {
-    let ws = crate::chrome::open_ws(ep)?;
+    let ws = crate::chrome::open_ws_within(ep, ASK_WAIT)?;
     let MaybeTlsStream::Plain(tcp) = ws.get_ref() else { anyhow::bail!("not a plain socket") };
     let reader_tcp = tcp.try_clone()?;
     let _ = reader_tcp.set_read_timeout(None);
@@ -187,6 +195,9 @@ pub fn serve(listener: UnixListener, path: &Path, idle: Option<Duration>) -> Res
     }
     let mut clients: HashMap<u64, Client> = HashMap::new();
     let mut ups: HashMap<String, WebSocket<MaybeTlsStream<TcpStream>>> = HashMap::new();
+    // Endpoints whose connection waits for the user's Allow: one at a time,
+    // so Chrome shows one prompt, not one per task.
+    let mut asking: HashSet<String> = HashSet::new();
     // Holder id -> (client, the client's own id, was an attach).
     let mut pending: HashMap<u64, (u64, Value, bool)> = HashMap::new();
     let mut next_id = 1_000_000u64;
@@ -205,19 +216,27 @@ pub fn serve(listener: UnixListener, path: &Path, idle: Option<Duration>) -> Res
             Ok(Msg::Line(cid, msg)) => {
                 last_used = Instant::now();
                 let Some(c) = clients.get_mut(&cid) else { continue };
+                // Whether Chrome already allowed a link to this endpoint: a
+                // background task only starts on one, so it never waits on
+                // Chrome's prompt where the user cannot see it.
+                if let Some(ep) = msg.get("linked").and_then(Value::as_str) {
+                    let _ = send_line(&mut c.out, &json!({"linked": ups.contains_key(ep)}));
+                    continue;
+                }
                 if let Some(h) = msg.get("hello") {
                     let ep = h["endpoint"].as_str().unwrap_or("").to_string();
                     if !ups.contains_key(&ep) {
-                        // The first connection waits for the user's Allow.
-                        match open_up(&ep, &tx) {
-                            Ok(w) => {
-                                ups.insert(ep.clone(), w);
-                            }
-                            Err(e) => {
-                                let _ = send_line(&mut c.out, &json!({"hello": "error", "error": format!("{e:#}")}));
-                                continue;
-                            }
+                        // The connection waits for the user's Allow on its
+                        // own thread; the client hears "pending" at once.
+                        if asking.insert(ep.clone()) {
+                            let (tx2, ep2) = (tx.clone(), ep.clone());
+                            std::thread::spawn(move || {
+                                let r = open_up(&ep2, &tx2).map_err(|e| format!("{e:#}"));
+                                let _ = tx2.send(Msg::Up(ep2, r));
+                            });
                         }
+                        let _ = send_line(&mut c.out, &json!({"hello": "pending"}));
+                        continue;
                     }
                     c.endpoint = Some(ep);
                     let _ = send_line(&mut c.out, &json!({"hello": "ok"}));
@@ -237,6 +256,12 @@ pub fn serve(listener: UnixListener, path: &Path, idle: Option<Duration>) -> Res
                     ups.remove(&ep);
                     let _ = send_line(&mut c.out, &json!({"id": msg["id"], "error": {"message": "Chrome link closed"}}));
                     gone.push(cid);
+                }
+            }
+            Ok(Msg::Up(ep, r)) => {
+                asking.remove(&ep);
+                if let Ok(w) = r {
+                    ups.insert(ep, w);
                 }
             }
             Ok(Msg::ChromeGone(ep)) => {
@@ -297,7 +322,9 @@ pub fn serve(listener: UnixListener, path: &Path, idle: Option<Duration>) -> Res
             }
             pending.retain(|_, (c, ..)| *c != cid);
         }
-        if !clients.is_empty() {
+        // A link Chrome allowed is kept while Chrome runs: a new one would
+        // make Chrome ask the user again.
+        if !clients.is_empty() || !ups.is_empty() || !asking.is_empty() {
             last_used = Instant::now();
         }
         if let Some(idle) = idle
@@ -348,4 +375,37 @@ pub fn ensure_running(path: &Path) -> Result<()> {
 /// The idle time after which a resident holder exits.
 pub fn idle() -> Duration {
     Duration::from_secs(std::env::var("OXIDIVE_LINK_IDLE").ok().and_then(|s| s.parse().ok()).unwrap_or(2 * 3600))
+}
+
+/// Whether the resident holder already has a link Chrome allowed to
+/// `endpoint`. Starts nothing and never makes Chrome ask.
+pub fn linked(path: &Path, endpoint: &str) -> bool {
+    let Ok(s) = UnixStream::connect(path) else { return false };
+    let _ = s.set_write_timeout(Some(Duration::from_secs(1)));
+    let mut c = LineConn::new(s);
+    if c.send(&json!({"linked": endpoint})).is_err() {
+        return false;
+    }
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_secs(1) {
+        match c.read(Duration::from_millis(100)) {
+            Ok(Some(v)) => return v["linked"] == json!(true),
+            Ok(None) => {}
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn linked_never_opens_a_link() {
+        let path = std::env::temp_dir().join(format!("oxidive-linked-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        assert!(!super::linked(&path, "ws://127.0.0.1:9/devtools/browser/x"), "no holder: not linked");
+        super::serve_in_thread(path.clone()).unwrap();
+        assert!(!super::linked(&path, "ws://127.0.0.1:9/devtools/browser/x"), "a holder with no link says so");
+        let _ = std::fs::remove_file(&path);
+    }
 }

@@ -73,6 +73,33 @@ fn drawing_surface(label: &str) -> bool {
     ["canvas", "drawing", "whiteboard", "board", "picture area", "paper"].iter().any(|w| l.contains(w))
 }
 
+/// A field that takes typed text.
+pub fn editable(e: &Element) -> bool {
+    matches!(e.role.as_str(), "AXTextField" | "AXTextArea" | "AXSearchField" | "AXComboBox")
+}
+
+/// A text field of the page or window itself, on screen: not a browser's
+/// address bar.
+pub fn page_field(e: &Element) -> bool {
+    editable(e) && e.w > 0.0 && e.h > 0.0 && e.x >= 0.0 && e.y >= 0.0 && !e.name.to_lowercase().contains("address")
+}
+
+/// How far (points) the aim may be outside a field's frame and still mean it.
+const FIELD_NEAR: f64 = 24.0;
+
+/// Distance from a point to a frame's edge (0 inside).
+fn gap(e: &Element, p: (f64, f64)) -> f64 {
+    let dx = (e.x - p.0).max(p.0 - (e.x + e.w)).max(0.0);
+    let dy = (e.y - p.1).max(p.1 - (e.y + e.h)).max(0.0);
+    (dx * dx + dy * dy).sqrt()
+}
+
+/// Whether a label speaks of a text field, in English or Vietnamese.
+fn field_words(label: &str) -> bool {
+    let l = format!(" {} ", label.to_lowercase());
+    [" field", " box", " input", "textbox", " entry", " search", " bar ", " text area", " ô ", " ô nhập", " khung", " hộp", " nhập", " tìm kiếm", " thanh tìm"].iter().any(|w| l.contains(w))
+}
+
 pub fn resolve(label: &str, aim: (f64, f64), under: Option<&Element>, all: &[Element]) -> Resolved {
     if let Some(u) = under {
         // A part of the name ("Docs" for "Search the docs") under the aim
@@ -125,6 +152,29 @@ pub fn resolve(label: &str, aim: (f64, f64), under: Option<&Element>, all: &[Ele
             return Resolved::Click { x: aim.0, y: aim.1, what: u.describe(), how: "aim on the area (a drawing surface)", verified: true, el: Some(u.clone()) };
         }
     }
+    // No control has that name, but the aim is on a text field: the
+    // planner named the field in its own words ("move box", "ô nhập nước
+    // đi") instead of its label, often a long sentence. Clicking a field
+    // only puts the cursor in it, so it is safe to take.
+    if let Some(u) = under.filter(|u| editable(u)) {
+        return Resolved::Click { x: aim.0, y: aim.1, what: u.describe(), how: "the text field at the aim (named in other words)", verified: true, el: Some(u.clone()) };
+    }
+    // Just beside a field (the aim slid off its edge) with a label that says
+    // it is one: the single field that close is the one meant.
+    if field_words(label) {
+        let near: Vec<&Element> = all.iter().filter(|e| editable(e) && e.w > 0.0 && e.h > 0.0 && gap(e, aim) <= FIELD_NEAR).collect();
+        if let [e] = near.as_slice() {
+            let (x, y) = e.center();
+            return Resolved::Click { x, y, what: e.describe(), how: "the text field next to the aim (named in other words)", verified: true, el: Some((*e).clone()) };
+        }
+        // Farther off, but the page has only one field (besides a browser's
+        // address bar): that is the field the label speaks of.
+        let fields: Vec<&Element> = all.iter().filter(|e| page_field(e)).collect();
+        if let [e] = fields.as_slice() {
+            let (x, y) = e.center();
+            return Resolved::Click { x, y, what: e.describe(), how: "the only text field here (named in other words)", verified: true, el: Some((*e).clone()) };
+        }
+    }
     match under {
         Some(u) if !norm(&u.name).is_empty() && !norm(label).is_empty() => Resolved::Refuse { there: u.describe() },
         _ => Resolved::Click { x: aim.0, y: aim.1, what: "unknown".into(), how: "aim only, could not be confirmed", verified: false, el: None },
@@ -144,6 +194,68 @@ pub fn hit_matches(hit: &Element, el: &Element) -> bool {
 
 #[cfg(test)]
 mod tests {
+    fn field(name: &str, x: f64, y: f64, w: f64, h: f64) -> Element {
+        Element { role: "AXTextField".into(), name: name.into(), x, y, w, h, ..Default::default() }
+    }
+    const LONG: &str = "Click a piece, then its square. Or type a move (e2e4, Nf3, O-O) and press Enter:";
+
+    #[test]
+    fn a_field_named_in_other_words_under_the_aim_is_clicked() {
+        let f = field(LONG, 771.0, 357.0, 264.0, 40.0);
+        for label in ["move box", "ô nhập nước đi", "Move input"] {
+            match resolve(label, (889.0, 377.0), Some(&f), &[f.clone()]) {
+                Resolved::Click { how, el: Some(e), .. } => {
+                    assert_eq!(how, "the text field at the aim (named in other words)");
+                    assert_eq!(e.role, "AXTextField");
+                }
+                r => panic!("{label}: {r:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn just_below_a_field_a_label_that_says_field_snaps_to_it_and_others_do_not() {
+        let f = field(LONG, 771.0, 357.0, 264.0, 40.0);
+        let page = Element { role: "AXWebArea".into(), name: "Chess vs Computer".into(), x: 40.0, y: 147.0, w: 1100.0, h: 673.0, ..Default::default() };
+        // 1 pt below the field's bottom edge, on the page.
+        match resolve("move box", (900.0, 398.0), Some(&page), &[f.clone(), page.clone()]) {
+            Resolved::Click { how, x, y, .. } => {
+                assert_eq!(how, "the text field next to the aim (named in other words)");
+                assert_eq!((x, y), (903.0, 377.0));
+            }
+            r => panic!("{r:?}"),
+        }
+        // No field word: not taken as the field.
+        assert!(!matches!(resolve("Nf3", (900.0, 398.0), Some(&page), &[f.clone(), page.clone()]), Resolved::Click { verified: true, .. }));
+        // Two fields that close: unclear, not taken.
+        let g = field("Notes", 771.0, 402.0, 264.0, 30.0);
+        assert!(!matches!(resolve("move box", (900.0, 399.0), Some(&page), &[f, g, page.clone()]), Resolved::Click { verified: true, .. }));
+    }
+
+    #[test]
+    fn far_off_a_field_named_in_other_words_the_page_s_only_field_is_taken() {
+        // Run a4: "move box" aimed 60 pt below the box, on the move list.
+        let f = field(LONG, 771.0, 357.0, 264.0, 40.0);
+        let list = Element { role: "AXStaticText".into(), name: " e4 Nc6".into(), x: 780.0, y: 440.0, w: 200.0, h: 20.0, ..Default::default() };
+        let bar = Element { role: "AXTextField".into(), name: "Address and search bar".into(), x: 300.0, y: 110.0, w: 800.0, h: 30.0, ..Default::default() };
+        match resolve("move box", (892.0, 450.0), Some(&list), &[f.clone(), list.clone(), bar.clone()]) {
+            Resolved::Click { how, x, y, .. } => {
+                assert_eq!(how, "the only text field here (named in other words)");
+                assert_eq!((x, y), (903.0, 377.0));
+            }
+            r => panic!("{r:?}"),
+        }
+        // Two fields on the page: unclear, refused as before.
+        let g = field("Notes", 771.0, 600.0, 264.0, 30.0);
+        assert!(matches!(resolve("move box", (892.0, 450.0), Some(&list), &[f, g, list.clone(), bar]), Resolved::Refuse { .. }));
+    }
+
+    #[test]
+    fn a_named_button_under_the_aim_still_refuses_another_name() {
+        let b = Element { role: "AXButton".into(), name: "Delete".into(), x: 100.0, y: 100.0, w: 40.0, h: 20.0, ..Default::default() };
+        assert_eq!(resolve("move box", (110.0, 110.0), Some(&b), &[b.clone()]), Resolved::Refuse { there: "AXButton \"Delete\"".into() });
+    }
+
 
     #[test]
     fn a_hit_on_a_part_or_twin_counts_a_cover_does_not() {

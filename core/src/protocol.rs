@@ -104,6 +104,38 @@ pub struct TaskConfig {
     /// goes straight to the planner (Gemini Live), with no speech to text.
     #[serde(default)]
     pub spoken: bool,
+    /// The words came from the open microphone, with no key held: anyone in
+    /// the room may have said them. Such a task asks before it sends, spends,
+    /// deletes or grants access, also when `bypass` is on.
+    #[serde(default)]
+    pub hands_free: bool,
+    /// The Mac's own recognizer listens to this spoken task too, and its
+    /// words come as `voice_partial` and `voice_final`.
+    #[serde(default)]
+    pub local_words: bool,
+    /// The user was just asked "Bạn muốn hoàn tác?", and holds the talk key
+    /// for this turn: "ừ" is the answer.
+    #[serde(default)]
+    pub undo_asked: bool,
+    /// How to reverse the task before this one, when it worked on files:
+    /// "hoàn tác" then means those, not a key press. Filled in by the core,
+    /// never by the app.
+    #[serde(skip)]
+    pub last_files: Vec<UndoStep>,
+    /// That was a while ago: "hoàn tác" asks first which undo is meant.
+    #[serde(skip)]
+    pub last_files_old: bool,
+    /// Tell the planner the last few requests and their results, so a task
+    /// can refer to them. The user can turn it off.
+    #[serde(default = "yes")]
+    pub recent_tasks: bool,
+    /// Those requests as text (`recent.rs`). Filled in by the core.
+    #[serde(skip)]
+    pub recent: String,
+    /// What an earlier pass of this task wrote down, for the planner that
+    /// takes over. Filled in by the core.
+    #[serde(skip)]
+    pub notebook: crate::notebook::Notebook,
     /// Play the model's voice; the transcript is shown either way.
     #[serde(default)]
     pub speak: bool,
@@ -133,6 +165,12 @@ pub struct TaskConfig {
     /// planner can set ("when something enters this box, press space").
     #[serde(default)]
     pub game: bool,
+    /// The Game mode setting behind `game`, once the task has begun.
+    #[serde(skip)]
+    pub game_choice: Option<crate::game::Choice>,
+    /// The local player the first look chose, with its key.
+    #[serde(skip)]
+    pub game_player: Option<(String, String)>,
     /// Reasoning effort for OpenAI-style planners (none, low, medium, high);
     /// empty keeps the default.
     #[serde(default)]
@@ -160,6 +198,19 @@ pub struct TaskConfig {
     /// click and fill page elements by name through the page itself.
     #[serde(default)]
     pub web_link: bool,
+    /// Web tasks in the background: with the Chrome link on, a task that
+    /// only needs web pages runs in a window of its own behind the user's
+    /// work, driven through the page itself, never the mouse or keyboard.
+    #[serde(default)]
+    pub bg_web: bool,
+    /// Game mode turns on by itself for a task that plays a real-time game
+    /// (the default; the user can choose Off or Always on instead).
+    #[serde(default = "yes")]
+    pub auto_game: bool,
+    /// Folder for the control log (`control_log.rs`): the control names each
+    /// click chose from, kept on this Mac. Empty (the default) writes nothing.
+    #[serde(default)]
+    pub control_log: String,
     /// The user's MCP servers (`mcpServers` JSON), offered as extra tools.
     #[serde(default)]
     pub mcp_servers: serde_json::Value,
@@ -202,7 +253,12 @@ pub enum Command {
     Hold { go: bool },
     /// More words from the user during a run; they reach the model with the
     /// next look.
-    Say { text: String },
+    Say {
+        text: String,
+        /// See `TaskConfig::hands_free`; from here on it holds for the run.
+        #[serde(default)]
+        hands_free: bool,
+    },
     /// Oxidive's own windows, (x, y, w, h) in top-left screen points. Clicks
     /// there are refused.
     OwnRects { rects: Vec<[f64; 4]> },
@@ -230,8 +286,37 @@ pub enum Command {
     },
     /// Base64 PCM16 mono 16 kHz audio while the talk key is held.
     VoiceAudio { data: String },
-    /// The talk key came up.
-    VoiceEnd,
+    /// The talk key came up. `drop`: nobody wants the words any more.
+    VoiceEnd {
+        #[serde(default)]
+        drop: bool,
+    },
+    /// The Mac woke up or its network changed: connections opened ahead go.
+    Renew,
+    /// The user began to speak while the page scrolls by itself (`on`), or
+    /// finished: `text` is what the Mac's recognizer made of it, and `more`
+    /// says that another transcript follows as `say`.
+    Talk {
+        on: bool,
+        #[serde(default)]
+        hands_free: bool,
+        #[serde(default)]
+        text: String,
+        #[serde(default)]
+        more: bool,
+    },
+    /// The Mac's recognizer finished a spoken task: its last words. They come
+    /// before `voice_end` or shortly after it.
+    VoiceFinal { text: String },
+    /// A short sentence as the Mac's English recognizer hears it, when the
+    /// user's language is another one: asked only when the words in their
+    /// language are no command. Sent empty when that begins, and with `done`
+    /// when the words are in.
+    VoiceAlso {
+        text: String,
+        #[serde(default)]
+        done: bool,
+    },
     /// What the Mac's own recognizer has heard so far of a spoken task, as
     /// the user speaks (the whole text so far, not only the new words).
     VoicePartial { text: String },
@@ -288,6 +373,51 @@ pub struct Receipt {
     pub reconnects: usize,
 }
 
+/// A field's text before and after some typing.
+#[derive(Clone, PartialEq)]
+pub struct Typed {
+    pub before: String,
+    pub after: String,
+}
+
+impl std::fmt::Debug for Typed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Typed({} to {} characters)", self.before.chars().count(), self.after.chars().count())
+    }
+}
+
+impl Typed {
+    /// What to take out of the text as it is now, and what to put back there:
+    /// (start, length, old words) in UTF-16 units, as Accessibility counts.
+    /// `None` when the typed words are no longer there as they were typed.
+    pub fn reverse(&self, now: &str) -> Option<(usize, usize, String)> {
+        let (b, a): (Vec<char>, Vec<char>) = (self.before.chars().collect(), self.after.chars().collect());
+        let head = b.iter().zip(&a).take_while(|(x, y)| x == y).count();
+        let tail = b[head..].iter().rev().zip(a[head..].iter().rev()).take_while(|(x, y)| x == y).count();
+        let (new, old): (String, String) = (a[head..a.len() - tail].iter().collect(), b[head..b.len() - tail].iter().collect());
+        let units = |s: &str| s.encode_utf16().count();
+        if now == self.after {
+            return Some((a[..head].iter().map(|c| c.len_utf16()).sum(), units(&new), old));
+        }
+        // The user wrote something since: only words that are found once, with
+        // what stood before them.
+        if new.trim().is_empty() {
+            return None;
+        }
+        let lead: String = a[head.saturating_sub(12)..head].iter().collect();
+        let want = format!("{lead}{new}");
+        let mut at = now.match_indices(&want).map(|(i, _)| i);
+        let i = at.next().filter(|_| at.next().is_none())? + lead.len();
+        Some((units(&now[..i]), units(&new), old))
+    }
+}
+
+impl UndoStep {
+    pub fn is_file(&self) -> bool {
+        matches!(self, UndoStep::MoveBack { .. } | UndoStep::RemoveCopy { .. } | UndoStep::RemoveFolder { .. })
+    }
+}
+
 /// One step that reverses one change.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -298,9 +428,36 @@ pub enum UndoStep {
         combo: String,
         #[serde(default)]
         window: String,
+        /// The field's text around this typing. Kept in memory only: never
+        /// sent, written down or logged.
+        #[serde(skip)]
+        text: Option<Typed>,
     },
     /// Click a switch or checkbox again, if it is still there under this name.
     Toggle { app: String, name: String, x: f64, y: f64 },
+    /// A file that was moved or renamed goes back, if its place is free.
+    MoveBack { from: String, to: String },
+    /// A copy goes to the Trash, if nobody changed it since.
+    RemoveCopy { path: String, stamp: String },
+    /// A folder that was made goes, if it is empty.
+    RemoveFolder { path: String },
+}
+
+/// What a card asks about: the thing itself, not the key or button pressed.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct About {
+    /// "delete", "send" or "pay"; empty when the label does not say.
+    pub deed: String,
+    /// The first few names of what is selected, and how many there are.
+    pub items: Vec<String>,
+    pub count: usize,
+    /// The folder or window it is in.
+    pub place: String,
+    /// What the dialog with the button asks, in its own words.
+    pub question: String,
+    /// Stands for all that is selected, also what the card does not name.
+    #[serde(skip)]
+    pub mark: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -320,11 +477,27 @@ pub enum Event {
     /// `kind` is "confirm" (Go or Cancel; "confirm_unchecked" when the
     /// target could not be checked, which never auto-confirms) or "needs_you" (the user does
     /// something only they can do, then Continue).
-    Hold { kind: String, text: String, x: f64, y: f64, w: f64, h: f64 },
+    /// `pay` is there when the held click spends money, `about` when it is
+    /// known or worth saying what the action is about.
+    Hold {
+        kind: String,
+        text: String,
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pay: Option<crate::pay::PayInfo>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        about: Option<About>,
+    },
     /// What the model said, as text.
     Said { text: String },
     /// The plan a multi-step task follows, one short step per line.
     Plan { steps: Vec<String> },
+    /// The model that plans from here on: its exact id, that id as people
+    /// write it, and the CLI it runs through ("Claude Code"), or empty.
+    Planner { model: String, name: String, via: String },
     /// One action and its timings, for the flight recorder.
     Step { entry: serde_json::Value },
     Refused { text: String },
@@ -334,9 +507,42 @@ pub enum Event {
     /// The model's spoken reply, base64 PCM16 mono 24 kHz, sent only when
     /// spoken replies are on.
     Speech { data: String },
-    /// Words heard on the voice lane; `done` marks the end of a turn.
-    Heard { text: String, done: bool },
+    /// The words so far (`voice_partial`) are a whole command that runs on
+    /// this Mac: a short pause ends the turn.
+    Whole { text: String },
+    /// "Hoàn tất" was heard, perhaps for "hoàn tác": nothing was done, and
+    /// the app asks which.
+    MaybeUndo { text: String },
+    /// What the user said, all of it so far; `done` when no more comes. Empty
+    /// and done: nothing clear was heard. `command`: the words were carried
+    /// out here as this command, without the planner.
+    Heard {
+        text: String,
+        done: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        command: Option<String>,
+        /// These are the running task's own words, not a turn of the voice
+        /// lane whose words are still to be handled.
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        task: bool,
+        /// There are no words because the speech service failed, in words for the user.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        why: Option<String>,
+    },
     Error { text: String },
+    /// The page scrolls by itself (`on`), or stopped. While it does, speech
+    /// steers it (`talk`). `next`: words that ended it and are a request of
+    /// their own, to be started now.
+    Glide {
+        on: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        next: Option<String>,
+    },
+    /// Game mode: whether it is on for this task now, and the setting;
+    /// `changed`: the user's words just changed the setting.
+    GameMode { active: bool, choice: crate::game::Choice, changed: bool },
+    /// A navigation request was carried out here, without the planner.
+    Navigated { what: String },
 }
 
 #[cfg(test)]

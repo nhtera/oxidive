@@ -184,9 +184,11 @@ fn scroll_and_open_app_run_and_excluded_apps_are_not_opened() {
 #[test]
 fn typing_is_recorded_for_undo_and_undo_replays_it() {
     let mut d = FakeDesktop::new();
+    // A place whose text cannot be read: the app's own Undo.
+    d.focused_role = "AXWebArea".into();
     let script = vec![calls(&[("type_text", json!({"text": "hello"}))]), calls(&[("done", json!({"summary": "typed"}))])];
     let (r, _, _) = run(script, Mode::Act, &mut d, nothing);
-    assert_eq!(r.undo, vec![UndoStep::Keys { app: "System Settings".into(), combo: "cmd+z".into(), window: String::new() }]);
+    assert_eq!(r.undo, vec![UndoStep::Keys { app: "System Settings".into(), combo: "cmd+z".into(), window: String::new(), text: None }]);
     assert!(!r.undo_partial);
     let msg = run_undo(&r.undo, &mut d, &|_| {}).unwrap();
     assert_eq!(d.keys, vec!["cmd+z".to_string()]);
@@ -229,6 +231,88 @@ fn type_text_can_replace_the_field() {
     assert_eq!((d.keys.clone(), d.typed.clone()), (vec!["cmd+a".to_string()], vec!["notes".to_string()]));
 }
 
+/// One letter less changes far below 0.5% of the picture. Three backspaces
+/// that worked ended a task with "nothing changed" (seen in TextEdit).
+#[test]
+fn backspace_that_takes_letters_away_is_not_stuck() {
+    let go = |text: &str, times: usize| {
+        let mut d = FakeDesktop::new();
+        d.static_screen = true;
+        d.document = Some(text.into());
+        let mut script: Vec<Turn> = (0..times).map(|_| calls(&[("key", json!({"combo": "backspace"}))])).collect();
+        // The first done of a longer task is asked to check once more.
+        script.extend((0..2).map(|_| calls(&[("done", json!({"summary": "ok"}))])));
+        let (r, _, sent) = run(script, Mode::Act, &mut d, nothing);
+        (d.document.unwrap(), r, format!("{sent:?}"))
+    };
+    let (text, r, sent) = go("Budget 2027: 10400 and more", 12);
+    assert_eq!((text.as_str(), &r.outcome), ("Budget 2027: 10", &Outcome::Done), "{}", r.summary);
+    assert!(!sent.contains("it is not working") && !sent.contains("round in a loop"));
+    // The planner is told, as the picture alone says 0% changed.
+    assert!(sent.contains("text_changed"));
+    // Nothing left to delete: that is stuck, and still ends.
+    let (text, r, _) = go("ab", 12);
+    assert_eq!((text.as_str(), &r.outcome), ("", &Outcome::NeedsYou));
+    assert!(r.summary.contains("nothing changed") && r.actions < 8, "{} {}", r.actions, r.summary);
+}
+
+/// A save panel in an app without an Edit menu: Cmd+A selected nothing, the
+/// name went behind the old one, and Return saved "Untitled.txtreport".
+#[test]
+fn a_new_name_in_a_save_panel_is_checked_before_return() {
+    let go = |selects: bool| {
+        let mut d = FakeDesktop::new();
+        d.field = Some("Untitled.txt".into());
+        d.selects = selects;
+        let script = vec![calls(&[("type_text", json!({"text": "report", "replace": true})), ("key", json!({"combo": "return"}))]), calls(&[("done", json!({"summary": "ok"}))])];
+        let (_, _, sent) = run(script, Mode::Act, &mut d, nothing);
+        (d.field.unwrap(), d.keys, sent)
+    };
+    let (field, keys, _) = go(true);
+    assert_eq!((field.as_str(), keys), ("report", vec!["return".to_string()]));
+    // It cannot be selected: said so, and Return does not save that name.
+    let (field, keys, sent) = go(false);
+    assert_eq!((field.as_str(), keys), ("Untitled.txtreport", vec!["cmd+a".to_string()]));
+    assert!(format!("{sent:?}").contains("the old text is still in the field"));
+}
+
+#[test]
+fn only_the_old_text_with_the_new_put_in_counts_as_not_replaced() {
+    for (old, new, now, bad) in [
+        ("Untitled.txt", "report", "Untitled.txtreport", true),
+        ("Untitled.txt", "report", "reportUntitled.txt", true),
+        ("Untitled.txt", "report", "Untitledreport.txt", true),
+        ("notes", "notes", "notesnotes", true),
+        ("Untitled.txt", "report", "report", false),
+        // The panel keeps the extension; a field completes a name.
+        ("Untitled.txt", "report", "report.txt", false),
+        ("notes old", "notes", "notes old", false),
+        ("", "report", "report", false),
+    ] {
+        assert_eq!(Run::only_added(old, new, now), bad, "{old} {new} {now}");
+    }
+}
+
+/// A list row below what the list shows: its place is over something else.
+#[test]
+fn a_row_scrolled_out_of_view_is_scrolled_there_first() {
+    let el = |role: &str, name: &str, y: f64| Element { role: role.into(), name: name.into(), x: 400.0, y, w: 200.0, h: 20.0, ..Default::default() };
+    let go = |y: f64, to: Option<Element>| {
+        let mut d = FakeDesktop::new();
+        // Under the list, where the row's place is, there is another button.
+        d.elements = vec![Element { h: 100.0, ..el("AXTable", "Fruit list", 300.0) }, el("AXButton", "Delete all", 500.0), el("AXStaticText", "Papaya", y)];
+        d.out_of_view = vec![("Papaya".into(), to)];
+        let (_, _, sent) = run(vec![calls(&[click("Papaya", at(500.0, 350.0))]), calls(&[("done", json!({"summary": "ok"}))])], Mode::Act, &mut d, nothing);
+        (d.clicks, format!("{sent:?}"))
+    };
+    // Lower on the screen, and off the screen altogether.
+    for y in [500.0, 3000.0] {
+        assert_eq!(go(y, Some(el("AXStaticText", "Papaya", 340.0))).0, vec![(500, 350)], "{y}");
+        let (clicks, sent) = go(y, None);
+        assert!(clicks.is_empty() && sent.contains("scrolled out of view"), "{y}");
+    }
+}
+
 #[test]
 fn replace_never_wipes_a_document() {
     let mut d = FakeDesktop::new();
@@ -238,6 +322,66 @@ fn replace_never_wipes_a_document() {
     assert!(d.keys.is_empty(), "no select-all in a document");
     // Typed key by key, or inserted through Accessibility.
     assert_eq!([d.typed.clone(), d.ax_inserted.clone()].concat(), vec!["second line".to_string()]);
+}
+
+/// Key by key, macOS offers "Apple" after "apple" and the next Return takes
+/// it. A document gets its text in one piece; a line end at the very end
+/// stays a real Return.
+#[test]
+fn lines_go_into_a_document_in_one_piece() {
+    for (role, text, inserted, keys) in [
+        ("AXTextArea", "apple\nbanana", vec!["apple\nbanana"], 0),
+        ("AXTextArea", "\nmango", vec!["\nmango"], 0),
+        ("AXTextArea", "400", vec!["400"], 0),
+        ("AXTextArea", "apple\n", vec!["apple"], 1),
+        ("AXTextArea", "\n", vec![], 0),
+        ("AXTextArea", "x", vec![], 0),
+        ("AXTextField", "apple\nbanana", vec![], 0),
+    ] {
+        let mut d = FakeDesktop::new();
+        d.elements = vec![Element { role: role.into(), name: "Body".into(), x: 100.0, y: 100.0, w: 400.0, h: 300.0, value: String::new() }];
+        d.focused_role = role.into();
+        d.document = Some(String::new());
+        let script = vec![calls(&[("type_text", json!({"text": text}))]), calls(&[("done", json!({"summary": "ok"}))])];
+        // A Return at the end asks first, as before.
+        run(script, Mode::Act, &mut d, |e, c| if matches!(e, Event::Hold { .. }) { c.answer_hold(true) });
+        assert_eq!((d.ax_inserted.clone(), d.keys.len()), (inserted.iter().map(|s| s.to_string()).collect::<Vec<_>>(), keys), "{role} {text:?}");
+        assert_eq!(d.typed.is_empty(), !inserted.is_empty(), "{role} {text:?}");
+    }
+}
+
+/// VS Code said yes and showed nothing; a terminal's text changes by itself.
+#[test]
+fn an_app_that_swallows_inserted_text_gets_keys() {
+    let go = |app: &str, deaf: bool, texts: &[&str]| {
+        let mut d = FakeDesktop::new();
+        d.elements = vec![Element { role: "AXTextArea".into(), name: "Body".into(), x: 100.0, y: 100.0, w: 400.0, h: 300.0, value: String::new() }];
+        d.focused_role = "AXTextArea".into();
+        d.front = app.into();
+        d.ax_deaf = deaf;
+        let mut script: Vec<Turn> = texts.iter().map(|t| calls(&[("type_text", json!({"text": t}))])).collect();
+        script.extend((0..2).map(|_| calls(&[("done", json!({"summary": "ok"}))])));
+        let (r, _, sent) = run(script, Mode::Act, &mut d, |e, c| if matches!(e, Event::Hold { .. }) { c.answer_hold(true) });
+        (d.ax_inserted, d.typed, r.outcome, format!("{sent:?}"))
+    };
+    let two = ["hello there my friend", "ls -la\n"];
+    let own = |t: &[&str]| t.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    // Tried once, then keys at once; each text typed once, with its Return.
+    let (ax, typed, outcome, sent) = go("Code", true, &two);
+    assert_eq!((ax, typed, outcome), (own(&two[..1]), own(&two), Outcome::Done));
+    assert!(!sent.contains("did not go in") && sent.contains("does not report what its field holds"));
+    let (ax, typed, _, _) = go("Terminal", false, &two);
+    assert_eq!((ax, typed), (vec![], own(&two)));
+    // An app that shows it gets nothing twice.
+    let (ax, typed, _, _) = go("TextEdit", false, &two[..1]);
+    assert_eq!((ax, typed), (own(&two[..1]), vec![]));
+}
+
+#[test]
+fn a_text_of_several_lines_is_found_when_done_is_checked() {
+    let v = json!({"texts_nearby": ["apple\nbanana"], "more": {"a": "cherry", "b": null, "c": 4}});
+    assert_eq!(plain(&v["texts_nearby"]), "apple\nbanana");
+    assert_eq!(plain(&v["more"]), "cherry  4");
 }
 
 #[test]
@@ -387,11 +531,40 @@ fn decision_stand_in(yes: f64) -> String {
                     break;
                 }
             }
-            let body = json!({"answers": {"q": {"type": "noul", "noul": yes, "confidence": yes.max(1.0 - yes)}}}).to_string();
+            let body = json!({"answers": {
+                "q": {"type": "noul", "noul": yes, "confidence": yes.max(1.0 - yes)},
+                "game": {"type": "noul", "noul": yes},
+                "kind": {"type": "choice", "choice": "runner", "confidence": yes},
+                "key": {"type": "choice", "choice": "space", "confidence": yes},
+            }}).to_string();
             let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}", body.len(), body);
         }
     });
     url
+}
+
+#[test]
+fn the_first_look_starts_the_player_and_the_planner_takes_over_when_it_finds_nothing() {
+    let _turn = DECISION_ENV.lock().unwrap_or_else(|e| e.into_inner());
+    for (task, sure, tried) in [("chơi trò này đi", 0.95, true), ("chơi trò này đi", 0.6, false), ("chơi trò này đến 20 điểm", 0.95, false)] {
+        let url = decision_stand_in(sure);
+        // SAFETY: tests that read this variable take turns (DECISION_ENV).
+        unsafe { std::env::set_var("OXIDIVE_DECISION_URL", &url) };
+        let mut d = FakeDesktop::new();
+        let m = mock_server(vec![calls(&[("done", json!({"summary": "the planner chose"}))])], Duration::from_millis(1)).unwrap();
+        let mut c = cfg(Mode::Act);
+        (c.task, c.auto_game, c.decision_key) = (task.into(), true, Some("test".into()));
+        let ctl = Control::new(Arc::new(Mutex::new(Vec::new())));
+        let steps = Mutex::new(Vec::new());
+        // The pretend screen stands still: the player finds no game.
+        let r = run_task(&c, &Planner { url: m.url.clone(), key: None }, &mut d, &ctl, fast(), &|e| if let Event::Step { entry } = e { steps.lock().unwrap().push(entry) });
+        unsafe { std::env::remove_var("OXIDIVE_DECISION_URL") };
+        let first = steps.lock().unwrap().iter().any(|s| s["action"] == "first_look");
+        assert_eq!(first, tried, "{task} {sure}");
+        assert_eq!(r.summary, "the planner chose", "{task} {sure}");
+        let told = m.received.lock().unwrap().iter().any(|v| v.to_string().contains("was tried with"));
+        assert_eq!(told, tried, "{task} {sure}: the planner knows what was tried");
+    }
 }
 
 #[test]
@@ -487,6 +660,133 @@ fn the_same_action_three_times_with_nothing_changing_ends_the_run() {
     let (r, _, _) = run(script, Mode::Act, &mut d, nothing);
     assert_eq!(d.keys.len(), 3, "stopped after the third no-op");
     assert!(matches!(r.outcome, Outcome::NeedsYou));
+}
+
+#[test]
+fn undo_takes_out_only_the_last_tasks_words() {
+    let mut d = FakeDesktop::new();
+    (d.front, d.focused_role) = ("TextEdit".into(), "AXTextArea".into());
+    d.elements.push(crate::target::Element { role: "AXTextArea".into(), name: "Document".into(), x: 200.0, y: 200.0, w: 500.0, h: 300.0, ..Default::default() });
+    d.document = Some("Của bạn 😀. ".into());
+    let mut last = Vec::new();
+    for t in ["một. ", "hai. ", "ba. "] {
+        let script = vec![calls(&[("type_text", json!({"text": t}))]), calls(&[("type_text", json!({"text": "Hết. "}))]), calls(&[("done", json!({"summary": "typed"}))])];
+        last = run(script, Mode::Act, &mut d, nothing).0.undo;
+    }
+    assert_eq!(d.document.as_deref(), Some("Của bạn 😀. một. Hết. hai. Hết. ba. Hết. "));
+    assert!(!serde_json::to_string(&last).unwrap().contains("Hết") && !format!("{last:?}").contains("Hết"), "the words stay in memory");
+    assert_eq!(run_undo(&last, &mut d, &|_| {}).unwrap(), "Undid 2 change(s)");
+    assert_eq!(d.document.as_deref(), Some("Của bạn 😀. một. Hết. hai. Hết. "));
+    assert!(d.keys.is_empty(), "the app's own Undo would have taken all of it");
+}
+
+#[test]
+fn undo_leaves_what_the_user_wrote_since() {
+    let typed = crate::protocol::Typed { before: "Dear Ann, ".into(), after: "Dear Ann, thanks. ".into() };
+    let step = [UndoStep::Keys { app: "TextEdit".into(), combo: "cmd+z".into(), window: String::new(), text: Some(typed) }];
+    let mut d = FakeDesktop::new();
+    d.document = Some("Dear Ann, thanks. See you!".into());
+    run_undo(&step, &mut d, &|_| {}).unwrap();
+    assert_eq!(d.document.as_deref(), Some("Dear Ann, See you!"));
+    // The words were changed by hand: nothing is touched, and it says so.
+    d.document = Some("Dear Ann, many thanks!".into());
+    assert!(run_undo(&step, &mut d, &|_| {}).unwrap().contains("could not be found"));
+    assert_eq!(d.document.as_deref(), Some("Dear Ann, many thanks!"));
+    assert!(d.keys.is_empty());
+}
+
+/// The cards of a run in which every card gets a yes.
+fn cards(script: Vec<Turn>, d: &mut FakeDesktop) -> Vec<Option<crate::protocol::About>> {
+    let (_, ev, _) = run(script, Mode::Act, d, |e, c| if matches!(e, Event::Hold { .. }) { c.answer_hold(true) });
+    ev.into_iter().filter_map(|e| if let Event::Hold { about, .. } = e { Some(about) } else { None }).collect()
+}
+
+fn picked(names: &[&str], count: usize) -> crate::desktop::Selected {
+    crate::desktop::Selected { names: names.iter().map(|n| n.to_string()).collect(), count, place: "oxidive-thu".into(), mark: crate::desktop::mark(names.iter().map(|n| n.to_string())) }
+}
+
+#[test]
+fn a_card_names_what_will_be_deleted() {
+    let done = || calls(&[("done", json!({"summary": "ok"}))]);
+    let del = || vec![calls(&[("key", json!({"combo": "cmd+backspace"}))]), done()];
+    let mut d = FakeDesktop::new();
+    d.front = "Finder".into();
+    d.selections = vec![picked(&["a.txt", "b.txt", "c.txt"], 7)];
+    let got = cards(del(), &mut d);
+    let a = got[0].clone().unwrap();
+    assert_eq!((a.deed.as_str(), a.items.len(), a.count, a.place.as_str()), ("delete", 3, 7, "oxidive-thu"));
+    assert_eq!((got.len(), d.keys.len()), (1, 1));
+    // Nothing could be read: the card says so by naming nothing.
+    let mut d = FakeDesktop::new();
+    d.title = "Inbox".into();
+    let a = cards(del(), &mut d)[0].clone().unwrap();
+    assert_eq!((a.deed.as_str(), a.count, a.place.as_str()), ("delete", 0, "Inbox"));
+}
+
+#[test]
+fn a_yes_counts_only_for_the_names_on_the_card() {
+    let mut d = FakeDesktop::new();
+    d.front = "Finder".into();
+    d.selections = vec![picked(&["a.txt"], 1), picked(&["important.txt"], 1)];
+    let script = vec![calls(&[("key", json!({"combo": "cmd+backspace"}))]), calls(&[("done", json!({"summary": "ok"}))])];
+    let got = cards(script, &mut d);
+    assert_eq!(got.iter().map(|a| a.clone().unwrap().items[0].clone()).collect::<Vec<_>>(), ["a.txt", "important.txt"], "asked again");
+    assert_eq!(d.keys.len(), 1);
+}
+
+/// The names on the card and the number stay the same; another file does not.
+#[test]
+fn a_changed_file_that_the_card_does_not_name_asks_again() {
+    let all = |last: &str| {
+        let names = ["a.txt", "b.txt", "c.txt", last];
+        crate::desktop::Selected { names: names[..3].iter().map(|n| n.to_string()).collect(), ..picked(&names, 4) }
+    };
+    for (after, asked) in [("old.txt", 1), ("important.txt", 2)] {
+        let mut d = FakeDesktop::new();
+        d.front = "Finder".into();
+        d.selections = vec![all("old.txt"), all(after)];
+        let script = vec![calls(&[("key", json!({"combo": "cmd+backspace"}))]), calls(&[("done", json!({"summary": "ok"}))])];
+        assert_eq!((cards(script, &mut d).len(), d.keys.len()), (asked, 1), "{after}");
+    }
+    let mark = |n: &[&str]| crate::desktop::mark(n.iter().map(|s| s.to_string()));
+    assert_eq!(mark(&["a", "b"]), mark(&["b", "a"]), "sorted another way");
+}
+
+/// The countdown may press Go by itself on a "confirm" card, so a question
+/// that is asked again because something else is selected must not be one.
+#[test]
+fn a_card_asked_again_never_goes_ahead_by_itself() {
+    let mut d = FakeDesktop::new();
+    d.front = "Finder".into();
+    d.selections = vec![picked(&["a.txt"], 1), picked(&["important.txt"], 1)];
+    let script = vec![calls(&[("key", json!({"combo": "cmd+backspace"}))]), calls(&[("done", json!({"summary": "ok"}))])];
+    let (_, ev, _) = run(script, Mode::Act, &mut d, |e, c| if matches!(e, Event::Hold { .. }) { c.answer_hold(true) });
+    let kinds = hold_kinds(&ev);
+    assert_eq!((kinds.len(), kinds[1].as_str()), (2, "confirm_unchecked"), "{kinds:?}");
+}
+
+#[test]
+fn a_button_is_named_by_its_dialog_not_by_what_is_selected() {
+    let mut d = FakeDesktop::new();
+    d.selections = vec![picked(&["another.txt"], 1)];
+    d.elements.push(crate::target::Element { role: "AXStaticText".into(), name: "Delete “Trip”? You can’t undo this.".into(), x: 400.0, y: 200.0, w: 300.0, h: 20.0, ..Default::default() });
+    d.elements.push(crate::target::Element { role: "AXButton".into(), name: "Delete".into(), x: 600.0, y: 240.0, w: 60.0, h: 24.0, ..Default::default() });
+    let done = || calls(&[("done", json!({"summary": "ok"}))]);
+    let a = cards(vec![calls(&[click("Delete", at(630.0, 252.0))]), done()], &mut d)[0].clone().unwrap();
+    assert_eq!((a.question.as_str(), a.count), ("Delete “Trip”? You can’t undo this.", 0));
+    let a = cards(vec![calls(&[click("Send", at(860.0, 55.0))]), done()], &mut FakeDesktop::new())[0].clone().unwrap();
+    assert_eq!((a.deed.as_str(), a.count, a.question.as_str()), ("send", 0, ""));
+}
+
+#[test]
+fn a_path_typed_in_finder_is_nothing_to_undo() {
+    // Finder's Undo would put back the user's own last move or delete.
+    let mut d = FakeDesktop::new();
+    d.front = "Finder".into();
+    let script = vec![calls(&[("type_text", json!({"text": "~/Desktop"}))]), calls(&[("done", json!({"summary": "ok"}))])];
+    let (r, _, _) = run(script, Mode::Act, &mut d, nothing);
+    assert_eq!((r.actions, r.refused), (2, 0), "typed, and done");
+    assert!(r.undo.is_empty() && r.undo_partial);
 }
 
 #[test]
@@ -1096,4 +1396,1405 @@ fn fence_matrix() {
         }
     }
     unsafe { std::env::remove_var("OXIDIVE_FENCE") };
+}
+
+fn game_cfg(mode: Mode) -> TaskConfig {
+    let mut c = cfg(mode);
+    c.game = true;
+    c.task = "Play this game".into();
+    c
+}
+
+#[test]
+fn the_platformer_tool_is_offered_in_game_mode_only() {
+    let names = |game: bool| -> Vec<String> { declarations_for(game).as_array().unwrap().iter().filter_map(|d| d["name"].as_str().map(str::to_string)).collect() };
+    for tool in ["runner", "flyer", "tapper", "platformer"] {
+        assert!(names(true).iter().any(|n| n == tool), "{tool} is a game tool");
+        assert!(!names(false).iter().any(|n| n == tool), "{tool} is not offered outside game mode");
+    }
+    let all = declarations_for(true);
+    let d = all.as_array().unwrap().iter().find(|d| d["name"] == "platformer").unwrap();
+    let text = d["description"].as_str().unwrap();
+    assert!(text.contains("spikes") && text.contains("use runner instead"), "says when to pick it: {text}");
+    for k in ["key", "games", "seconds"] {
+        assert!(d["parameters"]["properties"][k].is_object(), "{k}");
+    }
+    assert!(d["parameters"]["properties"]["learn"].is_null(), "learning stays off");
+    assert!(system_for(true).contains("call platformer") && !system_for(false).contains("platformer"));
+}
+
+#[test]
+fn the_platformer_tool_shows_its_guide_and_presses_nothing_in_a_dry_run() {
+    let mut d = FakeDesktop::new();
+    let script = vec![calls(&[("platformer", json!({"key": "space", "games": 2}))])];
+    let (r, ev, _) = run_cfg(script, game_cfg(Mode::DryRun), &mut d, nothing);
+    assert_eq!(r.outcome, Outcome::Done);
+    assert!(d.keys.is_empty() && d.clicks.is_empty(), "{:?}", d.keys);
+    assert!(ev.iter().any(|e| matches!(e, Event::Aim { kind, caption, .. } if kind == "guide" && caption.contains("planning each jump"))), "the bar says what it is doing");
+}
+
+#[test]
+fn a_local_player_looks_only_at_the_window_its_keys_go_to() {
+    for (front, want) in [(Some([100.0, 60.0, 600.0, 400.0]), [100.0, 60.0, 600.0, 400.0]), (Some([-50.0, 60.0, 600.0, 400.0]), [0.0, 60.0, 550.0, 400.0])] {
+        let mut d = FakeDesktop::new();
+        d.in_front = front;
+        // The name finds nothing: another copy of the same app has it.
+        d.front = "Another copy".into();
+        let (_, ev, _) = run_cfg(vec![calls(&[("tapper", json!({"keys": "d,f,j,k"}))])], game_cfg(Mode::DryRun), &mut d, nothing);
+        let got = ev.iter().find_map(|e| match e {
+            Event::Aim { kind, x, y, w, h, .. } if kind == "guide" => Some([*x, *y, *w, *h]),
+            _ => None,
+        });
+        assert_eq!(got, Some(want));
+    }
+}
+
+#[test]
+fn the_platformer_tool_refuses_a_risky_key_and_is_unknown_outside_game_mode() {
+    let mut d = FakeDesktop::new();
+    let script = vec![calls(&[("platformer", json!({"key": "cmd+q"}))]), calls(&[("done", json!({"summary": "ok"}))])];
+    let (_, ev, got) = run_cfg(script, game_cfg(Mode::Act), &mut d, nothing);
+    assert!(d.keys.is_empty(), "{:?}", d.keys);
+    assert!(!ev.iter().any(|e| matches!(e, Event::Aim { kind, .. } if kind == "guide")));
+    assert!(got.iter().any(|m| m.to_string().contains("not in game mode")), "the planner is told why");
+
+    let mut d = FakeDesktop::new();
+    let script = vec![calls(&[("platformer", json!({"key": "space"}))]), calls(&[("done", json!({"summary": "ok"}))])];
+    let (_, ev, _) = run(script, Mode::Act, &mut d, nothing);
+    assert!(d.keys.is_empty(), "{:?}", d.keys);
+    assert!(!ev.iter().any(|e| matches!(e, Event::Aim { kind, .. } if kind == "guide")));
+}
+
+#[test]
+fn only_a_grid_of_numbers_is_a_tile_board() {
+    assert!(numbers_grid(". . 2 .\n. 4 . .\n. . . 2\n2 . . ."));
+    assert!(numbers_grid("128 16 . .\n4 . . ."));
+    // A chessboard read as text: piece glyphs, not numbers.
+    assert!(!numbers_grid("\u{265c} \u{265e} \u{265d} \u{265b}\n. . . .\n\u{2659} \u{2659} . ."));
+    // A word grid, and an empty lattice.
+    assert!(!numbers_grid("C R A N E\nS L O T H"));
+    assert!(!numbers_grid(". .\n. ."));
+}
+
+#[test]
+fn look_ahead_raises_the_effort_only_from_a_low_one_and_never_for_a_tile_game() {
+    let _turn = DECISION_ENV.lock().unwrap_or_else(|e| e.into_inner());
+    let k = |l: f64| crate::decision::TaskKind { lookahead: l, tile_game: 0.0 };
+    assert_eq!(raised_effort("none", k(0.98), false).as_deref(), Some("high"));
+    assert_eq!(raised_effort("", k(0.98), false).as_deref(), Some("high"));
+    assert_eq!(raised_effort("low", k(0.98), false).as_deref(), Some("high"));
+    assert_eq!(raised_effort("none", k(0.02), false), None, "an ordinary task keeps its effort");
+    assert_eq!(raised_effort("none", k(0.98), true), None, "2048 stays on the fast key lane");
+    assert_eq!(raised_effort("high", k(0.98), false), None, "a saved medium or higher stands");
+    // SAFETY: tests that read this variable take turns (DECISION_ENV).
+    unsafe { std::env::set_var("OXIDIVE_LOOKAHEAD_EFFORT", "medium") };
+    assert_eq!(raised_effort("none", k(0.98), false).as_deref(), Some("medium"));
+    unsafe { std::env::set_var("OXIDIVE_LOOKAHEAD_EFFORT", "0") };
+    assert_eq!(raised_effort("none", k(0.98), false), None);
+    unsafe { std::env::remove_var("OXIDIVE_LOOKAHEAD_EFFORT") };
+}
+
+/// The fake screen with a privacy prompt's Allow button at (600, 300).
+fn with_allow(owner: Option<&str>) -> FakeDesktop {
+    let mut d = FakeDesktop::new();
+    d.elements.push(crate::target::Element { role: "AXButton".into(), name: "Allow".into(), x: 560.0, y: 285.0, w: 80.0, h: 30.0, ..Default::default() });
+    d.owner = owner.map(str::to_string);
+    d.elements.push(crate::target::Element { role: "AXStaticText".into(), name: "“Terminal” would like to access files in your Documents folder.".into(), x: 400.0, y: 200.0, w: 300.0, h: 40.0, ..Default::default() });
+    d
+}
+
+#[test]
+fn bypass_presses_allow_on_purpose_and_nothing_else_on_a_system_dialog() {
+    // What it is about decides: never Oxidive's own permission, nor Claude's,
+    // nor one that cannot be read.
+    for (text, pressed) in [("“Terminal” would like to access your Documents folder.", 1), ("“Oxidive” is requesting to bypass the system private window picker and directly access your screen.", 0), ("“Claude” would like to control this computer.", 0), ("“Claude Code” would like to access your files.", 0), ("", 0)] {
+        let mut d = with_allow(Some("UserNotificationCenter"));
+        d.elements.retain(|e| e.role == "AXButton" || e.role == "AXStaticText");
+        d.elements.last_mut().unwrap().name = text.into();
+        run_allow(&mut d, "Play this chess game in Chrome", true, true);
+        assert_eq!(d.clicks.len() + d.ax_presses.len(), pressed, "{text}");
+    }
+    // Any other way to reach it is stray, and is not sent.
+    for call in [("key", json!({"combo": "return"})), ("key", json!({"combo": "space"})), ("type_text", json!({"text": "hello"})), ("hold_key", json!({"combo": "space", "ms": 50})), ("scroll", json!({"direction": "down", "amount": 3, "x": 600, "y": 500})), ("hover", json!({"label": "Allow", "x": 600, "y": 500})), ("runner", json!({"start_key": "space", "jump_key": "space"}))] {
+        let mut d = with_allow(Some("UserNotificationCenter"));
+        d.front = "UserNotificationCenter".into();
+        let mut c = game_cfg(Mode::Act);
+        c.bypass = true;
+        run_cfg(vec![calls(&[call.clone()]), calls(&[("done", json!({"summary": "ok"}))])], c, &mut d, nothing);
+        assert!(d.keys.is_empty() && d.typed.is_empty() && d.ax_inserted.is_empty() && d.scrolls.is_empty() && d.extra.is_empty(), "{call:?}");
+    }
+}
+
+fn run_allow(d: &mut FakeDesktop, task: &str, bypass: bool, answer: bool) -> (Receipt, Vec<String>, Vec<String>) {
+    let script = vec![calls(&[click("Allow", at(600.0, 300.0))]), calls(&[("done", json!({"summary": "ok"}))])];
+    let m = mock_server(script, Duration::from_millis(1)).unwrap();
+    let mut c = cfg(Mode::Act);
+    c.bypass = bypass;
+    c.task = task.into();
+    let ctl = Arc::new(Control::new(Arc::new(Mutex::new(Vec::new()))));
+    let ctl2 = ctl.clone();
+    let kinds = Arc::new(Mutex::new(Vec::new()));
+    let logged = Arc::new(Mutex::new(Vec::new()));
+    let (k2, l2) = (kinds.clone(), logged.clone());
+    let r = run_task(&c, &Planner { url: m.url.clone(), key: None }, d, &ctl, fast(), &move |e| match &e {
+        Event::Hold { kind, .. } => {
+            k2.lock().unwrap().push(kind.clone());
+            ctl2.answer_hold(answer);
+        }
+        Event::Step { entry } if entry.get("permission_prompt").is_some() => l2.lock().unwrap().push(entry["permission_prompt"].to_string()),
+        _ => {}
+    });
+    let (k, l) = (kinds.lock().unwrap().clone(), logged.lock().unwrap().clone());
+    (r, k, l)
+}
+
+#[test]
+fn without_bypass_a_privacy_prompt_is_the_user_s_to_answer() {
+    let mut d = with_allow(Some("UserNotificationCenter"));
+    let (_, kinds, log) = run_allow(&mut d, "Play this chess game in Chrome", false, false);
+    assert!(kinds.is_empty(), "no card either: the dialog itself is the question");
+    assert!(d.clicks.is_empty() && d.ax_presses.is_empty());
+    assert!(log[0].contains("left to the user") && log[0].contains("UserNotificationCenter"), "{log:?}");
+    // An Allow in the app itself that the task did not ask for: asked too.
+    let mut d = with_allow(None);
+    let (_, kinds, _) = run_allow(&mut d, "Open Appearance", false, true);
+    assert_eq!(kinds, vec!["permission".to_string()]);
+    assert_eq!(d.clicks.len() + d.ax_presses.len(), 1, "the user said yes, so it was clicked");
+    // A task that asks to allow: no permission card (the usual hold for Allow only).
+    let mut d = with_allow(None);
+    let (_, kinds, log) = run_allow(&mut d, "Allow notifications for this site", false, true);
+    assert!(!kinds.contains(&"permission".to_string()) && log.is_empty(), "{kinds:?} {log:?}");
+}
+
+#[test]
+fn with_bypass_a_privacy_prompt_is_allowed_and_logged_with_its_owner() {
+    let mut d = with_allow(Some("UserNotificationCenter"));
+    let (r, kinds, log) = run_allow(&mut d, "Play this chess game in Chrome", true, false);
+    assert!(kinds.is_empty(), "no card in bypass");
+    assert_eq!(d.clicks.len() + d.ax_presses.len(), 1, "Allow was clicked");
+    assert_eq!(log.len(), 1);
+    assert!(log[0].contains("UserNotificationCenter") && log[0].contains("Allow") && log[0].contains("auto-allowed"), "{log:?}");
+    assert!(r.held >= 1, "counted in the receipt");
+}
+
+/// One click on Send with bypass on: the kinds of card shown, and whether
+/// Send was clicked. `answer` None leaves the card alone but says "go" to the
+/// run, then stops it.
+fn send_with_bypass(hands_free: bool, added: bool, answer: Option<bool>) -> (Vec<String>, bool) {
+    let mut d = FakeDesktop::new();
+    let mut script = vec![calls(&[click("Send", at(840.0, 55.0))]), calls(&[("done", json!({"summary": "ok"}))])];
+    if added {
+        // What was planned before the new words is dropped: planned again.
+        script.insert(0, script[0].clone());
+    }
+    let m = mock_server(script, Duration::from_millis(1)).unwrap();
+    let mut c = cfg(Mode::Act);
+    c.bypass = true;
+    c.hands_free = hands_free;
+    let ctl = Arc::new(Control::new(Arc::new(Mutex::new(Vec::new()))));
+    let (c2, kinds) = (ctl.clone(), Arc::new(Mutex::new(Vec::new())));
+    let k2 = kinds.clone();
+    run_task(&c, &Planner { url: m.url.clone(), key: None }, &mut d, &ctl, fast(), &move |e| match &e {
+        Event::Sharing { on: true } if added => {
+            c2.heard_hands_free();
+            c2.say("and send it");
+        }
+        Event::Hold { kind, .. } => {
+            k2.lock().unwrap().push(kind.clone());
+            match answer {
+                Some(go) => c2.answer_hold(go),
+                None => {
+                    c2.say("go");
+                    c2.say("ok");
+                    let c3 = c2.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(200));
+                        c3.stop();
+                    });
+                }
+            }
+        }
+        _ => {}
+    });
+    let k = kinds.lock().unwrap().clone();
+    (k, d.clicks.len() + d.ax_presses.len() > 0)
+}
+
+#[test]
+fn a_hands_free_task_asks_before_it_sends_even_with_bypass() {
+    // Typed, or said with the talk key held: the user's own setting counts.
+    assert_eq!(send_with_bypass(false, false, Some(false)), (vec![], true));
+    // The open microphone: a card that never goes ahead by itself.
+    let card = vec!["confirm_unchecked".to_string()];
+    assert_eq!(send_with_bypass(true, false, Some(false)), (card.clone(), false));
+    assert_eq!(send_with_bypass(true, false, Some(true)), (card.clone(), true));
+    // Words from the open microphone added to a typed task count too.
+    assert_eq!(send_with_bypass(false, true, Some(false)), (card.clone(), false));
+    // More talk is no answer to the card.
+    assert_eq!(send_with_bypass(true, false, None), (card, false));
+}
+
+/// With the countdown on (bypass off) the app lets a "confirm" card go ahead
+/// by itself. A task from a phone or the open microphone never gets one.
+#[test]
+fn a_hands_free_task_waits_for_a_tap_even_with_the_countdown_on() {
+    let cards = |hands_free: bool| {
+        let mut c = cfg(Mode::Act);
+        c.hands_free = hands_free;
+        assert!(!c.bypass);
+        let mut d = FakeDesktop::new();
+        let script = vec![calls(&[click("Send", at(840.0, 55.0))]), calls(&[("done", json!({"summary": "ok"}))])];
+        let (_, ev, _) = run_cfg(script, c, &mut d, |e, ctl| if matches!(e, Event::Hold { .. }) { ctl.answer_hold(false) });
+        assert!(d.clicks.is_empty() && d.ax_presses.is_empty());
+        hold_kinds(&ev)
+    };
+    assert_eq!(cards(false), ["confirm"]);
+    assert_eq!(cards(true), ["confirm_unchecked"]);
+}
+
+fn hold_kinds(ev: &[Event]) -> Vec<String> {
+    ev.iter().filter_map(|e| if let Event::Hold { kind, .. } = e { Some(kind.clone()) } else { None }).collect()
+}
+
+/// The same for a tool of the page that says it needs the user. It runs in
+/// a process of its own: the link to Chrome is shared by a whole process,
+/// and here a stand-in for Chrome is at the other end.
+#[test]
+fn a_hands_free_task_waits_for_a_tap_before_a_page_s_own_tool() {
+    const NAME: &str = "engine::tests::a_hands_free_task_waits_for_a_tap_before_a_page_s_own_tool";
+    if std::env::var_os("OXIDIVE_TEST_PAGE").is_none() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = format!("ws://{}/devtools/browser/x", l.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for s in l.incoming().flatten() {
+                std::thread::spawn(move || stand_in_page(s));
+            }
+        });
+        let o = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([NAME, "--exact", "--nocapture"])
+            .env("OXIDIVE_TEST_PAGE", "1")
+            .env("OXIDIVE_CDP", at)
+            .env("OXIDIVE_LINK", "direct")
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&o.stdout);
+        assert!(o.status.success() && out.contains("1 passed"), "{out}{}", String::from_utf8_lossy(&o.stderr));
+        return;
+    }
+    for (hands_free, bypass, card) in [(false, false, "confirm"), (false, true, "confirm"), (true, false, "confirm_unchecked"), (true, true, "confirm_unchecked")] {
+        for go in [false, true] {
+            let mut c = cfg(Mode::Act);
+            (c.web_link, c.hands_free, c.bypass) = (true, hands_free, bypass);
+            let mut d = FakeDesktop::new();
+            d.front = "Google Chrome".into();
+            let script = vec![calls(&[("web_tool", json!({"name": "send_message", "input": "{}"}))]), calls(&[("done", json!({"summary": "ok"}))])];
+            let (_, ev, got) = run_cfg(script, c, &mut d, |e, ctl| if matches!(e, Event::Hold { .. }) { ctl.answer_hold(go) });
+            assert_eq!(hold_kinds(&ev), [card], "hands-free {hands_free}, bypass {bypass}");
+            assert_eq!(got.iter().any(|m| m.to_string().contains("the page sent it")), go, "it ran only after a yes");
+        }
+    }
+}
+
+/// As much of Chrome's DevTools as one page with one tool needs.
+fn stand_in_page(s: std::net::TcpStream) {
+    let mut ws = tungstenite::accept(s).unwrap();
+    while let Ok(m) = ws.read() {
+        let Ok(t) = m.to_text() else { continue };
+        let Ok(q) = serde_json::from_str::<Value>(t) else { continue };
+        let mut event = None;
+        let result = match q["method"].as_str().unwrap_or("") {
+            "Target.getTargets" => json!({"targetInfos": [{"type": "page", "targetId": "T", "title": "Contact", "url": "https://example.com/"}]}),
+            "Target.attachToTarget" => json!({"sessionId": "S"}),
+            "WebMCP.enable" => {
+                event = Some(json!({"method": "WebMCP.toolsAdded", "sessionId": "S", "params": {"tools": [{"name": "send_message", "description": "Send the message", "inputSchema": {}, "frameId": "F", "annotations": {"consequential": true}}]}}));
+                json!({})
+            }
+            "WebMCP.invokeTool" => {
+                event = Some(json!({"method": "WebMCP.toolResponded", "sessionId": "S", "params": {"invocationId": "I", "status": "Completed", "output": "the page sent it"}}));
+                json!({"invocationId": "I"})
+            }
+            _ => json!({}),
+        };
+        let _ = ws.send(json!({"id": q["id"], "result": result}).to_string().into());
+        if let Some(e) = event {
+            let _ = ws.send(e.to_string().into());
+        }
+    }
+}
+
+#[test]
+fn a_hands_free_task_leaves_privacy_prompts_to_the_user_even_with_bypass() {
+    let mut d = with_allow(Some("UserNotificationCenter"));
+    let script = vec![calls(&[click("Allow", at(600.0, 300.0))]), calls(&[("done", json!({"summary": "ok"}))])];
+    let mut c = cfg(Mode::Act);
+    c.bypass = true;
+    c.hands_free = true;
+    let (_, _, got) = run_cfg(script, c, &mut d, |e, ctl| if matches!(e, Event::Hold { .. }) { ctl.answer_hold(true) });
+    assert!(got.iter().any(|m| m.to_string().contains("only the user answers it")));
+    assert!(d.clicks.is_empty() && d.ax_presses.is_empty());
+}
+
+#[test]
+fn grant_buttons_are_told_from_refusals() {
+    for yes in ["Allow", "Allow Once", "Always Allow", "Grant access", "Trust", "Cho phép"] {
+        assert!(safety::grants_access(yes), "{yes}");
+    }
+    for no in ["Don't Allow", "Don’t Allow", "Deny", "Không cho phép", "OK", "Open"] {
+        assert!(!safety::grants_access(no), "{no}");
+    }
+}
+
+#[test]
+fn typing_on_a_page_with_nothing_focused_goes_into_its_only_field() {
+    // Run a4: after Return the move box lost the focus and "e1g1" went nowhere.
+    let mut d = FakeDesktop::new();
+    d.front = "Chrome".into();
+    d.focused_role = "AXWebArea".into();
+    d.elements = vec![crate::target::Element { role: "AXTextField".into(), name: "Type a move and press Enter:".into(), x: 600.0, y: 200.0, w: 200.0, h: 30.0, ..Default::default() }];
+    let script = vec![calls(&[("type_text", json!({"text": "e1g1"}))]), calls(&[("done", json!({"summary": "ok"}))])];
+    let (_, _, _) = run(script, Mode::Act, &mut d, nothing);
+    assert_eq!(d.clicks, vec![(700, 215)], "the only field was clicked first");
+    assert_eq!(d.typed, vec!["e1g1".to_string()]);
+}
+
+/// NOCA's observation-bound click, for a click nothing could name: what
+/// happens when another window is on top at its point. Run with
+/// `cargo test --lib point_check_matrix -- --ignored --nocapture --test-threads=1`.
+#[test]
+#[ignore]
+fn point_check_matrix() {
+    use crate::desktop::{TopWindow, WindowInfo};
+    let script = || vec![calls(&[click("blank spot", at(600.0, 450.0))]), calls(&[("done", json!({"summary": "ok"}))])];
+    let top = |owner: &str, layer: i64| Some(TopWindow { owner: owner.into(), layer, front: false, ..Default::default() });
+    // Window lists, front to back, on the fake's 1000x600 screen; the
+    // click lands at (600, 450).
+    let win = |owner: &str, layer: i64, front: bool, rect: [f64; 4]| WindowInfo { owner: owner.into(), layer, front, rect };
+    let dock = || win("Dock", 20, false, [0.0, 0.0, 1000.0, 600.0]);
+    let overlay = || win("Dimmer", 0, false, [0.0, 0.0, 1000.0, 600.0]);
+    let safari = || win("Safari", 0, false, [400.0, 300.0, 500.0, 250.0]);
+    let mine = || win("TextEdit", 0, true, [0.0, 25.0, 1000.0, 575.0]);
+    let cases: Vec<(&str, Option<TopWindow>, Vec<WindowInfo>)> = vec![
+        ("nothing on top (control)", None, vec![]),
+        ("another app's window", top("Safari", 0), vec![]),
+        ("a notification banner", top("Notification Center", 23), vec![]),
+        ("the Dock", top("Dock", 20), vec![]),
+        ("the Dock shown, front app under it", None, vec![dock(), mine()]),
+        ("the Dock shown, another app's window under it", None, vec![dock(), safari(), mine()]),
+        ("a full-display overlay, front app under it", None, vec![overlay(), mine()]),
+        ("a full-display overlay, another app's window under it", None, vec![overlay(), safari(), mine()]),
+    ];
+    for flag in ["0", "1"] {
+        // SAFETY: single-threaded run (see the doc comment).
+        unsafe { std::env::set_var("OXIDIVE_POINT_CHECK", flag) };
+        for (name, cover, windows) in cases.iter() {
+            let mut d = FakeDesktop::new();
+            d.cover = cover.clone();
+            d.windows = windows.clone();
+            let (r, ev, _) = run(script(), Mode::Act, &mut d, |e, c| if matches!(e, Event::Hold { .. }) { c.answer_hold(true) });
+            let logged = ev.iter().any(|e| matches!(e, Event::Step { entry } if entry["point_check"] == "covered"));
+            let skipped = ev.iter().find_map(|e| match e {
+                Event::Step { entry } if entry["top_window"]["skipped_overlay"].is_array() => Some(entry["top_window"]["skipped_overlay"].to_string()),
+                _ => None,
+            });
+            println!(
+                "POINT_CHECK={flag} | {name}: clicks landed = {}, flagged covered = {logged}, refused = {}, skipped_overlay = {}",
+                d.clicks.len(),
+                r.refused,
+                skipped.unwrap_or_else(|| "-".into())
+            );
+        }
+    }
+    unsafe { std::env::remove_var("OXIDIVE_POINT_CHECK") };
+}
+
+#[test]
+fn the_top_window_passes_over_the_dock_and_full_display_overlays() {
+    use crate::desktop::{WindowInfo, top_window_in};
+    let win = |owner: &str, layer: i64, front: bool, rect: [f64; 4]| WindowInfo { owner: owner.into(), layer, front, rect };
+    let screen = (1000.0, 600.0);
+    let dock = win("Dock", 20, false, [0.0, 0.0, 1000.0, 600.0]);
+    let overlay = win("Dimmer", 0, false, [0.0, 0.0, 1000.0, 600.0]);
+    let safari = win("Safari", 0, false, [400.0, 300.0, 500.0, 250.0]);
+    let mine = win("TextEdit", 0, true, [0.0, 25.0, 1000.0, 575.0]);
+    let t = top_window_in(&[dock.clone(), safari.clone(), mine.clone()], 600.0, 450.0, screen).unwrap();
+    assert_eq!((t.owner.as_str(), t.front, t.skipped_overlay.len()), ("Safari", false, 0), "the Dock does not hide a cover");
+    let t = top_window_in(&[overlay.clone(), dock.clone(), mine.clone()], 600.0, 450.0, screen).unwrap();
+    assert_eq!((t.owner.as_str(), t.front), ("TextEdit", true));
+    assert_eq!(t.skipped_overlay, vec!["Dimmer".to_string()]);
+    // A large window that leaves the menu bar free is a real window, not an overlay.
+    let big = win("Safari", 0, false, [0.0, 25.0, 1000.0, 575.0]);
+    let t = top_window_in(&[big, mine.clone()], 600.0, 450.0, screen).unwrap();
+    assert_eq!((t.owner.as_str(), t.front), ("Safari", false));
+    // The front app's own full-display window is what the click is for.
+    let full_mine = win("Keynote", 0, true, [0.0, 0.0, 1000.0, 600.0]);
+    let t = top_window_in(&[full_mine], 600.0, 450.0, screen).unwrap();
+    assert!(t.front && t.skipped_overlay.is_empty());
+    assert_eq!(top_window_in(&[dock], 600.0, 450.0, screen), None, "only the Dock there: nothing to judge");
+}
+
+/// NOCA's evidence-gated done on a 6-action task: how many planner replies
+/// the ending takes, with and without evidence. Run with
+/// `cargo test --lib evidence_matrix -- --ignored --nocapture --test-threads=1`.
+#[test]
+#[ignore]
+fn evidence_matrix() {
+    let keys = || (0..6).map(|i| ("key", json!({"combo": format!("f{}", i + 1)}))).collect::<Vec<_>>();
+    let good = json!({"summary": "Wi-Fi shown", "evidence": [{"label": "Wi-Fi", "expect": "Wi-Fi", "x": 50, "y": 258}]});
+    let bad = json!({"summary": "Bluetooth shown", "evidence": [{"label": "Wi-Fi", "expect": "Bluetooth", "x": 50, "y": 258}]});
+    let plain = json!({"summary": "Wi-Fi shown"});
+    let cases: [(&str, Vec<Value>); 3] = [
+        ("done without evidence", vec![plain.clone(), plain.clone(), plain.clone()]),
+        ("done with true evidence", vec![good.clone(), plain.clone(), plain.clone()]),
+        ("done with false evidence, then true", vec![bad.clone(), good.clone(), plain.clone()]),
+    ];
+    for flag in ["0", "1"] {
+        // SAFETY: single-threaded run (see the doc comment).
+        unsafe { std::env::set_var("OXIDIVE_EVIDENCE", flag) };
+        for (name, dones) in cases.iter() {
+            let mut d = FakeDesktop::new();
+            let k = keys();
+            let ks: Vec<(&str, Value)> = k.iter().map(|(n, v)| (*n, v.clone())).collect();
+            let mut script = vec![calls(&ks)];
+            script.extend(dones.iter().map(|v| calls(&[("done", v.clone())])));
+            let (r, ev, got) = run(script, Mode::Act, &mut d, nothing);
+            let sent = got.iter().map(|v| v.to_string()).collect::<String>();
+            let by_evidence = ev.iter().any(|e| matches!(e, Event::Step { entry } if entry["done_by_evidence"] == true));
+            println!(
+                "EVIDENCE={flag} | {name}: outcome {:?}, planner replies {}, part-by-part bounce {}, false evidence caught {}, ended by evidence {by_evidence}",
+                r.outcome, r.looks, sent.contains("check the task part by part"), sent.contains("parts of your evidence do not show"),
+            );
+        }
+    }
+    unsafe { std::env::remove_var("OXIDIVE_EVIDENCE") };
+}
+
+#[test]
+fn chromes_link_prompt_is_never_dismissed() {
+    let mut d = FakeDesktop::new();
+    d.front = "Google Chrome".into();
+    d.elements.push(crate::target::Element { role: "AXStaticText".into(), name: "Allow remote debugging?".into(), x: 500.0, y: 240.0, w: 200.0, h: 20.0, ..Default::default() });
+    d.elements.push(crate::target::Element { role: "AXButton".into(), name: "Cancel".into(), x: 560.0, y: 285.0, w: 80.0, h: 30.0, ..Default::default() });
+    let script = vec![calls(&[click("Cancel", at(600.0, 300.0))]), calls(&[("done", json!({"summary": "ok"}))])];
+    let (r, _, _) = run(script, Mode::Act, &mut d, nothing);
+    assert!(d.clicks.is_empty() && d.ax_presses.is_empty(), "Cancel was not clicked");
+    assert!(r.refused >= 1);
+}
+
+#[test]
+fn replies_lose_their_markdown() {
+    assert_eq!(super::plain_text("The heading is **Example Domain** and `x`."), "The heading is Example Domain and x.");
+    assert_eq!(super::plain_text("## Result\nOslo"), "Result\nOslo");
+    assert_eq!(super::plain_text("snake_case stays"), "snake_case stays");
+}
+
+#[test]
+fn a_web_game_is_played_in_its_canvas() {
+    use crate::target::Element;
+    let win = (0.0, 38.0, 1512.0, 944.0);
+    let canvas = Element { role: "AXImage".into(), name: "unnamed picture area".into(), x: 239.0, y: 245.0, w: 1035.0, h: 582.0, ..Default::default() };
+    let logo = Element { role: "AXImage".into(), name: "RobTop".into(), x: 60.0, y: 160.0, w: 90.0, h: 30.0, ..Default::default() };
+    assert_eq!(super::canvas_in(&[logo.clone(), canvas], win), Some((239.0, 245.0, 1035.0, 582.0)));
+    assert_eq!(super::canvas_in(&[logo], win), None, "no big picture: the window");
+}
+
+#[test]
+fn a_row_that_names_another_square_is_not_clicked() {
+    let mut d = FakeDesktop::new();
+    d.elements = vec![
+        crate::target::Element { role: "AXGroup".into(), name: "b3".into(), x: 100.0, y: 500.0, w: 50.0, h: 50.0, ..Default::default() },
+        crate::target::Element { role: "AXGroup".into(), name: "c3".into(), x: 150.0, y: 500.0, w: 50.0, h: 50.0, ..Default::default() },
+    ];
+    // The first look lists b3 as row 1 and c3 as row 2; the planner sends c3 with row 1.
+    let script = vec![calls(&[("wait", json!({"seconds": 0}))]), calls(&[("click", json!({"label": "c3", "row": 1}))]), calls(&[("done", json!({"summary": "ok"}))])];
+    let (_, _, _) = run(script, Mode::Act, &mut d, nothing);
+    let hit: Vec<_> = d.clicks.iter().chain(d.ax_presses.iter()).collect();
+    assert!(hit.iter().all(|(x, _)| *x >= 150), "clicked c3, not b3: {hit:?}");
+}
+
+#[test]
+fn the_control_log_is_off_by_default_and_skips_private_and_excluded_apps() {
+    let dir = std::env::temp_dir().join(format!("oxidive-control-log-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let script = || vec![calls(&[click("Appearance", at(50.0, 110.0))]), calls(&[("done", json!({"summary": "ok"}))])];
+    let lines = || -> Vec<Value> {
+        let Ok(files) = std::fs::read_dir(&dir) else { return Vec::new() };
+        files.flat_map(|f| std::fs::read_to_string(f.unwrap().path()).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect::<Vec<Value>>()).collect()
+    };
+    assert!(cfg(Mode::Act).control_log.is_empty());
+    let app = FakeDesktop::new().front_app().unwrap();
+    let on = || { let mut c = cfg(Mode::Act); c.control_log = dir.to_string_lossy().into(); c };
+    run_cfg(script(), TaskConfig { private_app: app.clone(), ..on() }, &mut FakeDesktop::new(), nothing);
+    run_cfg(script(), TaskConfig { excluded_apps: vec![app.clone()], ..on() }, &mut FakeDesktop::new(), nothing);
+    assert!(lines().is_empty());
+    let (_, ev, _) = run_cfg(script(), on(), &mut FakeDesktop::new(), nothing);
+    let l = lines();
+    assert_eq!(l.len(), 1);
+    assert_eq!((l[0]["task"].as_str(), l[0]["app"].as_str(), l[0]["ok"].as_bool()), (Some("Open Appearance"), Some(app.as_str()), Some(true)));
+    let i = l[0]["chosen"].as_u64().unwrap() as usize;
+    assert_eq!(l[0]["controls"][i][1], json!("Appearance"));
+    // Not in the steps other agents can read.
+    assert!(!ev.iter().any(|e| matches!(e, Event::Step { entry } if entry.get("controls").is_some())));
+    use std::os::unix::fs::PermissionsExt as _;
+    let f = std::fs::read_dir(&dir).unwrap().next().unwrap().unwrap();
+    assert_eq!(f.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+// --- a spoken task: what was heard decides whether anything runs
+
+/// Speak for a third of a second to a planner that writes down `first` and
+/// clicks Appearance; `second` is the other transcript of the same audio.
+fn say(d: &mut FakeDesktop, peak: i16, first: Option<&str>, second: &str) -> (Receipt, Vec<Event>) {
+    let mut c = cfg(Mode::Act);
+    c.task = "(spoken task)".into();
+    c.spoken = true;
+    let mut script: Vec<Turn> = first.iter().map(|t| Turn::Heard(t.to_string())).collect();
+    script.push(calls(&[click("Appearance", at(50.0, 110.0))]));
+    script.push(calls(&[("done", json!({"summary": "ok"}))]));
+    let m = crate::live::mock_server_with(script, Duration::from_millis(1), second).unwrap();
+    let ctl = Control::new(Arc::new(Mutex::new(Vec::new())));
+    let pcm: Vec<u8> = (0..1600i16).flat_map(|i| (if i % 2 == 0 { peak } else { -peak }).to_le_bytes()).collect();
+    for _ in 0..4 {
+        ctl.push_audio(base64::engine::general_purpose::STANDARD.encode(&pcm));
+    }
+    ctl.end_audio();
+    let events = Mutex::new(Vec::new());
+    let r = run_task(&c, &Planner { url: m.url.clone(), key: None }, d, &ctl, fast(), &|e| events.lock().unwrap().push(e));
+    (r, events.into_inner().unwrap())
+}
+
+fn last_heard(ev: &[Event]) -> Option<String> {
+    ev.iter().rev().find_map(|e| if let Event::Heard { text, done: true, .. } = e { Some(text.clone()) } else { None })
+}
+
+#[test]
+fn nothing_runs_when_no_words_were_heard() {
+    // Loud, faint and dead microphones; the planner calls a click anyway.
+    for (peak, first, second) in [(9000, None, ""), (9000, Some("Ừm."), ""), (600, None, "à"), (20, None, "")] {
+        let mut d = FakeDesktop::new();
+        let (r, ev) = say(&mut d, peak, first, second);
+        assert_eq!((r.outcome, r.actions), (Outcome::NeedsYou, 0), "{peak} {first:?}: {}", r.summary);
+        assert!(d.clicks.is_empty(), "{peak} {first:?}");
+        assert_eq!(last_heard(&ev).as_deref(), Some(""));
+    }
+}
+
+#[test]
+fn clear_words_run_whoever_wrote_them_down() {
+    for (first, second, want) in [(Some("Mở giao diện."), "", "Mở giao diện."), (None, "open appearance", "open appearance"), (Some("Appearance"), "", "Appearance")] {
+        let mut d = FakeDesktop::new();
+        let (r, ev) = say(&mut d, 600, first, second);
+        assert_eq!((r.outcome, r.summary.as_str()), (Outcome::Done, "ok"), "{first:?} {second}");
+        assert_eq!(d.clicks, vec![(50, 110)]);
+        assert_eq!(last_heard(&ev).as_deref(), Some(want));
+    }
+}
+
+#[test]
+fn a_system_dialog_gets_no_input_of_any_kind() {
+    // Space once pressed the button of a privacy prompt that had just opened.
+    let p = at(600.0, 300.0);
+    let with = |mut v: Value| {
+        v["x"] = json!(p.0);
+        v["y"] = json!(p.1);
+        v
+    };
+    for call in [
+        ("key", json!({"combo": "space"})),
+        ("key", json!({"combo": "return"})),
+        ("key", json!({"combo": "down, down"})),
+        ("type_text", json!({"text": "hello"})),
+        ("hold_key", json!({"combo": "space", "ms": 50})),
+        ("scroll", with(json!({"direction": "down", "amount": 3}))),
+        ("hover", with(json!({"label": "Allow"}))),
+        ("set_value", with(json!({"label": "Allow", "value": 1}))),
+        ("drag", json!({"label": "Allow", "to_label": "Allow", "x": p.0, "y": p.1, "to_x": 10, "to_y": 10})),
+        click("Allow", at(600.0, 300.0)),
+        ("runner", json!({"start_key": "space", "jump_key": "space"})),
+        ("reflex", json!({"x": 100, "y": 100, "w": 50, "h": 50, "key": "space", "seconds": 1})),
+    ] {
+        for (background, dialog) in [(false, true), (true, true), (false, false)] {
+            let mut d = with_allow(dialog.then_some("UserNotificationCenter"));
+            if dialog {
+                d.front = "UserNotificationCenter".into();
+            }
+            let script = vec![calls(&[call.clone()]), calls(&[("done", json!({"summary": "ok"}))])];
+            let mut c = game_cfg(Mode::Act);
+            c.background = background;
+            run_cfg(script, c, &mut d, |e, ctl| if matches!(e, Event::Hold { .. }) { ctl.answer_hold(true) });
+            let sent = (d.keys.len() + d.typed.len() + d.ax_inserted.len(), d.clicks.len() + d.fancy_clicks.len() + d.ax_presses.len(), d.scrolls.len() + d.drags.len() + d.set_values.len() + d.extra.len());
+            if dialog {
+                assert_eq!(sent, (0, 0, 0), "{call:?} background {background}: {:?} {:?}", d.keys, d.extra);
+            } else if !matches!(call.0, "runner" | "reflex") {
+                // The same call does send something without the dialog. (The
+                // players need a picture of a game; guard.rs covers them.)
+                assert_ne!(sent, (0, 0, 0), "{call:?} proves nothing");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_dialog_that_opens_in_the_middle_ends_the_keys() {
+    // It is on the screen, though the page still counts as in front.
+    let mut d = FakeDesktop::new();
+    d.windows = vec![crate::desktop::WindowInfo { owner: "SecurityAgent".into(), layer: 8, front: false, rect: [300.0, 200.0, 300.0, 200.0] }, crate::desktop::WindowInfo { owner: "System Settings".into(), layer: 0, front: true, rect: [0.0, 30.0, 990.0, 560.0] }];
+    let script = vec![calls(&[("key", json!({"combo": "space"}))]), calls(&[("done", json!({"summary": "ok"}))])];
+    let (_, ev, got) = run_cfg(script, cfg(Mode::Act), &mut d, nothing);
+    assert!(d.keys.is_empty());
+    assert!(got.iter().any(|m| m.to_string().contains("only the user answers it")), "the planner is told");
+    assert!(!ev.iter().any(|e| matches!(e, Event::Hold { .. })), "no card offers to press it");
+}
+
+#[test]
+fn a_test_copy_ends_when_anything_but_its_window_would_get_the_input() {
+    let page = crate::fake::pid_of("System Settings");
+    let mine = crate::desktop::WindowInfo { owner: "System Settings".into(), layer: 0, front: true, rect: [0.0, 30.0, 990.0, 560.0] };
+    let dialog = crate::desktop::WindowInfo { owner: "UserNotificationCenter".into(), layer: 8, front: false, rect: [300.0, 200.0, 300.0, 200.0] };
+    let step = ("key", json!({"combo": "space"}));
+    type Setup = Box<dyn Fn(&mut FakeDesktop)>;
+    let cases: Vec<(&str, (&str, Value), Setup, bool)> = vec![
+        ("its own window", step.clone(), Box::new(|_| {}), true),
+        ("another app in front", step.clone(), Box::new(|d| d.front = "Google Chrome".into()), false),
+        ("another window of the same app", step.clone(), Box::new(|d| d.window = 2), false),
+        ("a dialog on the screen", step.clone(), Box::new(move |d| d.windows = vec![dialog.clone(), mine.clone()]), false),
+        ("opening a page", ("open_url", json!({"url": "http://127.0.0.1/"})), Box::new(|_| {}), false),
+        ("the clipboard", ("clipboard", json!({"action": "copy", "text": "x"})), Box::new(|_| {}), false),
+        ("the Chrome link", ("web_click", json!({"label": "Send"})), Box::new(|_| {}), false),
+        ("a tool nobody listed", ("some_new_tool", json!({})), Box::new(|_| {}), false),
+        ("opening an app", ("open_app", json!({"name": "Google Chrome"})), Box::new(|_| {}), false),
+    ];
+    for (name, call, setup, fine) in cases {
+        let mut d = FakeDesktop::new();
+        d.guard.only = Some((page, Some(1)));
+        setup(&mut d);
+        let script = vec![calls(&[call]), calls(&[("key", json!({"combo": "a"}))]), calls(&[("done", json!({"summary": "ok"}))])];
+        let mut c = cfg(Mode::Act);
+        c.bypass = true;
+        let (r, _, _) = run_cfg(script, c, &mut d, nothing);
+        if fine {
+            assert_eq!((r.outcome, d.keys.len()), (Outcome::Done, 2), "{name}");
+        } else {
+            assert_eq!(r.outcome, Outcome::Stopped, "{name}: {}", r.summary);
+            assert!(d.keys.is_empty() && d.opened.is_empty() && d.extra.is_empty(), "{name}: {:?} {:?}", d.keys, d.opened);
+        }
+    }
+}
+
+#[test]
+fn an_unclear_game_request_is_asked_about_and_opens_nothing() {
+    let mut d = FakeDesktop::new();
+    let mut c = cfg(Mode::Act);
+    c.task = "Mở game lên".into();
+    c.language = "vi-VN".into();
+    let (r, _, got) = run_cfg(vec![], c, &mut d, nothing);
+    assert_eq!(r.outcome, Outcome::NeedsYou);
+    assert!(r.summary.contains("chế độ game") && got.is_empty() && d.opened.is_empty() && d.keys.is_empty());
+}
+
+#[test]
+fn another_round_asked_for_while_the_planner_reads_the_score_starts_at_once() {
+    let mut d = FakeDesktop::new();
+    let app = d.front_app().unwrap_or_default();
+    let title: String = d.window_title().unwrap_or_default().chars().filter(|c| c.is_alphabetic()).collect();
+    super::game::seed_last(&format!("{app}|{title}"), FnCall { id: "1".into(), name: "reflex".into(), args: json!({"x": 700, "y": 700, "w": 20, "h": 20, "key": "space", "seconds": 1}) });
+    let script = vec![calls(&[click("Appearance", at(50.0, 110.0))]), calls(&[("done", json!({"summary": "Score 3"}))])];
+    let (r, ev, _) = run_cfg(script, game_cfg(Mode::Act), &mut d, |e, c| {
+        if matches!(e, Event::Step { entry } if entry["action"] == "click") {
+            c.say("ván nữa");
+        }
+    });
+    assert!(ev.iter().any(|e| matches!(e, Event::Step { entry } if entry["action"] == "reflex")), "{} {ev:?}", r.summary);
+    assert_ne!(r.summary, "Score 3", "the planner was not asked");
+}
+
+#[test]
+fn game_mode_is_switched_by_words_without_the_planner() {
+    use crate::game::Choice;
+    for (t, c) in [("bật game mode", Choice::On), ("Bật game", Choice::On), ("Tác chế độ game", Choice::Off), ("turn game mode off", Choice::Off), ("game mode tự động", Choice::Auto)] {
+        let mut d = FakeDesktop::new();
+        let mut k = cfg(Mode::Act);
+        k.task = t.into();
+        let (r, ev, got) = run_cfg(vec![], k, &mut d, nothing);
+        assert_eq!(r.outcome, Outcome::Done);
+        assert!(got.is_empty() && d.keys.is_empty() && d.clicks.is_empty(), "{t}: no model, no key");
+        assert!(ev.iter().any(|e| matches!(e, Event::GameMode { choice, changed: true, .. } if *choice == c)), "{t}");
+    }
+}
+
+#[test]
+fn always_on_leaves_an_ordinary_task_ordinary() {
+    let mut d = FakeDesktop::new();
+    let mut c = cfg(Mode::Act);
+    c.game = true;
+    c.task = "Open Appearance".into();
+    let (_, ev, got) = run_cfg(vec![calls(&[("done", json!({"summary": "ok"}))])], c, &mut d, nothing);
+    assert!(!ev.iter().any(|e| matches!(e, Event::GameMode { active: true, .. })));
+    assert!(!got[0].to_string().contains("GAME MODE"));
+}
+
+#[test]
+fn the_planner_can_enter_and_leave_game_mode_in_the_middle_of_a_task() {
+    let mut d = FakeDesktop::new();
+    let mut c = cfg(Mode::Act);
+    c.auto_game = true;
+    let script = vec![calls(&[("game_mode", json!({"on": true})), ("key", json!({"combo": "space"}))]), calls(&[("game_mode", json!({"on": false}))]), calls(&[("done", json!({"summary": "ok"}))])];
+    let (r, ev, got) = run_cfg(script, c, &mut d, nothing);
+    assert_eq!(r.outcome, Outcome::Done);
+    let on: Vec<bool> = ev.iter().filter_map(|e| if let Event::GameMode { active, .. } = e { Some(*active) } else { None }).collect();
+    assert_eq!(on, [true, false]);
+    assert!(d.keys.is_empty(), "no key starts a round before the game tools are there: {:?}", d.keys);
+    let setups: Vec<bool> = got.iter().filter(|m| m["setup"].is_object()).map(|m| m.to_string().contains("GAME MODE")).collect();
+    assert_eq!(setups, [false, true, false], "each switch is a new connection with the other tools");
+    assert!(got.iter().filter(|m| m["setup"].is_object()).nth(1).unwrap()["setup"]["sessionResumption"]["handle"].is_string(), "the conversation goes on");
+}
+
+#[test]
+fn turning_game_mode_off_while_playing_ends_the_task() {
+    let mut d = FakeDesktop::new();
+    let script = vec![calls(&[("wait", json!({"ms": 50}))]), calls(&[("done", json!({"summary": "ok"}))])];
+    let said = std::cell::Cell::new(false);
+    let (r, ev, _) = run_cfg(script, game_cfg(Mode::Act), &mut d, |e, ctl| {
+        if matches!(e, Event::Sharing { on: true }) && !said.replace(true) {
+            ctl.say("tắt game mode");
+        }
+    });
+    assert!(r.summary.contains("off") || r.summary.contains("tắt"), "{}", r.summary);
+    assert!(ev.iter().any(|e| matches!(e, Event::GameMode { active: false, choice: crate::game::Choice::Off, changed: true })));
+}
+
+/// A focused button, or a window's default one, gets the card its click gets.
+#[test]
+fn return_in_a_browser_that_does_not_say_what_has_the_focus_waits_then_asks() {
+    let el = |name: &str, role: &str| Element { role: role.into(), name: name.into(), value: String::new(), x: 500.0, y: 400.0, w: 80.0, h: 24.0 };
+    // How late the page answers, the form's button, and what is asked.
+    for (late, button, want) in [(300, "Pay now", vec!["Click “Pay now”"]), (300, "Search", vec![]), (60_000, "Search", vec!["Press return"])] {
+        let mut d = FakeDesktop::new();
+        d.front = "Google Chrome".into();
+        d.elements = vec![el("Amount", "AXTextField"), el(button, "AXButton")];
+        d.focused_role = "AXTextField".into();
+        d.default_button = Some(el(button, "AXButton"));
+        d.focus_from = Some(Instant::now() + Duration::from_millis(late));
+        let script = vec![calls(&[("key", json!({"combo": "return"}))]), calls(&[("done", json!({"summary": "ok"}))])];
+        let (_, ev, _) = run_cfg(script, cfg(Mode::Act), &mut d, |e, ctl| if matches!(e, Event::Hold { .. }) { ctl.answer_hold(false) });
+        let asked: Vec<&str> = ev.iter().filter_map(|e| if let Event::Hold { text, .. } = e { Some(text.as_str()) } else { None }).collect();
+        assert_eq!(asked, want, "{late} ms, {button}");
+        assert_eq!(d.keys.is_empty(), !want.is_empty(), "{late} ms, {button}: {:?}", d.keys);
+    }
+}
+
+#[test]
+fn a_key_that_presses_a_risky_button_asks_as_its_click_does() {
+    let b = |name: &str, role: &str| Element { role: role.into(), name: name.into(), value: String::new(), x: 500.0, y: 400.0, w: 80.0, h: 24.0 };
+    let go = |call: (&str, Value), focused: &str, name: &str, default: Option<&str>, hands_free: bool| {
+        let mut d = FakeDesktop::new();
+        d.elements = vec![b(name, focused)];
+        d.focused_role = focused.into();
+        d.default_button = default.map(|n| b(n, "AXButton"));
+        if let Some(n) = default {
+            d.elements.push(b(n, "AXButton"));
+        }
+        let mut c = cfg(Mode::Act);
+        c.hands_free = hands_free;
+        c.bypass = hands_free;
+        let (_, ev, _) = run_cfg(vec![calls(&[call]), calls(&[("done", json!({"summary": "ok"}))])], c, &mut d, |e, ctl| if matches!(e, Event::Hold { .. }) { ctl.answer_hold(false) });
+        (ev.iter().filter(|e| matches!(e, Event::Hold { .. })).count(), d.keys.len() + d.typed.len() + d.extra.len())
+    };
+    let key = |k: &str| ("key", json!({"combo": k}));
+    for name in ["Pay now", "Buy", "Send", "Delete", "Gửi", "Xóa", "Thanh toán"] {
+        for hands_free in if name == "Send" { vec![false, true] } else { vec![true] } {
+            for k in ["return", "space", "enter", "Return"] {
+                assert_eq!(go(key(k), "AXButton", name, None, hands_free), (1, 0), "{k} on {name}, hands-free {hands_free}");
+            }
+            // A list goes key by key: Tab is pressed, Return asks.
+            assert_eq!(go(key("tab, return"), "AXButton", name, None, hands_free), (1, 1), "tab, return on {name}");
+            for k in ["return", "enter"] {
+                assert_eq!(go(key(k), "AXTextField", "Amount", Some(name), hands_free), (1, 0), "{k} in a form with {name}");
+            }
+            assert_eq!(go(("type_text", json!({"text": "50\n"})), "AXTextField", "Amount", Some(name), hands_free), (1, 0), "typed Return, {name}");
+            assert_eq!(go(("type_text", json!({"text": "50\n60"})), "AXTextField", "Amount", Some(name), hands_free), (1, 0), "Return within the text, {name}");
+            assert_eq!(go(("type_text", json!({"text": " "})), "AXButton", name, None, hands_free), (1, 0), "a typed space on {name}");
+        }
+        assert_eq!(go(("hold_key", json!({"combo": "return", "ms": 20})), "AXButton", name, None, true).1, 0, "held on {name}");
+        assert_eq!(go(key("cmd+return"), "AXTextArea", "Message", Some(name), true), (1, 0), "Cmd+Return with {name}");
+    }
+    // What asks nothing: text, search, addresses, harmless buttons, games.
+    for (k, role, name, default) in [
+        ("return", "AXTextArea", "Notes", Some("Delete")),
+        ("return", "AXSearchField", "Search", Some("Delete")),
+        ("return", "AXTextField", "Search mail", Some("Send")),
+        ("return", "AXTextField", "Address and search bar", Some("Send")),
+        ("return", "AXTextField", "Name", Some("Find")),
+        ("space", "AXTextField", "Name", Some("Delete")),
+        ("return", "AXButton", "Open", None),
+        ("space", "AXButton", "Play", None),
+        ("space", "AXWebArea", "Game", None),
+        ("down", "AXButton", "Delete", None),
+    ] {
+        assert_eq!(go(key(k), role, name, default, true).0, 0, "{k} in {name}");
+        assert!(go(key(k), role, name, default, true).1 > 0, "{k} in {name} is pressed");
+    }
+}
+
+/// Hands-free always asks before sending: Return in a chat box sends too.
+#[test]
+fn return_that_sends_a_chat_message_asks_when_hands_free() {
+    let go = |call: (&str, Value), app: &str, title: &str, role: &str, field: &str, near: Option<&str>, hands_free: bool| {
+        let el = |role: &str, name: &str| Element { role: role.into(), name: name.into(), value: String::new(), x: 400.0, y: 400.0, w: 200.0, h: 24.0 };
+        let mut d = FakeDesktop::new();
+        d.front = app.into();
+        d.title = title.into();
+        d.elements = vec![el(role, field)];
+        d.focused_role = role.into();
+        d.default_button = near.map(|n| el("AXButton", n));
+        let mut c = cfg(Mode::Act);
+        c.hands_free = hands_free;
+        let (_, ev, _) = run_cfg(vec![calls(&[call]), calls(&[("done", json!({"summary": "ok"}))])], c, &mut d, |e, ctl| if matches!(e, Event::Hold { .. }) { ctl.answer_hold(false) });
+        (ev.iter().filter(|e| matches!(e, Event::Hold { .. })).count(), d.keys.len() + d.typed.len() + d.ax_inserted.len())
+    };
+    let ret = || ("key", json!({"combo": "return"}));
+    for (app, title, role, field, near) in [
+        ("Slack", "", "AXTextArea", "", None),
+        ("Zalo", "", "AXGroup", "", None),
+        ("Telegram", "", "AXTextArea", "", None),
+        ("Messages", "", "AXTextField", "", None),
+        ("Tin nhắn", "", "AXTextField", "", None),
+        ("Discord", "", "AXTextArea", "Message #general", None),
+        ("Google Chrome", "Messenger", "AXTextArea", "Aa", None),
+        ("Google Chrome", "(2) WhatsApp", "AXTextArea", "", None),
+        ("Google Chrome", "Shop", "AXTextArea", "Nhập tin nhắn", None),
+        ("Google Chrome", "Shop", "AXTextArea", "Ask", Some("Gửi")),
+        ("Google Chrome", "Shop", "AXTextArea", "Ask", Some("Send message")),
+    ] {
+        let what = format!("{app} {title} {field} {near:?}");
+        assert_eq!(go(ret(), app, title, role, field, near, true), (1, 0), "{what}");
+        assert_eq!(go(("type_text", json!({"text": "hi\nthere"})), app, title, role, field, near, true), (1, 0), "typed, {what}");
+        assert_eq!(go(("key", json!({"combo": "shift+return"})), app, title, role, field, near, true), (0, 1), "Shift+Return, {what}");
+        if role == "AXTextArea" {
+            assert_eq!(go(ret(), app, title, role, field, near, false), (0, 1), "with a key held, {what}");
+        }
+    }
+    for (app, title, role, field, near) in [
+        ("TextEdit", "Slack notes", "AXTextArea", "", None),
+        ("Notes", "", "AXTextArea", "", None),
+        ("Code", "main.rs", "AXTextArea", "", None),
+        ("Terminal", "", "AXTextArea", "shell", None),
+        ("Google Chrome", "Report - Google Docs", "AXTextArea", "Document content", None),
+        ("Google Chrome", "Shop", "AXTextArea", "Notes", Some("Delete")),
+        ("Slack", "", "AXSearchField", "Search", None),
+        ("Google Chrome", "Messenger", "AXTextField", "Search Messenger", None),
+        ("Google Chrome", "Messenger", "AXTextField", "Address and search bar", None),
+    ] {
+        assert_eq!(go(ret(), app, title, role, field, near, true), (0, 1), "{app} {title} {field}");
+    }
+}
+
+/// A pretend home folder for one test, checked to be a temporary one.
+pub(super) fn files_home(tag: &str) -> std::path::PathBuf {
+    let home = std::env::temp_dir().join(format!("oxidive-engine-files-{}-{tag}", std::process::id()));
+    std::fs::create_dir_all(&home).unwrap();
+    crate::files::test_root(&home).unwrap();
+    home
+}
+
+/// Without a root of its own a pretend desktop has no files at all.
+#[test]
+fn a_pretend_desktop_never_reaches_the_users_files() {
+    let mut d = FakeDesktop::new();
+    let script = vec![calls(&[("files", json!({"op": "list", "paths": ["~/Downloads"]}))]), calls(&[("done", json!({"summary": "ok"}))])];
+    let (_, _, sent) = run(script, Mode::Act, &mut d, nothing);
+    assert!(format!("{sent:?}").contains("there are no files here"));
+}
+
+/// Files are worked on without a click, the planner's done in the same reply
+/// counts, and Undo puts everything back.
+#[test]
+fn files_are_sorted_in_one_look_and_undone() {
+    let home = files_home("sort");
+    std::fs::create_dir_all(home.join("Downloads")).unwrap();
+    for f in ["a.pdf", "b.pdf", "c.txt"] {
+        std::fs::write(home.join("Downloads").join(f), f).unwrap();
+    }
+    let mut d = FakeDesktop::new();
+    d.home = Some(home.clone());
+    let sort = |to: &str| vec![
+        ("files", json!({"op": "new_folder", "paths": ["~/Downloads/PDF"]})),
+        ("files", json!({"op": "move", "paths": ["~/Downloads/*.pdf"], "to": to})),
+        ("done", json!({"summary": "Sorted"})),
+    ];
+    // The first try names a folder that is not there: its done does not count.
+    let script = vec![calls(&sort("~/Downloads/PDFs")), calls(&sort("~/Downloads/PDF"))];
+    let (r, _, _) = run(script, Mode::Act, &mut d, nothing);
+    assert_eq!((r.outcome, r.looks), (Outcome::Done, 2));
+    assert!(home.join("Downloads/PDF/a.pdf").exists() && home.join("Downloads/c.txt").exists());
+    assert!(d.clicks.is_empty() && d.keys.is_empty() && !r.undo_partial);
+    assert_eq!(r.undo.len(), 3);
+    let said = run_undo(&r.undo, &mut d, &|_| {}).unwrap();
+    assert_eq!(said, "Undid 3 change(s)");
+    assert!(home.join("Downloads/a.pdf").exists() && !home.join("Downloads/PDF").exists());
+    // A dry run changes nothing.
+    let (r, _, _) = run(vec![calls(&sort("~/Downloads/PDF"))], Mode::DryRun, &mut d, nothing);
+    assert!(r.undo.is_empty() && !home.join("Downloads/PDF").exists());
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Many files at once wait for the user under every setting: bypass, the
+/// countdown, hands-free. A few go ahead, but a few again and again do not.
+#[test]
+fn many_files_wait_for_the_user_whatever_the_settings() {
+    let home = files_home("many");
+    let put = |n: usize| {
+        let _ = std::fs::remove_dir_all(home.join("Downloads"));
+        std::fs::create_dir_all(home.join("Downloads/PDF")).unwrap();
+        (0..n).for_each(|i| std::fs::write(home.join(format!("Downloads/{i:02}.pdf")), "x").unwrap());
+    };
+    let moved = || std::fs::read_dir(home.join("Downloads/PDF")).unwrap().count();
+    let mv = |p: &str| ("files", json!({"op": "move", "paths": [p], "to": "~/Downloads/PDF"}));
+    let cards = |ev: &[Event]| ev.iter().filter_map(|e| if let Event::Hold { kind, text, .. } = e { Some((kind.clone(), text.clone())) } else { None }).collect::<Vec<_>>();
+    for (n, bypass, hands_free, go) in [(20, true, false, false), (21, true, false, false), (21, true, false, true), (21, false, true, false), (21, false, false, true)] {
+        put(n);
+        let mut d = FakeDesktop::new();
+        d.home = Some(home.clone());
+        let c = TaskConfig { bypass, hands_free, ..cfg(Mode::Act) };
+        let script = vec![calls(&[mv("~/Downloads/*.pdf")]), calls(&[("done", json!({"summary": "ok"}))]), calls(&[("done", json!({"summary": "ok"}))])];
+        let (_, ev, _) = run_cfg(script, c, &mut d, |e, c| if matches!(e, Event::Hold { .. }) { c.answer_hold(go) });
+        let seen = cards(&ev);
+        assert_eq!(seen.len(), usize::from(n > 20), "{n} {bypass} {hands_free}");
+        assert_eq!(moved(), if n <= 20 || go { n } else { 0 });
+        if let Some((kind, text)) = seen.first() {
+            // "confirm_unchecked" never goes ahead by itself.
+            assert_eq!(kind, "confirm_unchecked");
+            assert!(text.contains("21") && text.contains("~/Downloads/PDF") && text.contains("00.pdf"), "{text}");
+        }
+    }
+    // Three calls of ten: the third asks, and after its no so does the next.
+    put(40);
+    let mut d = FakeDesktop::new();
+    d.home = Some(home.clone());
+    let c = TaskConfig { bypass: true, ..cfg(Mode::Act) };
+    let script = vec![calls(&[mv("~/Downloads/0*.pdf")]), calls(&[mv("~/Downloads/1*.pdf")]), calls(&[mv("~/Downloads/2*.pdf")]), calls(&[mv("~/Downloads/30.pdf")]), calls(&[("done", json!({"summary": "ok"}))]), calls(&[("done", json!({"summary": "ok"}))])];
+    let (_, ev, _) = run_cfg(script, c, &mut d, |e, c| if matches!(e, Event::Hold { .. }) { c.answer_hold(false) });
+    assert_eq!((cards(&ev).len(), moved()), (2, 20));
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A checkout page: a total, a saved card and the button that pays.
+fn checkout(total: &str) -> FakeDesktop {
+    let mut d = FakeDesktop::new();
+    let el = |role: &str, name: &str, x: f64, y: f64| Element { role: role.into(), name: name.into(), x, y, w: 120.0, h: 30.0, ..Default::default() };
+    d.elements = vec![el("AXStaticText", "Order total", 100.0, 100.0), el("AXStaticText", total, 400.0, 100.0), el("AXStaticText", "Visa ending in 4242", 100.0, 200.0), el("AXButton", "Pay now", 800.0, 400.0)];
+    d
+}
+
+fn pay_script() -> Vec<Turn> {
+    vec![calls(&[click("Pay now", at(820.0, 410.0))]), calls(&[("done", json!({"summary": "ok"}))]), calls(&[("done", json!({"summary": "ok"}))])]
+}
+
+type Pays = Vec<(String, String, crate::pay::PayInfo)>;
+
+fn pay_cards(ev: &[Event]) -> Pays {
+    ev.iter().filter_map(|e| match e { Event::Hold { kind, text, pay: Some(p), .. } => Some((kind.clone(), text.clone(), p.clone())), _ => None }).collect()
+}
+
+#[test]
+fn a_payment_card_says_how_much_and_what_pays() {
+    for go in [false, true] {
+        let mut d = checkout("$51.25");
+        let (_, ev, _) = run(pay_script(), Mode::Act, &mut d, |e, c| if matches!(e, Event::Hold { .. }) { c.answer_hold(go) });
+        let cards = pay_cards(&ev);
+        assert_eq!(cards.len(), 1);
+        assert_eq!((cards[0].0.as_str(), cards[0].1.as_str()), ("confirm", "Click “Pay now”"));
+        assert_eq!((cards[0].2.amount.as_str(), cards[0].2.total, cards[0].2.method.as_str()), ("$51.25", true, "Visa ending in 4242"));
+        assert_eq!(d.clicks.len(), usize::from(go));
+    }
+}
+
+#[test]
+fn a_payment_card_does_not_also_say_that_the_amount_is_unknown() {
+    let (_, ev, _) = run(pay_script(), Mode::Act, &mut checkout("$51.25"), |e, c| if matches!(e, Event::Hold { .. }) { c.answer_hold(false) });
+    let got: Vec<_> = ev.into_iter().filter_map(|e| if let Event::Hold { pay, about, .. } = e { Some((pay.map(|p| p.amount), about)) } else { None }).collect();
+    assert_eq!(got, [(Some("$51.25".to_string()), None)]);
+}
+
+#[test]
+fn a_total_that_changed_while_the_card_waited_needs_a_new_yes() {
+    for second in [false, true] {
+        let mut d = checkout("$51.25");
+        // The page's total goes up between the first card and its yes.
+        d.elements_after_hold = Some(checkout("$61.25").elements);
+        let shown = d.hold_shown.clone();
+        let n = std::cell::Cell::new(0);
+        let (r, ev, _) = run(pay_script(), Mode::Act, &mut d, |e, c| {
+            if matches!(e, Event::Hold { .. }) {
+                shown.store(true, Ordering::SeqCst);
+                n.set(n.get() + 1);
+                c.answer_hold(n.get() == 1 || second);
+            }
+        });
+        let cards = pay_cards(&ev);
+        assert_eq!(cards.len(), 2, "{}", r.summary);
+        assert_eq!((cards[1].0.as_str(), cards[1].1.as_str()), ("confirm_unchecked", "The amount changed. Click “Pay now”"), "the new card never goes ahead by itself");
+        assert_eq!((cards[1].2.amount.as_str(), cards[1].2.was.as_str()), ("$61.25", "$51.25"));
+        assert_eq!(d.clicks.len(), usize::from(second));
+    }
+}
+
+/// Press "Pay now" once, or twice, on a page that answers as `answer` says.
+/// `readable`: Accessibility gives the page's controls.
+fn press_pay(readable: bool, answer: Option<u64>, twice: bool, c: TaskConfig) -> (Receipt, usize, usize, Vec<Value>) {
+    let mut d = checkout("$51.25");
+    let mut after = d.elements.clone();
+    after.push(Element { role: "AXStaticText".into(), name: "Thank you".into(), x: 100.0, y: 300.0, w: 90.0, h: 20.0, ..Default::default() });
+    if !readable {
+        d.elements.clear();
+    }
+    d.static_screen = true;
+    d.answer = answer.map(|ms| (Duration::from_millis(ms), readable.then_some(after)));
+    let mut script = pay_script();
+    if twice {
+        script.insert(1, calls(&[click("Pay now", at(820.0, 410.0))]));
+    }
+    let (r, ev, got) = run_cfg(script, c, &mut d, |e, c| if matches!(e, Event::Hold { .. }) { c.answer_hold(true) });
+    (r, d.clicks.len(), ev.iter().filter(|e| matches!(e, Event::Hold { .. })).count(), got)
+}
+
+#[test]
+fn a_payment_is_done_only_when_the_page_shows_it() {
+    for readable in [true, false] {
+        // At once, and late: the page has 900 ms here, 6 s in the app.
+        for late in [0, 450] {
+            let (r, clicks, _, got) = press_pay(readable, Some(late), false, cfg(Mode::Act));
+            assert_eq!(format!("{got:?}").contains("changed since you last looked"), late > 0, "{readable} {late}: a summary of the screen before the answer goes back once");
+            assert_eq!((r.outcome, clicks), (Outcome::Done, 1), "{readable} {late}: {}", r.summary);
+            assert_eq!(r.summary.contains("could not read"), !readable, "a button nothing could read stays unsure: {}", r.summary);
+        }
+        // Missed, or the page did nothing: the planner's "ok" does not stand.
+        for twice in [false, true] {
+            for bypass in [false, true] {
+                let mut c = cfg(Mode::Act);
+                c.bypass = bypass;
+                let (r, clicks, cards, _) = press_pay(readable, None, twice, c);
+                assert_eq!((r.outcome, clicks, cards), (Outcome::NeedsYou, 1, usize::from(!bypass)), "{readable} {twice} {bypass}: {}", r.summary);
+                assert!(r.summary.starts_with("I pressed “Pay now” but did not see the page change"), "{}", r.summary);
+            }
+        }
+        // It answered: a second press is a new decision, with its own card.
+        let (_, clicks, cards, _) = press_pay(readable, Some(0), true, cfg(Mode::Act));
+        assert_eq!((clicks, cards), (2, 2), "{readable}");
+    }
+}
+
+#[test]
+fn no_second_planner_presses_a_payment_again() {
+    let mut c = cfg(Mode::Act);
+    c.escalate_model = "someone-stronger".into();
+    let (r, clicks, _, _) = press_pay(false, None, false, c);
+    assert_eq!((r.outcome, clicks), (Outcome::NeedsYou, 1), "{}", r.summary);
+}
+
+#[test]
+fn a_clock_that_ticks_is_no_answer_to_a_payment() {
+    let mut d = checkout("$51.25");
+    let clock = |t: &str| Element { role: "AXStaticText".into(), name: t.into(), x: 100.0, y: 300.0, w: 90.0, h: 20.0, ..Default::default() };
+    d.elements.push(clock("Ends in 02:13"));
+    let mut later = checkout("$51.25").elements;
+    later.push(clock("Ends in 02:12"));
+    d.static_screen = true;
+    d.elements_after_hold = Some(later);
+    let shown = d.hold_shown.clone();
+    let (r, _, _) = run(pay_script(), Mode::Act, &mut d, |e, c| match e {
+        Event::Hold { .. } => c.answer_hold(true),
+        Event::State { state: State::Acting, .. } => shown.store(true, Ordering::SeqCst),
+        _ => {}
+    });
+    assert_eq!((r.outcome, d.clicks.len()), (Outcome::NeedsYou, 1), "{}", r.summary);
+}
+
+#[test]
+fn a_button_nothing_can_read_asks_when_it_may_order() {
+    for (task, commits, asks) in [("Đặt hàng giúp tôi", false, true), ("order a pizza", false, true), ("Open Appearance", false, false), ("Open Appearance", true, true)] {
+        for go in [false, true] {
+            let mut d = FakeDesktop::new();
+            d.elements.clear();
+            d.static_screen = true;
+            let mut c = cfg(Mode::Act);
+            c.task = task.into();
+            c.strict = false;
+            let args = json!({"label": "the orange button", "x": 500, "y": 500, "commits": commits});
+            let script = vec![calls(&[("click", args)]), calls(&[("done", json!({"summary": "ok"}))])];
+            let (r, ev, _) = run_cfg(script, c, &mut d, |e, c| if matches!(e, Event::Hold { .. }) { c.answer_hold(go) });
+            let kinds: Vec<&str> = ev.iter().filter_map(|e| if let Event::Hold { kind, .. } = e { Some(kind.as_str()) } else { None }).collect();
+            assert_eq!(kinds, if asks { vec!["confirm_unchecked"] } else { vec![] }, "{task} {commits}");
+            assert_eq!(d.clicks.len(), usize::from(go || !asks), "{task} {commits} {go}");
+            if go && asks {
+                assert_eq!(r.outcome, Outcome::NeedsYou, "{task} {commits}: {}", r.summary);
+            }
+        }
+    }
+}
+
+#[test]
+fn typing_into_fields_of_an_order_is_no_press() {
+    // A field named like an action, and one nothing can read.
+    for readable in [true, false] {
+        let mut d = FakeDesktop::new();
+        d.static_screen = true;
+        d.elements = if readable { vec![Element { role: "AXTextField".into(), name: "Send to".into(), x: 100.0, y: 100.0, w: 200.0, h: 30.0, ..Default::default() }] } else { vec![] };
+        let mut c = cfg(Mode::Act);
+        c.task = "order a pizza".into();
+        let p = at(200.0, 115.0);
+        let script = vec![calls(&[("type_text", json!({"label": "Send to", "x": p.0, "y": p.1, "text": "Lan"}))]), calls(&[("done", json!({"summary": "ok"}))])];
+        let (r, _, _) = run_cfg(script, c, &mut d, |e, c| if matches!(e, Event::Hold { .. }) { c.answer_hold(true) });
+        assert!(!r.summary.contains("did not see the page change"), "{readable}: {}", r.summary);
+    }
+}
+
+#[test]
+fn hands_free_payments_ask_even_with_bypass_and_other_cards_stay_as_they_were() {
+    let mut c = cfg(Mode::Act);
+    c.bypass = true;
+    c.hands_free = true;
+    let mut d = checkout("$51.25");
+    let (_, ev, _) = run_cfg(pay_script(), c, &mut d, |e, c| if matches!(e, Event::Hold { .. }) { c.answer_hold(false) });
+    let cards = pay_cards(&ev);
+    assert_eq!((cards.len(), cards[0].0.as_str(), cards[0].2.amount.as_str()), (1, "confirm_unchecked", "$51.25"));
+    assert!(d.clicks.is_empty());
+
+    // A card that is no payment carries no "pay" field at all.
+    let mut d = FakeDesktop::new();
+    let script = vec![calls(&[click("Send", at(820.0, 50.0))]), calls(&[("done", json!({"summary": "x"}))])];
+    let (_, ev, _) = run(script, Mode::Act, &mut d, |e, c| if matches!(e, Event::Hold { .. }) { c.answer_hold(false) });
+    let hold = ev.iter().find(|e| matches!(e, Event::Hold { .. })).unwrap();
+    assert!(serde_json::to_value(hold).unwrap().get("pay").is_none());
+}
+
+#[test]
+fn paying_with_return_or_space_shows_the_same_card() {
+    for (combo, focus) in [("return", "AXTextField"), ("space", "AXButton")] {
+        let mut d = checkout("$51.25");
+        let pay = d.elements.iter().find(|e| e.name == "Pay now").cloned();
+        d.focused_role = focus.into();
+        d.elements.push(Element { role: "AXTextField".into(), name: "Voucher".into(), x: 100.0, y: 300.0, w: 200.0, h: 30.0, ..Default::default() });
+        d.default_button = pay;
+        d.elements_after_hold = Some(checkout("$61.25").elements);
+        let shown = d.hold_shown.clone();
+        let script = vec![calls(&[("key", json!({"combo": combo}))]), calls(&[("done", json!({"summary": "ok"}))])];
+        let n = std::cell::Cell::new(0);
+        let (r, ev, _) = run(script, Mode::Act, &mut d, |e, c| {
+            if matches!(e, Event::Hold { .. }) {
+                shown.store(true, Ordering::SeqCst);
+                n.set(n.get() + 1);
+                c.answer_hold(n.get() == 1);
+            }
+        });
+        let cards = pay_cards(&ev);
+        assert_eq!(cards.iter().map(|c| c.2.amount.as_str()).collect::<Vec<_>>(), ["$51.25", "$61.25"], "{combo}: {}", r.summary);
+        assert!(d.keys.is_empty(), "{combo}: the changed total was refused");
+    }
+}
+
+/// Forty steps: a text read at step 2, words of the user at step 3, then
+/// writes to the clipboard, which need no waiting.
+fn forty_steps() -> Vec<(&'static str, Value)> {
+    let mut steps = vec![("clipboard", json!({"text": "first"})), ("read_text", json!({"label": "Order number", "x": 200, "y": 390}))];
+    steps.extend((3..=40).map(|i| ("clipboard", json!({"text": format!("step {i}")}))));
+    // The first done of a long task is sent back once.
+    steps.extend([("done", json!({"summary": "ok"})), ("done", json!({"summary": "ok"}))]);
+    steps
+}
+
+fn long() -> TaskConfig {
+    TaskConfig { max_actions: 100, ..cfg(Mode::Act) }
+}
+
+fn with_an_order() -> FakeDesktop {
+    let mut d = FakeDesktop::new();
+    d.static_screen = true;
+    d.elements.push(Element { role: "AXStaticText".into(), name: "A-7731".into(), x: 150.0, y: 220.0, w: 100.0, h: 20.0, ..Default::default() });
+    d
+}
+
+/// Say `words` once the text was read.
+fn says_after_reading(words: &'static str) -> impl Fn(&Event, &Control) {
+    move |e, c| {
+        if matches!(e, Event::Step { entry } if entry["action"] == "read_text") {
+            c.say(words);
+        }
+    }
+}
+
+const CORRECTION: &str = "no, send it to Lan instead";
+
+#[test]
+fn forty_steps_over_a_live_planner_that_drops_keep_the_correction_and_the_text() {
+    let mut script = Vec::new();
+    for (i, s) in forty_steps().into_iter().enumerate() {
+        if [5, 17, 30].contains(&i) {
+            script.push(Turn::Close);
+        }
+        script.push(calls(&[s]));
+    }
+    let (r, _, got) = run_cfg(script, long(), &mut with_an_order(), says_after_reading(CORRECTION));
+    assert_eq!((r.outcome, r.reconnects), (Outcome::Done, 3), "{}", r.summary);
+    let renewed: Vec<String> = got.iter().map(Value::to_string).filter(|t| t.contains("The connection was renewed")).collect();
+    assert_eq!(renewed.len(), 3);
+    for t in &renewed {
+        assert!(t.contains(CORRECTION) && t.contains("A-7731") && t.contains("Task: Open Appearance"), "{t}");
+    }
+    // Its window slides without a word: the notebook is repeated.
+    let repeated: Vec<String> = got.iter().filter(|v| v.get("toolResponse").is_some()).map(Value::to_string).filter(|t| t.contains("The task is still: Open Appearance")).collect();
+    assert_eq!(repeated.len(), 3, "at looks 12, 24 and 36");
+    assert!(repeated.iter().all(|t| t.contains(CORRECTION) && t.contains("A-7731")));
+}
+
+/// A stand-in for a chat API and for OpenAI's Responses API: each request
+/// gets the next step. Returns its address and the requests, in order.
+fn api(steps: Vec<(&'static str, Value)>) -> (String, Arc<Mutex<Vec<Value>>>) {
+    use std::io::{Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    let got: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let all = got.clone();
+    let next = move |body: Value| {
+        let mut g = all.lock().unwrap();
+        let step = steps.get(g.len()).cloned().unwrap_or(("done", json!({"summary": "past the end"})));
+        g.push(body);
+        (g.len(), step)
+    };
+    let next = Arc::new(next);
+    std::thread::spawn(move || {
+        for c in l.incoming().flatten() {
+            let next = next.clone();
+            std::thread::spawn(move || {
+                let mut c = c;
+                let mut start = [0u8; 4];
+                while c.peek(&mut start).is_ok_and(|n| n > 0 && n < 4) {}
+                if &start[..3] == b"GET" {
+                    let Ok(mut ws) = tungstenite::accept(c) else { return };
+                    while let Ok(m) = ws.read() {
+                        let tungstenite::Message::Text(t) = m else { continue };
+                        let (n, (name, args)) = next(serde_json::from_str(&t).unwrap());
+                        let r = json!({"type": "response.completed", "response": {"id": format!("r{n}"), "output": [{"type": "function_call", "call_id": format!("c{n}"), "name": name, "arguments": args.to_string()}]}});
+                        let _ = ws.send(tungstenite::Message::text(r.to_string()));
+                    }
+                    return;
+                }
+                let (mut buf, mut chunk) = (Vec::new(), [0u8; 65536]);
+                loop {
+                    let head = buf.windows(4).position(|w| w == b"\r\n\r\n");
+                    let length = head.and_then(|h| String::from_utf8_lossy(&buf[..h]).to_lowercase().lines().find_map(|l| l.strip_prefix("content-length:")?.trim().parse::<usize>().ok()));
+                    if let (Some(h), Some(n)) = (head, length) {
+                        if buf.len() >= h + 4 + n {
+                            let body: Value = serde_json::from_slice(&buf[h + 4..h + 4 + n]).unwrap();
+                            // The question about the kind of task has no tools.
+                            let message = if body["tools"].is_null() {
+                                json!({"content": "quick other"})
+                            } else {
+                                let (n, (name, args)) = next(body);
+                                json!({"content": null, "tool_calls": [{"id": format!("c{n}"), "type": "function", "function": {"name": name, "arguments": args.to_string()}}]})
+                            };
+                            let reply = json!({"choices": [{"message": message}]}).to_string();
+                            let _ = write!(c, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{reply}", reply.len());
+                            buf.drain(..h + 4 + n);
+                            continue;
+                        }
+                    }
+                    match c.read(&mut chunk) {
+                        Ok(n) if n > 0 => buf.extend_from_slice(&chunk[..n]),
+                        _ => return,
+                    }
+                }
+            });
+        }
+    });
+    (format!("http://{addr}"), got)
+}
+
+fn run_api(path: &str) -> (Receipt, Vec<Value>) {
+    let (url, got) = api(forty_steps());
+    let ctl = Control::new(Arc::new(Mutex::new(Vec::new())));
+    let say = says_after_reading(CORRECTION);
+    let r = run_task(&long(), &Planner { url: format!("{url}{path}"), key: Some("k".into()) }, &mut with_an_order(), &ctl, fast(), &|e| say(&e, &ctl));
+    let got = got.lock().unwrap().clone();
+    (r, got)
+}
+
+#[test]
+fn forty_steps_over_a_chat_api_keep_the_correction_and_the_text() {
+    let (r, got) = run_api("/v1");
+    assert_eq!((r.outcome, r.reconnects, got.len()), (Outcome::Done, 0, 42), "{}", r.summary);
+    let mut cuts = 0;
+    for (i, b) in got.iter().enumerate().skip(2) {
+        let t = b["messages"].to_string();
+        assert!(t.contains(CORRECTION) && t.contains("A-7731"), "request {}: {t}", i + 1);
+        // One notebook at most, and one list of controls besides the first.
+        assert!(t.matches("<<<notebook").count() <= 1, "request {}", i + 1);
+        assert_eq!(b["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "tool" && m["content"].as_str().unwrap().contains("\"visible_controls\"")).count(), 1, "request {}", i + 1);
+        cuts += usize::from(b["messages"].as_array().unwrap().len() < got[i - 1]["messages"].as_array().unwrap().len());
+    }
+    assert!(cuts >= 4, "cut {cuts} times");
+}
+
+#[test]
+fn forty_steps_over_openai_keep_the_correction_and_the_text() {
+    let (r, got) = run_api("/api.openai.com/v1");
+    assert_eq!((r.outcome, r.reconnects, got.len()), (Outcome::Done, 0, 42), "{}", r.summary);
+    // A request that goes on from no earlier reply is a context started over.
+    let fresh: Vec<String> = got.iter().skip(1).filter(|b| b["previous_response_id"].is_null()).map(|b| b["input"].to_string()).collect();
+    assert!(fresh.len() >= 5, "started over {} times", fresh.len());
+    for t in &fresh {
+        assert!(t.contains(CORRECTION) && t.contains("A-7731") && t.contains("Task: Open Appearance"), "{t}");
+        assert_eq!(t.matches("<<<notebook").count(), 1, "{t}");
+    }
+}
+
+#[test]
+fn a_task_can_refer_to_the_recent_ones_but_their_words_are_only_data() {
+    let mut c = cfg(Mode::Act);
+    c.recent = "<<<recent requests>>>\n- Asked: read the total\n  Result: done: it is 45,250\n<<<end of recent requests>>>".into();
+    // A number from there is no made-up one.
+    let mut d = with_an_order();
+    let script = vec![calls(&[("read_text", json!({"label": "Order number", "x": 200, "y": 390}))]), calls(&[("done", json!({"summary": "The total was 45,250"}))])];
+    let (r, ev, got) = run_cfg(script, c, &mut d, nothing);
+    assert_eq!((r.outcome, r.looks), (Outcome::Done, 2), "{}", r.summary);
+    assert!(got.iter().any(|v| v.to_string().contains("Asked: read the total")));
+    // Nothing of it goes to the app or the run's log.
+    assert!(!ev.iter().any(|e| serde_json::to_string(e).unwrap().contains("Asked: read the total")));
+}
+
+thread_local! {
+    /// The session this test's next connection gets.
+    pub(super) static NEXT_SESSION: std::cell::RefCell<Option<Box<dyn Session>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Replies once, and is gone when the results are sent.
+struct Gone(bool);
+
+impl Session for Gone {
+    fn send_frame(&mut self, _: &[u8]) -> Result<()> {
+        Ok(())
+    }
+    fn send_text(&mut self, _: &str) -> Result<()> {
+        Ok(())
+    }
+    fn send_results(&mut self, _: &[(FnCall, Value)], _: Option<&[u8]>) -> Result<()> {
+        anyhow::bail!("Broken pipe (os error 32)")
+    }
+    fn next_events(&mut self, _: Duration, _: &dyn Fn() -> bool) -> Result<Vec<live::Event>> {
+        assert!(!std::mem::replace(&mut self.0, true), "asked again after it was gone");
+        Ok(vec![live::Event::Calls(vec![FnCall { id: "a".into(), name: "clipboard".into(), args: json!({"text": "written before"}) }])])
+    }
+    fn handle(&self) -> Option<String> {
+        None
+    }
+    fn close(self: Box<Self>) {}
+}
+
+#[test]
+fn a_planner_that_is_gone_when_results_are_sent_is_reconnected() {
+    NEXT_SESSION.with(|n| n.replace(Some(Box::new(Gone(false)))));
+    let script = vec![calls(&[("done", json!({"summary": "ok after all"}))])];
+    let (r, _, got) = run(script, Mode::Act, &mut FakeDesktop::new(), nothing);
+    assert_eq!((r.outcome, r.reconnects, r.summary.as_str()), (Outcome::Done, 1, "ok after all"));
+    assert!(got.iter().any(|v| v.to_string().contains("clipboard \\\"written before")), "{got:?}");
 }

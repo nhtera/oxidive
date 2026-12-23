@@ -6,6 +6,20 @@ import SwiftUI
 final class BarPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+
+    /// Return on a question while the text box does not have the keyboard.
+    var yes: () -> Void = {}
+
+    override func sendEvent(_ event: NSEvent) {
+        let typing = firstResponder is NSTextView, asked = QuestionGuard.shared.isUp
+        guard QuestionGuard.shared.lets(event, typing: typing) else { return }
+        if asked, !typing, event.type == .keyDown, QuestionGuard.isReturn(event.keyCode) { yes() } else { super.sendEvent(event) }
+    }
+
+    /// Shortcuts of a button come this way, before `sendEvent`.
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        QuestionGuard.shared.lets(event, typing: firstResponder is NSTextView) ? super.performKeyEquivalent(with: event) : true
+    }
 }
 
 /// The bar's buttons answer the first click, even while another app is

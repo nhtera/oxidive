@@ -13,6 +13,7 @@ final class GeminiVoice {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty else { return }
         hush()
+        _ = Talking.elsewhere?(.begin)
         let env = ProcessInfo.processInfo.environment
         guard let key = Keychain.read("gemini") ?? env["GEMINI_API_KEY"], !key.isEmpty,
               let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash-tts:streamGenerateContent?alt=sse") else {

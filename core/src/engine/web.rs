@@ -20,6 +20,9 @@ impl Run<'_> {
         if !self.web_on {
             return None;
         }
+        if let Some((app, _)) = self.d.web_page() {
+            return Some(app);
+        }
         let app = self.d.front_app().unwrap_or_default();
         if !chrome::is_chromium(&app) || safety::is_excluded(&app, &self.cfg.excluded_apps) {
             return None;
@@ -39,8 +42,9 @@ impl Run<'_> {
             self.state(State::Thinking, "Linking to Chrome (answer Allow in Chrome if it asks)");
         }
         let t = std::time::Instant::now();
+        let own = self.d.web_page().map(|(_, p)| p);
         let got = chrome::with_link(&app, |c| {
-            let page = c.front_page(&title)?;
+            let page = match &own { Some(p) => p.clone(), None => c.front_page(&title)? };
             Ok((page.clone(), c.tools(&page)?))
         });
         self.t.find += super::ms(t.elapsed());
@@ -89,7 +93,8 @@ impl Run<'_> {
             return Ok(Next::Failed(json!({"ok": false, "error": why})));
         };
         let title = self.d.window_title().unwrap_or_default();
-        let page = match chrome::with_link(&app, |c| c.front_page(&title)) {
+        let own = self.d.web_page().map(|(_, p)| p);
+        let page = match own.map(Ok).unwrap_or_else(|| chrome::with_link(&app, |c| c.front_page(&title))) {
             Ok(p) => p,
             Err(e) => return Ok(Next::Failed(json!({"ok": false, "error": format!("{e:#}")}))),
         };
@@ -122,10 +127,11 @@ impl Run<'_> {
         }
         // The site's own word that it needs the user, or a name that sends,
         // pays or deletes: ask. A card even in bypass mode when the site
-        // asked for it or the screen gave orders to an AI.
+        // asked for it or the screen gave orders to an AI, and in a
+        // hands-free run without a countdown.
         let text = format!("Use the page's tool {name}?");
         if tool.consequential || (self.injected && self.cfg.injection_guard && !tool.read_only) {
-            match self.wait_card("confirm", &text, [-1.0, -1.0, 0.0, 0.0]) {
+            match self.wait_card(if self.hands_free() { "confirm_unchecked" } else { "confirm" }, &text, [-1.0, -1.0, 0.0, 0.0]) {
                 Some(true) => {}
                 Some(false) => return Ok(Next::Failed(json!({"ok": false, "error": "the user said no to this tool"}))),
                 None => return Ok(Next::End(Outcome::Stopped, "Stopped".into())),
@@ -175,11 +181,15 @@ impl Run<'_> {
             Ok(f) => f,
             Err(e) => return Ok(Next::Failed(json!({"ok": false, "error": format!("{e:#}")}))),
         };
+        let commits = self.commits(&[&want, &found.name]);
+        if mode == Mode::Act && self.repeats_commit(None, commits) {
+            return Ok(Next::Failed(self.not_again()));
+        }
         // The same local checks as a click on screen, from the element's real name.
         match safety::click_verdict(&want, &found.name, if found.password { "AXSecureTextField" } else { "AXButton" }, true, false) {
             Verdict::Refuse(why) => return Ok(self.refuse(&want, format!("I won't click {want}: {why}"), format!("not clicked: {why}"))),
             Verdict::Hold(text) if mode == Mode::Act => {
-                let answer = if self.injected && self.cfg.injection_guard { self.wait_card("injection", &format!("The screen had instructions written for an AI. {text}?"), [-1.0, -1.0, 0.0, 0.0]) } else { self.wait_hold(&text, [-1.0, -1.0, 0.0, 0.0], true) };
+                let answer = if self.injected && self.cfg.injection_guard { self.wait_card("injection", &format!("The screen had instructions written for an AI. {text}?"), [-1.0, -1.0, 0.0, 0.0]) } else { self.wait_click(&text, &[&want, &found.name], [-1.0, -1.0, 0.0, 0.0], true) };
                 match answer {
                     Some(true) => {}
                     Some(false) => return Ok(Next::Failed(json!({"ok": false, "error": "the user said no to this click"}))),
@@ -195,6 +205,7 @@ impl Run<'_> {
         }
         self.state(State::Acting, caption);
         let mut res = Ok(());
+        let pressing = if commits { self.before_commit(safety::short(&found.name).as_str(), None, true, false) } else { None };
         let (changed, settle) = self.act((-9999, -9999), self.policy, |_| {
             res = chrome::with_link(app, |c| c.click_found(page));
             Ok(())
@@ -202,7 +213,11 @@ impl Run<'_> {
         entry["settle_ms"] = json!(settle.round());
         self.web_sent.clear();
         match res {
-            Ok(()) => Ok(Next::Ok(json!({"ok": true, "clicked": found.name, "role": found.role, "screen_changed_percent": round1(changed)}))),
+            Ok(()) => {
+                let mut result = json!({"ok": true, "clicked": found.name, "role": found.role, "screen_changed_percent": round1(changed)});
+                self.after_commit(pressing, &mut result);
+                Ok(Next::Ok(result))
+            }
             Err(e) => Ok(Next::Failed(json!({"ok": false, "error": format!("{e:#}")}))),
         }
     }

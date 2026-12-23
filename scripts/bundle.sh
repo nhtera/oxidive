@@ -4,6 +4,9 @@
 set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
+# The programs must not carry the builder's home folder in their messages.
+RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=/build --remap-path-prefix=$ROOT=/build/oxidive"
+export RUSTFLAGS
 cargo build --release -p oxidive-core -p oxidive-stt
 (cd app && swift build -c release)
 APP="$ROOT/dist/Oxidive.app"
@@ -18,6 +21,12 @@ cp target/release/oxidive-core "$APP/Contents/MacOS/oxidive-core"
 cp target/release/oxidive-stt "$APP/Contents/MacOS/oxidive-stt"
 cp target/release/libonnxruntime.1.17.1.dylib target/release/libsherpa-onnx-c-api.dylib "$APP/Contents/MacOS/"
 ln -sf libonnxruntime.1.17.1.dylib "$APP/Contents/MacOS/libonnxruntime.dylib"
+for f in Oxidive oxidive-core oxidive-stt; do
+  if strings -a "$APP/Contents/MacOS/$f" | grep -qF "$HOME/"; then
+    echo "$f holds a path in $HOME" >&2
+    exit 1
+  fi
+done
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -29,8 +38,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleExecutable</key><string>Oxidive</string>
   <key>CFBundleIconFile</key><string>Oxidive</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>${OXIDIVE_VERSION:-0.12.12}</string>
-  <key>CFBundleVersion</key><string>${OXIDIVE_BUILD:-47}</string>
+  <key>CFBundleShortVersionString</key><string>${OXIDIVE_VERSION:-0.12.32}</string>
+  <key>CFBundleVersion</key><string>${OXIDIVE_BUILD:-67}</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>LSUIElement</key><true/>
   <key>CFBundleURLTypes</key><array><dict>

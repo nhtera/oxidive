@@ -47,6 +47,73 @@ pub fn risky(label: &str) -> bool {
     })
 }
 
+/// Of those, the ones that order, pay, send, publish or delete: pressing one
+/// twice does it twice, and a miss leaves it undone.
+pub fn commits(label: &str) -> bool {
+    const WORDS: [&str; 12] = ["send", "delete", "remove", "erase", "pay", "buy", "purchase", "order", "submit", "post", "publish", "trash"];
+    const VI: [&str; 9] = ["gửi", "xóa", "xoá", "thanh toán", "đặt hàng", "mua", "chuyển khoản", "chuyển tiền", "đăng bài"];
+    let words: Vec<String> = label.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_string).collect();
+    // Names of things, not of an action.
+    if ["order history", "order details", "order status", "order number", "order by", "my orders", "sort order", "post title", "mua sắm", "đã gửi", "đã mua"].iter().any(|p| has_phrase(&words, p)) {
+        return false;
+    }
+    words.iter().any(|w| WORDS.contains(&w.as_str())) || (words.len() == 1 && words[0] == "đăng") || VI.iter().any(|p| has_phrase(&words, p))
+}
+
+/// What going ahead would do, by the words of the button or menu item.
+pub fn deed(label: &str) -> &'static str {
+    let words: Vec<String> = label.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_string).collect();
+    let any = |list: &[&str]| list.iter().any(|p| has_phrase(&words, p));
+    if any(&["pay", "buy", "purchase", "order", "thanh toán", "đặt hàng", "mua", "chuyển khoản", "chuyển tiền"]) {
+        "pay"
+    } else if any(&["delete", "remove", "erase", "trash", "xóa", "xoá", "thùng rác"]) {
+        "delete"
+    } else if any(&["send", "submit", "post", "publish", "gửi", "đăng bài"]) || words.len() == 1 && words[0] == "đăng" {
+        "send"
+    } else {
+        ""
+    }
+}
+
+/// "Empty Trash", "Delete All": more than what is selected.
+pub fn takes_all(label: &str) -> bool {
+    let words: Vec<String> = label.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_string).collect();
+    ["all", "empty", "everything", "tất cả", "dọn sạch", "hết"].iter().any(|p| has_phrase(&words, p))
+}
+
+/// A button that grants access ("Allow", "Allow Once", "Grant", "Trust",
+/// "Authorize", "Cho phép"), never one that refuses it ("Don't Allow").
+pub fn grants_access(label: &str) -> bool {
+    let words: Vec<String> = label.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_string).collect();
+    if words.iter().any(|w| matches!(w.as_str(), "don" | "deny" | "not" | "không")) {
+        return false;
+    }
+    words.iter().any(|w| matches!(w.as_str(), "allow" | "grant" | "trust" | "authorize" | "authorise")) || has_phrase(&words, "cho phép") || has_phrase(&words, "ủy quyền") || has_phrase(&words, "uỷ quyền")
+}
+
+/// Whether the user's own task asks to grant access or answer a permission
+/// prompt ("allow Terminal to access...", "cho phép...").
+pub fn task_grants(task: &str) -> bool {
+    let t = task.to_lowercase();
+    ["allow", "permission", "grant", "authorize", "trust", "cho phép", "quyền", "ủy quyền", "uỷ quyền"].iter().any(|w| t.contains(w))
+}
+
+/// Processes that show macOS privacy and security prompts for other apps.
+pub fn system_prompt_owner(app: &str) -> bool {
+    matches!(app, "UserNotificationCenter" | "CoreServicesUIAgent" | "SecurityAgent" | "universalAccessAuthWarn" | "tccd" | "System Settings" | "System Preferences") || app.ends_with("ViewService")
+}
+
+/// Of those, the ones that are nothing but a dialog: with one in front, a
+/// key press answers it (space and return press its button).
+pub fn system_dialog(app: &str) -> bool {
+    matches!(app, "UserNotificationCenter" | "CoreServicesUIAgent" | "SecurityAgent" | "universalAccessAuthWarn" | "tccd" | "coreautha" | "coreauthd" | "authorizationhost" | "LocalAuthenticationRemoteService" | "AuthenticationServicesAgent")
+}
+
+/// A permission of Oxidive or of Claude: always the user's own to give.
+pub fn own_permission(text: &str) -> bool {
+    text.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| w == "oxidive" || w == "claude")
+}
+
 /// Whether `words` holds `phrase` (space-separated) as consecutive words.
 fn has_phrase(words: &[impl AsRef<str>], phrase: &str) -> bool {
     let want: Vec<&str> = phrase.split(' ').collect();
@@ -131,6 +198,16 @@ mod allow_tests {
         assert!(!super::plain_commit("Search flights"));
         assert!(!super::plain_commit("Okay so this is a very long link title about nothing"));
     }
+
+    #[test]
+    fn what_orders_pays_sends_or_deletes_is_known_by_its_words() {
+        for t in ["Đặt hàng", "Gửi", "Xoá vĩnh viễn", "Mua ngay", "Pay now", "Place order", "Delete", "Đăng"] {
+            assert!(super::commits(t), "{t}");
+        }
+        for t in ["Đăng nhập", "Order history", "Đã gửi", "Allow", "Reset", "Install", "Appearance", ""] {
+            assert!(!super::commits(t), "{t}");
+        }
+    }
 }
 
 pub fn is_secure(role: &str) -> bool {
@@ -183,6 +260,29 @@ pub fn type_verdict(focused_role: &str, text: &str) -> Verdict {
         return Verdict::Hold(format!("Type “{}” and press Return", text.trim_end()));
     }
     Verdict::Free
+}
+
+/// A button that sends what is in the field beside it.
+pub fn sends(label: &str) -> bool {
+    let l = label.to_lowercase();
+    l.split(|c: char| !c.is_alphanumeric()).any(|w| matches!(w, "send" | "gửi"))
+}
+
+/// An app, or a web page by its title, where Return sends a message.
+pub fn messenger(name: &str) -> bool {
+    const APPS: [&str; 15] = [
+        "messages", "tin nhắn", "slack", "zalo", "telegram", "whatsapp", "messenger", "discord", "microsoft teams", "signal", "viber", "line", "wechat", "skype", "google chat",
+    ];
+    let l = name.to_lowercase();
+    let words: Vec<&str> = l.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    APPS.iter().any(|a| if matches!(*a, "line" | "signal" | "messages") { words == [*a] } else { has_phrase(&words, a) })
+}
+
+/// A field that says it takes a message ("Message #general", "Nhập tin nhắn").
+pub fn message_box(name: &str) -> bool {
+    let l = name.to_lowercase();
+    let words: Vec<&str> = l.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    words.len() <= 8 && ["message", "imessage", "chat", "tin nhắn", "nhắn tin"].iter().any(|p| has_phrase(&words, p))
 }
 
 pub fn key_verdict(combo: &str) -> Verdict {

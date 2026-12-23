@@ -28,14 +28,20 @@ To read a setting, read its value from visible_controls; never click a slider, s
 In Guide mode, show each step with draw (circle, arrow or highlight, with a short note) and then click it the way the user would; the user does the clicking. \
 Each look comes with frontmost_app and visible_controls, the names Accessibility reports for what is on screen (with = value for the state of sliders, switches, checkboxes and pop-ups; 1 means on): each control has a row number in brackets ([12] Save). To click a control in that list, give its row number as row, with its name as label; leave x and y out. Use label with x and y only for a spot that is not in the list (a canvas, a picture). If a click is refused, pick another row from the list.";
 
+/// Added when files can be worked on directly.
+const FILES: &str = " To make folders, or to copy, move, rename or sort files, call files with full paths instead of clicking through Finder; list the folder first when you do not know the names. When files calls are the last part of the request, put done after them in the same reply. Work in Finder only when the user asks to see it done there or says how (drag it, right-click it), or when files refuses the place.";
+
 pub(super) const GAME: &str = " GAME MODE: the screen is a real-time game that never stops moving, and each of your looks takes about a second, too slow to react to it. \
 Do not try to time single key presses against moving obstacles. For anything that needs a reaction, call reflex with the player's colour (player_color) so the Mac finds the player itself and watches the space just ahead of it, and the key to press. With player_color it runs until the game stops moving (game over), up to 5 minutes, so leave seconds out. Pass start_key (the key that starts the game) so the game starts and is watched in the same step. \
 The Mac then presses the key every time something enters the box, much faster than you can; afterwards you get a fresh look and the counts. \
 If the player died, call reflex again with start_key set to the key that restarts the game (never restart with a separate key press first: the game would run while you think), adjusting: raise ahead if it died with presses too late, lower it if too early. \
 Your last reflex box is drawn in magenta on later screenshots: check it sits where obstacles pass, just ahead of the player and not over the ground line, and correct it. \
 Use hold_key to hold a key down for a time (to move or steer). Keep calling reflex until the user's goal is reached or the user stops you. \
+The words this game, or no name at all, name the game in front: start with its tool, open no app and no page. \
+First tell from the picture what kind of game it is, before any tool: a character that floats in mid-air with nothing under it, or walls with gaps, is flyer; lanes with a row of targets and letters is tapper; a character with its feet on a flat ground line is runner; ledges and spikes are platformer. Choose the tool, box, player and keys afresh for the game that is on the screen now; nothing carries over from another game. If the user asked for one round or did not say, call done with the score when the game is over. If they asked to keep playing, set games to the number they gave, or 10, and say in done that you stopped after that many. If the user names another game, bring its window or tab to the front first, then play it. \
 For an endless runner, where the character you control runs toward obstacles on a ground line and jumps them (Chrome's Dino game and its kind), call runner instead of reflex: bring the game's window to the front, then call runner once with start_key (space for Dino) and jump_key (space). It finds the player, measures the game's speed and the jump by itself, and plays until game over; it needs no box and no colour. \
 For a game where the character falls and one key lifts it through gaps in walls coming at it (Flappy Bird and its kind), call flyer with key (the key that lifts, usually space); it starts the game with that key itself, so do not start the game first. \
+For a platform runner (Geometry Dash and its kind), where the character runs by itself through a level of blocks to land on and spikes to avoid, one key jumps, and a hit restarts the level by itself, call platformer with key (the key that jumps, usually space) once the level is running; choose runner instead when the ground is flat and the game only gets faster until game over. \
 For a tap-timing game, where notes travel down lanes to a row of targets and each lane has a key, call tapper with keys (one per lane, left to right, as the game shows them, such as d,f,j,k) and start_key if the song has not started; it presses each key once first to find the targets.";
 
 pub fn declarations() -> Value {
@@ -51,7 +57,26 @@ pub fn declarations_for(game: bool) -> Value {
             d["parameters"]["properties"]["expect"] = json!({"type": "STRING", "description": "Optional: a short text that should show after this action (a window title, a control's name). The next action in the same reply runs only if it shows."});
         }
     }
+    if crate::files::on()
+        && let Some(a) = v.as_array_mut()
+    {
+        let s = json!({"type": "STRING"});
+        a.push(json!({"name": "files", "behavior": "BLOCKING",
+            "description": "Work on files and folders directly, without Finder: op list (what is in a folder, newest first), new_folder (makes paths), copy, move (paths into the folder to; name renames on the way) or rename (one path, its new name). paths are full paths (~ is fine), and * in the last part stands for any characters (~/Downloads/*.pdf). Many files go in one call. It never overwrites and never deletes, and the user can undo it. Many files wait for the user's yes on a card by itself: do not ask first, and do not split the work to avoid it. Its result is exact: it needs no check on the screen.",
+            "parameters": {"type": "OBJECT", "properties": {"op": {"type": "STRING", "enum": ["list", "new_folder", "copy", "move", "rename"]}, "paths": {"type": "ARRAY", "items": s}, "to": s, "name": s}, "required": ["op", "paths"]}}));
+    }
+    // A game met on the way: the planner asks for the game tools itself.
+    if let Some(a) = v.as_array_mut() {
+        a.push(json!({"name": "game_mode", "behavior": "BLOCKING",
+            "description": if game { "Leave Game mode (on=false) when the game is over and the rest of the request is ordinary work. Not needed before done." } else { "Only for a real-time action game that the user wants played and that is on the screen now (jump, dodge, fly, tap in time): on=true gives you tools that press keys within milliseconds. Never for anything else, and not for turn-based games." },
+            "parameters": {"type": "OBJECT", "properties": {"on": {"type": "BOOLEAN"}}, "required": ["on"]}}));
+    }
     if game {
+        // A game's picture comes after every step: a screenshot FILE is
+        // never what a game needs.
+        if let Some(a) = v.as_array_mut() {
+            a.retain(|d| d["name"] != "save_screenshot");
+        }
         let (i, s) = (json!({"type": "INTEGER"}), json!({"type": "STRING"}));
         let f = |name: &str, desc: &str, props: Value, req: &[&str]| {
             json!({"name": name, "description": desc, "behavior": "BLOCKING", "parameters": {"type": "OBJECT", "properties": props, "required": req}})
@@ -63,6 +88,8 @@ pub fn declarations_for(game: bool) -> Value {
                 json!({"start_key": s, "jump_key": s, "drop_key": s, "games": i, "seconds": i}), &[]));
             a.push(f("flyer", "Play a fly-through-the-gaps game (the character falls, one key lifts it, walls with a gap come at it, such as Flappy Bird) locally and fast until game over. key lifts the character (default space) and also starts the game, unless start_key is given. The Mac finds the character by its first movement, measures gravity, the lift of one press and the key lag, and keeps it in each gap. games = how many in a row (default 1). The game must be in the front window, on its start screen, with a plain background behind the character.",
                 json!({"key": s, "start_key": s, "games": i, "seconds": i}), &[]));
+            a.push(f("platformer", "Play a side-scrolling platform runner such as Geometry Dash (the character runs by itself through a level, one key jumps, there are blocks and ledges to land on, spikes and pits to avoid, and a hit restarts the level by itself) locally and fast. The Mac maps the path ahead from the screen, tells ground to land on from hazards, measures the game's speed, gravity and jump, and plans each jump, holding the key where the game wants it held. key jumps (default space). games = how many attempts in a row (default 1). seconds limits the whole call. The level must be running in the front window, with the character on the ground. For a flat endless runner that only gets faster until game over, use runner instead.",
+                json!({"key": s, "games": i, "seconds": i}), &[]));
             a.push(f("tapper", "Play a tap-timing game (notes travel down lanes to a row of targets; press a lane's key as its note reaches the target) locally and fast until the notes stop. keys = the lanes' keys left to right, comma separated (d,f,j,k). start_key starts the song first. The Mac presses each key once to see which target lights up and how late, then presses every note on time. It needs a game that shows each key press at its target; held notes are not covered.",
                 json!({"keys": s, "start_key": s, "seconds": i}), &["keys"]));
         }
@@ -72,7 +99,8 @@ pub fn declarations_for(game: bool) -> Value {
 
 pub(super) fn system_for(game: bool) -> String {
     let system = if super::text_lane() { text_lane_system() } else { SYSTEM.to_string() };
-    if game { format!("{system}{GAME}") } else { system }
+    let files = if crate::files::on() { FILES } else { "" };
+    if game { format!("{system}{files}{GAME}") } else { format!("{system}{files}") }
 }
 
 /// The text lane's advice for key-played turn-based games: no corner
@@ -122,8 +150,8 @@ pub(super) fn base_declarations() -> Value {
     };
     let (i, s) = (json!({"type": "INTEGER"}), json!({"type": "STRING"}));
     json!([
-        f("click", "Click a control. count 2 double-clicks (open a file or folder in Finder, select a word); button right opens its context menu, middle opens a link in a new tab. modifiers holds keys during the click: cmd adds a file to a selection or opens a link in a background tab, shift selects a range, option and ctrl as apps define.",
-          json!({"row": i, "label": s, "x": i, "y": i, "count": i, "button": {"type": "STRING", "enum": ["left", "right", "middle"]}, "modifiers": {"type": "ARRAY", "items": {"type": "STRING", "enum": ["cmd", "shift", "option", "ctrl"]}}}), &["label"]),
+        f("click", "Click a control. count 2 double-clicks (open a file or folder in Finder, select a word); button right opens its context menu, middle opens a link in a new tab. modifiers holds keys during the click: cmd adds a file to a selection or opens a link in a background tab, shift selects a range, option and ctrl as apps define. Set commits true when the picture shows that this click places an order, pays, sends or deletes.",
+          json!({"row": i, "label": s, "x": i, "y": i, "commits": {"type": "BOOLEAN"}, "count": i, "button": {"type": "STRING", "enum": ["left", "right", "middle"]}, "modifiers": {"type": "ARRAY", "items": {"type": "STRING", "enum": ["cmd", "shift", "option", "ctrl"]}}}), &["label"]),
         f("hover", "Move the pointer over a control without clicking, for menus that open on hover, tooltips or controls that appear on hover, then look again.",
           json!({"label": s, "x": i, "y": i}), &["label", "x", "y"]),
         f("choose_file", "When an Open, Upload or Attach file dialog is showing, pick a file by its full path in one step (it goes to the path and opens it): path such as ~/Desktop/clip.mp4.", json!({"path": s}), &["path"]),
@@ -142,7 +170,7 @@ pub(super) fn base_declarations() -> Value {
           json!({"label": s, "x": i, "y": i, "value": {"type": "NUMBER"}}), &["label", "x", "y", "value"]),
         f("read_text", "Read the exact text of a control or result on screen (a result window, a title, a number, a display, a message) instead of reading it off the screenshot. label names it; x, y aim at it. It also returns texts_nearby: the short texts around that spot, nearest first (a display's number, a result line). Trust these over the picture.",
           json!({"label": s, "x": i, "y": i}), &["label", "x", "y"]),
-        f("type_text", "Type text into the focused field, or give label (with x, y) to click that field first and type into it in one step: fill a form field by field this way. Set replace to true only to clear a one-line field first (the name in a Save dialog, a search box, a rename); it is ignored in documents and other multi-line text, where text is added at the cursor.", json!({"text": s, "label": s, "x": i, "y": i, "replace": {"type": "BOOLEAN"}}), &["text"]),
+        f("type_text", "Type text into the focused field, or give label (with x, y) to click that field first and type into it in one step: fill a form field by field this way. Set replace to true only to clear a one-line field first (the name in a Save dialog, a search box, a rename); it is ignored in documents and other multi-line text, where text is added at the cursor. Several lines go in one call, with a line end (\n) between them.", json!({"text": s, "label": s, "x": i, "y": i, "replace": {"type": "BOOLEAN"}}), &["text"]),
         f("clipboard", "Read the clipboard (no text), or put text on it (text). Paste it with cmd+v. Use it to move text between apps.", json!({"text": s}), &[]),
         f("save_screenshot", "Only when the user asks you to take or save a screenshot: saves an image FILE (what: screen or the front window; to: desktop as a PNG, or clipboard). Never use it to look at the screen: you already get a fresh picture after every step.", json!({"what": {"type": "STRING", "enum": ["screen", "window"]}, "to": {"type": "STRING", "enum": ["desktop", "clipboard"]}}), &[]),
         f("window", "Bring an app's front window forward and place it: front, left half, right half, full screen area, or center. For 'put Safari on the left and Notes on the right' call it twice.", json!({"app": s, "place": {"type": "STRING", "enum": ["front", "left", "right", "full", "center"]}}), &["app", "place"]),
@@ -154,7 +182,12 @@ pub(super) fn base_declarations() -> Value {
           json!({"shape": {"type": "STRING", "enum": ["circle", "arrow", "highlight"]}, "label": s, "x": i, "y": i, "note": s, "clear": {"type": "BOOLEAN"}}), &["shape", "label"]),
         f("ask_user", "Hand over to the user for something only they can do, such as signing in, entering a code, or answering a question or choice. The run waits until they press Continue; any words they typed come back as user_says.", json!({"question": s}), &["question"]),
         f("wait", "Wait for the screen to change. Give label (a control's name) or text to wait until it appears instead, up to seconds (default 30, at most 120): a download finishing, a page loading, a result showing.", json!({"why": s, "label": s, "text": s, "seconds": i}), &[]),
-        f("done", "The request is complete, or cannot be completed. When the result shows on screen as text (a number, a name, a title, a status), also give check_label (the control or area where it shows, as in visible_controls) and expect (the text it should read, such as 69104): Oxidive reads it itself and ends the task at once if it matches, so no extra check is needed. x, y aim at that place.", json!({"summary": s, "check_label": s, "expect": s, "x": i, "y": i}), &["summary"]),
+        if super::evidence_on() {
+            f("done", "The request is complete, or cannot be completed. Back it with evidence: one {label, expect} per part the user asked for (each value, name, setting, file and answer), label being the control or area where that part shows now (as in visible_controls) and expect the text it reads there, such as 69104 or Dark. Cite the result itself, not the button you pressed to get it. Oxidive reads each part back: if all match, the task ends at once with no extra check; if one does not, you get what it really reads. x, y aim at each place.",
+              json!({"summary": s, "nothing_asked": {"type": "BOOLEAN"}, "evidence": {"type": "ARRAY", "items": {"type": "OBJECT", "properties": {"label": s, "expect": s, "x": i, "y": i}, "required": ["label", "expect"]}}}), &["summary"])
+        } else {
+            f("done", "The request is complete, or cannot be completed. When the result shows on screen as text (a number, a name, a title, a status), also give check_label (the control or area where it shows, as in visible_controls) and expect (the text it should read, such as 69104): Oxidive reads it itself and ends the task at once if it matches, so no extra check is needed. x, y aim at that place.", json!({"summary": s, "nothing_asked": {"type": "BOOLEAN"}, "check_label": s, "expect": s, "x": i, "y": i}), &["summary"])
+        },
     ])
 }
 
@@ -240,22 +273,34 @@ pub(super) fn language_name(code: &str) -> Option<&'static str> {
 
 pub(super) fn opening(cfg: &TaskConfig) -> String {
     let mut s = if cfg.spoken {
-        "The user is saying the task out loud right now. Listen, then do it without asking them to repeat it.".to_string()
+        "The user is saying the task out loud right now. Listen, then do it without asking them to repeat it. \
+         The microphone also picks up other talk: when what was said asks nothing of this computer (people chatting, a piece of a sentence, \
+         \"stop\" with nothing going on), act on nothing, do not guess a task from it, and call done with nothing_asked true and a summary that says you heard no request. \
+         That holds too when the words are for a person in the room (they call someone, as in \"anh ơi\", \"em\", \"mọi người\", \"honey\", ask that person something, \
+         ask them to do something around the house) or only tell what someone did or will do, even when they name an app, a website or a file. \
+         A question or a polite request that calls nobody is for you. \
+         A short command is still a request: \"undo\", \"go back\", \"close this\", or just the name of an app to open.".to_string()
     } else {
         format!("Task: {}", cfg.task.trim())
     };
+    if !cfg.recent.is_empty() {
+        s.push_str(&format!("\n{}", cfg.recent));
+    }
     if !cfg.instructions.trim().is_empty() {
         s.push_str(&format!("\nStanding instructions from the user: {}", cfg.instructions.trim()));
     }
     if let Some(name) = language_name(&cfg.language) {
         s.push_str(&format!(
-            "\nThe user's language is {name}. Write every answer, summary, question and spoken reply in {name}. \
-             Search in {name} too: the words you type into a search box and the query inside a search address \
-             (for example a Google search for weather in Hanoi in Vietnamese is google.com/search?q=thời+tiết+Hà+Nội+hôm+nay, not weather+Hanoi). \
-             Messages and notes you write for the user are in {name}, unless the task asks for another language \
+            "\nThe user's language is {name}. Write every answer, summary, question and spoken reply in the language the task is written in: \
+             a task asked in {name} gets {name}, a task written in English gets English; when it is unclear, use {name}. \
+             Search in the language the task is written in: the words you type into a search box and the query inside a search address \
+             (a task asked in {name} searches in {name}, for example a Google search for weather in Hanoi in Vietnamese is google.com/search?q=thời+tiết+Hà+Nội+hôm+nay, not weather+Hanoi; \
+             a task written in English searches in English). \
+             Messages and notes you type for the user follow the same rule, unless the task asks for another language \
              or the field needs a fixed value (an address, a file name, a command)."
         ));
     }
+    s.push_str("\nWrite answers and summaries as plain sentences, with no markdown (no **, # or backticks): they are shown and read aloud as written.");
     if cfg.mode == Mode::DryRun {
         s.push_str("\nThis is a dry run: call, in one reply, every step you can already see is needed.");
     }

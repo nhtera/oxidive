@@ -43,6 +43,8 @@ pub struct WsResponses {
     pending: Vec<Value>,
     /// The task's first words, kept to start the context over.
     task: Option<String>,
+    /// The task's notebook, for when the context starts over.
+    notebook: String,
     frame: Option<String>,
     waiting_frame: bool,
     inflight: Option<Receiver<(Option<Ws>, Result<Value>)>>,
@@ -64,7 +66,7 @@ impl WsResponses {
                 })
                 .unwrap_or_default(),
         );
-        let url = base.trim_end_matches('/').replacen("https://", "wss://", 1) + "/responses";
+        let url = base.trim_end_matches('/').replacen("https://", "wss://", 1).replacen("http://", "ws://", 1) + "/responses";
         Self {
             url,
             key: key.to_string(),
@@ -79,6 +81,7 @@ impl WsResponses {
             text_turns: 0,
             pending: Vec::new(),
             task: None,
+            notebook: String::new(),
             frame: None,
             waiting_frame: false,
             inflight: None,
@@ -101,7 +104,7 @@ impl WsResponses {
         use tungstenite::client::IntoClientRequest;
         let mut req = url.into_client_request()?;
         req.headers_mut().insert("authorization", format!("Bearer {key}").parse()?);
-        let (ws, _) = tungstenite::connect(req).map_err(|e| anyhow!("connect to the planner: {}", e.to_string().replace(key, "<key>")))?;
+        let (ws, _) = crate::live::open(req).map_err(|e| anyhow!("connect to the planner: {}", e.to_string().replace(key, "<key>")))?;
         Ok(ws)
     }
 
@@ -112,7 +115,11 @@ impl WsResponses {
         if self.prev.is_some() && self.pictures + self.text_turns / TEXT_TURNS_PER_PICTURE > MAX_PICTURES {
             self.prev = None;
             self.text_turns = 0;
-            let mut text = format!("{}\n\n(Earlier steps of this task were done and are left out here.)", self.task.clone().unwrap_or_default());
+            let task = crate::notebook::without(self.task.as_deref().unwrap_or(""));
+            let mut text = format!("{task}\n\n(Earlier steps of this task were done and are left out here.)");
+            if !self.notebook.is_empty() {
+                text.push_str(&format!("\n{}", self.notebook));
+            }
             let mut image = None;
             for item in self.pending.drain(..) {
                 if item["type"] == "function_call_output" {
@@ -219,6 +226,15 @@ pub fn parse(resp: &Value) -> (Vec<FnCall>, String) {
 }
 
 impl Session for WsResponses {
+    fn set_notebook(&mut self, text: &str) {
+        self.notebook = text.to_string();
+    }
+
+    fn set_reasoning(&mut self, effort: &str) -> bool {
+        self.reasoning = Some(effort.to_string());
+        true
+    }
+
     fn send_frame(&mut self, jpeg: &[u8]) -> Result<()> {
         self.frame = Some(base64::engine::general_purpose::STANDARD.encode(jpeg));
         if self.waiting_frame {

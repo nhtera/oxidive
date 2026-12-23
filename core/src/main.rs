@@ -15,6 +15,7 @@ use oxidive_core::engine::{Control, Planner, run_task, run_undo};
 use oxidive_core::fake::FakeDesktop;
 use oxidive_core::live::{GOOGLE_WS, MockServer, Turn, calls, mock_server};
 use oxidive_core::protocol::{Command, Event, Mode, Outcome, Receipt, TaskConfig, UndoStep};
+use oxidive_core::recent::{Recent, Words};
 use oxidive_core::settle::Policy;
 
 type Emit = Arc<dyn Fn(Event) + Send + Sync>;
@@ -30,9 +31,66 @@ fn fake_planner() -> Result<MockServer> {
     mock_server(script, Duration::from_millis(600))
 }
 
+/// The desktop for a task: a web task with the background setting on gets a
+/// window of its own in Chrome; anything else, or a failure there, gets the
+/// real desktop.
+fn open_desktop_for(cfg: &TaskConfig, fake: bool) -> Result<Box<dyn Desktop>> {
+    // Navigation is about the window the user is looking at.
+    let nav = oxidive_core::nav::parse(&cfg.task).is_some();
+    if !fake && !nav && let Some(d) = oxidive_core::browser_lane::BrowserDesktop::for_task(cfg) {
+        return Ok(Box::new(d));
+    }
+    open_desktop(fake)
+}
+
+/// Voice tests without a screen (debug builds): one long page for every task,
+/// whose position goes to `path`, a line with the time and place per change.
+#[cfg(debug_assertions)]
+fn fake_page(path: String) -> Arc<Mutex<oxidive_core::fake::FakePage>> {
+    static PAGE: std::sync::OnceLock<Arc<Mutex<oxidive_core::fake::FakePage>>> = std::sync::OnceLock::new();
+    PAGE.get_or_init(|| {
+        let page = oxidive_core::fake::FakePage::new(100_000.0);
+        let p = page.clone();
+        std::thread::spawn(move || {
+            let mut was = -1.0;
+            while let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+                let now = p.lock().map(|p| p.pos).unwrap_or(was);
+                if now != was {
+                    was = now;
+                    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64();
+                    let _ = writeln!(f, "{t:.3} {now}");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        });
+        page
+    })
+    .clone()
+}
+
 fn open_desktop(fake: bool) -> Result<Box<dyn Desktop>> {
     if fake {
-        return Ok(Box::new(FakeDesktop::new()));
+        #[allow(unused_mut)]
+        let mut d = FakeDesktop::new();
+        #[cfg(debug_assertions)]
+        {
+            d.shot = std::env::var("OXIDIVE_FAKE_SHOT").ok();
+        }
+        #[cfg(debug_assertions)]
+        if let Ok(path) = std::env::var("OXIDIVE_FAKE_PAGE") {
+            d.page = Some(fake_page(path));
+            // Its titles, "Pricing|Bảng giá", and three matches for any search.
+            if let Ok(list) = std::env::var("OXIDIVE_FAKE_HEADINGS") {
+                d.headings = list.split('|').enumerate().map(|(i, t)| oxidive_core::nav::Part { text: t.into(), kind: "heading".into(), y: 900.0 * (i + 1) as f64 }).collect();
+                d.find_count = Some((1, 3));
+                d.focused_role = "AXTextField".into();
+            }
+            if let Ok(app) = std::env::var("OXIDIVE_FAKE_FRONT") {
+                d.slideshow = Some(app == "Keynote");
+                d.front = app;
+            }
+        }
+        return Ok(Box::new(d));
     }
     #[cfg(target_os = "macos")]
     {
@@ -48,13 +106,22 @@ const GEMINI_OPENAI: &str = "https://generativelanguage.googleapis.com/v1beta/op
 /// typed tasks, and never for instant commands or replays. Returns a note
 /// for the user when it switched.
 fn route(cfg: &mut TaskConfig) -> Option<String> {
-    if !cfg.route || cfg.spoken || !cfg.planner_url.trim().is_empty() || oxidive_core::instant::parse(&cfg.task).is_some() {
+    if !cfg.route || cfg.spoken || !cfg.planner_url.trim().is_empty() || oxidive_core::instant::is_undo(&cfg.task) || oxidive_core::instant::parse(&cfg.task).is_some() {
         return None;
     }
+    let nav = oxidive_core::nav::parse(&cfg.task).is_some();
     let key = cfg.key.clone().filter(|k| !k.is_empty()).or_else(|| std::env::var("GEMINI_API_KEY").ok())?;
     let model = Some(cfg.hard_model.trim().to_string()).filter(|m| !m.is_empty()).unwrap_or_else(|| "gemini-3.8-flash".into());
     let url = std::env::var("OXIDIVE_DECISION_URL").unwrap_or_else(|_| oxidive_core::decision::URL.to_string());
     cfg.key = Some(key.clone());
+    // "Scroll down" needs no judging; if it is handed over after all, the
+    // stronger model still stands by.
+    // Nor does "play this game": a plan made without seeing the screen went
+    // looking for a browser and left the game that was in front.
+    if nav || oxidive_core::game::in_front(&cfg.task) {
+        cfg.escalate_model = model;
+        return None;
+    }
     // Hard tasks plan with the stronger model from the start: measured,
     // letting Gemini Live try first made them slower (it often claimed a
     // result it did not have). Easy ones stay on Live, and the stronger
@@ -71,7 +138,7 @@ fn route(cfg: &mut TaskConfig) -> Option<String> {
         // if Live goes nowhere. OXIDIVE_PLAN_FIRST=0 plans every step with
         // the stronger model instead.
         if std::env::var("OXIDIVE_PLAN_FIRST").map(|v| v != "0").unwrap_or(true) {
-            if let Some(plan) = plan_once(&key, &model, &cfg.task, &cfg.language) {
+            if let Some(plan) = plan_once(&key, &model, &cfg.task, &cfg.recent, &cfg.language) {
                 cfg.task = format!("{}\n\nA plan for this task from a stronger model (follow it, adapt it to what the screen shows, and check the result before done):\n{plan}", cfg.task);
                 cfg.escalate_model = model.clone();
                 return Some(format!("A multi-step task: planned with {model}\n{plan}"));
@@ -86,7 +153,7 @@ fn route(cfg: &mut TaskConfig) -> Option<String> {
 }
 
 /// A short numbered plan of UI steps, from the stronger model, text only.
-fn plan_once(key: &str, model: &str, task: &str, language: &str) -> Option<String> {
+fn plan_once(key: &str, model: &str, task: &str, recent: &str, language: &str) -> Option<String> {
     let lang = if language.starts_with("vi") { " Write the steps in Vietnamese." } else { "" };
     let body = json!({
         "model": model,
@@ -94,7 +161,7 @@ fn plan_once(key: &str, model: &str, task: &str, language: &str) -> Option<Strin
         "max_tokens": 400,
         "messages": [
             {"role": "system", "content": format!("You plan tasks for an assistant that operates a Mac's apps with clicks, typing and keys. Reply with a numbered list of at most 8 short, concrete UI steps (which app, which control, what to type, which shortcut), and nothing else. Prefer keyboard shortcuts and direct addresses where they are reliable.{lang}")},
-            {"role": "user", "content": task},
+            {"role": "user", "content": if recent.is_empty() { task.to_string() } else { format!("{task}\n\n{recent}") }},
         ],
     });
     let v = oxidive_core::http_planner::post_with_retries(&format!("{GEMINI_OPENAI}/chat/completions"), Some(key), &body, &[800]).ok()?;
@@ -107,12 +174,23 @@ fn planner_for(cfg: &TaskConfig, fake: bool) -> Result<(Planner, Option<MockServ
     if oxidive_core::instant::parse(&cfg.task).is_some() {
         return Ok((Planner { url: String::new(), key: None }, None));
     }
+    // Voice navigation may hand its request over, but works without a key.
+    if !cfg.spoken && oxidive_core::nav::parse(&cfg.task).is_some() {
+        return planner_with_key(cfg, fake).or_else(|_| Ok((Planner { url: String::new(), key: None }, None)));
+    }
+    planner_with_key(cfg, fake)
+}
+
+fn planner_with_key(cfg: &TaskConfig, fake: bool) -> Result<(Planner, Option<MockServer>)> {
     // For testing the whole app on the real desktop without a key.
     if let Ok(labels) = std::env::var("OXIDIVE_STAND_IN") {
         let m = stand_in(&labels)?;
         return Ok((Planner { url: m.url.clone(), key: None }, Some(m)));
     }
-    if fake {
+    // OXIDIVE_FAKE_PLANNER=real: the real planner over the pretend screen, to
+    // see what it makes of speech (debug builds).
+    let real = cfg!(debug_assertions) && std::env::var("OXIDIVE_FAKE_PLANNER").is_ok_and(|v| v == "real");
+    if fake && !real {
         let m = fake_planner()?;
         return Ok((Planner { url: m.url.clone(), key: None }, Some(m)));
     }
@@ -185,9 +263,14 @@ fn serve(fake: bool) -> Result<()> {
         let url = std::env::var("OXIDIVE_LIVE_URL").unwrap_or_else(|_| GOOGLE_WS.to_string());
         std::thread::spawn(move || oxidive_core::voice::run(&url, voice_rx, &*emit));
     }
-    // The last run's undo plan, kept for an Undo from the receipt card.
-    let last_undo: Arc<Mutex<Vec<UndoStep>>> = Arc::new(Mutex::new(Vec::new()));
+    // The last run's undo plan and when it ended, kept for an Undo from the
+    // receipt card, or for "hoàn tác" right after work on files.
+    let last_undo: Arc<Mutex<(Vec<UndoStep>, std::time::Instant)>> = Arc::new(Mutex::new((Vec::new(), std::time::Instant::now())));
+    // The last few requests and their results, for the next task to refer to.
+    let recent: Arc<Mutex<Recent>> = Arc::default();
     let mut current: Option<(Arc<Control>, std::thread::JoinHandle<()>)> = None;
+    // Held by a task for as long as its thread lives, so two never act at once.
+    let turn: Arc<Mutex<()>> = Arc::new(Mutex::new(()));
     // The running task was spoken: the talk key's audio goes to it.
     let mut spoken_task = false;
     for line in std::io::stdin().lock().lines() {
@@ -206,7 +289,10 @@ fn serve(fake: bool) -> Result<()> {
         let running = current.as_ref().filter(|(_, h)| !h.is_finished()).map(|(c, _)| c.clone());
         match cmd {
             Command::Start(cfg) => {
-                if running.is_some() {
+                // One that was told to stop, or has said it is done, is on its
+                // way out: the new one waits for it on its own thread, where
+                // Stop still reaches it.
+                if running.as_ref().is_some_and(|c| !c.stopped() && !c.is_over()) {
                     emit(Event::Error { text: "a task is already running".into() });
                     continue;
                 }
@@ -217,11 +303,42 @@ fn serve(fake: bool) -> Result<()> {
                 }
                 let ctl = Arc::new(Control::new(own_rects.clone()));
                 let (c2, emit2, undo2) = (ctl.clone(), emit.clone(), last_undo.clone());
+                let recent2 = recent.clone();
                 let mut cfg = cfg;
+                let turn = turn.clone();
                 let handle = std::thread::spawn(move || {
+                    let _turn = match my_turn(&turn, &c2) {
+                        Ok(g) => g,
+                        Err((outcome, why)) => {
+                            emit2(ended(outcome, why));
+                            return;
+                        }
+                    };
+                    if let Ok(u) = undo2.lock() {
+                        cfg.last_files = files_to_undo(&u.0);
+                        cfg.last_files_old = u.1.elapsed().as_secs() >= 120;
+                    }
+                    // Private mode neither uses nor adds to them; switched
+                    // off, those kept so far go too.
+                    let keep = cfg.recent_tasks && cfg.private_app.trim().is_empty();
+                    if let Ok(mut r) = recent2.lock() {
+                        if !cfg.recent_tasks {
+                            r.clear();
+                        }
+                        cfg.recent = if keep { r.text() } else { String::new() };
+                    }
+                    let words = Arc::new(Mutex::new(Words::of(&cfg.task)));
+                    let words2 = words.clone();
                     let rec = recorder(&cfg.task);
                     let emit3 = emit2.clone();
+                    let c3 = c2.clone();
                     let log = move |e: Event| {
+                        if let Ok(mut w) = words2.lock() {
+                            w.see(&e);
+                        }
+                        if matches!(e, Event::Done(_)) {
+                            c3.over();
+                        }
                         if let Some(r) = &rec {
                             if let (Ok(line), Ok(mut f)) = (serde_json::to_string(&e), r.lock()) {
                                 let _ = writeln!(f, "{line}");
@@ -239,12 +356,19 @@ fn serve(fake: bool) -> Result<()> {
                             log(Event::Plan { steps });
                         }
                     }
-                    let started = planner_for(&cfg, fake).and_then(|(p, m)| open_desktop(fake).map(|d| (p, m, d)));
+                    let started = planner_for(&cfg, fake).and_then(|(p, m)| open_desktop_for(&cfg, fake).map(|d| (p, m, d)));
                     match started {
                         Ok((planner, _mock, mut d)) => {
                             let r = run_task(&cfg, &planner, d.as_mut(), &c2, Policy::default(), &log);
+                            if let (true, Ok(mut all), Ok(w)) = (keep, recent2.lock(), words.lock()) {
+                                all.add(&w, &r);
+                            }
                             if let Ok(mut u) = undo2.lock() {
-                                *u = r.undo;
+                                // "Hoàn tất" asked about, or nothing heard: the
+                                // task before is still the last one that did anything.
+                                if r.actions > 0 || !r.undo.is_empty() {
+                                    *u = (r.undo, std::time::Instant::now());
+                                }
                             }
                         }
                         Err(e) => {
@@ -257,6 +381,8 @@ fn serve(fake: bool) -> Result<()> {
             Command::Stop => {
                 if let Some(c) = running {
                     c.stop();
+                    // The talk key's audio is no longer its own.
+                    spoken_task = false;
                 }
             }
             Command::Pause => {
@@ -274,8 +400,11 @@ fn serve(fake: bool) -> Result<()> {
                     c.answer_hold(go);
                 }
             }
-            Command::Say { text } => {
+            Command::Say { text, hands_free } => {
                 if let Some(c) = running {
+                    if hands_free {
+                        c.heard_hands_free();
+                    }
                     c.say(&text);
                 }
             }
@@ -291,7 +420,7 @@ fn serve(fake: bool) -> Result<()> {
                     std::thread::spawn(move || {
                         // Only a real planner: a stand-in lives with its task.
                         if let Ok((planner, None)) = planner_for(&cfg, fake) {
-                            oxidive_core::engine::prewarm(&planner, &cfg.model, cfg.web_link);
+                            oxidive_core::engine::prewarm(&planner, &cfg.model, cfg.web_link, &cfg.language);
                         }
                     });
                 }
@@ -307,17 +436,43 @@ fn serve(fake: bool) -> Result<()> {
                 }
             },
             Command::VoicePartial { text } => {
-                if let Some(c) = running.as_ref().filter(|_| spoken_task) {
-                    c.set_partial(&text);
+                if oxidive_core::nav::whole_command(&text) {
+                    emit(Event::Whole { text: text.clone() });
+                }
+                if let Some(c) = running.as_ref() {
+                    if c.gliding() {
+                        c.talk_words(&text);
+                    } else if spoken_task {
+                        c.set_partial(&text);
+                    }
                 }
             }
-            Command::VoiceEnd => match running.as_ref().filter(|_| spoken_task) {
+            Command::VoiceAlso { text, done } => {
+                if let Some(c) = running.as_ref() {
+                    c.set_also(&text, done);
+                }
+            }
+            Command::VoiceFinal { text } => {
+                if let Some(c) = running {
+                    c.set_final(&text);
+                }
+            }
+            Command::Talk { on, hands_free, text, more } => {
+                if let Some(c) = running {
+                    c.talk(on, hands_free, &text, more);
+                }
+            }
+            Command::Renew => {
+                oxidive_core::engine::drop_prewarmed();
+                let _ = voice_tx.send(oxidive_core::voice::VoiceMsg::Renew);
+            }
+            Command::VoiceEnd { drop } => match running.as_ref().filter(|_| spoken_task) {
                 Some(c) => {
                     c.end_audio();
                     spoken_task = false;
                 }
                 None => {
-                    let _ = voice_tx.send(oxidive_core::voice::VoiceMsg::End);
+                    let _ = voice_tx.send(if drop { oxidive_core::voice::VoiceMsg::Drop } else { oxidive_core::voice::VoiceMsg::End });
                 }
             },
             Command::Undo => {
@@ -325,19 +480,21 @@ fn serve(fake: bool) -> Result<()> {
                     emit(Event::Error { text: "stop the running task before undoing".into() });
                     continue;
                 }
-                let steps = last_undo.lock().map(|mut u| std::mem::take(&mut *u)).unwrap_or_default();
+                let steps = last_undo.lock().map(|mut u| std::mem::take(&mut u.0)).unwrap_or_default();
                 if steps.is_empty() {
                     emit(Event::Error { text: "nothing to undo".into() });
                     continue;
                 }
+                if let Ok(mut r) = recent.lock() {
+                    r.undone();
+                }
                 let emit2 = emit.clone();
+                let turn = turn.clone();
                 let handle = std::thread::spawn(move || {
+                    let _turn = turn.lock().unwrap_or_else(|e| e.into_inner());
                     let result = open_desktop(fake).and_then(|mut d| run_undo(&steps, d.as_mut(), &*emit2));
                     let summary = result.unwrap_or_else(|e| format!("Undo failed: {e:#}"));
-                    emit2(Event::Done(Receipt {
-                        outcome: Outcome::Done, summary, looks: 0, actions: 0, secs: 0.0, think_ms: 0.0, find_ms: 0.0, settle_ms: 0.0, look_ms: 0.0,
-                        refused: 0, held: 0, unverified: 0, undo: vec![], undo_partial: false, reconnects: 0,
-                    }));
+                    emit2(ended(Outcome::Done, summary));
                 });
                 current = Some((Arc::new(Control::new(own_rects.clone())), handle));
             }
@@ -351,6 +508,40 @@ fn serve(fake: bool) -> Result<()> {
     Ok(())
 }
 
+/// The whole undo plan of the last task that did anything, when it worked on
+/// files.
+fn files_to_undo(steps: &[UndoStep]) -> Vec<UndoStep> {
+    if steps.iter().any(UndoStep::is_file) { steps.to_vec() } else { Vec::new() }
+}
+
+/// Wait up to 2 s for the task before this one, which was told to stop.
+fn my_turn<'a>(turn: &'a Mutex<()>, ctl: &Control) -> std::result::Result<std::sync::MutexGuard<'a, ()>, (Outcome, String)> {
+    let t = std::time::Instant::now();
+    loop {
+        match turn.try_lock() {
+            Ok(g) => return Ok(g),
+            // A task that panicked is over too.
+            Err(std::sync::TryLockError::Poisoned(e)) => return Ok(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
+        if ctl.stopped() {
+            return Err((Outcome::Stopped, "Stopped".into()));
+        }
+        if t.elapsed() > Duration::from_secs(2) {
+            return Err((Outcome::Failed, "The task before this one is still stopping, so this one did not start. Try again in a moment.".into()));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// A receipt for something that took no looks and no actions of its own.
+fn ended(outcome: Outcome, summary: String) -> Event {
+    Event::Done(Receipt {
+        outcome, summary, looks: 0, actions: 0, secs: 0.0, think_ms: 0.0, find_ms: 0.0, settle_ms: 0.0, look_ms: 0.0,
+        refused: 0, held: 0, unverified: 0, undo: vec![], undo_partial: false, reconnects: 0,
+    })
+}
+
 fn arg(args: &[String], key: &str) -> Option<String> {
     args.iter().position(|a| a == key).and_then(|i| args.get(i + 1)).cloned()
 }
@@ -361,6 +552,23 @@ fn stand_in(labels: &str) -> Result<MockServer> {
     let mut script: Vec<Turn> = labels.split(',').map(|l| calls(&[("click", json!({"label": l.trim(), "x": 500, "y": 500}))])).collect();
     script.push(calls(&[("done", json!({"summary": "stand-in script finished"}))]));
     mock_server(script, Duration::from_millis(300))
+}
+
+/// One call of the files tool, without a planner: `files '{"op":…}'`. Only in
+/// a test copy that was built for one temporary folder, to show that it
+/// reaches nothing else. Every question is answered yes.
+fn files(args: &[String]) -> Result<()> {
+    use oxidive_core::files;
+    if files::BUILT_FOR.is_none() {
+        bail!("only for a test copy built with OXIDIVE_BUILD_FILES_ROOT");
+    }
+    let call: serde_json::Value = serde_json::from_str(args.get(1).context("give the call as JSON")?)?;
+    let mut undo = Vec::new();
+    match files::run(&call, &files::home(), &|| false, &mut |b| { println!("ASKED: {} {} files, {} to {}", b.op, b.count(), b.from, b.to); Some(true) }, &mut undo) {
+        Ok((v, _)) => println!("{v}"),
+        Err(e) => println!("REFUSED: {e:#}"),
+    }
+    Ok(())
 }
 
 /// One task from a terminal. Live clicking needs `--mode act`.
@@ -383,6 +591,8 @@ fn run(args: &[String], fake: bool) -> Result<()> {
         "route": args.iter().any(|a| a == "--route"),
         "game": args.iter().any(|a| a == "--game"),
         "web_link": args.iter().any(|a| a == "--web-link"),
+        "bg_web": args.iter().any(|a| a == "--bg-web"),
+        "language": arg(args, "--language").unwrap_or_default(),
         // --mcp-config <file>: the user's MCP servers, as mcpServers JSON.
         "mcp_servers": arg(args, "--mcp-config").and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()).unwrap_or_default(),
         "settle_first": arg(args, "--settle").as_deref() == Some("first"),
@@ -402,7 +612,7 @@ fn run(args: &[String], fake: bool) -> Result<()> {
         }
         None => planner_for(&cfg, fake)?,
     };
-    let mut d = open_desktop(fake)?;
+    let mut d = open_desktop_for(&cfg, fake)?;
     let yes_holds = args.iter().any(|a| a == "--yes-holds");
     let ctl = Arc::new(Control::new(Arc::new(Mutex::new(Vec::new()))));
     // --audio speech.raw (PCM16 mono 16 kHz): say the task to the planner in
@@ -440,7 +650,7 @@ fn run(args: &[String], fake: bool) -> Result<()> {
     }
     // --prewarm: open the planner session first, as the command bar does.
     if args.iter().any(|a| a == "--prewarm") {
-        oxidive_core::engine::prewarm(&planner, &cfg.model, cfg.web_link);
+        oxidive_core::engine::prewarm(&planner, &cfg.model, cfg.web_link, &cfg.language);
     }
     // Terminal runs are recorded too, so they can be replayed.
     let rec = if fake { None } else { recorder(&cfg.task) };
@@ -466,6 +676,9 @@ fn run(args: &[String], fake: bool) -> Result<()> {
             println!("{line}");
         }
     });
+    if let Ok(expr) = std::env::var("OXIDIVE_BG_CHECK") {
+        eprintln!("BG_CHECK {}", d.page_eval(&expr).unwrap_or(serde_json::Value::Null));
+    }
     eprintln!("\n{:?}: {} ({} looks, {} actions, {:.1} s)", receipt.outcome, receipt.summary, receipt.looks, receipt.actions, receipt.secs);
     Ok(())
 }
@@ -483,7 +696,7 @@ fn transcribe(args: &[String]) -> Result<()> {
     let t0 = std::time::Instant::now();
     std::thread::spawn(move || {
         oxidive_core::voice::run(&url, rx, &move |e| {
-            if let Event::Heard { text, done } = &e {
+            if let Event::Heard { text, done, .. } = &e {
                 println!("{:>6.0} ms  {} {text}", t0.elapsed().as_secs_f64() * 1e3, if *done { "FINAL" } else { "     " });
                 if *done {
                     *d2.lock().unwrap() = Some(text.clone());
@@ -494,7 +707,7 @@ fn transcribe(args: &[String]) -> Result<()> {
             }
         })
     });
-    tx.send(oxidive_core::voice::VoiceMsg::Start { key: std::env::var("GEMINI_API_KEY").ok(), local: std::env::var("OXIDIVE_STT").ok(), hint: std::env::var("OXIDIVE_STT_HINT").unwrap_or_default(), language: String::new() })?;
+    tx.send(oxidive_core::voice::VoiceMsg::Start { key: std::env::var("GEMINI_API_KEY").ok(), local: std::env::var("OXIDIVE_STT").ok(), hint: std::env::var("OXIDIVE_STT_HINT").unwrap_or_default(), language: arg(args, "--language").unwrap_or_default() })?;
     // 100 ms chunks in real time, as a microphone would deliver them.
     for chunk in pcm.chunks(3200) {
         tx.send(oxidive_core::voice::VoiceMsg::Audio(base64::engine::general_purpose::STANDARD.encode(chunk)))?;
@@ -542,7 +755,7 @@ fn doctor() -> Result<()> {
         let t = std::time::Instant::now();
         // OXIDIVE_MODEL checks another Live model with the same setup.
         let model = std::env::var("OXIDIVE_MODEL").ok().filter(|m| !m.trim().is_empty()).unwrap_or_else(|| "gemini-3.8-live".into());
-        let planner = oxidive_core::live::Live::connect(&url, Some(k), &oxidive_core::live::setup_message(&model, "ping", oxidive_core::engine::declarations(), None));
+        let planner = oxidive_core::live::Live::connect(&url, Some(k), &oxidive_core::live::setup_message(&model, "ping", oxidive_core::engine::declarations(), None, ""));
         match planner {
             Ok(l) => {
                 println!("ok   planner {model} answers ({:.0} ms)", t.elapsed().as_secs_f64() * 1e3);
@@ -551,7 +764,7 @@ fn doctor() -> Result<()> {
             Err(e) => println!("FIX  planner: {e:#}"),
         }
         let t = std::time::Instant::now();
-        match oxidive_core::live::Live::connect(&url, Some(k), &oxidive_core::voice::setup(true)) {
+        match oxidive_core::live::Live::connect(&url, Some(k), &oxidive_core::voice::setup(true, "vi-VN")) {
             Ok(l) => {
                 println!("ok   voice {} answers ({:.0} ms)", oxidive_core::voice::MODEL, t.elapsed().as_secs_f64() * 1e3);
                 l.close();
@@ -600,7 +813,7 @@ fn reflex(args: &[String], fake: bool) -> Result<()> {
     if args.iter().any(|x| x == "--press-first") {
         d.key(&rule.key)?;
     }
-    let s = oxidive_core::reflex::run(&mut *d, &rule, &|| false)?;
+    let s = oxidive_core::reflex::run(&mut *d, &rule, &mut |_, _| false)?;
     println!("{}", json!({"presses": s.presses, "ticks": s.ticks, "tick_ms": (s.tick_ms * 10.0).round() / 10.0, "max_fill": (s.max_fill * 1000.0).round() / 1000.0, "ended": s.ended}));
     Ok(())
 }
@@ -629,7 +842,7 @@ fn runner(args: &[String], fake: bool) -> Result<()> {
     } else {
         let mut d = open_desktop(fake)?;
         let area = game_area(args, &mut *d)?;
-        let mut host = runner::DesktopHost { d: &mut *d, start: std::time::Instant::now() };
+        let mut host = runner::DesktopHost::new(&mut *d);
         let _ = host.now();
         runner::run(&mut host, &cfg, area, &|| false)?
     };
@@ -669,11 +882,41 @@ fn flyer(args: &[String], fake: bool) -> Result<()> {
     } else {
         let mut d = open_desktop(fake)?;
         let area = game_area(args, &mut *d)?;
-        let mut host = oxidive_core::runner::DesktopHost { d: &mut *d, start: std::time::Instant::now() };
+        let mut host = oxidive_core::runner::DesktopHost::new(&mut *d);
         flyer::run(&mut host, &cfg, area, &|| false)?
     };
     for g in &games {
         println!("{}", json!({"secs": (g.secs * 10.0).round() / 10.0, "presses": g.presses, "gates": g.gates, "tick_ms": (g.tick_ms * 10.0).round() / 10.0, "lag_ms": g.lag_ms.round(), "gravity_heights": g.gravity.round(), "lift_heights": (g.lift * 100.0).round() / 100.0, "ended": g.ended}));
+    }
+    Ok(())
+}
+
+/// Play a platform runner (run by itself, one key jumps, blocks to land on
+/// and spikes to avoid) with the look-ahead reflex alone:
+/// `oxidive-core platformer --key space --games 6`. `--pipe` as for `runner`.
+fn platformer(args: &[String], fake: bool) -> Result<()> {
+    use oxidive_core::platformer::{self, Config};
+    let num = |k: &str, d: f64| arg(args, k).and_then(|v| v.parse().ok()).unwrap_or(d);
+    let cfg = Config {
+        key: arg(args, "--key").unwrap_or_else(|| "space".into()),
+        games: num("--games", 1.0) as usize,
+        max_secs: num("--secs", 300.0),
+        lag_secs: num("--lag-ms", 30.0) / 1e3,
+        forgive: num("--forgive", 0.12),
+        learn: args.iter().any(|a| a == "--learn"),
+    };
+    let games = if args.iter().any(|a| a == "--pipe") {
+        let mut d = FakeDesktop::new();
+        platformer::run(&mut PipeHost { t: 0.0 }, &cfg, game_area(args, &mut d)?, &|| false)?
+    } else {
+        let mut d = open_desktop(fake)?;
+        let area = game_area(args, &mut *d)?;
+        let mut host = oxidive_core::runner::DesktopHost::new(&mut *d);
+        platformer::run(&mut host, &cfg, area, &|| false)?
+    };
+    for g in &games {
+        println!("{}", json!({"secs": (g.secs * 10.0).round() / 10.0, "jumps": g.jumps, "looks": g.looks, "look_ms": (g.look_ms * 10.0).round() / 10.0, "lag_ms": g.lag_ms.round(),
+            "speed": (g.speed * 100.0).round() / 100.0, "gravity": (g.gravity * 10.0).round() / 10.0, "takeoff": (g.takeoff * 100.0).round() / 100.0, "ended": g.ended}));
     }
     Ok(())
 }
@@ -696,7 +939,7 @@ fn tapper(args: &[String], fake: bool) -> Result<()> {
     } else {
         let mut d = open_desktop(fake)?;
         let area = game_area(args, &mut *d)?;
-        let mut host = oxidive_core::runner::DesktopHost { d: &mut *d, start: std::time::Instant::now() };
+        let mut host = oxidive_core::runner::DesktopHost::new(&mut *d);
         tapper::run(&mut host, &cfg, area, &|| false)?
     };
     println!("{}", json!({"secs": (g.secs * 10.0).round() / 10.0, "presses": g.presses, "tick_ms": (g.tick_ms * 10.0).round() / 10.0, "lag_ms": g.lag_ms.round(), "speed_first": g.speed_first.round(), "speed_last": g.speed_last.round(), "ended": g.ended}));
@@ -786,7 +1029,8 @@ fn install_panic_hook() {
 /// for Gemini, whose address is empty).
 fn models(args: &[String]) -> Result<()> {
     let url = arg(args, "--planner-url").unwrap_or_default();
-    let list: Vec<(String, String, bool)> = if let Some((kind, _)) = oxidive_core::cli_planner::parse(&url) {
+    use oxidive_core::cli_planner::Listed;
+    let list: Vec<Listed> = if let Some((kind, _)) = oxidive_core::cli_planner::parse(&url) {
         oxidive_core::cli_planner::list_models(kind)?
     } else {
         let gemini = url.trim().is_empty();
@@ -798,19 +1042,18 @@ fn models(args: &[String]) -> Result<()> {
             req = req.header("authorization", &format!("Bearer {k}"));
         }
         let v: serde_json::Value = req.call().map_err(|e| anyhow::anyhow!("listing models: {}", e.to_string().replace(key.as_deref().unwrap_or("\u{0}"), "<key>")))?.into_body().read_json()?;
-        let mut out: Vec<(String, String, bool)> = v["data"]
+        let mut out: Vec<String> = v["data"]
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(|m| m["id"].as_str())
             .map(|id| id.trim_start_matches("models/").to_string())
-            .map(|id| (id.clone(), id, false))
             .collect();
         out.sort();
         out.dedup();
-        out
+        out.into_iter().map(|id| Listed { name: id.clone(), exact: id.clone(), id, default: false }).collect()
     };
-    let arr: Vec<serde_json::Value> = list.into_iter().map(|(id, name, d)| json!({"id": id, "name": name, "default": d})).collect();
+    let arr: Vec<serde_json::Value> = list.into_iter().map(|m| json!({"id": m.id, "name": m.name, "exact": m.exact, "default": m.default})).collect();
     println!("{}", serde_json::Value::Array(arr));
     Ok(())
 }
@@ -1143,11 +1386,13 @@ fn main() -> Result<()> {
         Some("point") => point(&args),
         Some("doctor") => doctor(),
         Some("models") => models(&args),
+        Some("files") => files(&args),
         // Checks the panic hook: oxidive-core panic-test
         Some("panic-test") => panic!("panic-test asked for a panic"),
         Some("reflex") => reflex(&args, fake),
         Some("runner") => runner(&args, fake),
         Some("flyer") => flyer(&args, fake),
+        Some("platformer") => platformer(&args, fake),
         Some("tapper") => tapper(&args, fake),
         Some("web") => web(&args),
         Some("ax-bench") => ax_bench(&args),

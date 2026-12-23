@@ -50,6 +50,8 @@ pub struct HttpSession {
     /// Tool results waiting for their screenshot before the next request.
     waiting_frame: bool,
     inflight: Option<Receiver<Result<Value>>>,
+    /// The task's notebook, for when old turns are left out.
+    notebook: String,
     /// Calls of the last reply, kept to write the assistant turn.
     last_calls: Vec<FnCall>,
     /// Reasoning effort to ask for, when set.
@@ -67,6 +69,7 @@ impl HttpSession {
             frame: None,
             waiting_frame: false,
             inflight: None,
+            notebook: String::new(),
             last_calls: Vec::new(),
             reasoning: None,
         }
@@ -80,10 +83,10 @@ impl HttpSession {
         self.messages.push(json!({"role": "user", "content": content}));
     }
 
-    /// Keep a long task's conversation small: screenshots only in the last
-    /// two user turns, and past 30 user turns only the system prompt, the
-    /// task and the last 20 turns. Cut at a user turn, so every tool result
-    /// keeps the assistant call it answers.
+    /// Keep a long task's conversation small: a screenshot and the list of
+    /// controls only from the newest look, and past 16 user turns only the
+    /// system prompt, the task, the notebook and the last 12 turns. Cut at a
+    /// user turn, so every tool result keeps the assistant call it answers.
     fn trim(&mut self) {
         let users: Vec<usize> = self.messages.iter().enumerate().filter(|(_, m)| m["role"] == "user").map(|(i, _)| i).collect();
         // Only the newest screenshot: every older picture made each turn
@@ -97,13 +100,28 @@ impl HttpSession {
                 }
             }
         }
+        // Nor the controls and the grid of a screen that is gone.
+        if let Some(&before) = users.iter().rev().nth(1) {
+            for m in self.messages[..before].iter_mut().filter(|m| m["role"] == "tool") {
+                let Some(text) = m["content"].as_str().filter(|t| t.contains("\"visible_controls\"") || t.contains("\"grid_text\"")) else { continue };
+                let Ok(Value::Object(mut r)) = serde_json::from_str::<Value>(text) else { continue };
+                r.remove("visible_controls");
+                r.remove("grid_text");
+                m["content"] = json!(Value::Object(r).to_string());
+            }
+        }
         if users.len() > 16 {
             let first_user = users[0];
             let keep_from = users[users.len() - 12];
             if keep_from > first_user + 1 {
                 self.messages.drain(first_user + 1..keep_from);
+                // The task's first message may hold an older notebook.
+                if let Some(t) = self.messages[first_user]["content"][0]["text"].as_str().map(crate::notebook::without) {
+                    self.messages[first_user]["content"][0]["text"] = json!(t);
+                }
                 if let Some(parts) = self.messages[first_user + 1]["content"].as_array_mut() {
-                    parts.insert(0, json!({"type": "text", "text": "(Earlier steps of this task were done and are left out here to keep this short.)"}));
+                    let notebook = if self.notebook.is_empty() { String::new() } else { format!("\n{}", self.notebook) };
+                    parts.insert(0, json!({"type": "text", "text": format!("(Earlier steps of this task were done and are left out here to keep this short.){notebook}")}));
                 }
             }
         }
@@ -132,6 +150,11 @@ impl HttpSession {
             // answers sooner (a 4-pane Settings tour 30 s instead of 48 s).
             body["reasoning_effort"] = json!("low");
         }
+        // Gemini's newer models have no "none" (it maps to MINIMAL, which
+        // they refuse with 400): the lowest they take is low.
+        if self.base.contains("generativelanguage.googleapis.com") && body["reasoning_effort"] == "none" {
+            body["reasoning_effort"] = json!("low");
+        }
         // DeepSeek thinks by default and has no effort "none": its switch is
         // thinking disabled.
         if self.base.contains("deepseek") && body["reasoning_effort"].as_str().is_none_or(|e| e == "none") {
@@ -155,7 +178,7 @@ impl HttpSession {
 /// ~/Library/Logs/Oxidive/http-trace.log only while that file exists.
 pub fn trace(took: Duration, sent: usize, reply: Option<&Value>) {
     let file = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Library/Logs/Oxidive/http-trace.log");
-    let Some(v) = reply.filter(|_| file.exists()) else { return };
+    let Some(v) = reply.filter(|_| !cfg!(test) && file.exists()) else { return };
     let u = &v["usage"];
     let pick = |a: &str, b: &str| if u[a].is_null() { u[b].clone() } else { u[a].clone() };
     let cached = if u["prompt_tokens_details"].is_null() { &u["input_tokens_details"] } else { &u["prompt_tokens_details"] };
@@ -167,6 +190,48 @@ pub fn trace(took: Duration, sent: usize, reply: Option<&Value>) {
 /// POST a chat request, trying again after each delay in `waits` (ms) when
 /// the server is busy (429), failing (5xx) or unreachable. A refused key or
 /// a used-up quota gets a message that says so.
+/// Without a Gemini key, the planner itself is asked once at the start of a
+/// task, in the background, what Decision 2 would answer: does the task need
+/// look-ahead, and is the window a 2048-style tile game. One short request
+/// with the first screen, no thinking.
+pub const KIND_PROMPT: &str = "You operate a Mac for the user. Before you start the task, answer two things about it, as two words on one line.\nFirst word: deep if doing the task well needs thinking several moves ahead or solving a puzzle (a board game against an opponent such as chess, checkers or Connect Four, tic-tac-toe, sudoku, minesweeper, a crossword or word puzzle, a sliding puzzle), or quick for anything else (opening, finding, reading, filling in, clicking, typing, comparing a few items, a fast reflex game).\nSecond word: tiles if the app in front is a sliding number tile game played with the arrow keys where every key slides all tiles at once, like 2048, or other for anything else.\nReply with only the two words, like: quick other";
+
+pub fn kind_body(model: &str, base: &str, jpeg: &[u8], task: &str) -> Value {
+    let img = base64::engine::general_purpose::STANDARD.encode(jpeg);
+    let mut body = json!({
+        "model": model,
+        "messages": [
+            {"role": "system", "content": KIND_PROMPT},
+            {"role": "user", "content": [
+                {"type": "text", "text": format!("Task: {task}")},
+                {"type": "image_url", "image_url": {"url": format!("data:image/jpeg;base64,{img}")}},
+            ]},
+        ],
+    });
+    body[if base.contains("api.openai.com") { "max_completion_tokens" } else { "max_tokens" }] = json!(16);
+    if base.contains("api.openai.com") {
+        body["reasoning_effort"] = json!("none");
+        body["service_tier"] = json!("fast");
+    }
+    body
+}
+
+/// The two words of the planner's answer: (look-ahead, tile game), as
+/// probabilities 0 or 1. None when the reply is not two such words.
+pub fn parse_kind(text: &str) -> Option<crate::decision::TaskKind> {
+    let t = text.to_lowercase();
+    let w: Vec<&str> = t.split(|c: char| !c.is_alphabetic()).filter(|w| !w.is_empty()).collect();
+    let deep = w.iter().find_map(|w| match *w { "deep" => Some(1.0), "quick" => Some(0.0), _ => None })?;
+    let tile = w.iter().find_map(|w| match *w { "tiles" | "tile" => Some(1.0), "other" => Some(0.0), _ => None })?;
+    Some(crate::decision::TaskKind { lookahead: deep, tile_game: tile })
+}
+
+pub fn task_kind(base: &str, key: Option<&str>, model: &str, jpeg: &[u8], task: &str) -> Result<crate::decision::TaskKind> {
+    let v = post_with_retries(&format!("{base}/chat/completions"), key, &kind_body(model, base, jpeg, task), &[])?;
+    let text = v["choices"][0]["message"]["content"].as_str().unwrap_or("");
+    parse_kind(text).ok_or_else(|| anyhow::anyhow!("the planner's task kind was not two words: {}", text.chars().take(60).collect::<String>()))
+}
+
 pub fn post_with_retries(url: &str, key: Option<&str>, body: &Value, waits: &[u64]) -> Result<Value> {
     let hide = |e: String| match key {
         Some(k) if !k.is_empty() => e.replace(k, "<key>"),
@@ -175,15 +240,22 @@ pub fn post_with_retries(url: &str, key: Option<&str>, body: &Value, waits: &[u6
     // One agent for the whole run: its kept-alive connection saves a new
     // TLS handshake on every turn.
     static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
-    let agent = AGENT.get_or_init(|| ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(90))).build().into());
+    let agent = AGENT.get_or_init(|| ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(90))).http_status_as_error(false).build().into());
     let mut attempt = 0;
     loop {
         let mut req = agent.post(url);
         if let Some(k) = key {
             req = req.header("authorization", &format!("Bearer {k}"));
         }
+        // A refused request says why in its body: kept for the error.
+        let mut said = String::new();
         let err = match req.send_json(body) {
-            Ok(resp) => return resp.into_body().read_json::<Value>().map_err(|e| anyhow!("planner reply: {e}")),
+            Ok(resp) if resp.status().is_success() => return resp.into_body().read_json::<Value>().map_err(|e| anyhow!("planner reply: {e}")),
+            Ok(mut resp) => {
+                let code = resp.status().as_u16();
+                said = resp.body_mut().read_to_string().unwrap_or_default().chars().take(300).collect();
+                ureq::Error::StatusCode(code)
+            }
             Err(e) => e,
         };
         let status = match &err {
@@ -200,7 +272,7 @@ pub fn post_with_retries(url: &str, key: Option<&str>, body: &Value, waits: &[u6
             Some(401) | Some(403) => "The planner refused the API key (401/403). Check the key in Settings > Planner.".to_string(),
             Some(429) => "The planner's rate limit or quota is used up (429), even after waiting. Try again in a minute, or check your plan's quota.".to_string(),
             Some(c) if (500..=599).contains(&c) => format!("The planner's server failed ({c}) three times. Try again in a minute."),
-            _ => format!("planner request: {}", hide(err.to_string())),
+            _ => format!("planner request: {}{}", hide(err.to_string()), if said.is_empty() { String::new() } else { format!(": {}", hide(said.clone())) }),
         });
     }
 }
@@ -223,6 +295,15 @@ pub fn parse_reply(v: &Value) -> (Vec<FnCall>, String) {
 }
 
 impl Session for HttpSession {
+    fn set_notebook(&mut self, text: &str) {
+        self.notebook = text.to_string();
+    }
+
+    fn set_reasoning(&mut self, effort: &str) -> bool {
+        self.reasoning = Some(effort.to_string());
+        true
+    }
+
     fn send_frame(&mut self, jpeg: &[u8]) -> Result<()> {
         self.frame = Some(base64::engine::general_purpose::STANDARD.encode(jpeg));
         if self.waiting_frame {
@@ -313,6 +394,25 @@ impl Session for HttpSession {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_planner_names_the_task_kind_in_two_words() {
+        let k = |l: f64, t: f64| Some(crate::decision::TaskKind { lookahead: l, tile_game: t });
+        assert_eq!(parse_kind("deep other"), k(1.0, 0.0));
+        assert_eq!(parse_kind("Quick, tiles."), k(0.0, 1.0));
+        assert_eq!(parse_kind("quick other"), k(0.0, 0.0));
+        assert_eq!(parse_kind("I will click the button"), None);
+        assert_eq!(parse_kind("deep"), None, "both words are needed");
+    }
+
+    #[test]
+    fn the_kind_question_asks_openai_for_no_thinking_and_others_plainly() {
+        let o = kind_body("gpt-6.1-terra", "https://api.openai.com/v1", b"jpeg", "Play chess");
+        assert_eq!((o["reasoning_effort"].as_str(), o["max_completion_tokens"].as_i64()), (Some("none"), Some(16)));
+        assert_eq!(o["messages"][1]["content"][0]["text"], "Task: Play chess");
+        let other = kind_body("qwen", "http://127.0.0.1:11434/v1", b"jpeg", "x");
+        assert!(other.get("reasoning_effort").is_none() && other["max_tokens"] == 16);
+    }
+
     use super::*;
 
     #[test]

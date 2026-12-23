@@ -5,6 +5,21 @@ enum Prefs {
     // Nothing is excluded until the user chooses (password fields are refused anyway).
     static let defaultExcluded = ""
 
+    /// Save a setting. A test copy has the installed app's name and would
+    /// write into its settings, so it keeps what changes to itself.
+    static func save(_ value: Any, _ key: String) {
+        #if DEBUG
+        if MicCapture.testing {
+            let d = UserDefaults.standard
+            var own = d.volatileDomain(forName: UserDefaults.argumentDomain)
+            own[key] = value
+            d.setVolatileDomain(own, forName: UserDefaults.argumentDomain)
+            return
+        }
+        #endif
+        UserDefaults.standard.set(value, forKey: key)
+    }
+
     static func register() {
         UserDefaults.standard.register(defaults: [
             // No question for ordinary clicks; a short pause
@@ -25,6 +40,8 @@ enum Prefs {
             "checkRisky": true,
             // Chrome link (beta): WebMCP tools and page elements by name.
             "webLink": false,
+            // Web-only tasks in a background Chrome window (needs webLink).
+            "bgWeb": false,
             // Start on a finished part of a spoken task while still talking.
             "actWhileSpeaking": true,
             // Install new versions from GitHub Releases between tasks.
@@ -32,8 +49,13 @@ enum Prefs {
             "updateChannel": "stable",
             // How the bar opens: option_space, double_option or both.
             "barShortcut": "both",
+            // Double-tap Right Option, and Option+Shift+Space.
+            "voiceTapKey": true,
+            "voiceOffKey": true,
             "hardModel": "gemini-3.8-flash",
             "confirmAll": false,
+            // A few seconds into a task the bar becomes the corner pill.
+            "autoShrink": true,
             "voice": true,
             "speak": true,
             "background": true,
@@ -54,6 +76,7 @@ enum Prefs {
             "speed": "balanced",
             "excludedApps": defaultExcluded,
             "instructions": "",
+            "recentTasks": true,
             "overlay": true,
             "model": "gemini-3.8-live",
         ])
@@ -74,7 +97,7 @@ enum Prefs {
         let e = chosenVoiceEngine
         if e == "local" || e == "zipformer" { return localModel?.command(language: voiceLanguage) != nil ? "local" : "mac" }
         guard e == "live" || e == "gemini" else { return e }
-        let hasKey = Keychain.read("gemini") != nil || ProcessInfo.processInfo.environment["GEMINI_API_KEY"] != nil
+        let hasKey = Keychain.has() || ProcessInfo.processInfo.environment["GEMINI_API_KEY"] != nil
         if hasKey { return e }
         // No key: a model on this Mac for this language, else Apple's.
         let r = LocalModel.by(LocalModel.recommended(for: voiceLanguage))
@@ -88,7 +111,12 @@ enum Prefs {
         return LocalModel.by(UserDefaults.standard.string(forKey: "localModel") ?? "") ?? LocalModel.by(LocalModel.recommended(for: voiceLanguage))
     }
     static var voiceLanguage: String { UserDefaults.standard.string(forKey: "voiceLanguage") ?? "vi-VN" }
-    static var replyVoice: String { UserDefaults.standard.string(forKey: "replyVoice") ?? "gemini" }
+    static var replyVoice: String {
+        #if DEBUG
+        if MicCapture.testing { return "off" }
+        #endif
+        return UserDefaults.standard.string(forKey: "replyVoice") ?? "gemini"
+    }
     static var sttCmd: String { UserDefaults.standard.string(forKey: "sttCmd") ?? "" }
     /// "App: note" lines, one per app, as a map for the core.
     static var appNotes: [String: String] {
@@ -109,7 +137,7 @@ enum Prefs {
     /// The last few tasks, newest first, for the menu bar's Recent list.
     static var recent: [String] {
         get { UserDefaults.standard.stringArray(forKey: "recent") ?? [] }
-        set { UserDefaults.standard.set(Array(newValue.prefix(8)), forKey: "recent") }
+        set { save(Array(newValue.prefix(8)), "recent") }
     }
 
     static func remember(_ task: String) {

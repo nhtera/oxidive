@@ -33,6 +33,9 @@ pub enum Kind {
     Codex,
 }
 
+/// The Claude model when Settings names none.
+const CLAUDE_DEFAULT: &str = "sonnet";
+
 /// The CLI and model an address names, if it is a `cli:` address.
 pub fn parse(url: &str) -> Option<(Kind, Option<String>)> {
     let rest = url.trim().strip_prefix("cli:")?;
@@ -106,6 +109,16 @@ pub fn instructions(system: &str, declarations: &Value) -> String {
 /// The calls and words in a reply. A reply that is not the JSON object is
 /// kept as words, with no calls.
 pub fn parse_answer(text: &str, turn: usize) -> (Vec<FnCall>, String) {
+    let (calls, said) = parse_reply(text, turn);
+    // Call markup with no call in it is a broken reply, not an answer: taken
+    // for words it would end the task as done. Silence is asked again.
+    if calls.is_empty() && ["<call>", "<invoke", "<function_calls>"].iter().any(|m| said.contains(m)) {
+        return (calls, String::new());
+    }
+    (calls, said)
+}
+
+fn parse_reply(text: &str, turn: usize) -> (Vec<FnCall>, String) {
     let t = text.trim();
     // Some models fall back to their native call markup: read it too.
     if t.contains("<invoke name=") {
@@ -169,70 +182,183 @@ fn parse_invokes(t: &str, turn: usize) -> Vec<FnCall> {
     calls
 }
 
-/// The models a CLI offers, as (id, name, is default). Claude Code takes
-/// aliases for its latest models; Codex lists its own (those that see
-/// images, not hidden).
-pub fn list_models(kind: Kind) -> Result<Vec<(String, String, bool)>> {
-    match kind {
-        Kind::Claude => Ok(vec![
-            ("sonnet".into(), "Sonnet (latest, balanced)".into(), true),
-            ("opus".into(), "Opus (latest, stronger)".into(), false),
-            ("fable".into(), "Fable (latest, strongest, slowest)".into(), false),
-            ("haiku".into(), "Haiku (latest, fastest)".into(), false),
-        ]),
-        Kind::Codex => {
-            let bin = find_binary(kind).ok_or_else(|| anyhow!("Codex is not installed"))?;
-            let mut child = Command::new(&bin)
-                .args(["app-server", "-c", "mcp_servers={}"])
-                .current_dir(work_dir()?)
-                .env("PATH", path_for(&bin))
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()?;
-            let mut stdin = child.stdin.take().context("no stdin")?;
-            let stdout = child.stdout.take().context("no stdout")?;
-            let (tx, rx) = channel();
-            std::thread::spawn(move || {
-                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                    if let Ok(v) = serde_json::from_str::<Value>(&line) {
-                        if v.get("method").is_none() && tx.send(v).is_err() {
-                            return;
-                        }
-                    }
+/// A model a planner offers.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Listed {
+    /// What Settings saves and the planner is started with. For Claude Code
+    /// an alias ("sonnet"), so it follows Claude's newest version.
+    pub id: String,
+    pub name: String,
+    /// The exact model `id` stands for today; empty when the CLI does not say.
+    pub exact: String,
+    pub default: bool,
+}
+
+/// A model id as people write it: "claude-sonnet-5-6" is "Claude Sonnet 5.6"
+/// and "gpt-6.3-astra" is "GPT-6.3-Astra". Any other id stays as it is.
+pub fn pretty(id: &str) -> String {
+    let title = |w: &str| w[..1].to_uppercase() + &w[1..];
+    let id = id.trim();
+    let (base, long) = match id.strip_suffix("[1m]") {
+        Some(b) => (b, " (1M)"),
+        None => (id, ""),
+    };
+    if !base.is_ascii() || base.split('-').any(str::is_empty) {
+        return id.to_string();
+    }
+    if let Some(rest) = base.strip_prefix("claude-") {
+        let number = |w: &str| w.bytes().all(|b| b.is_ascii_digit());
+        // A date at the end ("-20261001") is not part of the version.
+        let parts: Vec<&str> = rest.split('-').filter(|w| !(number(w) && w.len() >= 6)).collect();
+        let words: Vec<String> = parts.iter().filter(|w| !number(w)).map(|w| title(w)).collect();
+        let version: Vec<&str> = parts.iter().filter(|w| number(w)).copied().collect();
+        if words.is_empty() || version.is_empty() {
+            return id.to_string();
+        }
+        return format!("Claude {} {}{long}", words.join(" "), version.join("."));
+    }
+    if let Some(rest) = base.strip_prefix("gpt-") {
+        return format!("GPT-{}{long}", rest.split('-').map(title).collect::<Vec<_>>().join("-"));
+    }
+    id.to_string()
+}
+
+/// Settings every run of a CLI gets.
+fn quiet(cmd: &mut Command) {
+    // No telemetry or update checks from a planner run.
+    cmd.env("DISABLE_TELEMETRY", "1").env("DISABLE_AUTOUPDATER", "1").env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1");
+    // A key in Oxidive's own environment must not take over the user's plan.
+    cmd.env_remove("ANTHROPIC_API_KEY").env_remove("OPENAI_API_KEY").env_remove("GEMINI_API_KEY").env_remove("OXIDIVE_PLANNER_KEY").env_remove("CLAUDE_CONFIG_DIR");
+}
+
+/// A CLI started only to be asked something; it ends when this is dropped.
+struct Asked {
+    child: Child,
+    stdin: ChildStdin,
+    lines: Receiver<Value>,
+}
+
+impl Asked {
+    fn start(kind: Kind, args: &[&str]) -> Result<Self> {
+        let bin = find_binary(kind).ok_or_else(|| anyhow!("{} is not installed", label(kind)))?;
+        let mut cmd = Command::new(&bin);
+        cmd.args(args).current_dir(work_dir()?).env("PATH", path_for(&bin)).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        quiet(&mut cmd);
+        let mut child = cmd.spawn()?;
+        let stdin = child.stdin.take().context("no stdin")?;
+        let stdout = child.stdout.take().context("no stdout")?;
+        let (tx, lines) = channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if serde_json::from_str::<Value>(&line).is_ok_and(|v| tx.send(v).is_err()) {
+                    return;
                 }
-            });
-            let wait = |id: u64| -> Result<Value> {
-                loop {
-                    let v = rx.recv_timeout(Duration::from_secs(20)).map_err(|_| anyhow!("Codex did not answer"))?;
-                    if v["id"].as_u64() == Some(id) {
-                        return v.get("error").map(|e| Err(anyhow!("Codex: {e}"))).unwrap_or_else(|| Ok(v["result"].clone()));
-                    }
-                }
-            };
-            writeln!(stdin, "{}", json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"clientInfo": {"name": "oxidive", "title": null, "version": env!("CARGO_PKG_VERSION")}, "capabilities": null}}))?;
-            let r = wait(1).and_then(|_| {
-                writeln!(stdin, "{}", json!({"jsonrpc": "2.0", "method": "initialized"}))?;
-                writeln!(stdin, "{}", json!({"jsonrpc": "2.0", "id": 2, "method": "model/list", "params": {}}))?;
-                wait(2)
-            });
-            let _ = child.kill();
-            let _ = child.wait();
-            Ok(r?["data"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|m| !m["hidden"].as_bool().unwrap_or(false))
-                .filter(|m| m["inputModalities"].as_array().map(|a| a.iter().any(|x| x == "image")).unwrap_or(true))
-                .map(|m| {
-                    let id = m["id"].as_str().unwrap_or("").to_string();
-                    let name = m["displayName"].as_str().filter(|n| !n.is_empty()).unwrap_or(&id).to_string();
-                    (id, name, m["isDefault"].as_bool().unwrap_or(false))
-                })
-                .filter(|(id, _, _)| !id.is_empty())
-                .collect())
+            }
+        });
+        Ok(Self { child, stdin, lines })
+    }
+
+    /// Send `line` and wait for the message that answers it.
+    fn ask(&mut self, line: Value, answers: impl Fn(&Value) -> bool) -> Result<Value> {
+        writeln!(self.stdin, "{line}")?;
+        let start = Instant::now();
+        loop {
+            let left = Duration::from_secs(20).saturating_sub(start.elapsed());
+            let v = self.lines.recv_timeout(left).map_err(|_| anyhow!("no answer from the CLI"))?;
+            if answers(&v) {
+                return Ok(v);
+            }
         }
     }
+
+    /// One JSON-RPC request to Codex.
+    fn rpc(&mut self, id: u64, method: &str, params: Value) -> Result<Value> {
+        let v = self.ask(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}), |v| v.get("method").is_none() && v["id"].as_u64() == Some(id))?;
+        match v.get("error") {
+            Some(e) => Err(anyhow!("Codex: {e}")),
+            None => Ok(v["result"].clone()),
+        }
+    }
+}
+
+impl Drop for Asked {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// The models a CLI offers, asked from the CLI itself; no model is called.
+pub fn list_models(kind: Kind) -> Result<Vec<Listed>> {
+    match kind {
+        Kind::Claude => {
+            let mut c = Asked::start(
+                kind,
+                &[
+                    "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--tools", "", "--setting-sources", "",
+                    "--strict-mcp-config", "--no-session-persistence", "--disable-slash-commands",
+                ],
+            )?;
+            let answer = c.ask(json!({"type": "control_request", "request_id": "models", "request": {"subtype": "initialize"}}), |v| v["type"] == "control_response");
+            let list = answer.map(|v| claude_models(&v["response"]["response"]["models"])).unwrap_or_default();
+            Ok(if list.is_empty() { claude_aliases() } else { list })
+        }
+        Kind::Codex => {
+            let mut c = Asked::start(kind, &["app-server", "-c", "mcp_servers={}"])?;
+            c.rpc(1, "initialize", json!({"clientInfo": {"name": "oxidive", "title": null, "version": env!("CARGO_PKG_VERSION")}, "capabilities": null}))?;
+            writeln!(c.stdin, "{}", json!({"jsonrpc": "2.0", "method": "initialized"}))?;
+            let list = c.rpc(2, "model/list", json!({}))?;
+            // The user's own Codex settings can name another default than the
+            // list does: a conversation that is never used tells which.
+            let started = c.rpc(3, "thread/start", json!({"cwd": work_dir()?, "approvalPolicy": "never", "sandbox": "read-only", "ephemeral": true}));
+            Ok(codex_models(&list["data"], started.ok().as_ref().and_then(|r| r["model"].as_str())))
+        }
+    }
+}
+
+/// For a Claude Code too old to list its models: the aliases it takes, with
+/// no version, because it does not tell.
+fn claude_aliases() -> Vec<Listed> {
+    [("sonnet", "Sonnet (latest, balanced)"), ("opus", "Opus (latest, stronger)"), ("fable", "Fable (latest, strongest, slowest)"), ("haiku", "Haiku (latest, fastest)")]
+        .map(|(id, name)| Listed { id: id.into(), name: name.into(), exact: String::new(), default: id == CLAUDE_DEFAULT })
+        .into()
+}
+
+/// Claude Code's own list. Its "default" is Claude Code's, not Oxidive's: it
+/// is kept, under its exact name, only when no other entry is that model.
+fn claude_models(list: &Value) -> Vec<Listed> {
+    let all: Vec<(&str, &str)> = list.as_array().into_iter().flatten().filter_map(|m| Some((m["value"].as_str()?, m["resolvedModel"].as_str()?))).filter(|(id, exact)| !id.is_empty() && !exact.is_empty()).collect();
+    all.iter()
+        .filter(|(id, exact)| *id != "default" || !all.iter().any(|(i, e)| *i != "default" && e == exact))
+        .map(|(id, exact)| Listed { id: if *id == "default" { exact } else { id }.to_string(), name: pretty(exact), exact: exact.to_string(), default: *id == CLAUDE_DEFAULT })
+        .collect()
+}
+
+/// Codex's own list (the models that see images, not hidden). `used` is the
+/// model a conversation gets when none is named.
+fn codex_models(list: &Value, used: Option<&str>) -> Vec<Listed> {
+    let mut out: Vec<Listed> = list
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|m| !m["hidden"].as_bool().unwrap_or(false) || m["id"].as_str() == used)
+        .filter(|m| m["inputModalities"].as_array().map(|a| a.iter().any(|x| x == "image")).unwrap_or(true))
+        .filter_map(|m| {
+            let id = m["id"].as_str().filter(|i| !i.is_empty())?;
+            let name = m["displayName"].as_str().filter(|n| !n.is_empty()).unwrap_or(id);
+            let exact = m["model"].as_str().filter(|x| !x.is_empty()).unwrap_or(id);
+            Some(Listed { id: id.into(), name: name.into(), exact: exact.into(), default: m["isDefault"].as_bool().unwrap_or(false) })
+        })
+        .collect();
+    if let Some(used) = used {
+        if !out.iter().any(|m| m.id == used || m.exact == used) {
+            out.insert(0, Listed { id: used.into(), name: pretty(used), exact: used.into(), default: true });
+        }
+        for m in &mut out {
+            m.default = m.id == used || m.exact == used;
+        }
+    }
+    out
 }
 
 pub struct CliSession {
@@ -244,6 +370,8 @@ pub struct CliSession {
     thread: String,
     next_id: Arc<Mutex<u64>>,
     model: Option<String>,
+    /// The exact model that answers, as the CLI reports it.
+    exact: Arc<Mutex<String>>,
     dir: PathBuf,
     frame: Option<Vec<u8>>,
     waiting_frame: bool,
@@ -263,10 +391,7 @@ impl CliSession {
         let text = instructions(system, declarations);
         let mut cmd = Command::new(&bin);
         cmd.current_dir(&dir).env("PATH", path_for(&bin)).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
-        // No telemetry or update checks from a planner run.
-        cmd.env("DISABLE_TELEMETRY", "1").env("DISABLE_AUTOUPDATER", "1").env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1");
-        // A key in Oxidive's own environment must not take over the user's plan.
-        cmd.env_remove("ANTHROPIC_API_KEY").env_remove("OPENAI_API_KEY").env_remove("GEMINI_API_KEY").env_remove("OXIDIVE_PLANNER_KEY").env_remove("CLAUDE_CONFIG_DIR");
+        quiet(&mut cmd);
         match kind {
             Kind::Claude => {
                 cmd.args([
@@ -275,7 +400,7 @@ impl CliSession {
                     "--disable-slash-commands", "--effort", "low", "--system-prompt",
                 ]);
                 cmd.arg(&text);
-                cmd.args(["--model", model.as_deref().unwrap_or("sonnet")]);
+                cmd.args(["--model", model.as_deref().unwrap_or(CLAUDE_DEFAULT)]);
             }
             Kind::Codex => {
                 cmd.arg("app-server");
@@ -293,6 +418,7 @@ impl CliSession {
         let stdout = child.stdout.take().context("no stdout")?;
         let (tx, rx) = channel();
         let next_id = Arc::new(Mutex::new(1u64));
+        let exact = Arc::new(Mutex::new(String::new()));
         let mut s = Self {
             kind,
             child,
@@ -301,6 +427,7 @@ impl CliSession {
             thread: String::new(),
             next_id,
             model,
+            exact: exact.clone(),
             dir,
             frame: None,
             waiting_frame: false,
@@ -310,11 +437,11 @@ impl CliSession {
         };
         match kind {
             Kind::Claude => {
-                std::thread::spawn(move || read_claude(stdout, tx));
+                std::thread::spawn(move || read_claude(stdout, tx, &exact));
             }
             Kind::Codex => {
                 let (rpc_tx, rpc_rx) = channel();
-                std::thread::spawn(move || read_codex(stdout, stdin, tx, rpc_tx));
+                std::thread::spawn(move || read_codex(stdout, stdin, tx, rpc_tx, &exact));
                 s.codex_start(&rpc_rx, &text)?;
             }
         }
@@ -348,12 +475,18 @@ impl CliSession {
         let id = self.rpc("initialize", json!({"clientInfo": {"name": "oxidive", "title": "Oxidive", "version": env!("CARGO_PKG_VERSION")}, "capabilities": null}))?;
         wait(id)?;
         writeln!(self.stdin.lock().unwrap(), "{}", json!({"jsonrpc": "2.0", "method": "initialized"}))?;
+        // Signed out, a turn would fail only after 15 s of its own retries.
+        let id = self.rpc("account/read", json!({"refreshToken": false}))?;
+        if wait(id).is_ok_and(|a| a["account"].is_null() && a["requiresOpenaiAuth"] == true) {
+            bail!("Codex: not logged in");
+        }
         let id = self.rpc(
             "thread/start",
             json!({"cwd": self.dir, "approvalPolicy": "never", "sandbox": "read-only", "ephemeral": true, "baseInstructions": text, "model": self.model}),
         )?;
         let r = wait(id)?;
         self.thread = r["thread"]["id"].as_str().context("Codex gave no conversation id")?.to_string();
+        note_model(&self.exact, &r["model"]);
         Ok(())
     }
 
@@ -377,13 +510,7 @@ impl CliSession {
                 writeln!(self.stdin.lock().unwrap(), "{line}")?;
             }
             Kind::Codex => {
-                let mut input = vec![json!({"type": "text", "text": body, "text_elements": []})];
-                if let Some(f) = frame {
-                    // One file per turn, the last few kept for the conversation.
-                    let p = self.dir.join(format!("screen-{}-{}.jpg", std::process::id(), self.turn % 4));
-                    std::fs::write(&p, f)?;
-                    input.push(json!({"type": "localImage", "path": p}));
-                }
+                let input = codex_input(&body, frame.as_deref());
                 self.rpc("turn/start", json!({"threadId": self.thread, "input": input, "effort": "low"}))?;
             }
         }
@@ -392,9 +519,28 @@ impl CliSession {
     }
 }
 
+/// What a Codex turn is sent. The screenshot goes in the message, never as a
+/// file: a picture of the screen must not stay on the disk after the task.
+fn codex_input(text: &str, frame: Option<&[u8]>) -> Value {
+    let mut input = vec![json!({"type": "text", "text": text, "text_elements": []})];
+    if let Some(f) = frame {
+        let data = base64::engine::general_purpose::STANDARD.encode(f);
+        input.push(json!({"type": "image", "url": format!("data:image/jpeg;base64,{data}")}));
+    }
+    input.into()
+}
+
+/// Keep the model a CLI says it uses. Claude Code writes its own error
+/// messages under the name "<synthetic>".
+fn note_model(exact: &Mutex<String>, said: &Value) {
+    if let Some(m) = said.as_str().map(str::trim).filter(|m| !m.is_empty() && !m.starts_with('<')) {
+        *exact.lock().unwrap() = m.to_string();
+    }
+}
+
 /// Claude Code: the assistant's text of each turn, sent when its result
 /// line arrives.
-fn read_claude(out: impl std::io::Read, tx: Sender<Result<String>>) {
+fn read_claude(out: impl std::io::Read, tx: Sender<Result<String>>, exact: &Mutex<String>) {
     let mut text = String::new();
     for line in BufReader::new(out).lines() {
         let Ok(line) = line else { break };
@@ -407,8 +553,11 @@ fn read_claude(out: impl std::io::Read, tx: Sender<Result<String>>) {
                     let _ = tx.send(Err(anyhow!("Claude Code is set to use an API key ({src}), not your Claude plan: Oxidive will not use it")));
                     return;
                 }
+                note_model(exact, &v["model"]);
             }
             Some("assistant") => {
+                // The model of this very answer: Claude Code can fall back to another.
+                note_model(exact, &v["message"]["model"]);
                 for c in v["message"]["content"].as_array().into_iter().flatten() {
                     if c["type"] == "text" {
                         text.push_str(c["text"].as_str().unwrap_or(""));
@@ -437,7 +586,7 @@ fn read_claude(out: impl std::io::Read, tx: Sender<Result<String>>) {
 
 /// Codex app-server: answers to our requests go to `rpc`; each finished
 /// turn's last message goes to `tx`. Every approval it asks for is declined.
-fn read_codex(out: impl std::io::Read, stdin: Arc<Mutex<ChildStdin>>, tx: Sender<Result<String>>, rpc: Sender<(u64, Result<Value>)>) {
+fn read_codex(out: impl std::io::Read, stdin: Arc<Mutex<ChildStdin>>, tx: Sender<Result<String>>, rpc: Sender<(u64, Result<Value>)>, exact: &Mutex<String>) {
     let mut text = String::new();
     for line in BufReader::new(out).lines() {
         let Ok(line) = line else { break };
@@ -474,6 +623,7 @@ fn read_codex(out: impl std::io::Read, stdin: Arc<Mutex<ChildStdin>>, tx: Sender
                     return;
                 }
             }
+            "model/rerouted" => note_model(exact, &v["params"]["toModel"]),
             "error" => {
                 let m = v["params"]["error"]["message"].as_str().unwrap_or("").to_string();
                 if !v["params"]["willRetry"].as_bool().unwrap_or(false) && !m.is_empty() {
@@ -487,6 +637,11 @@ fn read_codex(out: impl std::io::Read, stdin: Arc<Mutex<ChildStdin>>, tx: Sender
 }
 
 impl Session for CliSession {
+    /// The CLI shortens a long conversation by itself.
+    fn forgets_unseen(&self) -> bool {
+        true
+    }
+
     fn send_frame(&mut self, jpeg: &[u8]) -> Result<()> {
         self.frame = Some(jpeg.to_vec());
         if self.waiting_frame {
@@ -547,6 +702,10 @@ impl Session for CliSession {
         Ok(out)
     }
 
+    fn model(&self) -> Option<String> {
+        Some(self.exact.lock().unwrap().clone()).filter(|m| !m.is_empty())
+    }
+
     fn handle(&self) -> Option<String> {
         None
     }
@@ -585,8 +744,83 @@ mod tests {
         assert_eq!((calls[0].name.as_str(), calls[0].args["label"].as_str(), calls[0].args["x"].as_i64()), ("click", Some("7"), Some(120)));
         let (calls, said) = parse_answer("{\"say\":\"A\",\"calls\":[{\"name\":\"open_url\",\"args\":{\"url\":\"https://example.com\"}}]}\n{\"say\":\"B\",\"calls\":[{\"name\":\"done\",\"args\":{}}]}", 4);
         assert_eq!((calls.len(), calls[1].name.as_str(), said.as_str()), (2, "done", "A B"));
+        for broken in ["<call>\n\n\n<call>\n\n\n<call>", "Đang sửa.<call>\n<call>", "<invoke name="] {
+            assert_eq!(parse_answer(broken, 1), (Vec::new(), String::new()), "{broken}");
+        }
         let (calls, said) = parse_answer("I am not sure what to do.", 1);
         assert!(calls.is_empty());
         assert_eq!(said, "I am not sure what to do.");
+    }
+
+    #[test]
+    fn codex_gets_the_screen_in_the_message_not_as_a_file() {
+        let v = codex_input("Go.", Some(b"abc"));
+        assert_eq!(v[1], json!({"type": "image", "url": "data:image/jpeg;base64,YWJj"}));
+        assert_eq!(codex_input("Go.", None).as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn model_ids_read_as_names() {
+        for (id, name) in [
+            ("claude-sonnet-5-6", "Claude Sonnet 5.6"),
+            ("claude-haiku-4-5-20251001", "Claude Haiku 4.5"),
+            ("claude-opus-5-6[1m]", "Claude Opus 5.6 (1M)"),
+            ("gpt-6.3-astra", "GPT-6.3-Astra"),
+            ("gpt-6.1", "GPT-6.1"),
+            ("sonnet", "sonnet"),
+            ("claude-", "claude-"),
+            ("gpt-", "gpt-"),
+            ("gemini-3.8-live", "gemini-3.8-live"),
+        ] {
+            assert_eq!(pretty(id), name);
+        }
+    }
+
+    #[test]
+    fn claude_lists_the_version_behind_each_alias() {
+        let l = claude_models(&json!([
+            {"value": "default", "resolvedModel": "claude-opus-5-6"},
+            {"value": "opus", "resolvedModel": "claude-opus-5-6"},
+            {"value": "sonnet", "resolvedModel": "claude-sonnet-5-6"},
+            {"value": "old"},
+        ]));
+        let l: Vec<_> = l.iter().map(|m| (m.id.as_str(), m.name.as_str(), m.exact.as_str(), m.default)).collect();
+        assert_eq!(l, [("opus", "Claude Opus 5.6", "claude-opus-5-6", false), ("sonnet", "Claude Sonnet 5.6", "claude-sonnet-5-6", true)]);
+        // The default is the only way to that model: kept, by its exact name.
+        let l = claude_models(&json!([{"value": "default", "resolvedModel": "claude-opus-5-6"}, {"value": "haiku", "resolvedModel": "claude-haiku-5-5"}]));
+        assert_eq!(l[0].id, "claude-opus-5-6");
+        assert!(claude_models(&Value::Null).is_empty());
+    }
+
+    #[test]
+    fn codex_default_is_the_one_a_conversation_gets() {
+        let list = json!([
+            {"id": "gpt-6.3-astra", "model": "gpt-6.3-astra", "displayName": "GPT-6.3-Astra", "isDefault": true, "inputModalities": ["text", "image"]},
+            {"id": "gpt-6.2-sol", "model": "gpt-6.2-sol", "displayName": "GPT-6.2-Sol", "inputModalities": ["text", "image"]},
+            {"id": "words", "inputModalities": ["text"]},
+            {"id": "secret", "hidden": true},
+        ]);
+        let default = |used| codex_models(&list, used).into_iter().filter(|m| m.default).map(|m| m.name).collect::<Vec<_>>();
+        assert_eq!(default(None), ["GPT-6.3-Astra"]);
+        assert_eq!(default(Some("gpt-6.2-sol")), ["GPT-6.2-Sol"]);
+        assert_eq!(default(Some("gpt-7-nova")), ["GPT-7-Nova"]);
+        assert_eq!(codex_models(&list, None).len(), 2);
+    }
+
+    #[test]
+    fn the_model_that_answers_is_kept() {
+        let (tx, rx) = channel();
+        let exact = Mutex::new(String::new());
+        let out = [
+            json!({"type": "system", "subtype": "init", "apiKeySource": "none", "model": "claude-sonnet-5-6"}),
+            json!({"type": "assistant", "message": {"model": "claude-haiku-5-5", "content": [{"type": "text", "text": "hi"}]}}),
+            json!({"type": "assistant", "message": {"model": "<synthetic>", "content": []}}),
+            json!({"type": "result", "is_error": false, "result": "hi"}),
+        ]
+        .map(|v| v.to_string())
+        .join("\n");
+        read_claude(out.as_bytes(), tx, &exact);
+        assert_eq!(rx.recv().unwrap().unwrap(), "hi");
+        assert_eq!(*exact.lock().unwrap(), "claude-haiku-5-5");
     }
 }

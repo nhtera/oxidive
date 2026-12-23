@@ -15,7 +15,7 @@ Oxidive is a macOS menu-bar app that operates your apps for you. It looks at the
   <img src="docs/images/no-api-key.jpg" width="49%" alt="No API key needed: the Settings menu that picks Gemini, Claude Code or Codex as the planner">
 </p>
 
-> **Beta (0.12.12).** It works on everyday tasks and is still rough on complex ones. It acts on your real Mac: try it on things you can undo.
+> **Beta (0.12.32).** It works on everyday tasks and is still rough on complex ones. It acts on your real Mac: try it on things you can undo.
 
 ## Install
 
@@ -47,18 +47,26 @@ Requires macOS 14 or later on Apple silicon.
 
 Short commands such as "scroll down", "next tab", "zoom in", "open Safari" run instantly, without the planner.
 
+Move around a page or a playing slideshow by voice or typing, in English or Vietnamese: "scroll down" (one screen), "a little", "more"; "start scrolling" keeps going until "stop", with "faster", "slower" and "scroll up" on the way; "jump to the pricing section", "go to the bottom"; "find warranty", "next match"; "next slide", "go to slide 12". In hands-free mode you can keep talking while the page scrolls.
+
 ## How to use it
 
 | Do this | Keys |
 |---|---|
-| Open or hide the command bar | Option+Space, or double-tap Option; Esc hides it |
+| Open or hide the command bar | Option+Space, or double-tap Option (Control+Space in Settings); Esc hides it |
 | Shrink a running task to a corner pill | Option+Space, or the bar's minimize button |
 | Switch mode (Act, Guide, Dry run) | Tab, or click the mode button |
 | Recall an earlier task | Up and Down in the bar |
 | Use text you selected | Select it in any app, then open the bar: it goes with the task |
-| Say a task | Hold Right Option, speak, release |
-| Stop anything | Esc twice, the Stop button, or type "stop" |
+| Say a task | Hold Right Option, speak, release. Or click the microphone (Command+D in the bar), speak, and click or press it again; Esc drops it |
+| Talk without holding a key (hands free) | Double-tap Right Option, and again to go back; or menu bar > Voice mode |
+| Switch voice off and on | Option+Shift+Space, or menu bar > Voice mode. While it is off the microphone stays closed |
+| Correct what was heard | Click the sentence over the bar, edit it, Return |
+| Stop anything | Esc twice within a second, the Stop button, or type "stop" |
+| Go on with a paused task | Return in the bar, or the play button |
 | Add to a running task | Type in the bar while it runs |
+| Play a real-time game | "Play this" / "chơi trò này đi" with the game in front; "again" / "ván nữa" for another round; "stop" / "dừng" lets go of every key |
+| Switch Game mode | Say or type "turn on Game mode", "turn off Game mode" or "Game mode auto" ("bật game mode", "tắt game mode", "game mode tự động"), or menu bar > Game mode |
 | Repeat a past task without the model | Menu bar > Recent Tasks, hold Option |
 
 Modes in the bar: **Act** (does it), **Guide** (points and draws, you click), **Dry run** (plans without touching anything).
@@ -67,6 +75,8 @@ After each task a card shows the result, how long it took, **Details** (every st
 
 ## Settings worth knowing
 
+- **Voice mode:** push to talk (the default), hands free, or off. The two keys that switch it can be turned off in Settings > Voice.
+- **Game mode:** Auto (the default: on while a task plays a real-time game), on for every request to play, or off. Typing or moving the mouse always takes over from it.
 - **Speech to text:** straight to Gemini Live (fastest, the default), the Mac's built-in recognizer, Gemini transcription, or Whisper running on your Mac.
 - **Read replies aloud:** a Gemini voice (natural, streamed), the Mac's voice (offline), or off.
 - **Safety:** by default Oxidive does not ask before acting. Turn on confirmation before send, delete or pay (wait for you, or a 3 to 10 s countdown), strict mode, excluded apps, private mode (only one app is shared and touched) or an action limit if you want them.
@@ -87,7 +97,7 @@ Oxidive's own extras: it finds buttons by their Accessibility names before looki
 
 ## Privacy
 
-While a task runs, Oxidive sends screenshots (512 px wide) and the names of on-screen controls to the planner you chose (Gemini by default), and only then; the menu bar shows when the screen is being shared. Oxidive's own windows are never in those screenshots. Private mode limits what is sent to one app's windows. Recordings of each run stay on your Mac in `~/Library/Application Support/Oxidive/runs/`. Your API keys stay in the Keychain.
+While a task runs, Oxidive sends screenshots (512 px wide) and the names of on-screen controls to the planner you chose (Gemini by default), and only then; the menu bar shows when the screen is being shared. Oxidive's own windows are never in those screenshots. Private mode limits what is sent to one app's windows. So that a task can refer to the ones before it, your last five requests of the past 30 minutes and their results go along with a new one; they are kept in memory only, never in private mode, and Settings > Actions & Safety turns this off. Recordings of each run stay on your Mac in `~/Library/Application Support/Oxidive/runs/`. Your API keys stay in the Keychain.
 
 Oxidive never types into password fields, and hands sign-ins and verification codes to you.
 

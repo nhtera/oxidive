@@ -172,6 +172,66 @@ pub fn changed_in(a: &Frame, b: &Frame, r: (usize, usize, usize, usize)) -> f64 
     if n == 0 { 0.0 } else { diff as f64 / n as f64 }
 }
 
+/// `changed_in`, without the parts in `skip` (pixels) and the tiles in
+/// `moving`, which changed by themselves before.
+pub fn changed_outside(a: &Frame, b: &Frame, r: (usize, usize, usize, usize), skip: &[(usize, usize, usize, usize)], moving: &[bool]) -> f64 {
+    if a.w != b.w || a.h != b.h {
+        return 1.0;
+    }
+    let tx = a.w.div_ceil(TILE);
+    let (mut n, mut diff) = (0usize, 0usize);
+    for y in (r.1.min(a.h)..(r.1 + r.3).min(a.h)).step_by(4) {
+        for x in (r.0.min(a.w)..(r.0 + r.2).min(a.w)).step_by(4) {
+            n += 1;
+            if moving.get(y / TILE * tx + x / TILE) == Some(&true) || skip.iter().any(|s| x >= s.0 && y >= s.1 && x < s.0 + s.2 && y < s.1 + s.3) {
+                continue;
+            }
+            let i = (y * a.w + x) * 4;
+            diff += usize::from((0..3).map(|k| (a.data[i + k] as i32 - b.data[i + k] as i32).abs()).sum::<i32>() > 24);
+        }
+    }
+    if n == 0 { 0.0 } else { diff as f64 / n as f64 }
+}
+
+/// The box of the one-coloured shape around a point (a button nothing can
+/// name), within `r`, all in pixels. `None` where the colour runs over half
+/// of `r`: that is the page itself.
+pub fn shape_at(f: &Frame, at: (usize, usize), r: (usize, usize, usize, usize)) -> Option<(usize, usize, usize, usize)> {
+    const STEP: usize = 4;
+    let (x1, y1) = ((r.0 + r.2).min(f.w), (r.1 + r.3).min(f.h));
+    if at.0 < r.0 || at.1 < r.1 || at.0 >= x1 || at.1 >= y1 {
+        return None;
+    }
+    let (gw, gh) = ((x1 - r.0).div_ceil(STEP), (y1 - r.1).div_ceil(STEP));
+    let rgb = |g: (usize, usize)| {
+        let i = ((r.1 + g.1 * STEP) * f.w + r.0 + g.0 * STEP) * 4;
+        [f.data[i] as i32, f.data[i + 1] as i32, f.data[i + 2] as i32]
+    };
+    let (cx, cy) = ((at.0 - r.0) / STEP, (at.1 - r.1) / STEP);
+    // The point may be on a letter: the commonest colour near it is the button.
+    let near: Vec<_> = (cy.saturating_sub(6)..(cy + 7).min(gh)).flat_map(|y| (cx.saturating_sub(6)..(cx + 7).min(gw)).map(move |x| (x, y))).collect();
+    let mut count = std::collections::HashMap::new();
+    for g in &near {
+        *count.entry(rgb(*g)).or_insert(0) += 1;
+    }
+    let colour = *count.iter().max_by_key(|(c, n)| (**n, **c))?.0;
+    let same = |g: (usize, usize)| (0..3).map(|k| (rgb(g)[k] - colour[k]).abs()).sum::<i32>() <= 24;
+    let mut seen = vec![false; gw * gh];
+    let mut todo: Vec<_> = near.into_iter().filter(|g| same(*g)).collect();
+    let (mut lo, mut hi, mut n) = ((gw, gh), (0, 0), 0);
+    while let Some((x, y)) = todo.pop() {
+        if std::mem::replace(&mut seen[y * gw + x], true) {
+            continue;
+        }
+        n += 1;
+        lo = (lo.0.min(x), lo.1.min(y));
+        hi = (hi.0.max(x), hi.1.max(y));
+        let next = [(x.wrapping_sub(1), y), (x + 1, y), (x, y.wrapping_sub(1)), (x, y + 1)];
+        todo.extend(next.into_iter().filter(|g| g.0 < gw && g.1 < gh && !seen[g.1 * gw + g.0] && same(*g)));
+    }
+    (n > 0 && n * 2 <= gw * gh).then_some((r.0 + lo.0 * STEP, r.1 + lo.1 * STEP, (hi.0 - lo.0 + 1) * STEP, (hi.1 - lo.1 + 1) * STEP))
+}
+
 /// Private mode: paint everything outside `keep` (x, y, w, h in pixels)
 /// a flat dark grey, so only the chosen app's windows are ever sent.
 pub fn mask_outside(f: &mut Frame, keep: &[(usize, usize, usize, usize)]) {
@@ -250,6 +310,28 @@ mod tests {
 
     fn frame(w: usize, h: usize, v: u8) -> Frame {
         Frame { w, h, data: vec![v; w * h * 4], bgra: true }
+    }
+
+    #[test]
+    fn a_wide_button_that_lights_up_is_not_a_changed_page() {
+        let paint = |f: &mut Frame, (x0, y0, w, h): (usize, usize, usize, usize), v: u8| {
+            for y in y0..y0 + h {
+                f.data[(y * f.w + x0) * 4..(y * f.w + x0 + w) * 4].fill(v);
+            }
+        };
+        let (page, button) = ((0, 0, 1000, 800), (200, 500, 600, 60));
+        let mut a = frame(1000, 800, 255);
+        paint(&mut a, button, 120);
+        paint(&mut a, (480, 520, 40, 20), 250); // its letters
+        let mut lit = Frame { data: a.data.clone(), ..a };
+        paint(&mut lit, button, 90);
+        for at in [(500, 530), (230, 510)] {
+            let s = shape_at(&a, at, page).expect("the button");
+            assert!(s.0 <= 200 && s.1 <= 500 && s.0 + s.2 >= 797 && s.1 + s.3 >= 557 && s.2 < 620 && s.3 < 80, "{at:?} {s:?}");
+            assert_eq!(changed_outside(&a, &lit, page, &[s], &[]), 0.0);
+            assert!(changed_outside(&a, &frame(1000, 800, 40), page, &[s], &[]) > 0.5, "a new page still counts");
+        }
+        assert_eq!(shape_at(&a, (100, 100), page), None, "a miss on the page itself hides nothing");
     }
 
     #[test]
