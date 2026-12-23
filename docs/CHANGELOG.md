@@ -11,7 +11,7 @@
 - With planners over a chat API, lists of controls from earlier screens are no longer sent again with every step.
 - Known limit: a value the planner only saw in a picture, without reading it as text, is not written down.
 - Known limit: Oxidive sometimes still asks which earlier thing you mean, though it was told.
-- Tested with stand-ins: 40 steps with cuts and dropped connections. With real Claude Code on a pretend screen: 35 of 40 short follow-ups understood (the other five were asked back; without the memory none of 20 was understood), 20 of 20 unrelated requests left alone, 3 of 3 long tasks kept a correction over two dropped connections. Not yet tested with Gemini, OpenAI or Codex, nor by hand in the app.
+- Tested with stand-ins: 40 steps with cuts and dropped connections. With real Claude Code on a pretend screen: 35 of 40 short follow-ups understood (the other five were asked back; without the memory none of 20 was understood), 20 of 20 unrelated requests left alone, 3 of 3 long tasks kept a correction over two dropped connections. With real Codex: 15 of 15 follow-ups and 1 of 1 long task. In TextEdit on a real screen: follow-ups right with both, and a list of six lines with a correction midway in 17 to 32 seconds, before 66 and 85. Not yet tested: Gemini and OpenAI, typing into Terminal, other apps than TextEdit.
 
 ## 0.12.31, 2026-12-23
 

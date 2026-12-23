@@ -700,9 +700,10 @@ final class GatewayTests: XCTestCase {
         XCTAssertLessThan(p.sizes.last!.bytes, sharp.bytes * 3 / 4)
         // Old ones were left out, so what is seen now was drawn just now.
         let seen = p.delays.count
-        Thread.sleep(forTimeInterval: 5)
+        // Ten seconds: in five, one picture more or less decided it on a busy Mac.
+        Thread.sleep(forTimeInterval: 10)
         let late = p.delays.dropFirst(seen)
-        XCTAssertGreaterThan(late.count, 5, "it still moves")
+        XCTAssertGreaterThan(late.count, 10, "it still moves")
         XCTAssertLessThan(late.sorted()[late.count / 2], 1.2, "\(late)")
         XCTAssertLessThan(late.max()!, 2.5, "\(late)")
 
