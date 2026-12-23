@@ -3444,7 +3444,7 @@ fn a_call_without_its_arguments_does_nothing_and_goes_back() {
     let first = || calls(&[click("Wi-Fi", at(50.0, 60.0))]);
     let acts = |d: &FakeDesktop| (d.clicks.len(), d.ax_presses.len(), d.keys.len(), d.typed.len(), d.opened.len(), d.drags.len(), d.extra.len(), d.scrolls.len());
     let decls = prompt::declarations();
-    let needy: Vec<&str> = decls.as_array().unwrap().iter().filter(|t| t["parameters"]["required"].as_array().is_some_and(|r| !r.is_empty())).map(|t| t["name"].as_str().unwrap()).collect();
+    let needy: Vec<&str> = decls.as_array().unwrap().iter().filter(|t| t["parameters"]["required"].as_array().is_some_and(|r| r.iter().any(|n| n != "saw"))).map(|t| t["name"].as_str().unwrap()).collect();
     assert!(["click", "type_text", "key", "open_app", "scroll", "mouse", "ask_user", "done"].iter().all(|t| needy.contains(t)), "{needy:?}");
     for tool in needy {
         let tool: &'static str = tool.to_string().leak();
