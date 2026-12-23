@@ -11,10 +11,13 @@ use crate::live::FnCall;
 pub const OPEN: &str = "<<<notebook";
 const CLOSE: &str = "<<<end of notebook>>>";
 
-/// Characters each part may take; about 500 to 900 tokens in all.
+/// Characters each part may take; about 500 to 700 tokens in all, and up to
+/// 1,000 for `saw`.
 const USER: usize = 500;
 const READ: usize = 800;
-const SAW: usize = 800;
+/// Long tasks go wrong when the first screens' lines are dropped: with 800, 0
+/// of 30 questions about a 42-page task were answered, with this 30.
+const SAW: usize = 4000;
 const DONE: usize = 400;
 /// One entry at most, and an older one when its part is full.
 const ENTRY: usize = 220;
@@ -268,7 +271,7 @@ mod tests {
         for i in 0..100 {
             n.saw(&format!("{i} {}", "z ".repeat(300)));
         }
-        assert!(n.text().chars().count() < 1100, "{}", n.text().chars().count());
+        assert!(n.text().chars().count() < 4400, "{}", n.text().chars().count());
     }
 
     #[test]

@@ -29,7 +29,8 @@ struct Screen {
 #[derive(Default)]
 pub struct Record {
     screens: Vec<Screen>,
-    last: HashSet<String>,
+    /// Everything the newest look shows.
+    last: Vec<String>,
     size: usize,
 }
 
@@ -69,7 +70,7 @@ impl Record {
                 new.push(t.clone());
             }
         }
-        self.last = texts.into_iter().collect();
+        self.last = texts;
         if new.is_empty() {
             return;
         }
@@ -132,11 +133,13 @@ impl Record {
         found.iter().map(|(_, s)| Self::line(s, &q)).collect()
     }
 
-    /// What screens older than the last few said about what is new on this
-    /// one, oldest first.
+    /// What screens older than the last few said about the things on this one,
+    /// oldest first.
     pub fn related(&self, look: usize, older: usize) -> Vec<String> {
-        let Some(now) = self.screens.last().filter(|s| s.look == look) else { return Vec::new() };
-        let q: HashSet<String> = now.words.iter().flatten().cloned().collect();
+        // A text that stands on screen after screen (a menu, a footer) asks
+        // for nothing.
+        let often = |t: &String| self.screens.iter().filter(|s| s.texts.contains(t)).count() > 2;
+        let q: HashSet<String> = self.last.iter().filter(|t| !often(t)).flat_map(|t| words(t)).collect();
         let mut found = self.find(&q, look.saturating_sub(older), 6, true);
         let best = found.first().map_or(0.0, |f| f.0);
         found.retain(|f| f.0 >= best * 0.4);
@@ -168,9 +171,10 @@ mod tests {
         // The planner's own words, without the accents.
         assert!(r.recall("den ban")[0].contains("42"));
         assert!(r.recall("nothing like it").is_empty());
-        // The same screen again adds nothing.
+        // The same screen again adds nothing, and is still told.
+        let held = r.size;
         r.look(13, "Shop", v(&["Menu", "Choose one", "Alder", "Birch"]));
-        assert!(r.related(13, 3).is_empty());
+        assert_eq!((r.size, r.related(13, 3)), (held, got));
     }
 
     #[test]
