@@ -79,6 +79,8 @@ pub struct FakeDesktop {
     /// The app that owns every point (a privacy prompt's helper), if set.
     pub owner: Option<String>,
     pub size: (usize, usize),
+    /// Pixels per point of the pretend screen's pictures (2: Retina).
+    pub pixels: usize,
     pub elements: Vec<Element>,
     /// What the page shows once `hold_shown` is set (a total that changes
     /// while a card waits for the user).
@@ -156,6 +158,7 @@ impl FakeDesktop {
         let el = |role: &str, name: &str, x: f64, y: f64| Element { role: role.into(), name: name.into(), x, y, w: 120.0, h: 30.0, ..Default::default() };
         Self {
             shot: None,
+            pixels: 1,
             in_front: None,
             focus_from: None,
             page: None,
@@ -279,7 +282,7 @@ impl Desktop for FakeDesktop {
             let i = i.to_rgba8();
             return Ok(Frame { w: i.width() as usize, h: i.height() as usize, data: i.into_raw(), bgra: false });
         }
-        let (w, h) = self.size;
+        let (w, h) = (self.size.0 * self.pixels, self.size.1 * self.pixels);
         let at = self.page.as_ref().and_then(|p| p.lock().ok().map(|p| (p.pos as i64 % 251) as u8)).unwrap_or(0);
         let f = Frame { w, h, data: vec![self.version.wrapping_add(at); w * h * 4], bgra: false };
         Ok(f)

@@ -1183,7 +1183,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     static func meansStop(_ text: String) -> Bool {
         let plain = { (s: String) in s.folding(options: .diacriticInsensitive, locale: Locale(identifier: "vi")).replacingOccurrences(of: "đ", with: "d") }
         // Phrase by phrase, so "Don't! Stop!" still stops.
-        let phrases = text.lowercased().replacingOccurrences(of: "[’']", with: "", options: .regularExpression)
+        let phrases = text.lowercased().precomposedStringWithCanonicalMapping.replacingOccurrences(of: "[’']", with: "", options: .regularExpression)
             .components(separatedBy: CharacterSet(charactersIn: ".,;:!?…\n"))
             .map { $0.components(separatedBy: CharacterSet.letters.inverted).filter { !$0.isEmpty } }
         guard (1...5).contains(phrases.joined().count) else { return false }
@@ -1194,6 +1194,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 guard words.contains(plain(p[i])) else { return false }
                 // "Đừng dừng": the first word is a "don't", not a stop.
                 if p[i] == "đừng", i + 1 < p.count, ["dừng", "ngừng"].contains(p[i + 1]) { return false }
+                // "Dùng Safari đi" (use it) is no "dừng" when written with its
+                // accent and followed by what to use. Alone, or before "lại",
+                // "đi", "ngay"…, it may be a misheard "dừng": that stops.
+                if p[i] == "dùng", i + 1 < p.count, !["lại", "đi", "ngay", "thôi", "luôn", "hết", "ở", "đây", "nhé", "nha", "nào", "mau", "liền", "rồi"].contains(p[i + 1]), !words.contains(plain(p[i + 1])) { return false }
                 return i == 0 || !notAStop(p[i - 1], p[i])
             }
         }

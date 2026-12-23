@@ -2867,3 +2867,101 @@ fn numbers_sent_as_text_are_read_as_numbers() {
     assert_eq!(d.clicks, vec![(340, 425)]);
     assert_eq!(d.typed, vec!["385".to_string()], "text stays text");
 }
+
+/// A square look: the screen's size in points, its pixels per point, the place the
+/// planner names on the picture's grid, and where the click must land.
+fn click_on_square(size: (usize, usize), pixels: usize, args: Value) -> (Vec<(i32, i32)>, Vec<Value>) {
+    let mut d = FakeDesktop::new();
+    d.elements.clear();
+    (d.size, d.pixels) = (size, pixels);
+    let mut c = cfg(Mode::Act);
+    (c.square_look, c.strict) = (true, false);
+    let (_, _, got) = run_cfg(vec![calls(&[("click", args)]), calls(&[("done", json!({"summary": "ok"}))])], c, &mut d, say_yes);
+    (d.clicks.iter().map(|p| (p.0 as i32, p.1 as i32)).collect(), got)
+}
+
+#[test]
+fn a_square_look_moves_the_planners_points_back_to_the_screen() {
+    // Wide, the same in Retina pixels, tall, square.
+    for (size, pixels, x, y, want) in [
+        ((1000, 600), 1, 500, 300, (500, 300)),
+        ((1000, 600), 2, 700, 540, (700, 540)),
+        ((600, 1000), 1, 300, 900, (300, 900)),
+        ((800, 800), 1, 500, 500, (400, 400)),
+    ] {
+        let (clicks, _) = click_on_square(size, pixels, json!({"label": "spot", "x": x, "y": y}));
+        assert_eq!(clicks, vec![want], "{size:?} x{pixels}");
+    }
+}
+
+#[test]
+fn a_point_in_the_padding_is_refused() {
+    for (size, x, y) in [((1000, 600), 500, 700), ((600, 1000), 700, 500)] {
+        let (clicks, got) = click_on_square(size, 1, json!({"label": "spot", "x": x, "y": y}));
+        assert!(clicks.is_empty(), "{clicks:?}");
+        let tr = got.iter().find(|v| v.get("toolResponse").is_some()).unwrap();
+        assert!(tr["toolResponse"]["functionResponses"][0]["response"]["error"].as_str().unwrap().contains("outside the screen"));
+    }
+}
+
+#[test]
+fn a_square_look_moves_drags_and_rows_too_and_is_off_by_default() {
+    assert!(!cfg(Mode::Act).square_look);
+    let mut d = symbols();
+    let mut c = cfg(Mode::Act);
+    c.square_look = true;
+    let script = vec![
+        calls(&[("drag", json!({"label": "spot", "x": "200", "y": "300", "to_label": "upper left", "to_x": 700, "to_y": 120}))]),
+        calls(&[("click", json!({"label": "▲", "row": 2, "x": 5, "y": 900}))]),
+        calls(&[("done", json!({"summary": "ok"}))]),
+    ];
+    run_cfg(script, c, &mut d, say_yes);
+    assert_eq!(d.drags, vec![((200, 300), (700, 120))]);
+    assert_eq!(d.clicks, vec![(340, 425)]);
+}
+
+/// Where a real planner aims on saved screens, with the square look off and
+/// on. No screen is used: the pictures are shown on the pretend desktop, and
+/// each run ends at its first click. OXIDIVE_AIM_BENCH: a JSON file with
+/// [{name, shot, pixels, task, box: [x0, y0, x1, y1] in the picture}];
+/// OXIDIVE_AIM_PLANNER (cli:claude), OXIDIVE_AIM_TRIES (12).
+#[test]
+#[ignore]
+fn aim_bench() {
+    let cases: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(std::env::var("OXIDIVE_AIM_BENCH").unwrap()).unwrap()).unwrap();
+    let url = std::env::var("OXIDIVE_AIM_PLANNER").unwrap_or("cli:claude".into());
+    let tries: usize = std::env::var("OXIDIVE_AIM_TRIES").ok().and_then(|n| n.parse().ok()).unwrap_or(12);
+    let jobs: Vec<(usize, bool)> = (0..tries).flat_map(|_| (0..cases.len()).flat_map(|c| [(c, false), (c, true)])).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..3 {
+            s.spawn(|| loop {
+                let Some(&(i, square)) = jobs.get(next.fetch_add(1, std::sync::atomic::Ordering::SeqCst)) else { return };
+                let case = &cases[i];
+                let shot = case["shot"].as_str().unwrap();
+                let (w, h) = image::image_dimensions(shot).unwrap();
+                let pixels = case["pixels"].as_u64().unwrap() as usize;
+                let mut d = FakeDesktop::new();
+                d.elements.clear();
+                (d.shot, d.pixels, d.size) = (Some(shot.into()), pixels, (w as usize / pixels, h as usize / pixels));
+                let mut c = cfg(Mode::Act);
+                (c.task, c.square_look, c.strict) = (case["task"].as_str().unwrap().into(), square, false);
+                let ctl = Control::new(Arc::new(Mutex::new(Vec::new())));
+                let steps = Mutex::new(Vec::new());
+                let r = run_task(&c, &Planner { url: url.clone(), key: None }, &mut d, &ctl, fast(), &|e| match &e {
+                    Event::Hold { .. } => ctl.answer_hold(true),
+                    Event::Step { entry } if entry["action"] == "click" => {
+                        steps.lock().unwrap().push(entry.clone());
+                        ctl.stop();
+                    }
+                    _ => {}
+                });
+                let b: Vec<f64> = case["box"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap() / pixels as f64).collect();
+                let at = d.clicks.first().map(|p| (p.0 as f64, p.1 as f64));
+                let hit = at.is_some_and(|(x, y)| x >= b[0] && x <= b[2] && y >= b[1] && y <= b[3]);
+                let step = steps.lock().unwrap().first().cloned().unwrap_or_default();
+                println!("AIM {}", json!({"screen": case["name"], "square": square, "hit": hit, "at": at, "args": step["args"], "error": step["result"]["error"], "think_ms": step["think_ms"], "looks": r.looks, "end": r.summary}));
+            });
+        }
+    });
+}

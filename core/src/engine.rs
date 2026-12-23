@@ -986,6 +986,66 @@ impl Run<'_> {
         (r, all)
     }
 
+    /// How many steps of the screen's 0-999 grid one step of the picture's
+    /// grid is, across and down: more than 1 where a square look is padded.
+    fn grid_scale(&self) -> (f64, f64) {
+        if !self.cfg.square_look {
+            return (1.0, 1.0);
+        }
+        let side = self.points.0.max(self.points.1);
+        (side / self.points.0, side / self.points.1)
+    }
+
+    /// A planner's call with its places moved from the grid of the square
+    /// look to the grid of the screen, once, before anything reads them. Err:
+    /// the place is in the padding, where there is no screen.
+    fn off_the_square(&self, call: &FnCall) -> std::result::Result<Option<FnCall>, String> {
+        let (sx, sy) = self.grid_scale();
+        if (sx, sy) == (1.0, 1.0) {
+            return Ok(None);
+        }
+        let mut call = numbers_as_numbers(call).unwrap_or_else(|| FnCall { id: call.id.clone(), name: call.name.clone(), args: call.args.clone() });
+        // One step past the edge is rounding.
+        let place = |v: &mut Value, s: f64| -> bool {
+            let Some(n) = v.as_f64() else { return true };
+            let n = n * s;
+            *v = json!(if s > 1.0 { n.min(999.0) } else { n });
+            s == 1.0 || n <= 999.0 + s
+        };
+        fn fix(o: &mut serde_json::Map<String, Value>, (sx, sy): (f64, f64), place: &dyn Fn(&mut Value, f64) -> bool) -> bool {
+            let mut ok = true;
+            for (k, s) in [("x", sx), ("from_x", sx), ("to_x", sx), ("y", sy), ("from_y", sy), ("to_y", sy)] {
+                ok &= o.get_mut(k).is_none_or(|v| place(v, s));
+            }
+            ok
+        }
+        let Some(o) = call.args.as_object_mut() else { return Ok(None) };
+        let mut ok = fix(o, (sx, sy), &place);
+        for (k, s) in [("w", sx), ("h", sy)] {
+            if let Some(n) = o.get(k).and_then(Value::as_f64) {
+                o.insert(k.into(), json!((n * s).min(999.0)));
+            }
+        }
+        for p in o.get_mut("points").and_then(Value::as_array_mut).into_iter().flatten() {
+            if let Some([x, y, ..]) = p.as_array_mut().map(Vec::as_mut_slice) {
+                ok &= place(x, sx) & place(y, sy);
+            }
+        }
+        for e in o.get_mut("evidence").and_then(Value::as_array_mut).into_iter().flatten().filter_map(Value::as_object_mut) {
+            if !fix(e, (sx, sy), &place) {
+                e.remove("x");
+                e.remove("y");
+            }
+        }
+        if !ok && (o.get("row").is_some_and(Value::is_u64) || call.name == "done") {
+            // The row, or the name to read, says where.
+            o.remove("x");
+            o.remove("y");
+            ok = true;
+        }
+        if ok { Ok(Some(call)) } else { Err("not done: that place is in the black part of the picture, outside the screen; give a point on the screen itself".into()) }
+    }
+
     /// The point `args` give on the 0-999 grid, on the screen; NO_AIM when
     /// they give none (never the corner of the screen).
     fn aim_of(&self, args: &Value, x: &str, y: &str) -> (f64, f64) {
@@ -3257,6 +3317,7 @@ impl Run<'_> {
                     // Where the canvas is, on the 0-999 grid, so the next
                     // strokes can be placed inside it from the start.
                     let g = |v: f64, n: f64| (v / n * 1000.0).round();
+                    let (pw, ph) = (pw * self.grid_scale().0, ph * self.grid_scale().1);
                     r["canvas_on_grid"] = json!({"x": g(e.x, pw), "y": g(e.y, ph), "w": g(e.w, pw), "h": g(e.h, ph)});
                 }
                 if changed < 0.05 {
@@ -4009,7 +4070,7 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
             vision::draw_box(&mut f, ((b.0 * s) as usize, (b.1 * s) as usize, (b.2 * s) as usize, (b.3 * s) as usize), (6.0 * s) as usize);
         }
         let (width, quality) = self.look_override.unwrap_or((self.cfg.width, 60));
-        let jpeg = vision::encode_jpeg(&f, None, width, quality)?;
+        let jpeg = if self.cfg.square_look && self.look_override.is_none() { vision::encode_square(&f, width, quality)? } else { vision::encode_jpeg(&f, None, width, quality)? };
         // For debugging what the planner sees: OXIDIVE_DUMP_FRAMES=<dir>.
         if let Some(dir) = std::env::var_os("OXIDIVE_DUMP_FRAMES") {
             let _ = std::fs::write(std::path::Path::new(&dir).join(format!("look-{:03}.jpg", self.t.looks)), &jpeg);
@@ -4877,7 +4938,10 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
                             self.t.actions += 1;
                             let quick = |c: &FnCall| matches!(c.name.as_str(), "stroke" | "key" | "type_text" | "mouse") && c.args["expect"].as_str().is_none_or(|e| e.trim().is_empty());
                             self.batch_more = quick(call) && calls.get(i + 1).is_some_and(quick);
-                            let next = self.execute(call, think);
+                            let next = match self.off_the_square(call) {
+                                Ok(moved) => self.execute(moved.as_ref().unwrap_or(call), think),
+                                Err(why) => Ok(Next::Failed(json!({"ok": false, "error": why}))),
+                            };
                             self.batch_more = false;
                             match next? {
                                 // An action that says what should show after it is

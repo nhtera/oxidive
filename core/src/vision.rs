@@ -267,6 +267,16 @@ pub fn mask_inside(f: &mut Frame, hide: &[(usize, usize, usize, usize)]) {
 
 /// Crop (x, y, w, h), shrink to at most `max_w` wide, encode as JPEG.
 pub fn encode_jpeg(f: &Frame, crop: Option<(usize, usize, usize, usize)>, max_w: usize, quality: u8) -> Result<Vec<u8>> {
+    encode(f, crop, max_w, quality, false)
+}
+
+/// The whole frame, as encode_jpeg makes it, in the top left corner of a
+/// black square as long as its longer side.
+pub fn encode_square(f: &Frame, max_w: usize, quality: u8) -> Result<Vec<u8>> {
+    encode(f, None, max_w, quality, true)
+}
+
+fn encode(f: &Frame, crop: Option<(usize, usize, usize, usize)>, max_w: usize, quality: u8, square: bool) -> Result<Vec<u8>> {
     // A crop is kept inside the frame: one reaching past its edge (a zoom
     // near the bottom right) once panicked here.
     let (x0, y0, cw, ch) = match crop {
@@ -298,7 +308,16 @@ pub fn encode_jpeg(f: &Frame, crop: Option<(usize, usize, usize, usize)>, max_w:
         fir::Resizer::new().resize(&src, &mut dst, &opts)?;
         dst
     };
-    let rgb: Vec<u8> = small.buffer().chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
+    let mut rgb: Vec<u8> = small.buffer().chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
+    let (mut dw, mut dh) = (dw, dh);
+    if square && dw != dh {
+        let side = dw.max(dh);
+        let mut all = vec![0; side * side * 3];
+        for (to, from) in all.chunks_exact_mut(side * 3).zip(rgb.chunks_exact(dw * 3)) {
+            to[..dw * 3].copy_from_slice(from);
+        }
+        (rgb, dw, dh) = (all, side, side);
+    }
     let mut out = Vec::with_capacity(64 * 1024);
     JpegEncoder::new_with_quality(&mut out, quality).encode(&rgb, dw as u32, dh as u32, image::ExtendedColorType::Rgb8)?;
     Ok(out)
@@ -310,6 +329,22 @@ mod tests {
 
     fn frame(w: usize, h: usize, v: u8) -> Frame {
         Frame { w, h, data: vec![v; w * h * 4], bgra: true }
+    }
+
+    #[test]
+    fn a_square_look_keeps_the_picture_and_adds_black() {
+        // Wide, tall, square, and a Retina frame that is scaled down.
+        for (w, h, max_w, side, pw, ph) in [(300, 200, 512, 300, 300, 200), (200, 300, 512, 300, 200, 300), (200, 200, 512, 200, 200, 200), (3024, 1964, 512, 512, 512, 332)] {
+            let i = image::load_from_memory(&encode_square(&frame(w, h, 200), max_w, 90).unwrap()).unwrap().to_rgb8();
+            assert_eq!(i.dimensions(), (side, side), "{w}x{h}");
+            assert!(i.get_pixel(pw - 12, ph - 12).0[0] > 180, "{w}x{h}");
+            if pw < side {
+                assert!(i.get_pixel(pw + 12, 10).0[0] < 20, "{w}x{h}");
+            }
+            if ph < side {
+                assert!(i.get_pixel(10, ph + 12).0[0] < 20, "{w}x{h}");
+            }
+        }
     }
 
     #[test]
