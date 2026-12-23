@@ -235,6 +235,20 @@ pub fn drop_prewarmed() {
     }
 }
 
+/// Whether this planner is shown the square look. Only Claude Code misjudges
+/// y on a wide picture; the others aim as well without it.
+fn square_look(on: bool, url: &str) -> bool {
+    #[cfg(test)]
+    if url.ends_with(AS_CLAUDE) {
+        return on;
+    }
+    on && matches!(crate::cli_planner::parse(url), Some((crate::cli_planner::Kind::Claude, _)))
+}
+
+/// After a stand-in's address in tests: treat it as Claude Code.
+#[cfg(test)]
+const AS_CLAUDE: &str = "/?as=claude";
+
 fn take_prewarmed(url: &str, model: &str, web: bool, language: &str) -> Option<Box<dyn Session>> {
     let (at, u, m, w, l, s) = PREWARMED.lock().ok()?.take()?;
     if at.within(Duration::from_secs(30)) && u == url && m == model && w == web && l == language {
@@ -989,7 +1003,7 @@ impl Run<'_> {
     /// How many steps of the screen's 0-999 grid one step of the picture's
     /// grid is, across and down: more than 1 where a square look is padded.
     fn grid_scale(&self) -> (f64, f64) {
-        if !self.cfg.square_look {
+        if !square_look(self.cfg.square_look, &self.planner.url) {
             return (1.0, 1.0);
         }
         let side = self.points.0.max(self.points.1);
@@ -4070,7 +4084,7 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
             vision::draw_box(&mut f, ((b.0 * s) as usize, (b.1 * s) as usize, (b.2 * s) as usize, (b.3 * s) as usize), (6.0 * s) as usize);
         }
         let (width, quality) = self.look_override.unwrap_or((self.cfg.width, 60));
-        let jpeg = if self.cfg.square_look && self.look_override.is_none() { vision::encode_square(&f, width, quality)? } else { vision::encode_jpeg(&f, None, width, quality)? };
+        let jpeg = if square_look(self.cfg.square_look, &self.planner.url) && self.look_override.is_none() { vision::encode_square(&f, width, quality)? } else { vision::encode_jpeg(&f, None, width, quality)? };
         // For debugging what the planner sees: OXIDIVE_DUMP_FRAMES=<dir>.
         if let Some(dir) = std::env::var_os("OXIDIVE_DUMP_FRAMES") {
             let _ = std::fs::write(std::path::Path::new(&dir).join(format!("look-{:03}.jpg", self.t.looks)), &jpeg);
@@ -4814,7 +4828,13 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
                         // The model answered aloud instead of calling done: a
                         // statement after some work is a result, a question
                         // or silence needs the user.
-                        let s = said.trim();
+                        // The command-line planners judge the whole reply:
+                        // their words may quote such text.
+                        let mut s = said.trim().to_string();
+                        if crate::cli_planner::parse(&self.planner.url).is_none() && crate::cli_planner::broken_action(&s) {
+                            s.clear();
+                            said.clear();
+                        }
                         if s.is_empty() {
                             // A silent end of turn mid-task is a lapse, not an
                             // answer: nudge the model with a fresh look, twice at most.
@@ -4829,12 +4849,13 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
                             return Ok((Outcome::NeedsYou, "The planner stopped without finishing.".into()));
                         }
                         let outcome = if self.t.actions > 0 && !s.ends_with('?') { Outcome::Done } else { Outcome::NeedsYou };
-                        return Ok((outcome, s.to_string()));
+                        return Ok((outcome, s));
                     }
                     live::Event::Calls(calls) => {
                         acted = true;
                         // Progress: dropped connections before this do not count.
                         reconnects = 0;
+                        nudges = 0;
                         said.clear();
                         let think = ms(waiting_since.elapsed());
                         self.t.looks += 1;

@@ -21,10 +21,16 @@ fn run(script: Vec<Turn>, mode: Mode, d: &mut FakeDesktop, react: impl Fn(&Event
 }
 
 fn run_cfg(script: Vec<Turn>, c: TaskConfig, d: &mut FakeDesktop, react: impl Fn(&Event, &Control)) -> (Receipt, Vec<Event>, Vec<Value>) {
+    run_as("", script, c, d, react)
+}
+
+/// `run_cfg` with `query` after the stand-in's address: AS_CLAUDE makes the
+/// engine take it for the Claude Code planner where only the kind matters.
+fn run_as(query: &str, script: Vec<Turn>, c: TaskConfig, d: &mut FakeDesktop, react: impl Fn(&Event, &Control)) -> (Receipt, Vec<Event>, Vec<Value>) {
     let m = mock_server(script, Duration::from_millis(1)).unwrap();
     let ctl = Control::new(Arc::new(Mutex::new(Vec::new())));
     let events = Mutex::new(Vec::new());
-    let r = run_task(&c, &Planner { url: m.url.clone(), key: None }, d, &ctl, fast(), &|e| {
+    let r = run_task(&c, &Planner { url: format!("{}{query}", m.url), key: None }, d, &ctl, fast(), &|e| {
         react(&e, &ctl);
         events.lock().unwrap().push(e);
     });
@@ -2876,7 +2882,7 @@ fn click_on_square(size: (usize, usize), pixels: usize, args: Value) -> (Vec<(i3
     (d.size, d.pixels) = (size, pixels);
     let mut c = cfg(Mode::Act);
     (c.square_look, c.strict) = (true, false);
-    let (_, _, got) = run_cfg(vec![calls(&[("click", args)]), calls(&[("done", json!({"summary": "ok"}))])], c, &mut d, say_yes);
+    let (_, _, got) = run_as(super::AS_CLAUDE, vec![calls(&[("click", args)]), calls(&[("done", json!({"summary": "ok"}))])], c, &mut d, say_yes);
     (d.clicks.iter().map(|p| (p.0 as i32, p.1 as i32)).collect(), got)
 }
 
@@ -2915,9 +2921,54 @@ fn a_square_look_moves_drags_and_rows_too_and_is_off_by_default() {
         calls(&[("click", json!({"label": "▲", "row": 2, "x": 5, "y": 900}))]),
         calls(&[("done", json!({"summary": "ok"}))]),
     ];
-    run_cfg(script, c, &mut d, say_yes);
+    run_as(super::AS_CLAUDE, script, c, &mut d, say_yes);
     assert_eq!(d.drags, vec![((200, 300), (700, 120))]);
     assert_eq!(d.clicks, vec![(340, 425)]);
+}
+
+#[test]
+fn only_claude_code_gets_the_square_look() {
+    let on = |url: &str| super::square_look(true, url);
+    assert!(on("cli:claude") && on("cli:claude:opus"));
+    assert!(!super::square_look(false, "cli:claude"));
+    for url in ["cli:codex", "cli:codex:gpt-6.1-sol", "wss://generativelanguage.googleapis.com/ws", "https://api.openai.com/v1", "http://127.0.0.1:8080/v1", "replay:/tmp/a.jsonl"] {
+        assert!(!on(url), "{url}");
+    }
+    // Any other planner, with the switch on: the same picture, the same places.
+    let run_with = |square: bool| {
+        let mut d = FakeDesktop::new();
+        d.elements.clear();
+        let mut c = cfg(Mode::Act);
+        (c.square_look, c.strict) = (square, false);
+        let (_, _, got) = run_cfg(vec![calls(&[("click", json!({"label": "spot", "x": 500, "y": 700}))]), calls(&[("done", json!({"summary": "ok"}))])], c, &mut d, say_yes);
+        let look = got.iter().find_map(|v| v["realtimeInput"]["video"]["data"].as_str().map(str::to_string)).unwrap();
+        (d.clicks.clone(), look)
+    };
+    let (off, on) = (run_with(false), run_with(true));
+    assert_eq!(off.0, vec![(500, 420)]);
+    assert!(off == on);
+}
+
+#[test]
+fn a_broken_action_is_asked_again_and_never_ends_the_task() {
+    let work = |i: usize| calls(&[("type_text", json!({"text": format!("part {i}")}))]);
+    for broken in ["{{\"say\": \"Clicking\", \"calls\": [{\"name\": \"click\", \"args\": {}}]}}", "```json\n{\"name\": \"click\", \"args\": {\"x\": 1", ""] {
+        // More than two in one task, with work in between.
+        let mut script = Vec::new();
+        for i in 0..3 {
+            script.extend([work(i), Turn::Said(broken.into())]);
+        }
+        script.push(calls(&[("done", json!({"summary": "All open"}))]));
+        let (r, _, _) = run(script, Mode::Act, &mut FakeDesktop::new(), nothing);
+        assert_eq!((r.outcome, r.summary.as_str()), (Outcome::Done, "All open"), "{broken}");
+    }
+    // Only broken replies: it says that it did not finish.
+    let script = vec![work(0), Turn::Said("{\"calls\": [".into()), Turn::Said("{\"calls\": [".into()), Turn::Said("{\"calls\": [".into())];
+    let (r, _, _) = run(script, Mode::Act, &mut FakeDesktop::new(), nothing);
+    assert_eq!(r.outcome, Outcome::NeedsYou, "{}", r.summary);
+    // Words are still an answer.
+    let (r, _, _) = run(vec![work(0), Turn::Said("The size is {small}.".into())], Mode::Act, &mut FakeDesktop::new(), nothing);
+    assert_eq!((r.outcome, r.summary.as_str()), (Outcome::Done, "The size is {small}."));
 }
 
 /// Where a real planner aims on saved screens, with the square look off and

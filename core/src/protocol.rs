@@ -81,7 +81,8 @@ pub struct TaskConfig {
     #[serde(default = "default_width")]
     pub width: usize,
     /// Pad the screenshot to a square (black, below or to the right), for
-    /// planners that measure y with the ruler of x. Off unless asked for.
+    /// Claude Code, which can measure y with the ruler of x. Other planners
+    /// are not affected. Off unless asked for.
     #[serde(default)]
     pub square_look: bool,
     #[serde(default = "default_max_actions")]
