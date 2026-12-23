@@ -72,7 +72,9 @@ public final class Gateway {
         /// It shows video; it has nothing to build on; a picture was asked for, true for a whole one.
         var decodes = false, lost = true, asked: Bool?
         /// The part it looks at closely; whether a newer one waits, one is being made, and when the last one went.
-        var part: Area?, partOwed = false, making = false, partAt = -Double.infinity
+        var part: Area?, partOwed = false, making = false, partWaits = false, partAt = -Double.infinity
+        /// When the last whole one went, and whether the next is held back for parts.
+        var wholeAt = -Double.infinity, holds = false
         /// The last whole picture it was sent.
         var whole: UInt32?
         var turn: (id: UInt32, next: UInt32, chunks: Int, gaps: Int, bytes: Int, began: Date)?
@@ -116,6 +118,8 @@ public final class Gateway {
     private var presence = Presence()
     private var frame: UInt32 = 0
     private var picture: Packet?
+    /// When it came.
+    private var changedAt = -Double.infinity
     private var video = false
     /// The one phone that gets video. With more of them each gets JPEGs at its own speed.
     private weak var streaming: Peer?
@@ -279,6 +283,7 @@ public final class Gateway {
             // Late, from before the video began or the Mac was locked.
             guard streaming == nil, !wasLocked, !host.info.locked else { return }
             frame &+= 1
+            changedAt = clock
             picture = .frame(seq: frame, sentAt: UInt64(at.timeIntervalSince1970 * 1000), jpeg: jpeg)
             for p in peers.values where p.phone != nil && p.viewing != .none { p.partOwed = p.part != nil; offer(p); offerPart(p) }
         }
@@ -638,9 +643,7 @@ public final class Gateway {
         case .mic(let k): if p.turn != nil { p.mic = k }
         case .seen(let n):
             paced(p) { $0.seen(n, at: clock) }
-            // On a weak network whole pictures would take all the room.
-            if p.partOwed, clock - p.partAt > 1 { offerPart(p, first: true) }
-            if !(p.making && p.pace.grade.level > 0), p.owed || p === streaming { offer(p) }
+            if p.owed || p === streaming { offer(p) }
             offerPart(p)
         case .decodes(let on):
             (p.decodes, p.lost) = (on, true)
@@ -740,39 +743,72 @@ public final class Gateway {
             p.owed = true
             return
         }
+        let early = p.wholeAt + Self.wholeEvery - clock
+        if early > 0, p.part != nil, !p.pace.slow, clock - p.partAt < 0.5 {
+            p.owed = true
+            if !p.holds {
+                p.holds = true
+                queue.asyncAfter(deadline: .now() + early) { [weak self, weak p] in
+                    guard let self, let p else { return }
+                    p.holds = false
+                    if p.owed { self.offer(p) }
+                    self.offerPart(p)
+                }
+            }
+            return
+        }
         p.owed = false
         p.whole = n
+        p.wholeAt = clock
         p.pace.sent(n, at: clock)
         p.sent += 1
         p.wire.send(picture)
     }
 
-    /// No more than four a second: the whole picture shows what moves.
-    private static let partEvery = 0.25
+    /// No more than four parts a second. While they come, whole pictures wait
+    /// for this long as well: both together are no more than those alone were.
+    private static let partEvery = 0.25, wholeEvery = 0.2
+    /// On a slow network a part waits until nothing has moved for this long.
+    private static let still = 0.7
 
-    /// The part a phone looks at closely, after the whole picture and in the
-    /// same room on the network. Made one at a time, of the newest screen.
-    private func offerPart(_ p: Peer, first: Bool = false) {
-        guard let a = p.part, p.partOwed, !p.making, p.phone != nil, p.viewing != .none, first || !p.owed, p.pace.room, !wasLocked, !host.info.locked else { return }
+    /// The part a phone looks at closely, in the same room on the network and
+    /// never at the cost of the whole picture. Made one at a time.
+    private func offerPart(_ p: Peer) {
+        guard p.part != nil, p.partOwed, !p.making, !p.partWaits else { return }
+        // Checked again then: until that moment much may have changed.
+        let wait = max(p.partAt + Self.partEvery, p.pace.slow ? changedAt + Self.still : 0) - clock
+        guard wait <= 0 else {
+            p.partWaits = true
+            return queue.asyncAfter(deadline: .now() + wait) { [weak self, weak p] in
+                guard let self, let p else { return }
+                p.partWaits = false
+                self.offerPart(p)
+            }
+        }
+        guard let a = p.part, mayGetPart(p), let picture, case .frame(let n, _, let whole) = picture else { return }
         p.making = true
         p.partOwed = false
-        let made: (Data?) -> Void = { [weak self, weak p] d in
+        host.part(a, p.pace.grade, most: whole.count) { [weak self, weak p] d in
             self?.queue.async {
                 guard let self, let p else { return }
                 p.making = false
-                // Meanwhile it may have moved on, or the Mac was locked.
-                if let d, p.part == a, p.phone != nil, p.viewing != .none, !self.wasLocked, !self.host.info.locked {
+                // Meanwhile it may have moved on, the Mac was locked, or a
+                // newer picture took the room.
+                if let d, d.count <= whole.count, p.part == a, self.mayGetPart(p), !p.pace.slow || self.changedAt + Self.still <= self.clock {
                     self.frame &+= 1
                     p.partAt = self.clock
                     p.pace.sent(self.frame, at: self.clock)
                     p.wire.send(.part(seq: self.frame, sentAt: UInt64(Date().timeIntervalSince1970 * 1000), a, jpeg: d))
+                } else if d != nil, self.picture.map({ if case .frame(n, _, _) = $0 { false } else { true } }) ?? false {
+                    p.partOwed = p.part != nil
                 }
-                if p.owed { self.offer(p) }
                 self.offerPart(p)
             }
         }
-        let host = host, grade = p.pace.grade
-        queue.asyncAfter(deadline: .now() + max(0, p.partAt + Self.partEvery - clock)) { host.part(a, grade, done: made) }
+    }
+
+    private func mayGetPart(_ p: Peer) -> Bool {
+        p.phone != nil && p.viewing != .none && (!p.owed || p.holds) && (p.pace.slow ? p.pace.count == 0 : p.pace.room) && !wasLocked && !host.info.locked
     }
 
     /// One line for each turn: how much sound, how loud, how it ended. Never the words.

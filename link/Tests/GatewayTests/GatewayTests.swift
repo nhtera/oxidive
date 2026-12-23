@@ -653,23 +653,59 @@ final class GatewayTests: XCTestCase {
         print("MEASURE whole picture: \(all.width) px wide, \(all.bytes) bytes, \(Int(p.delays[0] * 1000)) ms; part: \(part.width) px of a quarter, \(part.bytes) bytes, \(Int(part.delay * 1000)) ms")
     }
 
-    func testAPartOnAWeakNetworkDoesNotPileUp() throws {
-        let g = try serve { $0.moving = 10 }
+    /// Turn and turn about on one connection, without a part and with one:
+    /// whole pictures must come as fresh and as often, and no more bytes.
+    private func compare(_ name: String, moving: Double, rate: Double) throws -> (without: (late: Double, count: Int, bytes: Int), with: (late: Double, count: Int, bytes: Int), parts: Int) {
+        let g = try serve { $0.moving = moving }
         let pipe = try SlowPipe(to: g.addresses[0].port)
         defer { pipe.stop() }
         var l = try link()
         l.addresses = [Address(host: "127.0.0.1", port: pipe.port)]
         let p = try pairedPhone(l)
         p.client.send(.view(.large))
-        p.client.send(.closer(Self.corner))
-        pipe.rate = 60_000
-        Thread.sleep(forTimeInterval: 15)
-        let late = p.delays.suffix(5).max() ?? 99, partLate = p.parts.suffix(3).map(\.delay).max() ?? 99
-        print("MEASURE at 60 KB a second: whole \(Int(late * 1000)) ms, part \(Int(partLate * 1000)) ms, \(p.frames.count) whole and \(p.parts.count) parts in 15 s")
-        XCTAssertLessThan(late, 3)
-        XCTAssertLessThan(partLate, 3)
-        XCTAssertGreaterThanOrEqual(p.parts.count, 3, "whole pictures leave some room")
+        pipe.rate = rate
+        // The grade finds its place first.
+        Thread.sleep(forTimeInterval: 12)
+        var late: [[Double]] = [[], []], bytes = [0, 0], parts = 0
+        for turn in 0..<6 {
+            let on = turn % 2
+            p.client.send(.closer(on == 1 ? Self.corner : nil))
+            Thread.sleep(forTimeInterval: 1.5)
+            let (n, m) = (p.delays.count, p.parts.count)
+            Thread.sleep(forTimeInterval: 8)
+            let new = p.parts.dropFirst(m)
+            late[on] += p.delays.dropFirst(n)
+            bytes[on] += p.sizes.dropFirst(n).map(\.bytes).reduce(0, +) + new.map(\.bytes).reduce(0, +)
+            if on == 1 { parts += new.count }
+        }
         XCTAssertTrue(p.online)
+        let most = p.sizes.map(\.bytes).max() ?? 0
+        XCTAssertTrue(p.parts.allSatisfy { $0.bytes <= most })
+        func middle(_ d: [Double]) -> Double { d.isEmpty ? 99 : d.sorted()[d.count / 2] }
+        for (k, on) in ["without", "with   "].enumerated() {
+            print("MEASURE \(name), \(on): whole pictures \(late[k].count) in 24 s, \(Int(middle(late[k]) * 1000)) ms old in the middle, \(Int((late[k].max() ?? 0) * 1000)) ms at most, \(bytes[k] / 24_000) KB a second\(k == 1 ? ", \(parts) parts" : "")")
+        }
+        return ((middle(late[0]), late[0].count, bytes[0]), (middle(late[1]), late[1].count, bytes[1]), parts)
+    }
+
+    func testAPartNeverHoldsUpPicturesOnAWeakNetwork() throws {
+        let r = try compare("60 KB a second, always moving", moving: 10, rate: 60_000)
+        XCTAssertLessThan(r.with.late, r.without.late * 1.25 + 0.1)
+        XCTAssertGreaterThan(Double(r.with.count), Double(r.without.count) * 0.75)
+    }
+
+    /// Something changes every 3 s: in between there is time for the part.
+    func testAPartComesOnAWeakNetworkOnceTheScreenIsStill() throws {
+        let r = try compare("60 KB a second, a change every 3 s", moving: 1 / 3.0, rate: 60_000)
+        XCTAssertGreaterThan(r.parts, 2)
+        XCTAssertLessThan(r.with.late, r.without.late * 1.25 + 0.1)
+    }
+
+    func testPartsCostNoMoreBytesOnAGoodNetwork() throws {
+        let r = try compare("a fast network, always moving", moving: 10, rate: 0)
+        XCTAssertGreaterThan(r.parts, 40)
+        XCTAssertLessThan(Double(r.with.bytes), Double(r.without.bytes) * 1.1)
+        XCTAssertLessThan(r.with.late, 0.15)
     }
 
     func testEachTurnLeavesOneLineWithoutWords() throws {

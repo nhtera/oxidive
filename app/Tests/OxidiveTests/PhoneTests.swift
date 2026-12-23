@@ -296,7 +296,7 @@ final class PhoneLinkTests: XCTestCase {
         var asks: [Bool] { lock.withLock { _asks } }
         func want(_ v: Viewing, _ grade: Grade, video: Bool, closer: Bool) { wants.append(v); grades.append(grade.level); videos.append(video); closers.append(closer) }
         var closers: [Bool] = []
-        func part(_ a: Area, _ grade: Grade, done: @escaping (Data?) -> Void) { done(Data("part".utf8)) }
+        func part(_ a: Area, _ grade: Grade, most: Int, done: @escaping (Data?) -> Void) { done(Data("part".utf8)) }
         func next(key: Bool) { lock.withLock { _asks.append(key) } }
     }
 
@@ -750,10 +750,10 @@ final class PhoneLinkTests: XCTestCase {
         var whole: Data?
         let lock = NSLock()
         s.onPicture = { d in lock.withLock { whole = d } }
-        func part(_ a: Area, _ g: Grade = Grade()) -> Data? {
+        func part(_ a: Area, _ g: Grade = Grade(), most: Int = .max) -> Data? {
             let e = expectation(description: "part")
             var out: Data?
-            s.part(a, g) { out = $0; e.fulfill() }
+            s.part(a, g, most: most) { out = $0; e.fulfill() }
             wait(for: [e], timeout: 5)
             return out
         }
@@ -773,7 +773,14 @@ final class PhoneLinkTests: XCTestCase {
         let d = try XCTUnwrap(part(text)), took = Date().timeIntervalSince(began)
         XCTAssertEqual(try XCTUnwrap(NSBitmapImageRep(data: d)).pixelsWide, 1384, accuracy: 2)
         print("MEASURE 3456 px screen: whole 1600 px \(whole?.count ?? 0) bytes; part of 2.5x \(d.count) bytes in \(Int(took * 1000)) ms; of 5x \(part(Area(x: 0.6, y: 0.6, w: 0.2, h: 0.2))?.count ?? 0) bytes; weak \(part(text, Grade(3))?.count ?? 0) bytes")
-        if let to = ProcessInfo.processInfo.environment["PHONE_SHOTS"] { try d.write(to: URL(fileURLWithPath: to + "/part.jpg")); try XCTUnwrap(whole).write(to: URL(fileURLWithPath: to + "/whole.jpg")) }
+        // Dense text: it still has to fit, and to be sharper than the whole is there.
+        let room = try XCTUnwrap(lock.withLock { whole }).count, fits = try XCTUnwrap(part(text, most: room))
+        XCTAssertLessThanOrEqual(fits.count, room)
+        let width = try XCTUnwrap(NSBitmapImageRep(data: fits)).pixelsWide
+        XCTAssertGreaterThan(Double(width), 1600 * 0.4 * 1.15)
+        print("MEASURE the same part in at most \(room) bytes: \(fits.count) bytes, \(width) px")
+        XCTAssertNil(part(text, most: 1000), "nothing rather than something worse")
+        if let to = ProcessInfo.processInfo.environment["PHONE_SHOTS"] { try fits.write(to: URL(fileURLWithPath: to + "/fits.jpg")); try d.write(to: URL(fileURLWithPath: to + "/part.jpg")); try XCTUnwrap(whole).write(to: URL(fileURLWithPath: to + "/whole.jpg")) }
     }
 
     /// An app that the user leaves out: neither its picture nor a part of it,
@@ -788,7 +795,7 @@ final class PhoneLinkTests: XCTestCase {
         func part() -> Data? {
             let e = expectation(description: "part")
             var out: Data?
-            s.part(Area(x: 0, y: 0, w: 0.5, h: 0.5), Grade()) { out = $0; e.fulfill() }
+            s.part(Area(x: 0, y: 0, w: 0.5, h: 0.5), Grade(), most: .max) { out = $0; e.fulfill() }
             wait(for: [e], timeout: 5)
             return out
         }

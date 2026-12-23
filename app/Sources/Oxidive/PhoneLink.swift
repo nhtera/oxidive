@@ -540,7 +540,7 @@ final class PhoneLink: ObservableObject, GatewayHost {
     }
 
     func nextPicture(key: Bool) { pictures.next(key: key) }
-    func part(_ a: Area, _ grade: Grade, done: @escaping (Data?) -> Void) { pictures.part(a, grade, done: done) }
+    func part(_ a: Area, _ grade: Grade, most: Int, done: @escaping (Data?) -> Void) { pictures.part(a, grade, most: most, done: done) }
 
     func control(by phone: Phone?, finished: Bool) {
         DispatchQueue.main.async { [self] in

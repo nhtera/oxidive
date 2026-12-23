@@ -39,7 +39,7 @@ public final class FakeMac: GatewayHost {
     public let sink = FakeHand()
     public var hand: InputSink { sink }
     public var info: MacInfo { queue.sync { MacInfo(name: o.name, language: o.vietnamese ? "vi-VN" : "en-US", control: controlAllowed, locked: locked, can: o.old ? nil : Feature.allCases) } }
-    public func part(_ a: Area, _ grade: Grade, done: @escaping (Data?) -> Void) { queue.async { done(self.sharp.part(self.scene, a, grade)) } }
+    public func part(_ a: Area, _ grade: Grade, most: Int, done: @escaping (Data?) -> Void) { queue.async { done(self.sharp.part(self.scene, a, grade, most: most)) } }
     public var controlAllowed = true
     /// What a phone's mouse and keyboard did, for the log; never what was typed.
     public var log: (([String: Any]) -> Void)?

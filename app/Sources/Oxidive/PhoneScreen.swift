@@ -16,8 +16,8 @@ protocol PhonePictures: AnyObject {
     /// pictures come only when asked for by `next`. Main thread.
     /// `closer`: some of them look at a part, so the whole is recorded sharper.
     func want(_ v: Viewing, _ grade: Grade, video: Bool, closer: Bool)
-    /// That part of the newest picture, in full detail. Any thread.
-    func part(_ a: Area, _ grade: Grade, done: @escaping (Data?) -> Void)
+    /// That part of the newest picture, in full detail but at most so many bytes. Any thread.
+    func part(_ a: Area, _ grade: Grade, most: Int, done: @escaping (Data?) -> Void)
     /// Any thread.
     func next(key: Bool)
 }
@@ -212,7 +212,7 @@ final class PhoneScreen: NSObject, PhonePictures, SCStreamOutput, SCStreamDelega
 
     /// Cut from the very picture that went out whole, so it cannot show what
     /// that did not. Looked at once more, as an app may have been excluded since.
-    func part(_ a: Area, _ grade: Grade, done: @escaping (Data?) -> Void) {
+    func part(_ a: Area, _ grade: Grade, most: Int, done: @escaping (Data?) -> Void) {
         queue.async { [self] in
             guard let px = now else { return done(nil) }
             guard !Self.shows(windows(), without: without) else { leaveOut(); return done(nil) }
@@ -221,7 +221,8 @@ final class PhoneScreen: NSObject, PhonePictures, SCStreamOutput, SCStreamDelega
                 // Counted from the bottom here.
                 let r = CGRect(x: a.x * w, y: (1 - a.y - a.h) * h, width: a.w * w, height: a.h * h).integral.intersection(i.extent)
                 guard !r.isEmpty else { return done(nil) }
-                done(encoded(i.cropped(to: r).transformed(by: CGAffineTransform(translationX: -r.minX, y: -r.minY)), Self.most(.large, grade).width, grade.jpeg))
+                let cut = i.cropped(to: r).transformed(by: CGAffineTransform(translationX: -r.minX, y: -r.minY))
+                done(grade.fitting(min(r.width, Double(Self.most(.large, grade).width)), whole: Double(wide) * a.w, most: most) { self.encoded(cut, Int($0), $1) })
             }
         }
     }

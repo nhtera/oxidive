@@ -27,8 +27,8 @@ public protocol GatewayHost: AnyObject {
     func nextPicture(key: Bool)
     /// While `presence.closer`: that part of the screen as it is now, as JPEG
     /// in full detail, under every rule that the whole picture obeys. nil
-    /// when there is none. Any thread.
-    func part(_ a: Area, _ grade: Grade, done: @escaping (Data?) -> Void)
+    /// when there is none, or none in `most` bytes. Any thread.
+    func part(_ a: Area, _ grade: Grade, most: Int, done: @escaping (Data?) -> Void)
     /// A phone took the mouse and keyboard. `nil`: nobody has them;
     /// `finished` when the person said so and did not just drop off.
     func control(by phone: Phone?, finished: Bool)
@@ -36,7 +36,7 @@ public protocol GatewayHost: AnyObject {
 
 public extension GatewayHost {
     func nextPicture(key: Bool) {}
-    func part(_ a: Area, _ grade: Grade, done: @escaping (Data?) -> Void) { done(nil) }
+    func part(_ a: Area, _ grade: Grade, most: Int, done: @escaping (Data?) -> Void) { done(nil) }
     var whyLocked: String { "This Mac is locked." }
 }
 

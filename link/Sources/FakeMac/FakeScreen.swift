@@ -47,15 +47,18 @@ final class FakeScreen {
     }
 
     /// Cut from what is on the screen now, at most 1600 wide.
-    func part(_ s: Scene, _ a: Area, _ grade: Grade) -> Data {
+    func part(_ s: Scene, _ a: Area, _ grade: Grade, most: Int) -> Data? {
         paint(s)
         let i = ctx.makeImage()!, w = Double(i.width), h = Double(i.height)
         let c = i.cropping(to: CGRect(x: a.x * w, y: a.y * h, width: a.w * w, height: a.h * h).integral)!
-        let out = NSMutableData()
-        let dst = CGImageDestinationCreateWithData(out, "public.jpeg" as CFString, 1, nil)!
-        CGImageDestinationAddImage(dst, shrunk(c, min(1, 1600 * grade.scale / Double(c.width))), [kCGImageDestinationLossyCompressionQuality: grade.jpeg] as CFDictionary)
-        CGImageDestinationFinalize(dst)
-        return out as Data
+        let full = Double(c.width)
+        return grade.fitting(min(full, 1600 * grade.scale), whole: 1600 * grade.scale * a.w, most: most) { width, jpeg in
+            let out = NSMutableData()
+            let dst = CGImageDestinationCreateWithData(out, "public.jpeg" as CFString, 1, nil)!
+            CGImageDestinationAddImage(dst, shrunk(c, width / full), [kCGImageDestinationLossyCompressionQuality: jpeg] as CFDictionary)
+            CGImageDestinationFinalize(dst)
+            return out as Data
+        }
     }
 
     func thumb(_ s: Scene) -> Data {

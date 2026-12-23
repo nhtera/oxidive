@@ -29,7 +29,7 @@ final class PhoneAttackTests: XCTestCase {
         var onPicture: ((Data) -> Void)?, onVideo: ((VideoFrame) -> Void)?, onNoVideo: (() -> Void)?
         var last = Viewing.none
         func want(_ v: Viewing, _ g: Grade, video: Bool, closer: Bool) { last = v }
-        func part(_ a: Area, _ grade: Grade, done: @escaping (Data?) -> Void) { done(nil) }
+        func part(_ a: Area, _ grade: Grade, most: Int, done: @escaping (Data?) -> Void) { done(nil) }
         func next(key: Bool) {}
     }
     private var folder: URL!, suite = "", defaults: UserDefaults!, link: PhoneLink!, driver = Driver(), pictures = Pictures(), phone: ScriptedPhone!, hand: PhoneHand!
@@ -270,6 +270,10 @@ final class PhoneAttackTests: XCTestCase {
         h.type("a")
         h.button(.left, down: true, count: 1, x: 0.5, y: 0.5, mods: [])
         XCTAssertEqual(n, 0)
+    }
+
+    func testTestsWriteNothingIntoTheRealLog() {
+        XCTAssertFalse(Log.dir.path.contains("Library/Logs"), Log.dir.path)
     }
 
     func testAnExcludedAppIsNotInThePicture() throws {
