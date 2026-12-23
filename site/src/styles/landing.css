@@ -127,7 +127,7 @@
   .show:hover .show-tab-progress { animation-play-state: paused; }
   @keyframes progress { from { transform: scaleX(0); } to { transform: scaleX(1); } }
   .show-tab-body { display: none; font-size: 15px; line-height: 1.55; }
-  .show-tab[aria-selected="true"] .show-tab-body { display: block; }
+  .show-tab[aria-selected="true"] .show-tab-body { display: block; min-height: 6.2em; }
   .show-panel { position: sticky; top: 84px; }
   .show-img { display: block; width: 100%; height: auto; aspect-ratio: 16 / 9; object-fit: cover; }
   .show-mobile-body { display: none; }
@@ -324,7 +324,9 @@
     .show-tab { flex: none; padding: 10px 16px; border-radius: 999px; border-color: var(--line); min-height: 44px; }
     .show-tab[aria-selected="true"] { box-shadow: none; border-color: var(--accent); }
     .show-tab-title, .show-tab[aria-selected="true"] .show-tab-body { display: none; }
-    .show-mobile-body { display: block; margin-top: 14px; color: var(--muted); font-size: 15.5px; }
+    .show-mobile-body { display: grid; margin-top: 14px; color: var(--muted); font-size: 15.5px; }
+    .show-mobile-body p { grid-area: 1 / 1; margin: 0; visibility: hidden; }
+    .show-mobile-body p.on { visibility: visible; }
     .flow { grid-template-columns: minmax(0, 1fr); gap: 0; }
     .flow::after { display: none; }
     .flow::before { top: 32px; bottom: 32px; left: 31px; right: auto; width: 2px; height: auto; background: linear-gradient(var(--accent), var(--amber) 70%, var(--accent)); }
@@ -338,7 +340,6 @@
     .bento { grid-template-columns: minmax(0, 1fr); }
     .tile, .tile-voice, .tile-safety, .tile-planners, .tile-page { grid-column: auto; }
     .band-get .wrap { border-radius: 0; border-inline: 0; }
-    .askbar-text { white-space: normal; }
   }
   @media (prefers-reduced-motion: reduce) {
     .askbar-caret, .askbar-ring, .askbar-cursor, .apps-row { animation: none; }

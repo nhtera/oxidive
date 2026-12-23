@@ -37,7 +37,7 @@ export function Showcase() {
           <h2>{t.title}</h2>
           <p className="band-lead">{t.lead}</p>
         </div>
-        <div className={`show${touring ? " is-touring" : ""}`} ref={box}>
+        <div className="show" ref={box}>
           <div className="show-tabs" role="tablist" aria-label={t.tabsLabel}>
             {t.items.map((s) => (
               <button
@@ -71,7 +71,13 @@ export function Showcase() {
                 <img key={item.id} className="show-img" src={item.src} alt={item.alt} width={1920} height={1080} decoding="async" />
               )}
             </div>
-            <p className="show-mobile-body">{item.body}</p>
+            <div className="show-mobile-body">
+              {t.items.map((s) => (
+                <p key={s.id} className={s.id === id ? "on" : undefined}>
+                  {s.body}
+                </p>
+              ))}
+            </div>
           </div>
         </div>
       </div>
