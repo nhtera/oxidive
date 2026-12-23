@@ -53,6 +53,14 @@ npm --prefix site run test:browser # Playwright checks on the build (a11y, CSP, 
 
 ## Deploy
 
+**From a Mac (no token):** on a Mac where `npx wrangler whoami` shows the
+erai.dev account, run `site/deploy/deploy-local.sh`. It installs, checks and
+builds the site, deploys it with `deploy/wrangler.jsonc` (Worker
+`oxidive-site`, custom domain oxidive.erai.dev, DNS made by Wrangler), then
+runs the smoke checks. `DRY_RUN=1` stops before the upload.
+
+**From CI (optional):**
+
 `.github/workflows/site.yml` builds and checks every change to `site/`,
 `docs/` or `README.md`. Deploying is off until the owner sets it up once:
 
