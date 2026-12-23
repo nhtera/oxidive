@@ -828,6 +828,12 @@ mod tests {
         // An empty call before the real one, as Claude Code sends it at times.
         let (calls, _) = parse_answer("<invoke name=\"click\">\n</invoke>\n</invoke>\n\n{\"say\":\"\",\"calls\":[{\"name\":\"click\",\"args\":{\"label\":\"Save\",\"x\":80}}]}", 2);
         assert_eq!((calls.len(), calls[0].args["label"].as_str()), (1, Some("Save")));
+        // Empty and nothing after it: the call is passed on, and goes back
+        // to the planner as one without its arguments.
+        for empty in ["<invoke name=\"click\">\n</invoke>", "{\"say\":\"\",\"calls\":[{\"name\":\"click\",\"args\":{}}]}", "{\"say\":\"\",\"calls\":[{\"name\":\"click\"}]}"] {
+            let (calls, _) = parse_answer(empty, 2);
+            assert_eq!((calls.len(), calls[0].name.as_str(), &calls[0].args), (1, "click", &json!({})), "{empty}");
+        }
         // The same call in both ways runs once.
         let (calls, _) = parse_answer("<invoke name=\"click\">\n<parameter name=\"label\">7</parameter>\n</invoke>\n{\"say\":\"\",\"calls\":[{\"name\":\"click\",\"args\":{\"label\":\"7\"}}]}", 2);
         assert_eq!(calls.len(), 1);

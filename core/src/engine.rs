@@ -484,6 +484,8 @@ struct Run<'a> {
     /// Actions that did not run (refused, failed) in this task: past a cap
     /// the model is fixing its own mistakes in circles.
     failed_tries: u32,
+    /// Calls in a row that came without the arguments they need.
+    empty_in_a_row: u32,
     /// The control list sent at the last look, and for which window, so the
     /// next look can send only what changed.
     sent_names: (String, Vec<String>),
@@ -1521,6 +1523,17 @@ impl Run<'_> {
         })
     }
 
+    /// A call that lost its arguments on the way, for a tool that needs some:
+    /// nothing may be guessed from it, least of all that it worked.
+    fn came_empty(&self, call: &FnCall) -> Option<String> {
+        if call.args.as_object().is_some_and(|o| o.values().any(|v| !v.is_null() && v.as_str() != Some(""))) {
+            return None;
+        }
+        let decls = self.declarations();
+        let needs: Vec<&str> = decls.as_array()?.iter().find(|d| d["name"] == call.name.as_str())?["parameters"]["required"].as_array()?.iter().filter_map(Value::as_str).collect();
+        (!needs.is_empty()).then(|| format!("not done: {} came without its arguments, so nothing happened. Send it again with {}", call.name, needs.join(", ")))
+    }
+
     fn execute_call(&mut self, call: &FnCall, think_ms: f64) -> Result<Next> {
         self.opening = false;
         // type_text with a label: click that field first, then type. One
@@ -1807,7 +1820,14 @@ impl Run<'_> {
         }
         // Self-repair has a cap: past 10 actions that did not run, stop and
         // hand over rather than keep correcting in circles.
-        if matches!(next, Next::Failed(_)) && self.cfg.mode == Mode::Act {
+        // A call that lost its arguments is a slip of the planner's, which
+        // the next one mends: only several in a row are the end.
+        let empty = matches!(next, Next::Failed(_)) && self.came_empty(call).is_some();
+        self.empty_in_a_row = if empty { self.empty_in_a_row + 1 } else { 0 };
+        if self.empty_in_a_row >= 5 {
+            next = Next::End(Outcome::NeedsYou, self.tell("Mô hình AI gửi năm thao tác trống liền nhau nên tôi dừng ở đây, việc chưa xong. Bạn thử lại nhé.", "The AI model sent five empty actions in a row, so I stopped here and the task is not finished. Please try again."));
+        }
+        if matches!(next, Next::Failed(_)) && !empty && self.cfg.mode == Mode::Act {
             self.failed_tries += 1;
             if self.failed_tries >= 10 {
                 next = Next::End(Outcome::NeedsYou, "Ten of my actions did not work, so I stopped here. Can you show me what to do?".into());
@@ -1892,6 +1912,9 @@ impl Run<'_> {
     }
 
     fn execute_inner(&mut self, call: &FnCall, a: &Value, entry: &mut Value) -> Result<Next> {
+        if let Some(why) = self.came_empty(call) {
+            return Ok(Next::Failed(json!({"ok": false, "error": why})));
+        }
         let mode = self.cfg.mode;
         // Another app came forward without any action of ours (a closing
         // privacy prompt left Chrome in front of Shortcuts): bring the app
@@ -5472,6 +5495,7 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         pages_seen: Default::default(),
         recent_sigs: std::collections::VecDeque::new(),
         failed_tries: 0,
+        empty_in_a_row: 0,
         sent_names: (String::new(), Vec::new()),
         ran_at: None,
         zoom_next: None,

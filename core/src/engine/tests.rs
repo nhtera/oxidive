@@ -2843,7 +2843,7 @@ fn a_symbol_under_the_aim_does_not_refuse_a_label_in_words() {
 #[test]
 fn a_click_that_gives_no_point_and_finds_nothing_presses_nothing() {
     // Before: a missing x and y meant the top left corner, the Apple menu.
-    for args in [json!({}), json!({"label": "Export"}), json!({"label": "Export", "row": 2}), json!({"label": "Export", "row": 40})] {
+    for args in [json!({"label": "Export"}), json!({"label": "Export", "row": 2}), json!({"label": "Export", "row": 40})] {
         let mut d = symbols();
         let script = vec![calls(&[("click", args.clone())]), calls(&[("done", json!({"summary": "gave up"}))])];
         let (_, _, got) = run(script, Mode::Act, &mut d, say_yes);
@@ -3235,4 +3235,43 @@ fn next_pressed_through_new_pages_goes_on_and_through_the_same_ones_ends() {
     d.pages = vec![page(1), page(2)];
     let (r, _, _) = run(press(20), Mode::Act, &mut d, nothing);
     assert!(r.outcome == Outcome::NeedsYou && d.clicks.len() <= 12, "{} {}", d.clicks.len(), r.summary);
+}
+
+#[test]
+fn a_call_without_its_arguments_does_nothing_and_goes_back() {
+    let first = || calls(&[click("Wi-Fi", at(50.0, 60.0))]);
+    let acts = |d: &FakeDesktop| (d.clicks.len(), d.ax_presses.len(), d.keys.len(), d.typed.len(), d.opened.len(), d.drags.len(), d.extra.len(), d.scrolls.len());
+    let decls = prompt::declarations();
+    let needy: Vec<&str> = decls.as_array().unwrap().iter().filter(|t| t["parameters"]["required"].as_array().is_some_and(|r| !r.is_empty())).map(|t| t["name"].as_str().unwrap()).collect();
+    assert!(["click", "type_text", "key", "open_app", "scroll", "mouse", "ask_user", "done"].iter().all(|t| needy.contains(t)), "{needy:?}");
+    for tool in needy {
+        let tool: &'static str = tool.to_string().leak();
+        // Once, with a step after it in the same reply that must not run.
+        let mut d = FakeDesktop::new();
+        let script = vec![first(), calls(&[(tool, json!({})), ("type_text", json!({"text": "after"}))]), calls(&[("done", json!({"summary": "all good"}))]), calls(&[("done", json!({"summary": "all good"}))])];
+        let (r, _, got) = run_cfg(script, as_shipped(), &mut d, say_yes);
+        assert_eq!((r.outcome, r.summary.as_str(), acts(&d)), (Outcome::Done, "all good", (1, 0, 0, 0, 0, 0, 0, 0)), "{tool}");
+        assert!(format!("{got:?}").contains(&format!("{tool} came without its arguments")), "{tool}: {got:?}");
+        // Again and again: it ends, saying that it did not get there.
+        let mut d = FakeDesktop::new();
+        let mut script = vec![first()];
+        script.extend((0..15).map(|_| calls(&[(tool, json!({}))])));
+        let (r, _, _) = run_cfg(script, as_shipped(), &mut d, say_yes);
+        assert!(r.outcome == Outcome::NeedsYou && r.looks == 6 && r.summary.contains("five empty actions"), "{tool} {} {}", r.looks, r.summary);
+        assert_eq!(acts(&d), (1, 0, 0, 0, 0, 0, 0, 0), "{tool}");
+    }
+    // Now and then in a long task: it goes on to the end.
+    let mut d = FakeDesktop::new();
+    let mut script = Vec::new();
+    for i in 0..12 {
+        script.push(calls(&[("click", json!({}))]));
+        script.push(calls(&[("type_text", json!({"text": format!("part {i}")}))]));
+    }
+    script.extend((0..2).map(|_| calls(&[("done", json!({"summary": "all good"}))])));
+    let (r, _, _) = run_cfg(script, as_shipped(), &mut d, say_yes);
+    assert_eq!((r.outcome, d.typed.len(), d.clicks.len()), (Outcome::Done, 12, 0), "{}", r.summary);
+    // A wait needs nothing, so an empty one is a short wait.
+    let mut d = FakeDesktop::new();
+    let (r, _, got) = run_cfg(vec![first(), calls(&[("wait", json!({}))]), calls(&[("done", json!({"summary": "ok"}))])], as_shipped(), &mut d, say_yes);
+    assert!(r.outcome == Outcome::Done && !format!("{got:?}").contains("came without"), "{}", r.summary);
 }
