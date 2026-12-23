@@ -3087,7 +3087,7 @@ fn dialog_page(names: &[&str]) -> FakeDesktop {
 
 /// Click the dialog's button by its place, then call done `dones` times.
 fn book(done: Value, dones: usize) -> Vec<Turn> {
-    let mut turns = vec![calls(&[("click", json!({"label": "Finish", "x": 700, "y": 800}))])];
+    let mut turns = vec![calls(&[("click", json!({"label": "Finish", "says": "Finish", "x": 700, "y": 800}))])];
     turns.extend((0..dones).map(|_| calls(&[("done", done.clone())])));
     turns
 }
@@ -3140,7 +3140,7 @@ fn a_silent_page_asks_before_it_sends_deletes_or_orders() {
         (("key", json!({"combo": "return"})), true),
         (("key", json!({"combo": "cmd+return"})), true),
         // Plain steps go ahead.
-        (click("Two seats"), false),
+        (("click", json!({"label": "Two seats", "says": "Two seats", "x": 700, "y": 800})), false),
         (("key", json!({"combo": "down"})), false),
     ];
     for (step, asks) in steps {
@@ -3228,6 +3228,58 @@ fn without_asking_a_button_only_described_on_a_silent_page_is_not_pressed() {
     for free in [json!({"for_typing": true}), json!({"button": "right"})] {
         let (_, r, text) = go(vec![click(free.clone())]);
         assert!(!text.contains("not pressed yet") && !r.summary.contains("press it yourself"), "{free} {text}");
+    }
+}
+
+#[test]
+fn a_button_only_described_on_a_silent_page_is_asked_about_unless_its_words_are_plain() {
+    let click = |more: Value| {
+        let mut a = json!({"label": "the blue button", "x": 700, "y": 800});
+        a.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        ("click", a)
+    };
+    let play = |steps: Vec<(&'static str, Value)>, yes: bool, still: bool| {
+        let mut c = asking();
+        c.task = "Open Appearance".into();
+        let mut d = dialog_page(&[]);
+        d.static_screen = still;
+        d.answer = (!still).then_some((Duration::ZERO, None));
+        let mut script: Vec<Turn> = steps.iter().map(|c| calls(&[c.clone()])).collect();
+        script.extend((0..3).map(|_| calls(&[("done", json!({"summary": "It is finished"}))])));
+        let (r, ev, got) = run_cfg(script, c, &mut d, |e, c| {
+            if matches!(e, Event::Hold { .. }) {
+                c.answer_hold(yes);
+            }
+        });
+        let asked = ev.iter().filter(|e| matches!(e, Event::Hold { .. })).map(|e| format!("{e:?}")).collect::<Vec<_>>();
+        (d.clicks.len() + d.ax_presses.len() + d.drags.len(), asked, r, format!("{got:?}"))
+    };
+    let go = |steps: Vec<(&'static str, Value)>, yes: bool| play(steps, yes, false);
+    // Sent back once for its words; plain ones go ahead without a question.
+    let (pressed, asked, _, text) = go(vec![click(json!({})), click(json!({"says": "Two seats"}))], false);
+    assert!(pressed == 1 && asked.is_empty() && text.contains("not pressed yet"), "{pressed} {asked:?} {text}");
+    // Words that commit something, none at all, or no answer: the user is asked.
+    for (says, word) in [(json!({"says": "Send"}), "Send"), (json!({"says": "Xóa"}), "Xóa"), (json!({"says": "Yes"}), "Yes"), (json!({"says": "Place order"}), "Place order"), (json!({"says": ""}), "the blue button"), (json!({"says": "→"}), "→"), (json!({}), "the blue button")] {
+        for yes in [false, true] {
+            let (pressed, asked, r, text) = go(vec![click(json!({})), click(says.clone())], yes);
+            assert_eq!((pressed, asked.len()), (yes as usize, 1), "{says} {yes} {text}");
+            assert!(asked[0].contains(word), "{says} {asked:?}");
+            assert!(!yes || r.outcome == Outcome::NeedsYou, "{says} {}", r.summary);
+        }
+    }
+    // Sent with a yes and nothing answered: it is not sent a second time.
+    let (pressed, asked, _, text) = play(vec![click(json!({"says": "Send"})), click(json!({"says": "Send"}))], true, true);
+    assert!(pressed == 1 && asked.len() == 1 && text.contains("was pressed before"), "{pressed} {asked:?} {text}");
+    // A field to type in and a context menu are no buttons.
+    for free in [json!({"for_typing": true}), json!({"button": "right"})] {
+        let (_, asked, _, text) = go(vec![click(free.clone())], false);
+        assert!(!text.contains("not pressed yet") && asked.is_empty(), "{free} {text}");
+    }
+    // Nothing here can read what a drag would drop where.
+    let drag = ("drag", json!({"label": "Ticket", "x": 300, "y": 800, "to_label": "the box", "to_x": 700, "to_y": 800}));
+    for yes in [false, true] {
+        let (moved, asked, _, text) = go(vec![drag.clone()], yes);
+        assert_eq!((moved, asked.len()), (yes as usize, 1), "{text}");
     }
 }
 

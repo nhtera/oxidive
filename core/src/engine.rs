@@ -2143,7 +2143,14 @@ impl Run<'_> {
                 }
                 // Not a field, a tick box or a row that only bears such a name.
                 let holds_state = matches!(role.as_str(), "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField" | "AXCheckBox" | "AXRadioButton" | "AXSwitch" | "AXPopUpButton" | "AXRow" | "AXHeading" | "AXTab");
-                let commits = !right && !typing && !holds_state && (a["commits"].as_bool() == Some(true) || self.commits(&[&label, &name]));
+                // Placed by the picture alone, only the planner can read this
+                // button: its own words decide, not a description like "the
+                // blue button".
+                let pictured = mode == Mode::Act && how == crate::target::BY_PICTURE && !right && !typing;
+                let says = a["says"].as_str().map(str::trim).filter(|_| pictured);
+                let says_commit = says.is_some_and(|s| safety::risky(s) || safety::plain_commit(s) || self.commits(&[s]));
+                let wordless = pictured && !says.is_some_and(|s| s.chars().any(char::is_alphanumeric));
+                let commits = !right && !typing && !holds_state && (a["commits"].as_bool() == Some(true) || self.commits(&[&label, &name]) || says_commit);
                 if mode == Mode::Act && self.repeats_commit(Some((x, y)), commits) {
                     return Ok(Next::Failed(self.not_again()));
                 }
@@ -2153,21 +2160,25 @@ impl Run<'_> {
                 if let Verdict::Refuse(why) = &verdict {
                     return Ok(self.refuse(&label, format!("I won't click {shown}: {why}"), format!("not clicked: {why}")));
                 }
-                if mode == Mode::Act && how == crate::target::BY_PICTURE && self.bypass() {
-                    // The planner alone can read this button: its own words
-                    // decide, not a description like "the blue button".
-                    let says = a["says"].as_str().map(str::trim);
-                    let risky = commits || self.task_commits() || matches!(verdict, Verdict::Hold(_)) || says.is_some_and(|s| safety::risky(s) || safety::plain_commit(s) || self.commits(&[s]));
-                    let wordless = !typing && !right && !says.is_some_and(|s| s.chars().any(char::is_alphanumeric));
+                let mut blind = blind;
+                if mode == Mode::Act && how == crate::target::BY_PICTURE {
+                    let bypass = self.bypass();
+                    let risky = says_commit || matches!(verdict, Verdict::Hold(_)) || (bypass && (commits || self.task_commits()));
                     if !risky && wordless && says.is_none() && !std::mem::replace(&mut self.asked_words, true) {
                         return Ok(Next::Failed(json!({"ok": false, "error": "not pressed yet: this page gives Oxidive no text to read. Look at the picture and send the click again with says: the exact words written on this button, or an empty text if it has none or you cannot read them. Give says with every click on this page."})));
                     }
-                    if risky || wordless {
-                        let shown = says.filter(|s| !s.is_empty()).map_or(shown, safety::short);
-                        entry["left_to_user"] = json!(shown);
-                        return Ok(self.left_to_user(&shown));
-                    }
                     self.asked_words = false;
+                    if risky || wordless {
+                        let shown = says.filter(|s| !s.is_empty()).map_or(shown.clone(), safety::short);
+                        if bypass {
+                            entry["left_to_user"] = json!(shown);
+                            return Ok(self.left_to_user(&shown));
+                        }
+                        blind = true;
+                        if verdict == Verdict::Free {
+                            verdict = Verdict::Hold(self.tell(&format!("Bấm “{shown}”? Trang này không cho tôi đọc chữ, nút này có thể gửi, xóa, đặt hàng hoặc trả tiền"), &format!("Click “{shown}”? This page gives me no text to read; the button may send, delete, order or pay")));
+                        }
+                    }
                 }
                 // After orders written for an AI were read on screen, sending,
                 // deleting or paying asks the user, even in bypass mode.
@@ -2372,6 +2383,10 @@ impl Run<'_> {
                 }
                 if let Verdict::Refuse(why) = &verdict {
                     return Ok(self.refuse(&from_label, format!("I won't drag that: {why}"), format!("not dragged: {why}")));
+                }
+                // Nothing here can read what would be dropped where: ask.
+                if mode == Mode::Act && by_picture && !self.bypass() && verdict == Verdict::Free {
+                    verdict = Verdict::Hold(caption.clone());
                 }
                 if mode == Mode::Act && by_picture && self.bypass() {
                     if self.task_commits() || matches!(verdict, Verdict::Hold(_)) {
