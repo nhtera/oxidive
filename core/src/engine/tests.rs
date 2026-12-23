@@ -969,6 +969,8 @@ fn wait_for_a_control_returns_when_it_is_there() {
     ];
     let (_, _, got) = run(script, Mode::Act, &mut d, nothing);
     assert!(got.iter().any(|v| v.to_string().contains("\"appeared\":\"Appearance\"")), "{got:?}");
+    // It was there all along, and the planner is told so.
+    assert!(got.iter().any(|v| v.to_string().contains("it showed already")), "{got:?}");
 }
 
 #[test]
@@ -3034,6 +3036,40 @@ fn the_same_right_click_on_questions_that_look_alike_is_not_stuck() {
     d.static_screen = true;
     let (r, _, _) = run(script(), Mode::Act, &mut d, nothing);
     assert!(r.outcome == Outcome::NeedsYou && r.summary.contains("three times and nothing changed"), "{}", r.summary);
+}
+
+#[test]
+fn a_wait_with_seconds_lasts_until_something_changes() {
+    let waits = |s: u64| vec![calls(&[("wait", json!({"seconds": s}))]), calls(&[("done", json!({"summary": "ok"}))]), calls(&[("done", json!({"summary": "ok"}))])];
+    let result = |ev: &[Event]| ev.iter().find_map(|e| if let Event::Step { entry } = e && entry["action"] == "wait" { Some(entry["result"].clone()) } else { None }).unwrap();
+    // A reply comes after a second: the wait ends then, not before.
+    let mut d = FakeDesktop::new();
+    d.static_screen = true;
+    // One such text shows already: a second one is news too.
+    d.elements.push(Element { role: "AXStaticText".into(), name: "Declined".into(), x: 100.0, y: 260.0, w: 90.0, h: 20.0, ..Default::default() });
+    let mut later = d.elements.clone();
+    later.push(Element { role: "AXStaticText".into(), name: "Declined".into(), x: 100.0, y: 300.0, w: 90.0, h: 20.0, ..Default::default() });
+    d.elements_after_hold = Some(later);
+    let shown = d.hold_shown.clone();
+    let once = std::sync::atomic::AtomicBool::new(false);
+    let (_, ev, _) = run(waits(20), Mode::Act, &mut d, |e, _| {
+        if matches!(e, Event::State { state: State::Settling, .. }) && !once.swap(true, Ordering::SeqCst) {
+            let shown = shown.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(2500));
+                shown.store(true, Ordering::SeqCst);
+            });
+        }
+    });
+    let r = result(&ev);
+    let s = r["waited_seconds"].as_f64().unwrap_or(0.0);
+    assert!(r["changed"] == true && (2.0..10.0).contains(&s), "{r}");
+    // Nothing comes: it lasts as long as asked and says so.
+    let mut d = FakeDesktop::new();
+    d.static_screen = true;
+    let (_, ev, _) = run(waits(3), Mode::Act, &mut d, nothing);
+    let r = result(&ev);
+    assert!(r["changed"] == false && r["waited_seconds"].as_f64().is_some_and(|s| s >= 2.9), "{r}");
 }
 
 #[test]

@@ -169,6 +169,16 @@ pub fn web_ready(web_link: bool) -> bool {
 /// The aim of a call that gives no point: off every screen.
 const NO_AIM: (f64, f64) = (-1.0, -1.0);
 
+/// The texts of these controls without their digits (a clock, a counter and
+/// "2 min ago" are no news), to tell whether something new shows. Each as
+/// often as it shows: a second "Open" is news.
+fn words_shown(els: &[Element]) -> Vec<String> {
+    let plain = |t: &str| t.chars().filter(|c| !c.is_ascii_digit()).collect::<String>().trim().to_string();
+    let mut words: Vec<String> = els.iter().flat_map(|e| [plain(&e.name), plain(&e.value)]).filter(|t| !t.is_empty()).collect();
+    words.sort_unstable();
+    words
+}
+
 /// The call with every number its tool asks for that came as text ("385")
 /// made a number, as some planners send them; None when there is none. Text
 /// where the tool asks for text stays text.
@@ -2869,6 +2879,7 @@ impl Run<'_> {
                 let limit = Duration::from_secs(a["seconds"].as_u64().unwrap_or(30).clamp(1, 120));
                 self.state(State::Settling, format!("Waiting for {}", safety::short(&want)));
                 let t = Instant::now();
+                let mut first = true;
                 while t.elapsed() < limit {
                     if self.ctl.stopped() {
                         return Ok(Next::End(Outcome::Stopped, "Stopped".into()));
@@ -2876,8 +2887,13 @@ impl Run<'_> {
                     let els = self.d.elements();
                     if els.iter().any(|e| match_score(&want, &e.name) > 0 || e.value.contains(&want)) {
                         self.cached = els;
-                        return Ok(Next::Ok(json!({"ok": true, "appeared": want, "after_seconds": round1(t.elapsed().as_secs_f64())})));
+                        let mut r = json!({"ok": true, "appeared": want, "after_seconds": round1(t.elapsed().as_secs_f64())});
+                        if first {
+                            r["note"] = json!("it showed already when the wait began: to wait for another one or for a change, call wait with seconds and no text");
+                        }
+                        return Ok(Next::Ok(r));
                     }
+                    first = false;
                     std::thread::sleep(Duration::from_millis(500));
                 }
                 Ok(Next::Ok(json!({"ok": false, "appeared": false, "note": format!("{want:?} did not appear in {} s", limit.as_secs())})))
@@ -2960,10 +2976,55 @@ impl Run<'_> {
                 if mode == Mode::DryRun {
                     return Ok(Next::Ok(json!({"ok": true, "dry_run": true})));
                 }
-                let (changed, settle) = self.act((-9999, -9999), self.policy, |_| Ok(()))?;
+                let t = Instant::now();
+                // What the planner last saw: something that came while it
+                // was thinking ends the wait at once.
+                let known = words_shown(&self.cached);
+                let (mut changed, settle) = self.act((-9999, -9999), self.policy, |_| Ok(()))?;
                 entry["settle_ms"] = json!(settle.round());
                         entry["reaction_ms"] = json!(self.last_reaction.map(|r| r.round()));
-                Ok(Next::Ok(json!({"ok": true, "screen_changed_percent": round1(changed)})))
+                let limit = Duration::from_secs(a["seconds"].as_u64().unwrap_or(0).min(120));
+                if self.game || limit.is_zero() {
+                    return Ok(Next::Ok(json!({"ok": true, "screen_changed_percent": round1(changed)})));
+                }
+                // With seconds given it lasts that long, or until a text in
+                // the app or a good part of its window is another one.
+                let start = self.last_before.take();
+                let mut seen = false;
+                loop {
+                    let els = self.d.elements();
+                    if words_shown(&els) != known {
+                        self.cached = els;
+                        seen = true;
+                    } else if let Some(b) = &start {
+                        let now = self.d.grab()?;
+                        // Only the app's own windows: a video elsewhere is
+                        // not what the wait is for.
+                        let app = self.d.front_app().unwrap_or_default();
+                        let sc = self.scale;
+                        seen = self.d.app_windows(&app).iter().any(|r| {
+                            let px = ((r[0].max(0.0) * sc) as usize, (r[1].max(0.0) * sc) as usize, (r[2] * sc) as usize, (r[3] * sc) as usize);
+                            vision::changed_in(b, &now, px) >= 0.03
+                        });
+                    }
+                    if seen {
+                        // Let it finish drawing before the next look.
+                        changed = changed.max(self.act((-9999, -9999), self.policy, |_| Ok(()))?.0);
+                        break;
+                    }
+                    if self.ctl.stopped() {
+                        return Ok(Next::End(Outcome::Stopped, "Stopped".into()));
+                    }
+                    if t.elapsed() >= limit || self.ctl.has_said() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(400).min(limit.saturating_sub(t.elapsed())));
+                }
+                let mut r = json!({"ok": true, "changed": seen, "waited_seconds": round1(t.elapsed().as_secs_f64()), "screen_changed_percent": round1(changed)});
+                if !seen {
+                    r["note"] = json!("nothing new showed in that time; if the request depends on something still to come, wait again");
+                }
+                Ok(Next::Ok(r))
             }
             "done" => {
                 let summary = a["summary"].as_str().unwrap_or("").to_string();
