@@ -15,6 +15,7 @@ use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Se
 use crate::desktop::Desktop;
 
 mod nav;
+pub mod read;
 mod view;
 use crate::target::Element;
 use crate::vision::Frame;
@@ -27,6 +28,8 @@ pub struct MacDesktop {
     bar: Option<CFType>,
     heads: Vec<CFType>,
     guard: Guard,
+    /// The front window's picture, for `picture_texts`.
+    picture: read::Picture,
 }
 
 pub fn accessibility_trusted() -> bool {
@@ -43,7 +46,7 @@ impl MacDesktop {
     pub fn open() -> Result<Self> {
         let monitor = xcap::Monitor::all()?.into_iter().find(|m| m.is_primary().unwrap_or(false)).context("no primary monitor")?;
         let enigo = Enigo::new(&Settings::default()).map_err(|e| anyhow!("input: {e}"))?;
-        Ok(Self { monitor, enigo, bar: None, heads: Vec::new(), guard: Guard::from_env() })
+        Ok(Self { monitor, enigo, bar: None, heads: Vec::new(), guard: Guard::from_env(), picture: Default::default() })
     }
 }
 
@@ -135,6 +138,30 @@ impl Desktop for MacDesktop {
             walk_app(app.as_CFTypeRef() as AXUIElementRef, &mut out);
         }
         out
+    }
+
+    fn picture_texts(&mut self, excluded: &[String]) -> Vec<String> {
+        let screen = self.points();
+        front_pid().ok().and_then(|pid| self.picture.texts(pid, screen, excluded)).unwrap_or_default()
+    }
+
+    fn watcher(&mut self, excluded: Vec<String>) -> Option<crate::watch::Reader> {
+        let screen = self.points();
+        let mut picture = read::Picture::default();
+        Some(Box::new(move || {
+            let pid = front_pid().ok()?;
+            let app = unsafe { CFType::wrap_under_create_rule(AXUIElementCreateApplication(pid) as CFTypeRef) };
+            let name = unsafe { string_attr(app.as_CFTypeRef() as AXUIElementRef, "AXTitle") };
+            if crate::safety::is_excluded(&name, &excluded) {
+                return None;
+            }
+            let elements = ax_snapshot(pid).elements;
+            let mut texts = crate::watch::texts(&elements, screen);
+            if crate::watch::poor(&elements) {
+                texts.extend(picture.texts(pid, screen, &excluded).unwrap_or_default().into_iter().map(|t| (t, true)));
+            }
+            Some(texts)
+        }))
     }
 
     fn window_elements(&mut self) -> Vec<Element> {

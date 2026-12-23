@@ -105,6 +105,32 @@ fn password_fields_are_refused_and_a_second_refusal_asks_the_user() {
 }
 
 #[test]
+fn what_showed_only_while_the_planner_thought_is_told_with_the_next_look() {
+    let mut d = FakeDesktop::new();
+    d.passing = Some(vec![(300, 900, "Lan orders 2 teas".into()), (1000, 60_000, "Counter open".into())]);
+    let wait = |s: &str| calls(&[("wait", json!({"seconds": 1, "saw": s}))]);
+    let script = vec![wait("table 4 is free"), wait("nothing new"), wait("nothing new"), calls(&[("done", json!({"summary": "ok"}))])];
+    let slow = |e: &Event, _: &Control| if matches!(e, Event::Step { .. }) { std::thread::sleep(Duration::from_millis(900)) };
+    let (r, _, got) = run(script, Mode::Act, &mut d, slow);
+    assert_eq!(r.outcome, Outcome::Done, "{}", r.summary);
+    let told: Vec<&Value> = got.iter().filter(|v| v.to_string().contains("between_looks_note")).collect();
+    assert_eq!(told.len(), 1, "once: {told:?}");
+    let t = told[0].to_string();
+    assert!(t.contains("Lan orders 2 teas") && t.contains("\"from\":\"screen\"") && !t.contains("Counter open"), "{t}");
+}
+
+#[test]
+fn the_same_click_twice_in_a_reply_runs_once_when_the_page_changed() {
+    for (still, clicks) in [(false, 1), (true, 3)] {
+        let mut d = FakeDesktop::new();
+        d.static_screen = still;
+        let script = vec![calls(&[click("Wi-Fi", at(100.0, 155.0)), click("Wi-Fi", at(100.0, 155.0)), click("Wi-Fi", at(100.0, 155.0))]), calls(&[("done", json!({"summary": "ok"}))])];
+        run(script, Mode::Act, &mut d, nothing);
+        assert_eq!(d.clicks.len(), clicks);
+    }
+}
+
+#[test]
 fn a_wrong_named_target_is_refused_and_the_batch_is_dropped() {
     let mut d = FakeDesktop::new();
     d.elements.retain(|e| e.name != "Wi-Fi");

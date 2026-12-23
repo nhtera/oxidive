@@ -232,6 +232,16 @@ pub trait Desktop {
     fn select_field(&mut self) -> Result<bool> {
         Ok(false)
     }
+    /// Texts read from the picture itself, for a page that Accessibility says
+    /// nothing about. Empty: not read here.
+    fn picture_texts(&mut self, _excluded: &[String]) -> Vec<String> {
+        Vec::new()
+    }
+    /// Reads the front window's texts from a thread of its own (`watch.rs`).
+    /// `excluded` apps are not read. None: this desktop can't be watched.
+    fn watcher(&mut self, _excluded: Vec<String>) -> Option<crate::watch::Reader> {
+        None
+    }
     fn elements_near(&mut self, _x: f64, _y: f64) -> Vec<Element> {
         self.elements()
     }
