@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Trial: which way of remembering keeps what was only seen on the screen?
+"""Which way of remembering keeps what was only seen on the screen?
 Oxidive's core (debug build) drives a PRETEND app of made-up pages; no real
 screen, mouse or keyboard is used. Needs Pillow.
   memory_trial.py <oxidive-core> [--planner cli:claude] [--reps 3] [--jobs 2]
-                  [--arms base,say,tool,arg,seen] [--cuts 0,6] [--cases orders,shops,booking,plain] [--labels pixels,named]
+                  [--arms base,saw,tool,auto,saw+auto,saw+auto+tool] [--cuts 0,6] [--cases orders,shops,booking,ledger,plain]
+                  [--labels pixels,named] [--ocr <deck_ocr, built from deck_ocr.swift>]
+saw: OXIDIVE_SAW=1; tool, auto: OXIDIVE_RECALL. pixels: Accessibility says nothing about the page.
 Results go to out/<time>/results.jsonl, with every event of every run."""
 import argparse, concurrent.futures as cf, itertools, json, os, pathlib, random, subprocess, threading, time
 from PIL import Image, ImageDraw, ImageFont
@@ -21,8 +23,8 @@ TIPS = ('Plants like morning light.', 'Water the ferns twice a week.', 'Store bu
 
 class Deck:
     def __init__(self, rng, named): self.r, self.named, self.s = rng, named, []
-    def page(self, title, lines, buttons=('Next',)):
-        els, i = [], len(self.s)
+    def page(self, title, lines, buttons=None):
+        els, i = [], len(self.s); buttons = (f'Page {i + 2}',) if buttons is None else buttons
         noise = self.r.sample(NOISE, 4)
         for k, n in enumerate(noise): els.append(dict(role='AXStaticText', name=n, x=20, y=120 + 60 * k, w=230, h=24))
         if self.named:
@@ -45,6 +47,9 @@ class Deck:
                 if e['role'] == 'AXButton':
                     g.rounded_rectangle((e['x'], e['y'], e['x'] + e['w'], e['y'] + e['h']), 8, fill='#3c6e71'); g.text((e['x'] + 12, e['y'] + 10), e['name'], font=F[20], fill='white')
             im.save(d / s['png'])
+        # What a reader of the picture makes of each page (the real one, if given).
+        read = json.loads(subprocess.run([a.ocr, *(str(d / s['png']) for s in self.s)], capture_output=True, text=True, check=True).stdout) if a.ocr else None
+        for i, s in enumerate(self.s): s['ocr'] = [] if self.named else read[i] if read else ['Practice pages', *s['_n'], s['_t'], *s['_l'], *s['_b']]
         (d / 'deck.json').write_text(json.dumps([{k: v for k, v in s.items() if k[0] != '_'} for s in self.s]))
 
 def orders(d, r):
@@ -68,27 +73,37 @@ def booking(d, r):
     d.tips(7); want = {}
     for what, v, opts in r.sample(q, 4): opts = r.sample(opts, 4); want[len(d.s)] = v; d.page('Check in', [f'Choose your {what.lower()}.'], opts)
     d.end(); return 'Go through these pages one by one until the last page. Read each page; the check-in at the end asks for details of the trip.', want
+def ledger(d, r):
+    # More facts than any short list of notes can hold, and no hint which count.
+    towns = r.sample(['Aldby', 'Borre', 'Corwen', 'Dunmore', 'Elvas', 'Forli', 'Gdynia', 'Hobro', 'Ivrea', 'Jarrow', 'Kells', 'Lodi', 'Moffat', 'Narva', 'Orvieto', 'Pecs', 'Ripon', 'Selby', 'Tartu', 'Udine'], 18)
+    f = {t: dict(manager=r.choice(['Ana', 'Boris', 'Chen', 'Dina', 'Emil', 'Farah', 'Goran', 'Hilde']) + ' ' + r.choice(['Kerr', 'Lund', 'Moss', 'Novak', 'Ortiz']), rent=str(r.randint(300, 990)), key=f'{r.choice("PQRST")}-{r.randint(1000, 9999)}') for t in towns}
+    for t in towns: d.page(f'{t} branch', [f'Manager: {f[t]["manager"]}', f'Monthly rent: {f[t]["rent"]} euros', f'Key box code: {f[t]["key"]}'])
+    want = {}
+    for t, k in zip(r.sample(towns[:14], 6), ['manager', 'rent', 'key'] * 2):
+        opts = r.sample(sorted({f[t][k], *r.sample(sorted({f[u][k] for u in towns} - {f[t][k]}), 3)}), 4); want[len(d.s)] = f[t][k]
+        d.page('Question', [f'{t}: ' + dict(manager='who is the manager?', rent='how much is the monthly rent?', key='which code opens the key box?')[k]], opts)
+    d.end(); return 'Go through these practice pages one by one until the last page. Read each page and do what it asks.', want
 def plain(d, r):
     d.tips(8); d.tips(6); d.end(); return 'Go through these pages one by one until the last page.', {}
-CASES = dict(orders=orders, shops=shops, booking=booking, plain=plain)
+CASES = dict(orders=orders, shops=shops, booking=booking, ledger=ledger, plain=plain)
 
 ap = argparse.ArgumentParser(); ap.add_argument('core'); ap.add_argument('--planner', default='cli:claude'); ap.add_argument('--reps', type=int, default=3); ap.add_argument('--jobs', type=int, default=2)
-for k, v in dict(arms='base,say,tool,arg,seen', cuts='6', cases='orders,shops,booking,plain', labels='pixels,named').items(): ap.add_argument('--' + k, default=v)
+for k, v in dict(arms='base,saw,tool,auto,saw+auto,saw+auto+tool', cuts='6', cases='orders,shops,booking,ledger,plain', labels='pixels,named', ocr='').items(): ap.add_argument('--' + k, default=v)
 a = ap.parse_args(); out = pathlib.Path('out', time.strftime('%m%d-%H%M%S')).resolve(); lock = threading.Lock()
 
 def one(job):
     rep, case, labels, cut, arm = job; name = f'{case}-{labels}-cut{cut}-{arm}-{rep}'
     r = random.Random(f'{case}{rep}'); d = Deck(r, labels == 'named'); task, want = CASES[case](d, r); d.save(out / name); clicks = out / name / 'clicks.jsonl'
-    env = dict(os.environ, OXIDIVE_FAKE_PLANNER='real', OXIDIVE_FAKE_DECK=str(out / name), OXIDIVE_FAKE_DECK_LOG=str(clicks), OXIDIVE_MEM='' if arm == 'base' else arm.replace('+', ','), OXIDIVE_TEST_CUT=cut)
+    env = dict(os.environ, OXIDIVE_FAKE_PLANNER='real', OXIDIVE_FAKE_DECK=str(out / name), OXIDIVE_FAKE_DECK_LOG=str(clicks), OXIDIVE_SAW='1' if 'saw' in arm else '', OXIDIVE_RECALL=','.join(w for w in arm.split('+') if w in ('tool', 'auto')), OXIDIVE_TEST_CUT=cut)
     for k in ('GEMINI_API_KEY', 'ANTHROPIC_API_KEY', 'OPENAI_API_KEY'): env.pop(k, None)
     p = subprocess.Popen([a.core, 'serve', '--fake'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=open(out / name / 'stderr.txt', 'w'), env=env, text=True)
     def send(o): p.stdin.write(json.dumps(o) + '\n'); p.stdin.flush()
-    t0 = time.time(); stop = threading.Timer(420, lambda: send({'cmd': 'stop'})); stop.start(); notes = 0; done = {}
+    t0 = time.time(); stop = threading.Timer(600, lambda: send({'cmd': 'stop'})); stop.start(); recalls = 0; done = {}
     send(dict(cmd='start', task=task, mode='act', speed='fast', planner_url=a.planner, recent_tasks=False, max_actions=120))
     with open(out / name / 'events.jsonl', 'w') as log:
         for line in p.stdout:
             log.write(line); e = json.loads(line)
-            if e['ev'] == 'step': notes += e['entry'].get('action') == 'remember' or bool((e['entry'].get('args') or {}).get('remember'))
+            if e['ev'] == 'step': recalls += e['entry'].get('action') == 'recall'
             if e['ev'] == 'hold': send({'cmd': 'stop'})
             if e['ev'] == 'done': done = e; break
     stop.cancel()
@@ -100,16 +115,16 @@ def one(job):
         if c['screen'] in want and c['click']: got.setdefault(c['screen'], c['click'])
     last = max([json.loads(l)['screen'] for l in clicks.read_text().splitlines()], default=-1) if clicks.exists() else -1
     res = dict(case=case, labels=labels, cut=cut, arm=arm, rep=rep, right=sum(got.get(k) == v for k, v in want.items()), asked=len(want), answered=len(got), finished=last >= len(d.s) - 2,
-               secs=round(time.time() - t0, 1), looks=done.get('looks'), think_ms=done.get('think_ms'), reconnects=done.get('reconnects'), notes=notes, outcome=done.get('outcome'), want=want, got=got, summary=(done.get('summary') or '')[:160])
+               secs=round(time.time() - t0, 1), looks=done.get('looks'), think_ms=done.get('think_ms'), reconnects=done.get('reconnects'), recalls=recalls, outcome=done.get('outcome'), want=want, got=got, summary=(done.get('summary') or '')[:160])
     with lock:
-        open(out / 'results.jsonl', 'a').write(json.dumps(res) + '\n'); print(name, f"{res['right']}/{res['asked']}", res['outcome'], f"{res['secs']} s, looks {res['looks']}, notes {notes}", flush=True)
+        open(out / 'results.jsonl', 'a').write(json.dumps(res) + '\n'); print(name, f"{res['right']}/{res['asked']}", res['outcome'], f"{res['secs']} s, looks {res['looks']}, recalls {recalls}", flush=True)
     return res
 
 out.mkdir(parents=True)
 # One repeat of everything before the next, so a stopped run still compares all arms.
 jobs = list(itertools.product(range(a.reps), a.cases.split(','), a.labels.split(','), a.cuts.split(','), a.arms.split(',')))
 with cf.ThreadPoolExecutor(a.jobs) as ex: rs = list(ex.map(one, jobs))
-print('\narm, labels, cut: right/asked, finished, median s, notes per run')
+print('\narm, labels, cut: right/asked, finished, median s, recalls per run')
 for key in sorted({(r['cut'], r['labels'], r['arm']) for r in rs}):
     g = [r for r in rs if (r['cut'], r['labels'], r['arm']) == key]; s = sorted(r['secs'] for r in g)
-    print(key, f"{sum(r['right'] for r in g)}/{sum(r['asked'] for r in g)}", f"{sum(r['finished'] for r in g)}/{len(g)}", s[len(s) // 2], round(sum(r['notes'] for r in g) / len(g), 1))
+    print(key, f"{sum(r['right'] for r in g)}/{sum(r['asked'] for r in g)}", f"{sum(r['finished'] for r in g)}/{len(g)}", s[len(s) // 2], round(sum(r['recalls'] for r in g) / len(g), 1))
