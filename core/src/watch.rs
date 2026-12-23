@@ -22,56 +22,117 @@ const COUNTS: usize = 3;
 /// Texts held while the planner is silent for long.
 const HELD: usize = 400;
 
+/// A text and whether it was read from the picture: such a reading may differ
+/// by a letter from the one before.
+pub type Text = (String, bool);
+
 /// Reads the texts in the front window now; None when it must not be read
 /// (a password manager) or there is nothing to read.
-pub type Reader = Box<dyn FnMut() -> Option<Vec<String>> + Send>;
+pub type Reader = Box<dyn FnMut() -> Option<Vec<Text>> + Send>;
+
+/// How long to wait after a reading that took this long.
+pub fn pause(took: Duration) -> Duration {
+    EVERY.saturating_sub(took).max(took * 3)
+}
 
 pub fn on() -> bool {
     std::env::var("OXIDIVE_WATCH").is_ok_and(|v| v == "1")
 }
 
+/// Whether two readings of a picture are of the same text: the same digits,
+/// and at most one letter in ten read differently.
+fn same(a: &str, b: &str) -> bool {
+    let plain = |t: &str| crate::record::fold(t).chars().filter(|c| c.is_alphanumeric()).collect::<Vec<char>>();
+    let digits = |t: &[char]| t.iter().filter(|c| c.is_ascii_digit()).collect::<String>();
+    let (a, b) = (plain(a), plain(b));
+    if a == b {
+        return true;
+    }
+    let room = a.len().max(b.len()) / 10;
+    if a.len().abs_diff(b.len()) > room || digits(&a) != digits(&b) {
+        return false;
+    }
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, x) in a.iter().enumerate() {
+        let mut corner = std::mem::replace(&mut row[0], i + 1);
+        for (j, y) in b.iter().enumerate() {
+            let cost = (corner + usize::from(x != y)).min(row[j] + 1).min(row[j + 1] + 1);
+            corner = std::mem::replace(&mut row[j + 1], cost);
+        }
+    }
+    row[b.len()] <= room
+}
+
+/// The texts on the screen at one moment.
+#[derive(Default)]
+struct Shown {
+    exact: HashSet<String>,
+    read: Vec<String>,
+}
+
+impl Shown {
+    fn of(texts: Vec<Text>) -> Self {
+        let mut s = Self::default();
+        for (t, read) in texts {
+            if read {
+                s.read.push(t);
+            } else {
+                s.exact.insert(t);
+            }
+        }
+        s
+    }
+    fn has(&self, t: &Text) -> bool {
+        self.exact.contains(&t.0) || self.read.iter().any(|r| *r == t.0 || (t.1 && same(r, &t.0))) || (t.1 && self.exact.iter().any(|e| same(e, &t.0)))
+    }
+    fn all(&self) -> impl Iterator<Item = &String> {
+        self.exact.iter().chain(&self.read)
+    }
+}
+
 #[derive(Default)]
 struct Seen {
-    /// On the screen at the last look.
-    known: HashSet<String>,
+    /// On the screen at the last look, and at the last reading before it.
+    known: [Shown; 2],
     /// Came up since, oldest first, and when.
-    came: Vec<(Instant, String)>,
+    came: Vec<(Instant, Text)>,
     /// On the screen at the last reading.
-    here: HashSet<String>,
+    here: Shown,
 }
 
 impl Seen {
-    fn read(&mut self, at: Instant, texts: Vec<String>) {
-        self.here = texts.iter().cloned().collect();
-        for t in texts {
-            if !self.known.contains(&t) && !self.came.iter().any(|c| c.1 == t) {
-                self.came.push((at, t));
+    fn read(&mut self, at: Instant, texts: Vec<Text>) {
+        for t in &texts {
+            if !self.known.iter().any(|k| k.has(t)) && !self.came.iter().any(|(_, c)| c.0 == t.0 || (c.1 && t.1 && same(&c.0, &t.0))) {
+                self.came.push((at, t.clone()));
             }
         }
         let over = self.came.len().saturating_sub(HELD);
         self.came.drain(..over);
+        self.here = Shown::of(texts);
     }
 
     /// The planner looks now and sees `texts`: what it missed, as one line
     /// per moment, oldest first.
-    fn looked(&mut self, texts: Vec<String>) -> Vec<(Instant, String)> {
-        let now: HashSet<String> = texts.into_iter().collect();
-        let mut gone: Vec<(Instant, String)> = std::mem::take(&mut self.came);
+    fn looked(&mut self, texts: Vec<Text>) -> Vec<(Instant, String)> {
+        let now = Shown::of(texts);
+        let here = std::mem::take(&mut self.here);
+        let mut gone = std::mem::take(&mut self.came);
         // A text that grew letter by letter is told by its last state.
-        let shown: Vec<String> = now.iter().chain(&self.here).chain(gone.iter().map(|g| &g.1)).cloned().collect();
-        gone.retain(|(_, t)| !now.contains(t) && !self.here.contains(t) && !shown.iter().any(|s| s.len() > t.len() && s.starts_with(t.as_str())));
+        let all: Vec<String> = now.all().chain(here.all()).chain(gone.iter().map(|(_, t)| &t.0)).cloned().collect();
+        gone.retain(|(_, t)| !now.has(t) && !here.has(t) && !all.iter().any(|s| s.len() > t.0.len() && s.starts_with(t.0.as_str())));
         let shape = |t: &str| t.chars().map(|c| if c.is_ascii_digit() { '0' } else { c }).collect::<String>().replace("00", "0");
         let mut newer: Vec<String> = Vec::new();
         gone.reverse();
         gone.retain(|(_, t)| {
-            let s = shape(t);
+            let s = shape(&t.0);
             newer.push(s.clone());
             !s.contains('0') || newer.iter().filter(|n| **n == s).count() <= COUNTS
         });
         gone.reverse();
-        self.known = now.into_iter().chain(self.here.iter().cloned()).collect();
+        self.known = [now, here];
         let mut out: Vec<(Instant, String)> = Vec::new();
-        for (at, t) in gone {
+        for (at, (t, _)) in gone {
             match out.last_mut() {
                 Some((a, line)) if *a == at => {
                     if line.chars().count() + t.chars().count() + 3 <= MOMENT {
@@ -86,10 +147,22 @@ impl Seen {
     }
 }
 
+/// Whether Accessibility says so little about the window that its picture
+/// must be read as well: a canvas, a game, a remote desktop, a video.
+pub fn poor(elements: &[crate::target::Element]) -> bool {
+    let mut said: HashSet<&str> = HashSet::new();
+    for e in elements {
+        if matches!(e.role.as_str(), "AXStaticText" | "AXHeading" | "AXLink" | "AXCell" | "AXRow" | "AXTextArea") && !e.name.trim().is_empty() {
+            said.insert(&e.name);
+        }
+    }
+    said.len() < 8
+}
+
 /// Names as the watcher compares them: one line each, short, without the
 /// single letters and signs that a list is full of.
-pub fn texts<'a>(elements: impl IntoIterator<Item = &'a crate::target::Element>, screen: (f64, f64)) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
+pub fn texts<'a>(elements: impl IntoIterator<Item = &'a crate::target::Element>, screen: (f64, f64)) -> Vec<Text> {
+    let mut out: Vec<Text> = Vec::new();
     for e in elements {
         let (x, y) = e.center();
         let seen = x >= 0.0 && y >= 0.0 && x <= screen.0 && y <= screen.1 && e.w >= 4.0 && e.h >= 4.0;
@@ -98,7 +171,7 @@ pub fn texts<'a>(elements: impl IntoIterator<Item = &'a crate::target::Element>,
         }
         let t = crate::notebook::line(&e.name, TEXT);
         if t.chars().any(|c| c.is_ascii_digit()) || t.chars().filter(|c| c.is_alphanumeric()).count() > 1 {
-            out.push(t);
+            out.push((t, false));
         }
     }
     out
@@ -112,8 +185,8 @@ pub struct Watcher {
 
 impl Watcher {
     /// `texts`: what the first look sees.
-    pub fn start(mut read: Reader, texts: Vec<String>) -> Self {
-        let seen = Arc::new(Mutex::new(Seen { known: texts.into_iter().collect(), ..Default::default() }));
+    pub fn start(mut read: Reader, texts: Vec<Text>) -> Self {
+        let seen = Arc::new(Mutex::new(Seen { known: [Shown::of(texts), Shown::default()], ..Default::default() }));
         let stop = Arc::new(AtomicBool::new(false));
         let (s, end) = (seen.clone(), stop.clone());
         std::thread::spawn(move || {
@@ -124,13 +197,13 @@ impl Watcher {
                 {
                     s.read(t, texts);
                 }
-                std::thread::sleep(EVERY.saturating_sub(t.elapsed()).max(t.elapsed() * 3));
+                std::thread::sleep(pause(t.elapsed()));
             }
         });
         Self { seen, stop }
     }
 
-    pub fn looked(&self, texts: Vec<String>) -> Vec<(Instant, String)> {
+    pub fn looked(&self, texts: Vec<Text>) -> Vec<(Instant, String)> {
         self.seen.lock().map(|mut s| s.looked(texts)).unwrap_or_default()
     }
 }
@@ -145,8 +218,8 @@ impl Drop for Watcher {
 mod tests {
     use super::*;
 
-    fn v(t: &[&str]) -> Vec<String> {
-        t.iter().map(|s| s.to_string()).collect()
+    fn v(t: &[&str]) -> Vec<Text> {
+        t.iter().map(|s| (s.to_string(), false)).collect()
     }
 
     fn lines(s: &mut Seen, look: &[&str]) -> Vec<String> {
@@ -155,7 +228,7 @@ mod tests {
 
     #[test]
     fn only_what_came_and_went_is_told_and_once() {
-        let mut s = Seen { known: v(&["Shop", "Next"]).into_iter().collect(), ..Default::default() };
+        let mut s = Seen { known: [Shown::of(v(&["Shop", "Next"])), Shown::default()], ..Default::default() };
         let t = Instant::now();
         s.read(t, v(&["Shop", "Next", "Lan: 2 teas", "Table 4"]));
         s.read(t + EVERY, v(&["Shop", "Order saved"]));
@@ -172,12 +245,25 @@ mod tests {
         let mut s = Seen::default();
         let t = Instant::now();
         for (i, l) in ["Meet", "Meet at", "Meet at 5"].iter().enumerate() {
-            s.read(t + EVERY * i as u32, vec![l.to_string(), format!("0:{:02}", 40 + i)]);
+            s.read(t + EVERY * i as u32, v(&[l, &format!("0:{:02}", 40 + i)]));
         }
         for i in 3..9 {
-            s.read(t + EVERY * i, vec![format!("0:{}", 40 + i)]);
+            s.read(t + EVERY * i, v(&[&format!("0:{}", 40 + i)]));
         }
         assert_eq!(lines(&mut s, &["Shop"]), ["Meet at 5", "0:45", "0:46", "0:47"]);
+    }
+
+    #[test]
+    fn a_letter_read_differently_is_not_a_new_text_but_a_digit_is() {
+        let read = |t: &str| vec![(t.to_string(), true)];
+        let mut s = Seen { known: [Shown::of(read("Đơn hàng của Lan ở bàn 4")), Shown::default()], ..Default::default() };
+        let t = Instant::now();
+        s.read(t, read("Don hàng cúa Lan ở bàn 4"));
+        s.read(t + EVERY, read("Đơn hàng của Lan ở bàn 5"));
+        s.read(t + EVERY * 2, read("Đơn hàng cua Lan ở bàn 5"));
+        s.read(t + EVERY * 3, Vec::new());
+        assert_eq!(lines(&mut s, &["Shop"]), ["Đơn hàng của Lan ở bàn 5"]);
+        assert!(!same("Lan", "Lam") && !same("Gate A12", "Gate A13"));
     }
 
     #[test]

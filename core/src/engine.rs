@@ -3785,11 +3785,17 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
             ctx["notes_for_this_app"] = json!(notes.join(" "));
         }
         self.web_context(&mut ctx);
-        if crate::record::on("tool") || crate::record::on("auto") {
-            let mut texts = crate::watch::texts(&self.cached, self.points);
-            texts.extend(self.d.picture_texts());
+        let recalls = crate::record::on("tool") || crate::record::on("auto");
+        let mut texts = Vec::new();
+        if private.is_none() && (recalls || crate::watch::on()) {
+            texts = crate::watch::texts(&self.cached, self.points);
+            if crate::watch::poor(&self.cached) {
+                texts.extend(self.d.picture_texts(&self.cfg.excluded_apps).into_iter().map(|t| (t, true)));
+            }
+        }
+        if recalls {
             let place = self.d.window_title().unwrap_or_default();
-            self.record.look(self.t.looks, &place, texts);
+            self.record.look(self.t.looks, &place, texts.iter().map(|t| t.0.clone()).collect());
             if crate::record::on("auto") {
                 let earlier = self.record.related(self.t.looks, 2);
                 if !earlier.is_empty() {
@@ -3798,11 +3804,12 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
                 }
             }
         }
-        self.watch_on();
+        self.watch_on(texts);
         let between = self.ctl.take_between();
         if !between.is_empty() {
             for t in between.iter().filter_map(|b| b["text"].as_str()) {
                 self.heard_there(t);
+                self.record.passed(t);
             }
             ctx["between_looks"] = json!(between);
             ctx["between_looks_note"] = json!(crate::between::NOTE);
@@ -3822,12 +3829,11 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
     /// At a look: what showed only since the last one, and the watching for
     /// the next one. Private mode shares one app only, which may not be the
     /// one in front; a game's own loop looks far more often.
-    fn watch_on(&mut self) {
+    fn watch_on(&mut self, texts: Vec<crate::watch::Text>) {
         if !crate::watch::on() || self.cfg.mode != Mode::Act || self.game || self.private().is_some() {
             self.watcher = None;
             return;
         }
-        let texts = crate::watch::texts(&self.cached, self.points);
         let Some(w) = &self.watcher else {
             self.watcher = self.d.watcher(self.cfg.excluded_apps.clone()).map(|r| crate::watch::Watcher::start(r, texts));
             return;

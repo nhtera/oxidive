@@ -1332,6 +1332,46 @@ fn ax_bench(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// What watching the front window between looks costs and catches: reads it
+/// as a task would for `--secs`, and prints each text with when it was first
+/// and last there.
+#[cfg(target_os = "macos")]
+fn watch_bench(args: &[String]) -> Result<()> {
+    use std::time::{Duration, Instant};
+    let secs: u64 = arg(args, "--secs").and_then(|v| v.parse().ok()).unwrap_or(60);
+    // CPU seconds used so far by a process, from ps ("0:01.23").
+    let cpu = |pid: &str| -> f64 {
+        let out = std::process::Command::new("/bin/ps").args(["-o", "time=", "-p", pid]).output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+        out.split(':').fold(0.0, |a, p| a * 60.0 + p.parse::<f64>().unwrap_or(0.0))
+    };
+    let me = std::process::id().to_string();
+    let mut d = open_desktop(false)?;
+    let app = d.front_app().unwrap_or_default();
+    let mut read = d.watcher(Vec::new()).context("nothing to watch")?;
+    // The first reading loads macOS's text model: measured apart.
+    let t = Instant::now();
+    let first = read().map_or(0, |t| t.len());
+    let first_ms = t.elapsed().as_secs_f64() * 1e3;
+    let (c0, t0) = (cpu(&me), Instant::now());
+    let mut seen: std::collections::BTreeMap<String, (u64, u64)> = Default::default();
+    let mut ms: Vec<f64> = Vec::new();
+    while t0.elapsed() < Duration::from_secs(secs) {
+        let t = Instant::now();
+        let at = t0.elapsed().as_millis() as u64;
+        for (text, _) in read().unwrap_or_default() {
+            seen.entry(text).or_insert((at, at)).1 = at;
+        }
+        let took = t.elapsed();
+        ms.push(took.as_secs_f64() * 1e3);
+        std::thread::sleep(oxidive_core::watch::pause(took));
+    }
+    let wall = t0.elapsed().as_secs_f64();
+    ms.sort_by(f64::total_cmp);
+    println!("{}", json!({"app": app, "first_texts": first, "first_ms": first_ms, "readings": ms.len(), "read_ms_median": ms[ms.len() / 2], "read_ms_most": ms.last(),
+        "cpu_percent": (cpu(&me) - c0) / wall * 100.0, "seen": seen}));
+    Ok(())
+}
+
 /// Rival idea 3, measured without input: how often the screen changes in
 /// the time a planner thinks, as a whole, as a window list, and around the
 /// front app's controls (where a planned click would land).
@@ -1409,6 +1449,8 @@ fn main() -> Result<()> {
         Some("ax-multi-bench") => ax_multi_bench(&args),
         #[cfg(target_os = "macos")]
         Some("hit-bench") => hit_bench(&args),
+        #[cfg(target_os = "macos")]
+        Some("watch-bench") => watch_bench(&args),
         #[cfg(target_os = "macos")]
         Some("stale-bench") => stale_bench(&args),
         // The resident Chrome link holder (started by the first user of the link).

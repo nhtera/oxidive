@@ -35,15 +35,19 @@ pub struct Record {
 
 /// A text's words, without accents and case: "Tổng: 45.000" is tong, 45.000.
 fn words(t: &str) -> HashSet<String> {
-    let plain: String = t.chars().flat_map(char::to_lowercase).map(fold).collect();
-    plain
+    fold(t)
         .split(|c: char| !(c.is_alphanumeric() || matches!(c, '.' | ',' | ':' | '-')))
         .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).trim_end_matches('s').to_string())
         .filter(|w| w.chars().count() > 1 || w.chars().any(|c| c.is_ascii_digit()))
         .collect()
 }
 
-fn fold(c: char) -> char {
+/// Lower case, without accents.
+pub fn fold(t: &str) -> String {
+    t.chars().flat_map(char::to_lowercase).map(bare).collect()
+}
+
+fn bare(c: char) -> char {
     const OF: [(&str, char); 7] = [
         ("àáảãạăằắẳẵặâầấẩẫậäå", 'a'),
         ("èéẻẽẹêềếểễệë", 'e'),
@@ -74,6 +78,15 @@ impl Record {
         self.screens.push(Screen { look, at: Instant::now(), place: crate::notebook::line(place, 60), texts: new, words });
         while self.size > HELD && self.screens.len() > 1 {
             self.size -= self.screens.remove(0).texts.iter().map(String::len).sum::<usize>();
+        }
+    }
+
+    /// A text that showed only between two looks.
+    pub fn passed(&mut self, text: &str) {
+        if let Some(s) = self.screens.last_mut().filter(|_| !crate::safety::injection_text(text)) {
+            self.size += text.len();
+            s.words.push(words(text));
+            s.texts.push(text.to_string());
         }
     }
 

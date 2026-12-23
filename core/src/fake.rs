@@ -326,7 +326,7 @@ impl Desktop for FakeDesktop {
     fn points(&self) -> (f64, f64) {
         (self.size.0 as f64, self.size.1 as f64)
     }
-    fn picture_texts(&mut self) -> Vec<String> {
+    fn picture_texts(&mut self, _excluded: &[String]) -> Vec<String> {
         self.deck.as_ref().and_then(|d| d.screens[d.at]["ocr"].as_array().cloned()).into_iter().flatten().filter_map(|t| t.as_str().map(str::to_string)).collect()
     }
     fn elements(&mut self) -> Vec<Element> {
