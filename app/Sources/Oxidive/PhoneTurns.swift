@@ -51,3 +51,26 @@ final class PhoneTurns {
         }
     }
 }
+
+/// How much was said into a phone and how loud, for the log. Never the words.
+struct PhoneSound {
+    static let rate = 16000
+    private var samples = 0, squares = 0.0, peak = 0
+
+    mutating func add(_ pcm: Data) {
+        pcm.withUnsafeBytes { raw in
+            for i in 0..<raw.count / 2 {
+                let v = Int(Int16(littleEndian: raw.loadUnaligned(fromByteOffset: i * 2, as: Int16.self)))
+                squares += Double(v * v)
+                peak = max(peak, abs(v))
+            }
+            samples += raw.count / 2
+        }
+    }
+
+    func line(engine: String, words: Int, why: String?) -> String {
+        let average = samples == 0 ? 0 : (squares / Double(samples)).squareRoot() / 32768
+        return String(format: "iPhone voice: %.1f s, average %.4f, peak %.3f, %d Hz, engine %@, ", Double(samples) / Double(Self.rate), average, Double(peak) / 32768, Self.rate, engine)
+            + (words > 0 ? "\(words) words" : why.map { "no words: \($0)" } ?? "nothing heard")
+    }
+}

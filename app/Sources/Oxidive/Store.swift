@@ -170,6 +170,7 @@ final class Store: ObservableObject {
 
     func voiceStarted() {
         ignored = false
+        heardWhy = nil
         turnCount += 1
         heardText = ""
         heardFinal = false
@@ -248,6 +249,8 @@ final class Store: ObservableObject {
     @Published var voiceTest = ""
     @Published var ink: [Ink] = []
     @Published var heardDone = false
+    /// Why the last turn has no words, when the speech service was to blame.
+    var heardWhy: String?
     @Published var showReceipt = false
     /// "Hoàn tất" was heard, perhaps for "hoàn tác": the bar asks which.
     @Published var undoAsk: String?
@@ -360,6 +363,7 @@ final class Store: ObservableObject {
             // something the user added.
             if e["task"] as? Bool != true {
                 heard = words
+                heardWhy = e["why"] as? String
                 heardDone = done
             }
             if done { heardAll(words, command: e["command"] as? String) } else { heardSoFar(words) }

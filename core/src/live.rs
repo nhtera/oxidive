@@ -386,6 +386,26 @@ pub fn needs_the_user(error: &str) -> Option<String> {
     None
 }
 
+/// When a connection was opened. `Instant` stands still while the Mac sleeps,
+/// so the clock on the wall counts as well.
+#[derive(Clone, Copy)]
+pub struct Opened(Instant, std::time::SystemTime);
+
+impl Opened {
+    pub fn now() -> Self {
+        Self(Instant::now(), std::time::SystemTime::now())
+    }
+
+    #[cfg(test)]
+    pub fn before_sleep(d: Duration) -> Self {
+        Self(Instant::now(), std::time::SystemTime::now() - d)
+    }
+
+    pub fn within(&self, d: Duration) -> bool {
+        self.0.elapsed() < d && self.1.elapsed().is_ok_and(|e| e < d)
+    }
+}
+
 impl Live {
     /// Connect and finish setup. `url` is `GOOGLE_WS` or a local `ws://` stand-in.
     /// Connect, trying again after 1 s and 2 s when the network or the
@@ -408,6 +428,8 @@ impl Live {
                     }
                     // Nobody answers: asking twice more only doubles the wait.
                     let slow = t.contains("timed out") || t.contains("temporarily unavailable");
+                    // Nor does a used-up spending cap come back in a second.
+                    let slow = slow || needs_the_user(&t).is_some();
                     last = Some(e);
                     if slow {
                         break;
@@ -465,6 +487,11 @@ impl Live {
     /// Send any client message (the voice lane uses this).
     pub fn send_raw(&mut self, v: &Value) -> Result<()> {
         self.send(v)
+    }
+
+    /// How long a read waits for something to arrive.
+    pub fn patience(&self, d: Duration) {
+        set_read_timeout(self.ws.get_ref(), d);
     }
 
     /// The next server message, `None` when nothing arrived within the poll

@@ -196,16 +196,16 @@ impl Run<'_> {
     /// Spoken words that are Game mode's switch or ask for another round.
     pub(super) fn spoken_game(&mut self, words: &str) -> Result<Option<(Outcome, String)>> {
         if let Some(c) = game::command(words) {
-            (self.emit)(Event::Heard { text: words.trim().into(), done: true, command: Some(words.trim().trim_end_matches(['.', '!']).into()), task: true });
+            (self.emit)(Event::Heard { text: words.trim().into(), done: true, command: Some(words.trim().trim_end_matches(['.', '!']).into()), task: true, why: None });
             return Ok(Some((Outcome::Done, self.game_command(c))));
         }
         if game::unclear(words) {
-            (self.emit)(Event::Heard { text: words.trim().into(), done: true, command: None, task: true });
+            (self.emit)(Event::Heard { text: words.trim().into(), done: true, command: None, task: true, why: None });
             return Ok(Some((Outcome::NeedsYou, self.which_game())));
         }
         let r = self.play_again(words)?;
         if r.is_some() {
-            (self.emit)(Event::Heard { text: words.trim().into(), done: true, command: None, task: true });
+            (self.emit)(Event::Heard { text: words.trim().into(), done: true, command: None, task: true, why: None });
         }
         Ok(r)
     }

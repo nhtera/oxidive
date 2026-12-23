@@ -441,13 +441,17 @@ fn serve(fake: bool) -> Result<()> {
                     c.talk(on, hands_free, &text, more);
                 }
             }
-            Command::VoiceEnd => match running.as_ref().filter(|_| spoken_task) {
+            Command::Renew => {
+                oxidive_core::engine::drop_prewarmed();
+                let _ = voice_tx.send(oxidive_core::voice::VoiceMsg::Renew);
+            }
+            Command::VoiceEnd { drop } => match running.as_ref().filter(|_| spoken_task) {
                 Some(c) => {
                     c.end_audio();
                     spoken_task = false;
                 }
                 None => {
-                    let _ = voice_tx.send(oxidive_core::voice::VoiceMsg::End);
+                    let _ = voice_tx.send(if drop { oxidive_core::voice::VoiceMsg::Drop } else { oxidive_core::voice::VoiceMsg::End });
                 }
             },
             Command::Undo => {

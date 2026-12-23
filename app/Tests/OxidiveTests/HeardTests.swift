@@ -47,6 +47,29 @@ final class HeardTests: XCTestCase {
         XCTAssertEqual(s.voice, .off)
     }
 
+    func testWhyThereAreNoWordsComesAlongAndIsTranslated() {
+        let s = Store()
+        s.voiceStarted()
+        s.voiceEnded()
+        let why = "The speech service did not answer in time. Say it again."
+        s.apply(["ev": "heard", "text": "", "done": true, "why": why])
+        XCTAssertEqual(s.heardWhy, why)
+        s.apply(["ev": "heard", "text": "open", "done": false])
+        XCTAssertNil(s.heardWhy)
+        for w in [why, "This Mac cannot reach the speech service. Check its internet connection, then say it again.", "The speech service did not take the sound. Try again in a moment."] {
+            XCTAssertNotNil(Lang.vi[w], w)
+        }
+    }
+
+    func testTheLogLineOfAPhoneTurnHasNoWords() {
+        var p = PhoneSound()
+        let tone = (0..<800).flatMap { i in withUnsafeBytes(of: Int16(i % 2 == 0 ? 3277 : -3277).littleEndian, Array.init) }
+        for _ in 0..<40 { p.add(Data(tone)) }
+        XCTAssertEqual(p.line(engine: "live", words: 3, why: nil), "iPhone voice: 2.0 s, average 0.1000, peak 0.100, 16000 Hz, engine live, 3 words")
+        XCTAssertEqual(PhoneSound().line(engine: "live", words: 0, why: nil), "iPhone voice: 0.0 s, average 0.0000, peak 0.000, 16000 Hz, engine live, nothing heard")
+        XCTAssertTrue(p.line(engine: "live", words: 0, why: "It is slow.").hasSuffix("no words: It is slow."))
+    }
+
     func testANewTurnIsNotEndedByTheLastOnesTimer() {
         let s = Store()
         s.voiceStarted()

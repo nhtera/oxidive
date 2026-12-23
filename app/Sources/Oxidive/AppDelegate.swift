@@ -4,6 +4,7 @@ import Carbon.HIToolbox
 import Combine
 import Gateway
 import SwiftUI
+import Network
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let store = Store()
@@ -80,6 +81,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var phoneTurn = false
     /// The words of a phone's turn that ended are still to come.
     private var phoneWords = false
+    private var phoneSound = PhoneSound()
+    private let network = NWPathMonitor()
     /// The corrected task comes from a phone.
     private var phoneCorrects = false
 
@@ -273,9 +276,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { _ in PhoneLink.shared.letGo(quitting: false) }
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             PhoneLink.shared.woke()
+            self?.core.send(["cmd": "renew"])
             // Devices need a moment after sleep.
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) { self?.voice.tryNow() }
         }
+        // Another network, or a VPN that came or went. The first report is only how things are.
+        var first = true
+        network.pathUpdateHandler = { [weak self] _ in
+            if first { first = false; return }
+            self?.core.send(["cmd": "renew"])
+        }
+        network.start(queue: .main)
         Microphones.watch()
         NotificationCenter.default.addObserver(forName: Microphones.changed, object: nil, queue: .main) { [weak self] _ in
             // Several of these come together: once they are over.
@@ -1675,6 +1686,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         defer { phoneWords = false; PhoneLink.shared.turnOver() }
         let text = store.heard.trimmingCharacters(in: .whitespacesAndNewlines)
         store.heard = ""
+        if phoneWords { Log.app(phoneSound.line(engine: Prefs.voiceEngine, words: text.split(whereSeparator: \.isWhitespace).count, why: store.heardWhy)) }
         if glide.turn == .cloud {
             glideSaid(text)
             return
@@ -1701,7 +1713,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
         guard !text.isEmpty else {
-            if phoneSaid { PhoneLink.shared.nothingSaid() }
+            let why = store.heardWhy.map { L($0) }
+            if phoneSaid { PhoneLink.shared.unheard(why) } else if let why { notify(why) }
             return
         }
         // Locked while the words were being written down.
@@ -1822,7 +1835,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else if !helperTurn {
             // The helper on this Mac recognizes nothing before the end is
             // sent, and its next turn starts clean. Gemini has the audio.
-            core.send(["cmd": "voice_end"])
+            core.send(["cmd": "voice_end", "drop": true])
             dropHeard = true
         }
     }
@@ -2165,8 +2178,8 @@ extension AppDelegate: PhoneDriver {
         return nil
     }
 
-    /// The core gives up on Gemini's words after 2.5 s; a helper on this Mac
-    /// may need longer for a long sentence.
+    /// The core gives up on Gemini's words after about 10 s; a helper on this
+    /// Mac may need longer for a long sentence.
     var phoneHearing: Double? { dropHeard ? 4 : phoneWords ? 20 : nil }
 
     func phoneListens(_ on: Bool) {
@@ -2198,6 +2211,8 @@ extension AppDelegate: PhoneDriver {
                 return PhoneLink.shared.unheard(L("Add your API key in Oxidive on the Mac first."))
             }
             (phoneTurn, phoneWords) = (true, false)
+            phoneSound = PhoneSound()
+            store.heardWhy = nil
             (handsFreeTurn, phoneSaid) = (true, true)
             (liveTurn, earlyListen, dropHeard) = (false, false, false)
             helperTurn = cmd["local"] != nil
@@ -2221,6 +2236,7 @@ extension AppDelegate: PhoneDriver {
             }
         case .sound(let pcm):
             guard phoneTurn else { return }
+            phoneSound.add(pcm)
             if Prefs.voiceEngine == "mac" {
                 if let b = PhoneLink.buffer(pcm) { listener.append(b) }
             } else {
