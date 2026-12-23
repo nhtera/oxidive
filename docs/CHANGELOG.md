@@ -1,18 +1,18 @@
 # Changelog
 
-## Unreleased
+## 0.12.32, 2026-12-23
 
 - A long task keeps what matters. Oxidive writes down what you say while it works, the texts it reads and the steps it has done, and gives them to the planner again whenever the older part of the conversation is cut or a connection is renewed. A correction you made early on used to be lost there. The same goes for a stronger planner that takes over. The notes are kept in memory only and go when the task ends.
 - Oxidive remembers your last five requests and their results for 30 minutes, so "now send it to Lan too" can be understood. In memory only, never in private mode. To turn it off: Settings > Actions & Safety > "Remember the last 5 requests for 30 minutes".
 - A planner whose connection is gone at the moment Oxidive sends it the results is connected again. That used to end the task with "Broken pipe".
 - Deleting letter by letter no longer ends a task with "nothing changed". Oxidive now checks the text in the field, not only the picture, before it says that keys did nothing.
 - Text goes into a document of a Mac app exactly as asked: macOS no longer turns "apple" into "Apple" on the way, no invisible character lands before a line end, and several lines go in at once.
-- Apps that accept inserted text without showing it (seen in VS Code), and terminals, get it typed key by key. Longer lines could be lost there.
+- Apps that accept inserted text without showing it (seen in VS Code and Obsidian), and terminals, get it typed key by key. Longer lines could be lost there.
 - When a task's result has several lines, the last check finds it. It used to say "not done" although the text was there.
 - With planners over a chat API, lists of controls from earlier screens are no longer sent again with every step.
 - Known limit: a value the planner only saw in a picture, without reading it as text, is not written down.
 - Known limit: Oxidive sometimes still asks which earlier thing you mean, though it was told.
-- Tested with stand-ins: 40 steps with cuts and dropped connections. With real Claude Code on a pretend screen: 35 of 40 short follow-ups understood (the other five were asked back; without the memory none of 20 was understood), 20 of 20 unrelated requests left alone, 3 of 3 long tasks kept a correction over two dropped connections. With real Codex: 15 of 15 follow-ups and 1 of 1 long task. In TextEdit on a real screen: follow-ups right with both, and a list of six lines with a correction midway in 17 to 32 seconds, before 66 and 85. Not yet tested: Gemini and OpenAI, typing into Terminal, other apps than TextEdit.
+- Tested with stand-ins: 40 steps with cuts and dropped connections. With real Claude Code on a pretend screen: 35 of 40 short follow-ups understood (the other five were asked back; without the memory none of 20 was understood), 20 of 20 unrelated requests left alone, 3 of 3 long tasks kept a correction over two dropped connections. With real Codex: 15 of 15 follow-ups and 1 of 1 long task. In TextEdit on a real screen: follow-ups right with both, and a list of six lines with a correction midway in 17 to 32 seconds, before 66 and 85. With real Gemini Live: 8 of 8 follow-ups on a pretend screen, 2 of 2 in TextEdit and 1 of 1 long task. Typing was tried in TextEdit, Script Editor, Chrome, VS Code, Obsidian and Terminal. Not yet tested: OpenAI, handing a hard task to a stronger Gemini model, and the switch in Settings by hand.
 
 ## 0.12.31, 2026-12-23
 
