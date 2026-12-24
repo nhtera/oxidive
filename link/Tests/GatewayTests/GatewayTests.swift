@@ -1054,6 +1054,28 @@ final class GatewayTests: XCTestCase {
         XCTAssertEqual(p.grade.level, 3)
     }
 
+    /// Three late pictures take longer than it has to be calm: it does not get
+    /// better in between, and the phone is told soon.
+    func testItDoesNotGetBetterWhilePicturesAreLate() {
+        var p = Pace(), t = 0.0, n: UInt32 = 0, best = Grade.worst, soft: Double?
+        p.sent(0, at: t); t = 0.1; p.seen(0, at: t)
+        t = 6; p.sent(1, at: t)
+        t = 9.25; p.look(at: t); p.seen(1, at: t)
+        XCTAssertEqual(p.grade.level, 1, "one did not arrive for long")
+        n = 1
+        while t < 30 {
+            n += 1; p.sent(n, at: t)
+            for _ in 0..<8 { t += 0.25; p.look(at: t); best = min(best, p.grade.level); if p.news(at: t) == true { soft = soft ?? t } }
+            p.seen(n, at: t)
+        }
+        XCTAssertGreaterThan(best, 0)
+        XCTAssertLessThan(soft ?? 99, 18)
+        // Nothing moves any more: everything comes back all the same.
+        let still = t
+        while p.grade.level > 0, t < still + 100 { t += 0.25; p.look(at: t) }
+        XCTAssertLessThan(t - still, 61)
+    }
+
     /// The word on the phone follows the sharpness, not every step, and does not flicker.
     func testTheWordForAWeakNetworkIsSteady() {
         var p = Pace(), t = 100.0, n: UInt32 = 0, words: [(Bool, Double)] = []

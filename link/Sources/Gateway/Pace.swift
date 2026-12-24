@@ -55,8 +55,12 @@ struct Pace {
     /// Known at once, long before the grade says so: no place for extras.
     var slow: Bool { grade.level > 0 || lastTook > 0.25 }
     private var lates: [Double] = [], lateAt = -Double.infinity
-    /// The grade has not got worse since.
-    private var calm = 0.0
+    /// The grade has not got worse since. While the last pictures were late it
+    /// is not calm either: on a network that needs 1.5 to 3 s for each, three
+    /// late ones take longer than the shortest wait, and it went back to full
+    /// pictures in between.
+    private var worseAt = 0.0
+    private var calm: Double { lates.isEmpty ? worseAt : max(worseAt, lateAt) }
     /// How long it has to be calm before better pictures are tried.
     private(set) var wait = Self.shortest
     private var tried: Double?
@@ -108,13 +112,13 @@ struct Pace {
         if let up = tried, t - up > 10 { (tried, wait) = (nil, max(Self.shortest, wait / 2)) }
         guard grade.level > 0, t - calm >= wait, t - (onTheWay.first?.at ?? t) < Self.late else { return }
         grade = Grade(grade.level - 1)
-        (changed, calm, tried, lates) = (t, t, t, [])
+        (changed, worseAt, tried, lates) = (t, t, t, [])
     }
 
     private mutating func worse(_ by: Int, at t: Double) {
         // Better pictures were too much: longer until the next try.
         if tried != nil { (tried, wait) = (nil, min(Self.longest, wait * 2)) }
         grade = Grade(grade.level + by)
-        (changed, calm, lates) = (t, t, [])
+        (changed, worseAt, lates) = (t, t, [])
     }
 }
