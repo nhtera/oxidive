@@ -335,6 +335,19 @@ fn drop_cancelled(events: &mut Vec<live::Event>) {
     events.retain(|e| !matches!(e, live::Event::Cancelled(_)) && !matches!(e, live::Event::Calls(c) if c.is_empty()));
 }
 
+/// A click whose arguments came one level too deep, `{"args": {…}}`, is the
+/// click inside. Only when nothing stands beside them but the name "click",
+/// and all of them are a click's: anything else goes on as it came. This is
+/// before every check, so the click is judged as if it had come right.
+fn unwrap_click(call: &mut FnCall) {
+    const OF_A_CLICK: [&str; 11] = ["row", "label", "x", "y", "commits", "says", "count", "button", "modifiers", "for_typing", "saw"];
+    let Some(o) = call.args.as_object().filter(|o| call.name == "click" && (o.len() == 1 || (o.len() == 2 && o.get("name").is_some_and(|n| n == "click")))) else { return };
+    let Some(inner) = o.get("args").and_then(Value::as_object) else { return };
+    if inner.contains_key("label") && inner.keys().all(|k| OF_A_CLICK.contains(&k.as_str())) {
+        call.args = Value::Object(inner.clone());
+    }
+}
+
 /// What happened to one action, for the loop.
 enum Next {
     /// Ran (or was answered); go on with the batch.
@@ -1893,7 +1906,11 @@ impl Run<'_> {
         if let Next::Ok(v) = &mut next {
             let k = a["combo"].as_str().unwrap_or("").trim().to_lowercase();
             if call.name == "key" && is_move_key(&k) {
-                if v["screen_changed_percent"].as_f64().is_some_and(|c| c < 0.5) {
+                let still = v["screen_changed_percent"].as_f64().is_some_and(|c| c < 0.5);
+                // In a text the key moves the cursor, which hardly shows.
+                if still && !self.game && self.d.focused().is_some_and(|e| matches!(e.role.as_str(), "AXTextArea" | "AXTextField" | "AXComboBox" | "AXSearchField")) {
+                    self.dead_moves.clear();
+                } else if still {
                     self.dead_moves.insert(k);
                     v["note"] = json!("that move changed nothing (the tiles cannot go that way): use another direction");
                 } else {
@@ -5348,6 +5365,7 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
                         // Not part of the action: the same click with another
                         // line is still the same click.
                         for c in &mut calls {
+                            unwrap_click(c);
                             if let Some(Value::String(t)) = c.args.as_object_mut().and_then(|a| a.remove("saw")) {
                                 self.notebook.saw(&t);
                             }
