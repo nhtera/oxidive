@@ -198,7 +198,7 @@ final class MacSound: NSObject, ObservableObject, SCStreamOutput, SCStreamDelega
             stream = nil
             queue.async { self.deaf = true }
             // Stopped from macOS's own menu: that is an off switch.
-            if (error as NSError).domain == SCStreamErrorDomain, (error as NSError).code == SCStreamError.Code.userStopped.rawValue {
+            if PhoneScreen.byPerson(error) {
                 Log.app("the Mac's own sound: stopped by the user")
                 listening = false
                 Prefs.save(false, Self.key)

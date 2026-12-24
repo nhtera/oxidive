@@ -9,6 +9,9 @@ public protocol GatewayHost: AnyObject {
     var hand: InputSink { get }
     /// Told to a phone that asks for something while `info.locked`.
     var whyLocked: String { get }
+    /// Told to an older phone, which has no button for it, while its pictures
+    /// are stopped: how they come back.
+    var whyStopped: String { get }
 
     /// Show the digits and ask the person at the Mac. Until `answer(true)`
     /// the phone gets nothing. It may be called once, from any thread.
@@ -29,6 +32,8 @@ public protocol GatewayHost: AnyObject {
     /// in full detail, under every rule that the whole picture obeys. nil
     /// when there is none, or none in `most` bytes. Any thread.
     func part(_ a: Area, _ grade: Grade, most: Int, done: @escaping (Data?) -> Void)
+    /// After `picturesStopped`: a person asked for them, so they may be made again.
+    func picturesAgain()
     /// A phone took the mouse and keyboard. `nil`: nobody has them;
     /// `finished` when the person said so and did not just drop off.
     func control(by phone: Phone?, finished: Bool)
@@ -38,6 +43,8 @@ public extension GatewayHost {
     func nextPicture(key: Bool) {}
     func part(_ a: Area, _ grade: Grade, most: Int, done: @escaping (Data?) -> Void) { done(nil) }
     var whyLocked: String { "This Mac is locked." }
+    var whyStopped: String { "The pictures were stopped on the Mac." }
+    func picturesAgain() {}
 }
 
 public enum VoiceInput: Equatable {

@@ -27,6 +27,8 @@ final class PhoneAttackTests: XCTestCase {
     }
     private final class Pictures: PhonePictures {
         var onPicture: ((Data) -> Void)?, onVideo: ((VideoFrame) -> Void)?, onNoVideo: (() -> Void)?
+        var onStopped: (() -> Void)?
+        func again() {}
         var last = Viewing.none
         func want(_ v: Viewing, _ g: Grade, video: Bool, closer: Bool) { last = v }
         func part(_ a: Area, _ grade: Grade, most: Int, done: @escaping (Data?) -> Void) { done(nil) }

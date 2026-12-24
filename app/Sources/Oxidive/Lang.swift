@@ -67,6 +67,7 @@ enum Lang {
         "Do not connect": "Không cho nối",
         "Same number, connect": "Đúng số, cho nối",
         "This Mac is locked. Unlock it there first; Stop still works.": "Mac đang khoá. Hãy mở khoá ngay trên máy; nút Dừng vẫn dùng được.",
+        "The screen was stopped on the Mac. Speaking and Stop still work. To see it again, close this app and open it again.": "Hình màn hình đã bị dừng trên Mac. Nói và nút Dừng vẫn dùng được. Muốn xem lại, hãy đóng rồi mở lại ứng dụng này.",
         "One of Oxidive's own windows is there. It can only be used at the Mac.": "Chỗ đó là cửa sổ của Oxidive, chỉ dùng được ngay trên máy Mac.",
         "Not sent: macOS is asking something. Only someone at the Mac can answer it.": "Chưa gửi: macOS đang hỏi, chỉ trả lời được ngay trên máy Mac.",
         "Not sent: macOS is asking for a password. It can only be typed at the Mac.": "Chưa gửi: macOS đang hỏi mật khẩu, chỉ gõ được ngay trên máy Mac.",

@@ -56,6 +56,9 @@ public struct MacInfo: Codable, Equatable, Sendable {
     /// older one. A phone sends the commands of a feature only to a Mac that
     /// names it here, as others are cut off for it.
     public var can: [String]?
+    /// The recording was stopped at the Mac, and this phone's person has not
+    /// asked to see it again. Nil from an older Mac, and while it is not so.
+    public var stopped: Bool?
     public func can(_ f: Feature) -> Bool { can?.contains(f.rawValue) ?? false }
     public init(name: String, language: String, addresses: [Address] = [], pictures: Bool = true, control: Bool = true, locked: Bool = false, can: [Feature]? = nil) {
         self.can = can?.map(\.rawValue)
@@ -68,6 +71,8 @@ public enum Feature: String, CaseIterable, Sendable {
     case closer
     /// `mic`: the kind of microphone, for the log.
     case mic
+    /// `again`: pictures stopped at the Mac come back when the person asks.
+    case again
 }
 
 /// A place on the captured display, 0...1 from its top left corner.
@@ -255,6 +260,10 @@ public enum PhoneCommand: Equatable, Sendable {
     case closer(Area?)
     /// The microphone of the turn that is being said. Only with `Feature.mic`.
     case mic(MicKind)
+    /// Pictures that were stopped at the Mac. `now` false, said first on every
+    /// connection: this phone shows that they were, and waits for its person.
+    /// True: the person asks for them. Only with `Feature.again`.
+    case again(now: Bool)
     /// This picture arrived. The Mac keeps two on the way and no more, so a
     /// slow network gets fewer pictures, not late ones.
     case seen(frame: UInt32)
@@ -342,6 +351,7 @@ public enum PhoneCommand: Equatable, Sendable {
             guard p.x + w <= 1.0001, p.y + h <= 1.0001 else { throw LinkError.badMessage }
             self = .closer(Area(x: p.x, y: p.y, w: w, h: h))
         case "mic": self = .mic(try one("kind"))
+        case "again": self = .again(now: try take("now"))
         case "seen": self = .seen(frame: try take("frame"))
         case "decodes": self = .decodes(video: try take("video"))
         case "control": self = .control(on: try take("on"))
@@ -390,6 +400,7 @@ public enum PhoneCommand: Equatable, Sendable {
         case .view(let v): out = o("view", ["size": v.rawValue])
         case .closer(let a): out = o("closer", a.map { ["x": $0.x, "y": $0.y, "w": $0.w, "h": $0.h] } ?? [:])
         case .mic(let k): out = o("mic", ["kind": k.rawValue])
+        case .again(let now): out = o("again", ["now": now])
         case .seen(let n): out = o("seen", ["frame": n])
         case .decodes(let v): out = o("decodes", ["video": v])
         case .control(let on): out = o("control", ["on": on])

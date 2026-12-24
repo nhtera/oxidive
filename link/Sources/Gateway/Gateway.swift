@@ -61,6 +61,10 @@ public final class Gateway {
         var heardAt = 0.0
         /// The person at the Mac is being asked about it.
         var asking = false
+        /// It shows by itself that the pictures were stopped, and asks for them.
+        var asks = false
+        /// A person made this connection, as far as can be told; it has said what it wants to see.
+        var fresh = false, looked = false
         /// It was turned away; nothing it sent before counts any more.
         var over = false
         var viewing = Viewing.small
@@ -107,6 +111,13 @@ public final class Gateway {
     /// Where paired phones came from: strangers do not push these out.
     private var friends: Set<String> = []
     private var wasLocked = false
+    /// How often the pictures were stopped at the Mac, and after which stop
+    /// each phone's person asked for them again. For as long as this runs.
+    private var stops = 0, asked: [String: Int] = [:]
+    /// When each phone last left in good order.
+    private var leftAt: [String: Double] = [:]
+    /// A phone that comes back by itself tries at once, a person needs longer.
+    private static let byHand = 2.0
     private var logged: [String: Double] = [:]
     private var peers: [ObjectIdentifier: Peer] = [:]
     private var timers: [DispatchSourceTimer] = []
@@ -285,7 +296,24 @@ public final class Gateway {
             frame &+= 1
             changedAt = clock
             picture = .frame(seq: frame, sentAt: UInt64(at.timeIntervalSince1970 * 1000), jpeg: jpeg)
-            for p in peers.values where p.phone != nil && p.viewing != .none { p.partOwed = p.part != nil; offer(p); offerPart(p) }
+            for p in peers.values where sees(p) { p.partOwed = p.part != nil; offer(p); offerPart(p) }
+        }
+    }
+
+    /// Somebody at the Mac stopped the recording: macOS has a menu for it. For
+    /// every phone it stays off until its person asks for it, also when the
+    /// phone connects anew. Not for a recording that failed by itself.
+    public func picturesStopped() {
+        queue.async { [self] in
+            stops += 1
+            picture = nil
+            cfg.log?(["ev": "stopped"])
+            for p in peers.values { p.fresh = false }
+            // Nobody presses what they cannot see.
+            giveBack(finished: false)
+            tellInfo()
+            presenceChanged()
+            for p in peers.values where p.phone != nil && p.looked && !p.asks { send(.notice(host.whyStopped), p) }
         }
     }
 
@@ -328,12 +356,33 @@ public final class Gateway {
     // MARK: connections
 
     private var info: MacInfo { var i = host.info; i.addresses = bound; return i }
+    private func told(_ i: MacInfo, _ p: Peer) -> MacInfo {
+        var i = i
+        i.stopped = isShut(p) ? true : nil
+        return i
+    }
+
+    /// The pictures were stopped, and this phone's person has not asked since.
+    private func isShut(_ p: Peer) -> Bool {
+        guard stops > 0, let id = p.phone?.id else { return false }
+        return asked[id] != stops
+    }
+    private func sees(_ p: Peer) -> Bool { p.phone != nil && p.viewing != .none && !isShut(p) }
+
+    private func again(_ p: Peer) {
+        guard let id = p.phone?.id, isShut(p) else { return }
+        // One from before the stop is not shown as if it were now.
+        if !peers.values.contains(where: sees) { picture = nil }
+        asked[id] = stops
+        cfg.log?(["ev": "again", "phone": id])
+        host.picturesAgain()
+    }
 
     /// A locked Mac shows nothing and takes nothing but Stop. What phones
     /// want to see is kept, so it goes on by itself once it is unlocked.
     private func tellInfo() {
         let i = info
-        all(.ready(i))
+        for p in peers.values where p.phone != nil { send(.ready(told(i, p)), p) }
         guard i.locked != wasLocked else { return }
         wasLocked = i.locked
         if i.locked {
@@ -386,7 +435,13 @@ public final class Gateway {
         logOnce("reached", ["ev": "reached"])
         let p = Peer(w, host: host, from: from)
         peers[ObjectIdentifier(p)] = p
-        w.onClose = { [weak self] _ in self?.sync { self?.left(p) } }
+        w.onClose = { [weak self, weak w] _ in
+            let byPhone = w?.left ?? false
+            self?.sync {
+                if byPhone, let self, let id = p.phone?.id { self.leftAt[id] = self.clock }
+                self?.left(p)
+            }
+        }
         // Waits for its turn on `queue`, so nobody can queue up work there.
         w.onPacket = { [weak self, weak p] in if let self, let p { self.read($0, p) } }
         c.stateUpdateHandler = { [weak w, weak self, weak p] s in
@@ -423,14 +478,15 @@ public final class Gateway {
         for p in peers.values.sorted(by: { ($0.phone?.id ?? "") < ($1.phone?.id ?? "") }) {
             guard let ph = p.phone else { continue }
             now.phones.append(ph)
-            now.viewing = max(now.viewing, p.viewing)
             now.listening = now.listening || p.listening
-            now.closer = now.closer || p.part != nil && p.viewing != .none
+            guard sees(p) else { continue }
+            now.viewing = max(now.viewing, p.viewing)
+            now.closer = now.closer || p.part != nil
             // One screen is recorded for all: the weakest network decides.
-            if p.viewing != .none { now.grade = max(now.grade, p.pace.grade) }
+            now.grade = max(now.grade, p.pace.grade)
         }
         if wasLocked { (now.viewing, now.grade, now.listening, now.closer) = (.none, Grade(), false, false) }
-        let watching = wasLocked ? [] : peers.values.filter { $0.phone != nil && $0.viewing != .none }
+        let watching = wasLocked ? [] : peers.values.filter(sees)
         // A part goes with JPEGs: both are cut from the same picture.
         let one = video && !now.closer && watching.count == 1 && watching[0].decodes ? watching[0] : nil
         now.video = one != nil
@@ -553,6 +609,7 @@ public final class Gateway {
         do {
             let ph = try store.add(name: name, key: key)
             send(.paired(phone: ph.id), p)
+            p.fresh = true
             letIn(ph, p)
         } catch { p.wire.close(error) }
     }
@@ -563,8 +620,9 @@ public final class Gateway {
         p.heardAt = clock
         p.wire.limit = 64 * 1024
         friends.insert(p.from)
+        if let t = leftAt.removeValue(forKey: ph.id), clock - t > Self.byHand { p.fresh = true }
         cfg.log?(["ev": "joined", "phone": ph.id, "at": p.wire.connection.currentPath?.localEndpoint?.debugDescription ?? ""])
-        send(.ready(info), p)
+        send(.ready(told(info, p)), p)
         story.forEach { send($0, p) }
         offer(p)
         presenceChanged()
@@ -581,7 +639,7 @@ public final class Gateway {
     /// at earlier tasks, and say what it wants to see later.
     private static func whileLocked(_ c: PhoneCommand) -> Bool {
         switch c {
-        case .stop, .hold(_, go: false), .listening, .voiceEnd, .voiceDrop, .view, .closer, .mic, .seen, .decodes, .control(on: false), .history, .run, .thumb, .recipes, .ping: true
+        case .stop, .hold(_, go: false), .listening, .voiceEnd, .voiceDrop, .view, .closer, .mic, .again, .seen, .decodes, .control(on: false), .history, .run, .thumb, .recipes, .ping: true
         default: false
         }
     }
@@ -634,11 +692,23 @@ public final class Gateway {
             host.voice(.drop)
         case .view(let v):
             p.viewing = v
+            // An older phone has no button: opening the app again is its way
+            // to ask, coming back after a drop is not.
+            if !p.looked, !p.asks, isShut(p) { if p.fresh { again(p) } else { send(.notice(host.whyStopped), p) } }
+            p.looked = true
             presenceChanged()
             if v != .none { offer(p); offerPart(p) }
         case .closer(let a):
             (p.part, p.partOwed) = (a, a != nil)
             presenceChanged()
+            offerPart(p)
+        case .again(let now):
+            p.asks = true
+            guard now else { break }
+            again(p)
+            send(.ready(told(info, p)), p)
+            presenceChanged()
+            offer(p)
             offerPart(p)
         case .mic(let k): if p.turn != nil { p.mic = k }
         case .seen(let n):
@@ -666,7 +736,11 @@ public final class Gateway {
     }
 
     private func take(_ p: Peer) {
-        guard host.info.control else { return send(.control(false, x: 0, y: 0), p) }
+        guard host.info.control, !isShut(p) else {
+            send(.control(false, x: 0, y: 0), p)
+            if isShut(p), !p.asks { send(.notice(host.whyStopped), p) }
+            return
+        }
         if let c = controller, c !== p {
             hand.release()
             send(.control(false, x: 0, y: 0), c)
@@ -719,7 +793,7 @@ public final class Gateway {
             cfg.log?(["ev": "silent", "phone": p.phone?.id ?? ""])
             p.wire.close(nil)
         }
-        for p in peers.values where p.phone != nil && p.viewing != .none { paced(p) { $0.look(at: clock) } }
+        for p in peers.values where sees(p) { paced(p) { $0.look(at: clock) } }
     }
 
     /// The phone is told when its pictures are less sharp for lack of bandwidth, and when they are sharp again.
@@ -736,7 +810,7 @@ public final class Gateway {
     /// Two pictures on the way at most, one on a weak network; the newest goes as soon as one is seen.
     private func offer(_ p: Peer) {
         if p === streaming { return ask(p) }
-        guard p.phone != nil, p.viewing != .none, let picture, case .frame(let n, _, _) = picture else { return }
+        guard sees(p), let picture, case .frame(let n, _, _) = picture else { return }
         guard p.whole != n else { p.owed = false; return }
         guard p.pace.room else {
             if p.owed { p.skipped += 1 }
@@ -808,7 +882,7 @@ public final class Gateway {
     }
 
     private func mayGetPart(_ p: Peer) -> Bool {
-        p.phone != nil && p.viewing != .none && (!p.owed || p.holds) && (p.pace.slow ? p.pace.count == 0 : p.pace.room) && !wasLocked && !host.info.locked
+        sees(p) && (!p.owed || p.holds) && (p.pace.slow ? p.pace.count == 0 : p.pace.room) && !wasLocked && !host.info.locked
     }
 
     /// One line for each turn: how much sound, how loud, how it ended. Never the words.

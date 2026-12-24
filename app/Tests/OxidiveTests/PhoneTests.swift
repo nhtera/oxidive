@@ -2,6 +2,7 @@ import AppKit
 import FakeMac
 import Gateway
 import OxidiveLink
+import ScreenCaptureKit
 import ScriptedPhone
 import SwiftUI
 import XCTest
@@ -290,6 +291,8 @@ final class PhoneLinkTests: XCTestCase {
         var onPicture: ((Data) -> Void)?
         var wants: [Viewing] = [], grades: [Int] = []
         var onVideo: ((VideoFrame) -> Void)?, onNoVideo: (() -> Void)?
+        var onStopped: (() -> Void)?, agains = 0
+        func again() { agains += 1 }
         var videos: [Bool] = []
         private let lock = NSLock()
         private var _asks: [Bool] = []
@@ -434,6 +437,45 @@ final class PhoneLinkTests: XCTestCase {
                 for w in ["NetService", "NWBrowser", ".service = ", "bonjour"] { XCTAssertFalse(text.contains(w), "\(w) in \(f.lastPathComponent)") }
             }
         }
+    }
+
+    /// Stopped from macOS's menu: off until the phone's person asks.
+    func testAStopAtTheMacKeepsTheRecordingOffUntilAskedFor() throws {
+        try pair()
+        func stopped() -> Bool? { events.compactMap { if case .ready(let i) = $0 { i.stopped ?? false } else { nil } }.last }
+        client.send(.again(now: false))
+        client.send(.view(.small))
+        wait("wanted") { pictures.wants.last == .small }
+        let n = pictures.agains
+        pictures.onStopped?()
+        wait("off") { pictures.wants.last == Viewing.none && stopped() == true }
+        client.send(.view(.large))
+        client.send(.start(task: "Open Mail"))
+        client.send(.stop)
+        wait("a task and Stop") { driver.log.contains("stop") }
+        XCTAssertEqual(pictures.wants.last, Viewing.none)
+        XCTAssertEqual(pictures.agains, n)
+        client.send(.again(now: true))
+        wait("on") { pictures.wants.last == .large && stopped() == false }
+        XCTAssertEqual(pictures.agains, n + 1)
+    }
+
+    /// Only the person's own stop counts as one; a recording that failed, or
+    /// a display that slept or changed, begins again by itself.
+    func testOnlyAPersonsStopKeepsTheRecordingOff() {
+        let s = PhoneScreen()
+        var told = 0
+        s.onStopped = { told += 1 }
+        func error(_ c: SCStreamError.Code) -> Error { NSError(domain: SCStreamErrorDomain, code: c.rawValue) }
+        for e in [error(.failedToStart), error(.internalError), error(.noDisplayList), NSError(domain: "other", code: SCStreamError.Code.userStopped.rawValue)] { s.ended(e) }
+        XCTAssertFalse(s.off)
+        XCTAssertEqual(told, 0)
+        s.ended(error(.userStopped))
+        s.ended(error(.userStopped))
+        XCTAssertTrue(s.off)
+        XCTAssertEqual(told, 1)
+        s.again()
+        XCTAssertFalse(s.off)
     }
 
     func testPairingNeedsAYesAtTheMac() throws {

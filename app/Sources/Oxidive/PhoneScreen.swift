@@ -12,6 +12,9 @@ protocol PhonePictures: AnyObject {
     var onVideo: ((VideoFrame) -> Void)? { get set }
     /// This Mac cannot make video.
     var onNoVideo: (() -> Void)? { get set }
+    /// Somebody at this Mac stopped them. They stay off until `again`. Main thread.
+    var onStopped: (() -> Void)? { get set }
+    func again()
     /// `grade`: what the network of whoever looks can carry. With `video`
     /// pictures come only when asked for by `next`. Main thread.
     /// `closer`: some of them look at a part, so the whole is recorded sharper.
@@ -26,6 +29,9 @@ final class PhoneScreen: NSObject, PhonePictures, SCStreamOutput, SCStreamDelega
     var onPicture: ((Data) -> Void)?
     var onVideo: ((VideoFrame) -> Void)?
     var onNoVideo: (() -> Void)?
+    var onStopped: (() -> Void)?
+    /// Stopped from macOS's own menu: nothing is recorded until `again`. Main thread.
+    private(set) var off = false
     let queue = DispatchQueue(label: "oxidive.phone.screen", qos: .userInitiated)
     private let context = CIContext(options: [.cacheIntermediates: false])
     private var stream: SCStream?
@@ -78,6 +84,19 @@ final class PhoneScreen: NSObject, PhonePictures, SCStreamOutput, SCStreamDelega
         }
     }
 
+    func again() {
+        guard off else { return }
+        off = false
+        renew()
+    }
+
+    /// Records again what is wanted, if anything is.
+    private func renew() {
+        let (v, grade, video, closer) = wanted
+        wanted.viewing = .none
+        want(v, grade, video: video, closer: closer)
+    }
+
     /// How wide at most, and how many a second.
     static func most(_ v: Viewing, _ grade: Grade) -> (width: Int, fps: Int32) {
         let (width, fps): (Double, Double) = switch v {
@@ -108,7 +127,7 @@ final class PhoneScreen: NSObject, PhonePictures, SCStreamOutput, SCStreamDelega
     }
 
     @MainActor private func apply(_ v: Viewing, _ grade: Grade, _ closer: Bool) async {
-        guard v != .none, Self.allowed else {
+        guard v != .none, !off, Self.allowed else {
             if let s = stream { stream = nil; try? await s.stopCapture() }
             return
         }
@@ -129,6 +148,8 @@ final class PhoneScreen: NSObject, PhonePictures, SCStreamOutput, SCStreamDelega
             let s = SCStream(filter: filter, configuration: c, delegate: self)
             try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
             try await s.startCapture()
+            // Stopped again in the same moment.
+            if off { try? await s.stopCapture(); return }
             stream = s
         } catch {
             Log.app("phone pictures: \(error.localizedDescription)")
@@ -138,13 +159,27 @@ final class PhoneScreen: NSObject, PhonePictures, SCStreamOutput, SCStreamDelega
 
     func stream(_ s: SCStream, didStopWithError error: Error) {
         Log.app("phone pictures stopped: \(error.localizedDescription)")
+        DispatchQueue.main.async { [weak self] in self?.ended(error, s) }
+    }
+
+    /// The person at this Mac ended a recording from macOS's own menu.
+    static func byPerson(_ e: Error) -> Bool {
+        (e as NSError).domain == SCStreamErrorDomain && (e as NSError).code == SCStreamError.Code.userStopped.rawValue
+    }
+
+    func ended(_ error: Error, _ s: SCStream? = nil) {
+        if Self.byPerson(error) {
+            guard !off else { return }
+            (off, stream) = (true, nil)
+            queue.async { self.now = nil }
+            onStopped?()
+            return
+        }
         // The display was changed or slept: start again if still wanted.
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
             guard let self, self.stream === s else { return }
             self.stream = nil
-            let (v, grade, video, closer) = self.wanted
-            self.wanted.viewing = .none
-            self.want(v, grade, video: video, closer: closer)
+            self.renew()
         }
     }
 

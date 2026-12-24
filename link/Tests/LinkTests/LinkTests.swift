@@ -25,7 +25,8 @@ final class MessageTests: XCTestCase {
         struct Old: Decodable { var name: String, language: String, addresses: [Address], pictures: Bool, control: Bool, locked: Bool }
         let new = MacInfo(name: "Mac", language: "vi-VN", can: Feature.allCases), d = try JSONEncoder().encode(new)
         XCTAssertEqual(try JSONDecoder().decode(Old.self, from: d).name, "Mac")
-        XCTAssertTrue(new.can(.closer) && new.can(.mic))
+        XCTAssertTrue(new.can(.closer) && new.can(.mic) && new.can(.again))
+        XCTAssertFalse(String(decoding: d, as: UTF8.self).contains("stopped"), "said only while it is so")
         let old = try JSONDecoder().decode(MacInfo.self, from: Data(#"{"name":"Mac","language":"vi-VN","addresses":[],"pictures":true,"control":true,"locked":false}"#.utf8))
         XCTAssertFalse(old.can(.closer) || old.can(.mic))
         XCTAssertFalse(String(decoding: try JSONEncoder().encode(old), as: UTF8.self).contains("can\""))
@@ -40,7 +41,7 @@ final class MessageTests: XCTestCase {
         let all: [PhoneCommand] = [
             .pair(version: 2, code: "c", name: "iPhone", key: "k", sig: "s"), .auth(version: 2, phone: "p", sig: "s"), .start(task: "Mở Mail"), .correct(text: "Mở Lịch"), .say(text: "nhanh lên"), .stop, .resume, .undo(id: "d1"),
             .hold(id: "h", go: true), .hold(id: "h", go: false), .listening(on: true), .decodes(video: true), .voiceStart(turn: 4_000_000_000), .voiceEnd(turn: 1, chunks: 6000), .voiceDrop(turn: 1),
-            .view(.none), .view(.live), .closer(Area(x: 0.25, y: 0.5, w: 0.4, h: 0.5)), .closer(nil), .mic(.headphones), .seen(frame: 9), .control(on: true), .move(x: 0, y: 1), .click(.right, count: 1, x: 0.25, y: 0.5, mods: [.shift, .command]), .click(.left, count: 2, x: 0.25, y: 0.5, mods: []),
+            .view(.none), .view(.live), .closer(Area(x: 0.25, y: 0.5, w: 0.4, h: 0.5)), .closer(nil), .mic(.headphones), .again(now: false), .again(now: true), .seen(frame: 9), .control(on: true), .move(x: 0, y: 1), .click(.right, count: 1, x: 0.25, y: 0.5, mods: [.shift, .command]), .click(.left, count: 2, x: 0.25, y: 0.5, mods: []),
             .grab(x: 0.1, y: 0.2), .drop(x: 0.1, y: 0.2), .scroll(dx: -0.5, dy: 1), .key(Key("c")!, mods: [.command]), .key(Key("escape")!, mods: []), .key(Key("home")!, mods: [.shift]), .key(Key("pagedown")!, mods: []), .type(text: "Chào chị Lan"),
             .history, .run(id: "r"), .thumb(id: "r"), .recipes, .recipe(name: "a"), .saveRecipe(id: "d1"), .ping,
         ]
@@ -58,7 +59,7 @@ final class MessageTests: XCTestCase {
             #"{"cmd":"click","button":"middle","count":1,"x":0,"y":0,"mods":[]}"#, #"{"cmd":"click","button":"left","count":3,"x":0,"y":0,"mods":[]}"#, #"{"cmd":"click","button":"left","count":1,"x":0,"y":0,"mods":["fn"]}"#,
             #"{"cmd":"key","key":"power","mods":[]}"#, #"{"cmd":"key","key":"","mods":[]}"#, #"{"cmd":"key","key":"é","mods":[]}"#, #"{"cmd":"view","size":"huge"}"#,
             #"{"cmd":"closer","x":0,"y":0,"w":0.05,"h":0.5}"#, #"{"cmd":"closer","x":0.8,"y":0,"w":0.5,"h":0.5}"#, #"{"cmd":"closer","x":0,"y":0,"w":0.5}"#, #"{"cmd":"closer","x":0,"y":0,"w":0.5,"h":0.5,"app":"Mail"}"#,
-            #"{"cmd":"mic","kind":"Tim's AirPods"}"#, #"{"cmd":"mic"}"#,
+            #"{"cmd":"mic","kind":"Tim's AirPods"}"#, #"{"cmd":"mic"}"#, #"{"cmd":"again"}"#, #"{"cmd":"again","now":1}"#,
         ] { XCTAssertThrowsError(try PhoneCommand(json: Data(bad.utf8)), bad) }
         XCTAssertThrowsError(try PhoneCommand(json: PhoneCommand.start(task: String(repeating: "x", count: 4001)).json()))
         XCTAssertNoThrow(try PhoneCommand(json: PhoneCommand.start(task: String(repeating: "x", count: 4000)).json()))

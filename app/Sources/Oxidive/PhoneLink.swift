@@ -155,6 +155,9 @@ final class PhoneLink: ObservableObject, GatewayHost {
                 pictures.onPicture = { [weak g] in g?.show(jpeg: $0) }
                 pictures.onVideo = { [weak g] in g?.show(video: $0) }
                 pictures.onNoVideo = { [weak g] in g?.offersVideo(false) }
+                pictures.onStopped = { [weak g] in g?.picturesStopped() }
+                // Turned on in Settings, by someone at this Mac.
+                pictures.again()
                 Talking.elsewhere = { [weak self] in self?.speak($0) ?? false }
             } catch {
                 problem = error is StateFolder.Unsafe ? L("The files of the iPhone link belong to another user of this Mac, so it stays off.") : String(format: L("Phones cannot connect: %@"), error.localizedDescription)
@@ -186,7 +189,7 @@ final class PhoneLink: ObservableObject, GatewayHost {
         Talking.elsewhere = nil
         turns.clear()
         watch = nil
-        (pictures.onPicture, pictures.onVideo, pictures.onNoVideo) = (nil, nil, nil)
+        (pictures.onPicture, pictures.onVideo, pictures.onNoVideo, pictures.onStopped) = (nil, nil, nil, nil)
         pictures.want(.none, Grade(), video: false, closer: false)
         // Now, not after whatever is still opening.
         if let g = gateway { gateway = nil; g.stop() }
@@ -251,6 +254,8 @@ final class PhoneLink: ObservableObject, GatewayHost {
     }
 
     var whyLocked: String { L("This Mac is locked. Unlock it there first; Stop still works.") }
+
+    var whyStopped: String { L("The screen was stopped on the Mac. Speaking and Stop still work. To see it again, close this app and open it again.") }
 
     /// A press or words were kept from the Mac: the phone is told, not once
     /// per key.
@@ -539,6 +544,7 @@ final class PhoneLink: ObservableObject, GatewayHost {
         }
     }
 
+    func picturesAgain() { DispatchQueue.main.async { [self] in if gateway != nil { pictures.again() } } }
     func nextPicture(key: Bool) { pictures.next(key: key) }
     func part(_ a: Area, _ grade: Grade, most: Int, done: @escaping (Data?) -> Void) { pictures.part(a, grade, most: most, done: done) }
 
