@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.12.36, 2026-12-25
+
+- Oxidive no longer presses twice where that could order, pay, send or delete twice. When a page has not said whether the first press went through, a second one is held back, whichever way the planner tries it: by name, by place, or with Return. Oxidive waits for the page's answer. If none comes, it says that it pressed once and does not know how it ended, and leaves the check to you. After a clear refusal, such as a declined card, it may try again. When Oxidive asks before each payment, the card for a second press says that this could happen twice.
+- "I'm not a robot" checks are always handed to you, also with "never ask" on. Oxidive shows a card, waits until you have done it, and goes on with the task.
+- When a planner waits for something and it does not appear, the steps it had planned after that no longer run. It looks at the screen and plans again.
+- With Claude Sonnet through Claude Code, a conversation whose first answer does not come is connected again after 15 seconds, before 45. This happens once; the new connection gets the full time.
+- Known limit: two separate purchases in one task. The second one may stop if the shop never confirms the first, or if the page does not show the items by the words of your request: name each of them with at least two words, as the shop does. Oxidive then says so and does not press.
+- Known limit: a robot check is known by its words or by the name of its frame, in English and Vietnamese. One that is only a picture may not be recognised.
+- Tested on a real screen with local test pages: 22 runs with a scripted planner that insists on ticking the box and pressing twice, 14 runs of the same pages with GPT-6.3-Astra through Codex, and 7 everyday tasks. All 43 came out right in the last full round. Earlier rounds did not pass: they showed one fault, fixed here (a second, different purchase was taken for a repeat), and mistakes in the test script. 0.12.35 got 4 of 11 of the scripted cases right. Not yet tested on a real screen in this version: Claude and Gemini as planners, real shops and real robot checks.
+
 ## 0.12.35, 2026-12-24
 
 All of this is about the link to the iPhone app, which is off by default and not available to everyone yet.
