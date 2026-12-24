@@ -13,7 +13,7 @@ All of this is about the link to the iPhone app, which is off by default and not
 - When the link is turned off in the middle of a sentence, Oxidive stops listening for the rest of it.
 - For each sentence from an iPhone the log keeps its length, its loudness, the kind of microphone and how it ended, never the words.
 - Known limit: an iPhone app from before this version has no button to ask for the picture. Opening it again asks. If the connection was silent for a while and the app connected again by itself, that can count as opening it; the Mac says so then too.
-- Tested: automated tests with a scripted phone over real connections on one Mac. Not yet tested in this version: a real iPhone, the stop in the real macOS menu, the new notices and the question on a real screen.
+- Tested: automated tests with a scripted phone over real connections on one Mac, and once on a real screen with a scripted phone: both stops from the macOS menu, a restart in between, the notices and the question. Not yet tested in this version: a real iPhone.
 
 ## 0.12.34, 2026-12-24
 
