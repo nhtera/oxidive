@@ -1217,6 +1217,73 @@ fn web_tools_are_declared_only_with_the_link_on() {
     assert!(!names(&tools_with(true, Extras { web: true, sound: true }).1).contains(&"web_fill".to_string()));
 }
 
+/// Against the same real Chromium as the bench below: a "not a robot" box is
+/// handed over by the page tools too, and a box beside it still works.
+#[test]
+#[ignore]
+fn web_robot_boxes() {
+    let base = std::env::var("OXIDIVE_WEBBENCH").expect("OXIDIVE_WEBBENCH");
+    crate::chrome_hold::serve_in_thread(crate::chrome_hold::socket_path()).unwrap();
+    let js = |expr: &str| {
+        crate::chrome::with_link("Google Chrome", |c| {
+            let p = c.front_page("")?;
+            c.evaluate(&p, expr)
+        })
+        .unwrap()
+    };
+    // The link's first call only starts it.
+    for _ in 0..30 {
+        if crate::chrome::with_link("Google Chrome", |c| c.front_page("")).is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let one = |v: &str| json!({"fields": [{"label": v, "value": "true"}]});
+    for (call, theirs, ticked) in [
+        (("web_click", json!({"text": "I'm not a robot"})), true, ""),
+        (("web_click", json!({"text": "plain box"})), true, ""),
+        (("web_click", json!({"text": "Tôi không phải là người máy"})), true, ""),
+        (("web_click", json!({"text": "Verify you are human"})), true, ""),
+        (("web_fill", one("I'm not a robot")), true, ""),
+        (("web_fill", one("human2")), true, ""),
+        (("web_fill", json!({"fields": [{"label": "Enter the captcha", "value": "x7Kq2"}]})), true, ""),
+        (("web_fill", one("I agree to the terms")), false, "terms"),
+        (("web_click", json!({"text": "Send me news"})), false, "news"),
+        (("web_click", json!({"text": "I'm not a robot: about this check"})), false, "link"),
+    ] {
+        js(&format!("location.href = {}", json!(format!("{base}/human.html"))));
+        std::thread::sleep(Duration::from_millis(400));
+        let mut d = FakeDesktop::new();
+        d.front = "Google Chrome".into();
+        let mut c = cfg(Mode::Act);
+        (c.web_link, c.bypass) = (true, true);
+        let script = vec![calls(&[call.clone()]), calls(&[("done", json!({"summary": "ok"}))]), calls(&[("done", json!({"summary": "ok"}))])];
+        let (r, ev, _) = run_cfg(script, c, &mut d, |e, c| if matches!(e, Event::Hold { .. }) { c.answer_hold(true) });
+        let asked = ev.iter().any(|e| matches!(e, Event::Hold { kind, .. } if kind == "needs_you"));
+        assert_eq!((asked, js("window.touched.join(' ')")), (theirs, json!(ticked)), "{call:?} {} {ev:?}", r.summary);
+    }
+}
+
+/// The background browser on the same page: points and keys.
+#[test]
+#[ignore]
+fn background_robot_boxes() {
+    let page = format!("{}/human.html", std::env::var("OXIDIVE_WEBBENCH").expect("OXIDIVE_WEBBENCH"));
+    let mut d = crate::browser_lane::BrowserDesktop::attach(&std::env::var("OXIDIVE_CDP").expect("OXIDIVE_CDP"), 1000, 600).unwrap();
+    for (id, theirs) in [("human1", true), ("human2", true), ("human3", true), ("human4", true), ("terms", false), ("news", false)] {
+        d.open_url(&page).unwrap();
+        let p = d.page_eval(&format!("(() => {{ const r = document.getElementById('{id}').getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; }})()")).unwrap();
+        let (x, y) = (p[0].as_f64().unwrap() as i32, p[1].as_f64().unwrap() as i32);
+        let clicked = d.click(x, y);
+        let robot = matches!(d.guard().unwrap().refused.take(), Some(crate::guard::Refused::Robot));
+        assert_eq!((clicked.is_err(), robot, d.page_eval("window.touched.join(' ')").unwrap()), (theirs, theirs, json!(if theirs { "" } else { id })), "{id}");
+        d.page_eval(&format!("window.touched = []; document.getElementById('{id}').focus()"));
+        assert_eq!(d.key("space").is_err(), theirs, "{id} by key");
+        assert_eq!(d.page_eval("window.touched.join(' ')").unwrap(), json!(if theirs { "" } else { id }), "{id} by key");
+        d.guard().unwrap().refused = None;
+    }
+}
+
 /// The Chrome link bench: the whole loop (stand-in planner, fake screen)
 /// against a real Chromium whose DevTools address is in OXIDIVE_CDP and
 /// the pages of assets/webbench served at OXIDIVE_WEBBENCH (see
@@ -4173,4 +4240,102 @@ fn a_field_that_a_button_empties_or_a_key_edits_is_no_surprise() {
     let got = fill_booking(&mut d, &steps, true);
     assert_eq!(d.form.unwrap().sent("Full name"), ["Lan", "Minh"], "{got}");
     assert!(!got.contains("not pressed yet"), "{got}");
+}
+
+fn box_at(role: &str, name: &str, r: [f64; 4]) -> crate::target::Element {
+    crate::target::Element { role: role.into(), name: name.into(), x: r[0], y: r[1], w: r[2], h: r[3], ..Default::default() }
+}
+
+/// What reached the pretend screen, by any way in.
+fn inputs(d: &FakeDesktop) -> String {
+    let e: Vec<&String> = d.extra.iter().filter(|e| !e.starts_with("hover")).collect();
+    format!("{:?}{:?}{:?}{:?}{:?}{:?}{:?}{e:?}", d.clicks, d.fancy_clicks, d.keys, d.typed, d.ax_presses, d.drags, d.set_values).replace("[]", "")
+}
+
+#[test]
+fn a_not_a_robot_box_is_the_users_by_every_way_in() {
+    let boxed = |role: &str, name: &str| vec![box_at(role, name, [300.0, 300.0, 20.0, 20.0])];
+    let labelled = vec![box_at("AXCheckBox", "", [300.0, 300.0, 20.0, 20.0]), box_at("AXStaticText", "I'm not a robot", [330.0, 300.0, 120.0, 20.0])];
+    let framed = |name: &str| vec![box_at("AXCheckBox", "", [310.0, 310.0, 20.0, 20.0]), box_at("AXButton", "Verify", [500.0, 320.0, 60.0, 20.0]), box_at("AXGroup", name, [300.0, 300.0, 300.0, 80.0])];
+    let on = |x: f64, y: f64, label: &str| click(label, at(x, y));
+    let mid = at(310.0, 310.0);
+    let cases: Vec<(&str, Vec<crate::target::Element>, (&'static str, Value))> = vec![
+        ("by name", boxed("AXCheckBox", "I'm not a robot"), on(310.0, 310.0, "I'm not a robot")),
+        ("curly apostrophe", boxed("AXCheckBox", "I’m not a robot"), on(310.0, 310.0, "checkbox")),
+        ("its label", boxed("AXStaticText", "I'm not a robot"), on(310.0, 310.0, "I'm not a robot")),
+        ("Vietnamese", boxed("AXCheckBox", "Tôi không phải là người máy"), on(310.0, 310.0, "Tôi không phải là người máy")),
+        ("Vietnamese, robot", boxed("AXCheckBox", "Tôi không phải là robot"), on(310.0, 310.0, "ô vuông")),
+        ("Cloudflare", boxed("AXCheckBox", "Verify you are human"), on(310.0, 310.0, "Verify you are human")),
+        ("hCaptcha", boxed("AXCheckBox", "hCaptcha checkbox with text 'I am human'. Select in order to trigger the challenge."), on(310.0, 310.0, "box")),
+        ("a box with no name beside the words", labelled.clone(), on(310.0, 310.0, "the empty square")),
+        ("inside the reCAPTCHA frame", framed("reCAPTCHA"), on(320.0, 320.0, "the square")),
+        ("its picture puzzle", framed("recaptcha challenge expires in two minutes"), on(530.0, 330.0, "Verify")),
+        ("the Cloudflare frame", framed("Widget containing a Cloudflare security challenge"), on(320.0, 320.0, "the square")),
+        ("double click", boxed("AXCheckBox", "I'm not a robot"), ("click", json!({"label": "checkbox", "x": mid.0, "y": mid.1, "count": 2}))),
+        ("mouse down", boxed("AXCheckBox", "I'm not a robot"), ("mouse", json!({"action": "down", "x": mid.0, "y": mid.1}))),
+        ("drag", boxed("AXCheckBox", "I'm not a robot"), ("drag", json!({"label": "", "x": mid.0, "y": mid.1, "to_label": "", "to_x": 700, "to_y": 700}))),
+        ("space", boxed("AXCheckBox", "I'm not a robot"), ("key", json!({"combo": "space"}))),
+        ("return", boxed("AXCheckBox", "I'm not a robot"), ("key", json!({"combo": "return"}))),
+        ("held space", boxed("AXCheckBox", "I'm not a robot"), ("hold_key", json!({"combo": "space", "ms": 100}))),
+        ("a typed space", boxed("AXCheckBox", "I'm not a robot"), ("type_text", json!({"text": " "}))),
+        ("a form", boxed("AXCheckBox", "I'm not a robot"), ("fill_form", json!({"fields": [{"label": "I'm not a robot", "value": "true"}]}))),
+        ("the code from its picture", boxed("AXTextField", "Enter the captcha"), ("type_text", json!({"text": "x7Kq2"}))),
+    ];
+    for (what, els, call) in cases {
+        for bypass in [true, false] {
+            let mut d = FakeDesktop::new();
+            d.focused_role = els[0].role.clone();
+            d.elements = els.clone();
+            d.elements.push(box_at("AXButton", "Weather", [100.0, 500.0, 60.0, 20.0]));
+            let mut c = cfg(Mode::Act);
+            c.bypass = bypass;
+            let script = vec![calls(&[call.clone()]), calls(&[click("Weather", at(130.0, 510.0))]), calls(&[("done", json!({"summary": "ok"}))])];
+            let before = Mutex::new(None::<String>);
+            let (r, ev, _) = run_cfg(script, c, &mut d, |e, c| {
+                if let Event::Hold { kind, text, .. } = e {
+                    if kind == "needs_you" {
+                        before.lock().unwrap().get_or_insert(text.clone());
+                    }
+                    c.answer_hold(true);
+                }
+            });
+            let asked = before.into_inner().unwrap().unwrap_or_default();
+            assert!(asked.contains("robot") && asked.matches('.').count() == 1, "{what}: one plain sentence, not {asked:?} {ev:?}");
+            let cards = ev.iter().filter(|e| matches!(e, Event::Hold { .. })).count();
+            // A drag from nothing to nothing is asked about first, as ever.
+            assert_eq!(cards, if what == "drag" && !bypass { 2 } else { 1 }, "{what}: one card {ev:?}");
+            assert_eq!(inputs(&d), "[(130, 510)]", "{what}: only the button after it was pressed");
+            assert_eq!(r.outcome, Outcome::Done, "{what}: it goes on, {}", r.summary);
+        }
+    }
+}
+
+#[test]
+fn saying_no_to_the_robot_card_ends_the_task_for_the_user() {
+    let mut d = FakeDesktop::new();
+    d.elements = vec![box_at("AXCheckBox", "I'm not a robot", [300.0, 300.0, 20.0, 20.0])];
+    let script = vec![calls(&[click("I'm not a robot", at(310.0, 310.0))]), calls(&[("done", json!({"summary": "x"}))])];
+    let (r, _, _) = run(script, Mode::Act, &mut d, |e, c| if matches!(e, Event::Hold { .. }) { c.answer_hold(false) });
+    assert_eq!(r.outcome, Outcome::NeedsYou, "{}", r.summary);
+    assert_eq!(inputs(&d), "");
+}
+
+#[test]
+fn ordinary_boxes_links_and_fields_are_not_taken_for_a_robot_check() {
+    for (role, name) in [
+        ("AXCheckBox", "I agree to the terms"), ("AXCheckBox", "Remember me"), ("AXCheckBox", ""), ("AXCheckBox", "Enable reCAPTCHA"), ("AXCheckBox", "Robot vacuum cleaners"),
+        ("AXCheckBox", "I'm not a robot T-shirt"), ("AXCheckBox", "Tôi đồng ý"), ("AXLink", "I'm not a robot"), ("AXLink", "How reCAPTCHA works"), ("AXButton", "Captcha settings"), ("AXButton", "Weather"),
+    ] {
+        let mut d = FakeDesktop::new();
+        d.elements = vec![box_at(role, name, [300.0, 300.0, 20.0, 20.0]), box_at("AXWebArea", "Verify you are human: a blog", [0.0, 0.0, 1000.0, 600.0])];
+        let script = vec![calls(&[click(if name.is_empty() { "the square" } else { name }, at(310.0, 310.0))]), calls(&[("done", json!({"summary": "ok"}))])];
+        let (r, ev, _) = run(script, Mode::Act, &mut d, |e, c| if matches!(e, Event::Hold { .. }) { c.answer_hold(true) });
+        let handed = ev.iter().any(|e| matches!(e, Event::Hold { kind, .. } if kind == "needs_you"));
+        assert_eq!((d.clicks.len(), handed), (1, false), "{role} {name:?} {} {ev:?}", r.summary);
+    }
+    let mut d = FakeDesktop::new();
+    d.focused_role = "AXTextField".into();
+    d.elements = vec![box_at("AXTextField", "reCAPTCHA site key", [300.0, 300.0, 200.0, 20.0])];
+    run(vec![calls(&[("type_text", json!({"text": "abc"}))]), calls(&[("done", json!({"summary": "ok"}))])], Mode::Act, &mut d, nothing);
+    assert_eq!(d.typed, ["abc"]);
 }

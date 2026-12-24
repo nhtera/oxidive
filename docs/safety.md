@@ -5,6 +5,7 @@ Oxidive acts on your real Mac. Some rules always apply; the rest you choose in S
 ## Always on
 
 - Password fields are never typed into or read. Sign-ins and verification codes are handed to you.
+- **"I'm not a robot" is yours to answer.** Oxidive never ticks such a box or solves its puzzle, even with "never ask" on. It shows a card, waits until you have done it, and goes on.
 - Oxidive's own windows are never acted on and never in a screenshot.
 - It never closes a window or quits an app other than the one the task works in, unless the task names it.
 - A run that repeats the same action with nothing changing stops and asks you. A loop of a few actions that changes nothing ends the task with a question.

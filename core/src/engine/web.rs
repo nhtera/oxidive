@@ -125,6 +125,10 @@ impl Run<'_> {
         if mode != Mode::Act && !tool.read_only {
             return Ok(Next::Ok(json!({"ok": true, "dry_run": true, "note": "not run: this tool may change things"})));
         }
+        let what = name.replace(['_', '-'], " ").to_lowercase();
+        if ["captcha", "not a robot", "human check", "human verification", "verify human"].iter().any(|w| what.contains(w)) {
+            return Ok(self.is_robot_check());
+        }
         // The page's own tool can order as well as its button.
         let plain_name = name.replace('_', " ");
         let commits = !tool.read_only && (tool.consequential || self.commits(&[&plain_name]));
@@ -205,6 +209,9 @@ impl Run<'_> {
             Ok(f) => f,
             Err(e) => return Ok(Next::Failed(json!({"ok": false, "error": format!("{e:#}")}))),
         };
+        if mode == Mode::Act && found.robot {
+            return Ok(self.is_robot_check());
+        }
         let commits = self.commits(&[&want, &found.name]);
         if mode == Mode::Act
             && let Some(no) = self.again(&found.name, &[&want], None, commits)
@@ -276,10 +283,15 @@ impl Run<'_> {
         self.state(State::Acting, caption);
         let mut done: Vec<Value> = Vec::new();
         let mut failed: Option<String> = None;
+        let mut robot = false;
         let (_, settle) = self.act((-9999, -9999), self.policy, |_| {
             for (label, value) in &fields {
                 match chrome::with_link(app, |c| c.fill(page, label, value)) {
                     Ok(now) => done.push(json!({"label": label, "field_now_reads": now})),
+                    Err(e) if e.to_string() == chrome::ROBOT => {
+                        robot = true;
+                        break;
+                    }
                     Err(e) => {
                         failed = Some(format!("{label}: {e:#}"));
                         break;
@@ -290,6 +302,9 @@ impl Run<'_> {
         })?;
         entry["settle_ms"] = json!(settle.round());
         self.t.undo_partial = true;
+        if robot {
+            return Ok(self.is_robot_check());
+        }
         match failed {
             None => Ok(Next::Ok(json!({"ok": true, "fields": done}))),
             Some(why) => Ok(Next::Failed(json!({"ok": false, "error": format!("stopped at {why}"), "fields": done}))),

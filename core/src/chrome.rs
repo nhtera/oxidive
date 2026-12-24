@@ -127,7 +127,13 @@ pub struct Found {
     pub name: String,
     pub role: String,
     pub password: bool,
+    /// An "I'm not a robot" check, by its name or the words beside it: only
+    /// the user answers it.
+    pub robot: bool,
 }
+
+/// Said by `fill` when a field is such a check.
+pub const ROBOT: &str = "that is a check that a person is there, which only the user answers";
 
 struct Page {
     session: String,
@@ -613,6 +619,9 @@ impl Cdp {
         if f.password {
             bail!("that is a password field, which Oxidive never touches");
         }
+        if f.robot {
+            bail!(ROBOT);
+        }
         let kind = v["kind"].as_str().unwrap_or("text");
         if kind == "text" {
             // Select what is there, then type over it as the keyboard
@@ -652,7 +661,10 @@ fn found_from(v: &Value, wanted: &str) -> Result<Found> {
         let near: Vec<&str> = v["near"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
         bail!("nothing on the page is named {wanted:?}{}", if near.is_empty() { String::new() } else { format!("; nearest: {}", near.join(" | ")) });
     }
-    Ok(Found { name: v["name"].as_str().unwrap_or("").to_string(), role: v["role"].as_str().unwrap_or("").to_string(), password: v["password"] == true })
+    let (name, role) = (v["name"].as_str().unwrap_or("").to_string(), v["role"].as_str().unwrap_or("").to_string());
+    let beside = v["beside"].as_array().into_iter().flatten().filter_map(Value::as_str);
+    let robot = !matches!(role.as_str(), "a" | "link") && beside.chain([name.as_str()]).any(crate::safety::says_not_a_robot) || v["kind"] == "text" && role != "button" && crate::safety::robot_answer("AXTextField", &name);
+    Ok(Found { name, role, password: v["password"] == true, robot })
 }
 
 /// Finds an element by what a person would call it. Kept on
@@ -695,8 +707,11 @@ function __oxFind(want, mode) {
   best.scrollIntoView({block: 'center', inline: 'center', behavior: 'instant'});
   window.__oxEl = best;
   const tag = best.tagName.toLowerCase(), type = (best.getAttribute('type') || '').toLowerCase();
+  const text = n => n ? String(n.innerText || n.textContent || '').replace(/\s+/g, ' ').trim() : '';
+  const box = type === 'checkbox' || best.getAttribute('role') === 'checkbox';
+  const beside = [...(best.labels || [])].map(text).concat(text(best.closest('label')), box ? [text(best.nextSibling), text(best.nextElementSibling), text(best.parentElement)] : []).filter(t => t && t.length < 200);
   const kind = tag === 'select' ? 'select' : (type === 'checkbox' || type === 'radio') ? 'check' : 'text';
-  return {found: true, name: names(best)[0].slice(0, 80), role: best.getAttribute('role') || tag + (type ? ':' + type : ''), password: type === 'password', kind};
+  return {found: true, name: names(best)[0].slice(0, 80), role: best.getAttribute('role') || tag + (type ? ':' + type : ''), password: type === 'password', kind, beside};
 }
 "#;
 
