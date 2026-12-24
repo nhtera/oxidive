@@ -1893,7 +1893,11 @@ impl Run<'_> {
         if let Next::Ok(v) = &mut next {
             let k = a["combo"].as_str().unwrap_or("").trim().to_lowercase();
             if call.name == "key" && is_move_key(&k) {
-                if v["screen_changed_percent"].as_f64().is_some_and(|c| c < 0.5) {
+                let still = v["screen_changed_percent"].as_f64().is_some_and(|c| c < 0.5);
+                // In a text the key moves the cursor, which hardly shows.
+                if still && !self.game && self.d.focused().is_some_and(|e| matches!(e.role.as_str(), "AXTextArea" | "AXTextField" | "AXComboBox" | "AXSearchField")) {
+                    self.dead_moves.clear();
+                } else if still {
                     self.dead_moves.insert(k);
                     v["note"] = json!("that move changed nothing (the tiles cannot go that way): use another direction");
                 } else {
