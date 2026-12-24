@@ -4372,3 +4372,23 @@ fn ordinary_boxes_links_and_fields_are_not_taken_for_a_robot_check() {
     run(vec![calls(&[("type_text", json!({"text": "abc"}))]), calls(&[("done", json!({"summary": "ok"}))])], Mode::Act, &mut d, nothing);
     assert_eq!(d.typed, ["abc"]);
 }
+
+#[test]
+fn a_request_that_waits_is_told_what_was_so_at_first_and_what_changed() {
+    let told = |task: &str| {
+        let mut d = FakeDesktop::new();
+        let mut after = d.elements.clone();
+        after.push(box_at("AXStaticText", "Lane 2 open", [600.0, 450.0, 100.0, 20.0]));
+        d.answer = Some((Duration::from_millis(300), Some(after)));
+        let mut c = cfg(Mode::Act);
+        c.task = task.into();
+        let wait = || calls(&[("wait", json!({"seconds": 1, "saw": "nothing new"}))]);
+        let (_, _, got) = run_cfg(vec![calls(&[click("Appearance", at(50.0, 110.0))]), wait(), calls(&[("done", json!({"summary": "ok"}))]), calls(&[("done", json!({"summary": "ok"}))])], c, &mut d, nothing);
+        got.iter().map(Value::to_string).filter(|t| !t.contains("\"setup\"")).collect::<String>()
+    };
+    let t = told("Once a lane shows open, tell me");
+    assert_eq!(t.matches("this is the first look at this page").count(), 1, "{t}");
+    assert!(t.contains("Lane 2 open (not there at first)"), "{t}");
+    let t = told("Open Appearance");
+    assert!(!t.contains("first look at this page") && !t.contains("changed_since_first_seen"), "{t}");
+}

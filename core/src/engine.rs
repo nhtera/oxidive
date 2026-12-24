@@ -526,6 +526,7 @@ struct Run<'a> {
     weak_done_asked: bool,
     /// Countdowns on the screen, and whether a done was sent back for one.
     running: crate::running::Running,
+    awaited: Option<crate::awaited::Awaited>,
     running_told: bool,
     /// The last key was Return and nothing on screen changed: a page that
     /// searches only with its button. A done right after goes back once.
@@ -4394,6 +4395,16 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
         }
         if self.cfg.mode == Mode::Act && !self.game {
             self.running.look(Instant::now(), &self.cached);
+            if let Some(w) = self.awaited.as_mut().filter(|_| private.is_none()) {
+                match w.look(&format!("{app}: {}", self.d.window_title().unwrap_or_default()), &self.cached, self.points) {
+                    crate::awaited::Told::FirstSeen => ctx["first_look_at_this_page"] = json!(crate::awaited::FIRST),
+                    crate::awaited::Told::Changed(rows) => {
+                        ctx["changed_since_first_seen"] = json!(rows);
+                        ctx["changed_since_first_seen_note"] = json!(crate::awaited::SINCE);
+                    }
+                    crate::awaited::Told::Nothing => {}
+                }
+            }
         }
         self.watch_on(texts);
         let between = self.ctl.take_between();
@@ -5292,7 +5303,7 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
             ctx["visible_controls"].as_str().unwrap_or(""),
             ctx["notes_for_this_app"].as_str().map(|n| format!("\nThe user's notes for this app: {n}")).unwrap_or_default(),
             ctx["grid_text"].as_str().map(|g| format!("\nA grid of texts in the front window, read exactly (grid_text: rows top to bottom, cells left to right, '.' empty):\n{g}")).unwrap_or_default()
-        ) + &pointer;
+        ) + &pointer + &ctx["first_look_at_this_page"].as_str().map(|n| format!("\n{n}")).unwrap_or_default();
         // A spoken task: this is only what the planner should know. Sent as a
         // turn, it was answered at once, before a word was said, and that
         // answer waited to be carried out when the talk key came up.
@@ -5712,7 +5723,7 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
                         if let Some(first) = results.first_mut() {
                             first.1["frontmost_app"] = ctx["frontmost_app"].clone();
                             first.1["visible_controls"] = ctx["visible_controls"].clone();
-                            for k in ["controls_new", "controls_gone", "between_looks", "between_looks_note", "earlier_screens", "earlier_screens_note"] {
+                            for k in ["controls_new", "controls_gone", "between_looks", "between_looks_note", "first_look_at_this_page", "changed_since_first_seen", "changed_since_first_seen_note", "earlier_screens", "earlier_screens_note"] {
                                 if let Some(v) = ctx.get(k) {
                                     first.1[k] = v.clone();
                                 }
@@ -5982,6 +5993,7 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         last_click: String::new(),
         weak_done_asked: false,
         running: Default::default(),
+        awaited: crate::awaited::waits(&cfg.task).then(Default::default),
         running_told: false,
         rows: Vec::new(),
         opening: false,
