@@ -6,6 +6,8 @@
 - Pressing the same button on a new page each time (Next, Next, …) no longer ends a task as stuck. Oxidive now judges each press by what it changed. Two pages that only take turns still end it.
 - Waiting lasts until something changes, and the planner is told whether it did. "Still pending" is not taken for the answer.
 - A page that tells macOS nothing about its contents is worked from the picture. There a button that may send, delete, order or pay is pressed only after you said yes; when "never ask" is on, that button is left to you and named at the end. Oxidive does not call such a task done when the page has not confirmed it.
+- With Claude Code, clicks by place on a wide screen land higher up no more: it now gets the picture on a square. On a page where only the picture shows the buttons, 6 of 6 clicks hit, before 0 of 6. Other planners get the same picture as before.
+- Known limit: a button that is only drawn, on a page that does tell some of its other contents, is still not clicked: Oxidive says that it can't find it.
 - A garbled or empty action from a planner does nothing and is asked for again. Five empty ones in a row end the task as not finished.
 - A planner conversation that goes silent is connected again sooner.
 - "Dùng" (use) with its accent is no longer taken for "dừng" (stop).
@@ -14,7 +16,7 @@
 - Oxidive keeps the texts of all screens of a task and can look things up in them. When an earlier screen seems to matter for the present one, it reminds the planner by itself.
 - All of this is held in memory only and goes when the task ends. It is not written to the run history; what the planner itself says still is. In private mode the reading between looks and the record of screens are off. Reading stops while you have paused the task or a question waits for you, and after three minutes without a look.
 - When one reply holds the same click several times, only the first is done if it changed the screen.
-- Known limit: texts that show for well under a second can still be missed.
+- Known limit: texts that show for well under a second can still be missed. So can what shows in the first second or two in a Chrome that no task has read yet.
 - Known limit: when the window of an excluded app lies behind the window in front, no text is read from pictures there. Very small text on a crowded page may not be read either.
 - Cost: 4 to 8 percent of one CPU core while a task runs, and 5 to 17 points more in Chrome, whose page is read. Nothing without a task. The planner's notes add about 0.15 seconds to a step, some 10 percent.
 - Known limit: Gemini Live fills in the notes, but so far with the names of buttons rather than with facts. There the record of screens has to do the work.
