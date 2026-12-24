@@ -27,6 +27,17 @@ fn any(w: &[String], phrases: &[&str]) -> bool {
     phrases.iter().any(|p| has(w, p))
 }
 
+/// Whether a page is about another thing the user asked for than before: a
+/// row that began with words of the request is gone, and a row that begins
+/// with other words of the request is new. Anything else that changed on the
+/// page (a date, an offer, a status) says nothing.
+pub fn other_thing(request: &str, before: &[&str], now: &[&str]) -> bool {
+    let asked = words(request);
+    let begins = |rows: &[&str]| -> Vec<Vec<String>> { rows.iter().map(|t| words(t).into_iter().take(2).collect::<Vec<_>>()).filter(|p| p.len() == 2 && has(&asked, &p.join(" "))).collect() };
+    let (then, here) = (begins(before), begins(now));
+    then.iter().any(|p| !here.contains(p)) && here.iter().any(|p| !then.contains(p))
+}
+
 /// What one text says, if it says it plainly. Help texts ("if your card is
 /// declined"), questions and doubts ("we could not confirm whether") say
 /// nothing.

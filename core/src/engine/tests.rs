@@ -2884,6 +2884,39 @@ fn a_payment_that_went_through_is_done_and_not_made_twice() {
     }
 }
 
+/// A browser's own rows make every page of it look alike.
+fn checkout_of(item: &str, more: &str) -> Vec<Element> {
+    let bar = (0..40).map(|i| text("AXButton", &format!("Toolbar {}", char::from(b'A' + i)), 20.0));
+    bar.chain([text("AXStaticText", item, 100.0), text("AXStaticText", more, 130.0), text("AXButton", "Place order", 400.0)]).collect()
+}
+
+/// Orders on the first page, reads the answer, goes on to `next` and orders there.
+fn order_twice(task: &str, first: Vec<Element>, next: Vec<Element>) -> (usize, String) {
+    let mut d = FakeDesktop::new();
+    d.title = "Checkout".into();
+    d.elements = first;
+    d.pages = vec![vec![text("AXStaticText", "Thank you for your order", 100.0), text("AXButton", "Back to the shop", 400.0)], next, vec![text("AXStaticText", "Thank you for your order", 100.0)]];
+    let press = |name: &str| click(name, at(150.0, 410.0));
+    let (r, _, _) = run_cfg(steps(vec![press("Place order"), press("Back to the shop"), press("Place order")]), bypass(task), &mut d, nothing);
+    (d.clicks.len(), r.summary)
+}
+
+#[test]
+fn a_second_order_for_another_thing_the_user_named_goes_through() {
+    let task = "Order the desk lamp, then order the China mug.";
+    let lamp = || checkout_of("Desk lamp, black", "Arrives today");
+    assert_eq!(order_twice(task, lamp(), checkout_of("China mug, white", "Arrives today")).0, 3);
+    let vi = "Đặt mua đèn bàn, rồi đặt mua cốc sứ.";
+    assert_eq!(order_twice(vi, checkout_of("Đèn bàn", "Visa"), checkout_of("Cốc sứ", "Visa")).0, 3);
+    // The same order again, whatever else the page shows by now.
+    for next in [checkout_of("Desk lamp, black", "Arrives today"), checkout_of("Desk lamp, black", "Arrives tomorrow"), checkout_of("Desk lamp, black", "You may like: China mug"), checkout_of("", "You may like: China mug"), checkout_of("Garden chair", "Arrives today")] {
+        let shows = format!("{:?}", next[40..42].iter().map(|e| &e.name).collect::<Vec<_>>());
+        assert_eq!(order_twice(task, lamp(), next).0, 2, "{shows}");
+    }
+    // Nothing in the request tells the two apart.
+    assert_eq!(order_twice("order what I need", lamp(), checkout_of("China mug, white", "Arrives today")).0, 2);
+}
+
 #[test]
 fn only_the_user_can_ask_for_one_more_press() {
     let pay = || click("Pay now", at(820.0, 410.0));

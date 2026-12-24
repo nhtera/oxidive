@@ -416,7 +416,9 @@ impl Run<'_> {
             }
             let hit = if o.went {
                 // The page from before the press again (Back): the same order.
-                let same = title == o.pages[0] && o.texts.iter().filter(|t| shown.contains(t)).count() * 10 >= o.texts.len() * 9;
+                let same = title == o.pages[0] && o.texts.iter().filter(|t| shown.contains(t)).count() * 10 >= o.texts.len() * 9
+                    // A browser's own rows make its pages alike.
+                    && !again::other_thing(&self.cfg.task, &o.texts.iter().map(|t| name_in(t)).collect::<Vec<_>>(), &shown.iter().map(|t| name_in(t)).collect::<Vec<_>>());
                 here && (o.says || same) && (named || near && !next || commits && alike && !next)
             } else {
                 named || here && (retry || near && !next || commits && alike && !next)
