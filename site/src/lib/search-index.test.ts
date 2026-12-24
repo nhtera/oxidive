@@ -71,3 +71,14 @@ test("a small budget falls back to thinner levels, then fails", async () => {
   assert.ok((await hits(lead.json, "zebra")).length > 0);
   await assert.rejects(buildSearchIndex(s, 10), /over 10 gzipped bytes/);
 });
+
+test("over the budget, the longest page is thinned first and the others keep their body text", async () => {
+  const long = `## Log\n\n${Array.from({ length: 300 }, (_, i) => `Entry ${i} about change number ${i * 7919} in release ${i}.`).join("\n\n")}\n\nLast entry with walrus.\n`;
+  const s = source([page("a", md), page("log", long)]);
+  const full = await buildSearchIndex(s);
+  assert.equal(full.level, "full");
+  const thin = await buildSearchIndex(s, (await gzipSize(full.json)) - 1);
+  assert.deepEqual(thin.thinned, ["/docs/log"]);
+  assert.equal((await hits(thin.json, "walrus")).length, 0);
+  assert.ok((await hits(thin.json, "giraffe")).length > 0, "the short page keeps every paragraph");
+});
