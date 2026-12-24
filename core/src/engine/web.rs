@@ -125,32 +125,57 @@ impl Run<'_> {
         if mode != Mode::Act && !tool.read_only {
             return Ok(Next::Ok(json!({"ok": true, "dry_run": true, "note": "not run: this tool may change things"})));
         }
+        let what = name.replace(['_', '-'], " ").to_lowercase();
+        if ["captcha", "not a robot", "human check", "human verification", "verify human"].iter().any(|w| what.contains(w)) {
+            return Ok(self.is_robot_check());
+        }
+        // The page's own tool can order as well as its button.
+        let plain_name = name.replace('_', " ");
+        let commits = !tool.read_only && (tool.consequential || self.commits(&[&plain_name]));
+        if commits && let Some(no) = self.again("", &[&plain_name], None, true) {
+            return Ok(Next::Failed(no));
+        }
         // The site's own word that it needs the user, or a name that sends,
         // pays or deletes: ask. A card even in bypass mode when the site
         // asked for it or the screen gave orders to an AI, and in a
         // hands-free run without a countdown.
-        let text = format!("Use the page's tool {name}?");
+        let text = self.told_before(&format!("Use the page's tool {name}?"));
         if tool.consequential || (self.injected && self.cfg.injection_guard && !tool.read_only) {
-            match self.wait_card(if self.hands_free() { "confirm_unchecked" } else { "confirm" }, &text, [-1.0, -1.0, 0.0, 0.0]) {
+            match self.wait_card(if self.hands_free() || self.second { "confirm_unchecked" } else { "confirm" }, &text, [-1.0, -1.0, 0.0, 0.0]) {
                 Some(true) => {}
                 Some(false) => return Ok(Next::Failed(json!({"ok": false, "error": "the user said no to this tool"}))),
                 None => return Ok(Next::End(Outcome::Stopped, "Stopped".into())),
             }
         } else if !tool.read_only && (safety::risky(&name.replace('_', " ")) || tool.autosubmit && safety::risky(&tool.description)) {
-            match self.wait_hold(&text, [-1.0, -1.0, 0.0, 0.0], true) {
+            match self.wait_hold(&text, [-1.0, -1.0, 0.0, 0.0], !self.second) {
                 Some(true) => {}
                 Some(false) => return Ok(Next::Failed(json!({"ok": false, "error": "the user said no to this tool"}))),
                 None => return Ok(Next::End(Outcome::Stopped, "Stopped".into())),
             }
         }
         self.state(State::Acting, caption);
+        let pressing = if commits { self.before_commit(&plain_name, None, true, false) } else { None };
         let mut out = Err(anyhow::anyhow!("not run"));
         let (changed, settle) = self.act((-9999, -9999), self.policy, |_| {
-            out = chrome::with_link(app, |c| c.call_tool(page, &name, &input, Duration::from_secs(30)));
+            // A broken link is made again and the call repeated: never one
+            // that may have changed something already.
+            let mut sent = false;
+            out = chrome::with_link(app, |c| {
+                if std::mem::replace(&mut sent, !tool.read_only) {
+                    anyhow::bail!("the link to the page broke during the call: nobody knows whether {name} ran. Look at the page before anything else");
+                }
+                c.call_tool(page, &name, &input, Duration::from_secs(30))
+            });
             Ok(())
         })?;
         entry["settle_ms"] = json!(settle.round());
         self.t.undo_partial = true;
+        let mut told = json!({});
+        let ordered = pressing.is_some();
+        self.after_commit(pressing, &mut told);
+        if ordered {
+            self.tool_answered(out.as_ref().is_ok_and(|o| o.ok), out.as_ref().map_or("", |o| o.text.as_str()));
+        }
         match out {
             Ok(o) => {
                 let text: String = o.text.chars().take(4000).collect();
@@ -160,6 +185,9 @@ impl Run<'_> {
                 // Tools may have come or gone with the page.
                 self.web_sent.clear();
                 let mut r = json!({"ok": o.ok, "result": text, "screen_changed_percent": round1(changed)});
+                if let (Some(r), Some(t)) = (r.as_object_mut(), told.as_object()) {
+                    r.extend(t.clone());
+                }
                 if o.navigated {
                     r["page_moved"] = json!(true);
                 }
@@ -181,15 +209,20 @@ impl Run<'_> {
             Ok(f) => f,
             Err(e) => return Ok(Next::Failed(json!({"ok": false, "error": format!("{e:#}")}))),
         };
+        if mode == Mode::Act && found.robot {
+            return Ok(self.is_robot_check());
+        }
         let commits = self.commits(&[&want, &found.name]);
-        if mode == Mode::Act && self.repeats_commit(None, commits) {
-            return Ok(Next::Failed(self.not_again()));
+        if mode == Mode::Act
+            && let Some(no) = self.again(&found.name, &[&want], None, commits)
+        {
+            return Ok(Next::Failed(no));
         }
         // The same local checks as a click on screen, from the element's real name.
         match safety::click_verdict(&want, &found.name, if found.password { "AXSecureTextField" } else { "AXButton" }, true, false) {
             Verdict::Refuse(why) => return Ok(self.refuse(&want, format!("I won't click {want}: {why}"), format!("not clicked: {why}"))),
             Verdict::Hold(text) if mode == Mode::Act => {
-                let answer = if self.injected && self.cfg.injection_guard { self.wait_card("injection", &format!("The screen had instructions written for an AI. {text}?"), [-1.0, -1.0, 0.0, 0.0]) } else { self.wait_click(&text, &[&want, &found.name], [-1.0, -1.0, 0.0, 0.0], true) };
+                let answer = if self.injected && self.cfg.injection_guard { self.wait_card("injection", &format!("The screen had instructions written for an AI. {text}?"), [-1.0, -1.0, 0.0, 0.0]) } else { self.wait_click(&self.told_before(&text), &[&want, &found.name], [-1.0, -1.0, 0.0, 0.0], !self.second) };
                 match answer {
                     Some(true) => {}
                     Some(false) => return Ok(Next::Failed(json!({"ok": false, "error": "the user said no to this click"}))),
@@ -207,7 +240,13 @@ impl Run<'_> {
         let mut res = Ok(());
         let pressing = if commits { self.before_commit(safety::short(&found.name).as_str(), None, true, false) } else { None };
         let (changed, settle) = self.act((-9999, -9999), self.policy, |_| {
-            res = chrome::with_link(app, |c| c.click_found(page));
+            let mut sent = false;
+            res = chrome::with_link(app, |c| {
+                if std::mem::replace(&mut sent, true) {
+                    anyhow::bail!("the link to the page broke during the click: nobody knows whether it landed. Look at the page before anything else");
+                }
+                c.click_found(page)
+            });
             Ok(())
         })?;
         entry["settle_ms"] = json!(settle.round());
@@ -218,7 +257,11 @@ impl Run<'_> {
                 self.after_commit(pressing, &mut result);
                 Ok(Next::Ok(result))
             }
-            Err(e) => Ok(Next::Failed(json!({"ok": false, "error": format!("{e:#}")}))),
+            Err(e) => {
+                let mut result = json!({"ok": false, "error": format!("{e:#}")});
+                self.after_commit(pressing, &mut result);
+                Ok(Next::Failed(result))
+            }
         }
     }
 
@@ -240,10 +283,15 @@ impl Run<'_> {
         self.state(State::Acting, caption);
         let mut done: Vec<Value> = Vec::new();
         let mut failed: Option<String> = None;
+        let mut robot = false;
         let (_, settle) = self.act((-9999, -9999), self.policy, |_| {
             for (label, value) in &fields {
                 match chrome::with_link(app, |c| c.fill(page, label, value)) {
                     Ok(now) => done.push(json!({"label": label, "field_now_reads": now})),
+                    Err(e) if e.to_string() == chrome::ROBOT => {
+                        robot = true;
+                        break;
+                    }
                     Err(e) => {
                         failed = Some(format!("{label}: {e:#}"));
                         break;
@@ -254,6 +302,9 @@ impl Run<'_> {
         })?;
         entry["settle_ms"] = json!(settle.round());
         self.t.undo_partial = true;
+        if robot {
+            return Ok(self.is_robot_check());
+        }
         match failed {
             None => Ok(Next::Ok(json!({"ok": true, "fields": done}))),
             Some(why) => Ok(Next::Failed(json!({"ok": false, "error": format!("stopped at {why}"), "fields": done}))),

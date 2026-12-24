@@ -34,7 +34,25 @@ pub struct BrowserDesktop {
     h: f64,
     cursor: (i32, i32),
     link_app: Option<String>,
+    guard: crate::guard::Guard,
 }
+
+/// What lies at a point or has the focus, innermost first, with the frames of
+/// other sites (known by their title only).
+const AROUND_JS: &str = r#"(() => {
+  const roles = {a:'AXLink',button:'AXButton',textarea:'AXTextArea',label:'AXStaticText',h1:'AXHeading',h2:'AXHeading',h3:'AXHeading',html:'AXWebArea',body:'AXWebArea'};
+  const aria = {button:'AXButton',link:'AXLink',checkbox:'AXCheckBox',textbox:'AXTextField'};
+  const out = [];
+  for (const el of FROM) {
+    if (!el) continue;
+    const r = el.getBoundingClientRect(), tag = el.tagName.toLowerCase(), type = (el.getAttribute('type') || '').toLowerCase();
+    const role = aria[el.getAttribute('role')] || (tag === 'input' ? (type === 'checkbox' ? 'AXCheckBox' : ['submit','button'].includes(type) ? 'AXButton' : 'AXTextField') : roles[tag] || 'AXGroup');
+    const l = el.labels && el.labels[0];
+    const own = tag === 'iframe' ? el.title || el.name : el.getAttribute('aria-label') || (l && l.innerText) || el.getAttribute('placeholder') || (role === 'AXGroup' || role === 'AXWebArea' ? '' : el.innerText) || (el.childElementCount ? '' : el.innerText) || '';
+    out.push([role, String(own).replace(/\s+/g, ' ').trim().slice(0, 120), '', r.left, r.top, r.width, r.height]);
+  }
+  return out;
+})()"#;
 
 const ELEMENTS_JS: &str = r#"(() => {
   const sel = 'a,button,input,textarea,select,summary,label,[role=button],[role=link],[role=tab],[role=checkbox],[role=menuitem],[role=option],[role=textbox],[contenteditable=true],[onclick],h1,h2,h3';
@@ -193,7 +211,7 @@ impl BrowserDesktop {
     }
 
     fn ready(link: Link, target: String, w: u32, h: u32) -> Result<Self> {
-        let mut me = Self { link, target, w: w as f64, h: h as f64, cursor: (0, 0), link_app: None };
+        let mut me = Self { link, target, w: w as f64, h: h as f64, cursor: (0, 0), link_app: None, guard: Default::default() };
         me.call("Page.enable", json!({}))?;
         me.call("Emulation.setDeviceMetricsOverride", json!({"width": w, "height": h, "deviceScaleFactor": 1, "mobile": false}))?;
         // A window behind others (or a headless page) still acts focused, so
@@ -291,6 +309,15 @@ impl Drop for BrowserDesktop {
 }
 
 impl Desktop for BrowserDesktop {
+    fn guard(&mut self) -> Option<&mut crate::guard::Guard> {
+        Some(&mut self.guard)
+    }
+    fn around(&mut self, x: f64, y: f64) -> Vec<Element> {
+        self.read_rows(&AROUND_JS.replace("FROM", &format!("document.elementsFromPoint({x}, {y})")))
+    }
+    fn around_focus(&mut self) -> Vec<Element> {
+        self.read_rows(&AROUND_JS.replace("FROM", "[document.activeElement]"))
+    }
     fn web_page(&self) -> Option<(String, String)> {
         Some((self.link_app.clone()?, self.target.clone()))
     }
@@ -366,6 +393,7 @@ impl Desktop for BrowserDesktop {
     }
 
     fn click_full(&mut self, x: i32, y: i32, button: &str, count: u32, mods: &[String]) -> Result<()> {
+        self.gate_press(x as f64, y as f64)?;
         let m = mods_of(&mods.iter().map(String::as_str).collect::<Vec<_>>());
         // A <select> would open a native popup that a background page never
         // draws (and Return would then pick the highlighted row): focus it
@@ -393,6 +421,7 @@ impl Desktop for BrowserDesktop {
     }
 
     fn drag(&mut self, from: (i32, i32), to: (i32, i32)) -> Result<()> {
+        self.gate_press(from.0 as f64, from.1 as f64)?;
         self.mouse("mousePressed", from.0, from.1, "left", 1, 0)?;
         for i in 1..=10 {
             let f = i as f64 / 10.0;
@@ -403,6 +432,7 @@ impl Desktop for BrowserDesktop {
     }
 
     fn type_text(&mut self, text: &str) -> Result<()> {
+        self.gate_text()?;
         // A <select>'s list is a separate popup that a headless page never
         // draws: pick the option by its text instead, as typing would on a Mac.
         let picked = self.eval(&format!(
@@ -419,6 +449,7 @@ impl Desktop for BrowserDesktop {
     }
 
     fn key(&mut self, combo: &str) -> Result<()> {
+        self.gate_key(combo)?;
         let parts: Vec<&str> = combo.split('+').map(str::trim).collect();
         let (key, mods) = parts.split_last().context("empty key")?;
         // cmd+a / cmd+c etc. on a page: Chrome needs the editing command.
