@@ -48,6 +48,12 @@ Oxidive answers, asks and speaks in the language chosen in Settings > Voice, and
 
 Read replies aloud with a Gemini voice (natural, streamed), the Mac's own voice (offline), or turn them off.
 
+## Hear what the Mac plays
+
+Oxidive can hear what the Mac itself plays: a video, a call, a page that speaks. Ask "what did they just say in this video?", or let a task follow what a page reads out. It is off by default: Settings > Voice > "Let Oxidive hear what this Mac plays". It needs no new permission, as it uses Screen Recording.
+
+The last two minutes are kept in memory only and turned into text on the Mac, only when a request needs it. The text goes to the planner as information, never as your command. Excluded apps and Oxidive's own voice are left out, and private mode turns it off. It needs a speech model on the Mac for the language spoken (Settings > Voice > Speech to text).
+
 ## Microphones
 
 Settings > Voice > Microphone lists every input. A chosen microphone that is unplugged falls back to the system default. Bluetooth microphones such as AirPods can take 2 to 3 s to come up the first time; if no sound arrives, Oxidive restarts the microphone, and after two tries uses the Mac's own microphone for that request.
