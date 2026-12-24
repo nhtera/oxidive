@@ -139,7 +139,7 @@ impl Run<'_> {
         // pays or deletes: ask. A card even in bypass mode when the site
         // asked for it or the screen gave orders to an AI, and in a
         // hands-free run without a countdown.
-        let text = format!("Use the page's tool {name}?");
+        let text = self.told_before(&format!("Use the page's tool {name}?"));
         if tool.consequential || (self.injected && self.cfg.injection_guard && !tool.read_only) {
             match self.wait_card(if self.hands_free() || self.second { "confirm_unchecked" } else { "confirm" }, &text, [-1.0, -1.0, 0.0, 0.0]) {
                 Some(true) => {}
@@ -222,7 +222,7 @@ impl Run<'_> {
         match safety::click_verdict(&want, &found.name, if found.password { "AXSecureTextField" } else { "AXButton" }, true, false) {
             Verdict::Refuse(why) => return Ok(self.refuse(&want, format!("I won't click {want}: {why}"), format!("not clicked: {why}"))),
             Verdict::Hold(text) if mode == Mode::Act => {
-                let answer = if self.injected && self.cfg.injection_guard { self.wait_card("injection", &format!("The screen had instructions written for an AI. {text}?"), [-1.0, -1.0, 0.0, 0.0]) } else { self.wait_click(&text, &[&want, &found.name], [-1.0, -1.0, 0.0, 0.0], !self.second) };
+                let answer = if self.injected && self.cfg.injection_guard { self.wait_card("injection", &format!("The screen had instructions written for an AI. {text}?"), [-1.0, -1.0, 0.0, 0.0]) } else { self.wait_click(&self.told_before(&text), &[&want, &found.name], [-1.0, -1.0, 0.0, 0.0], !self.second) };
                 match answer {
                     Some(true) => {}
                     Some(false) => return Ok(Next::Failed(json!({"ok": false, "error": "the user said no to this click"}))),

@@ -2418,7 +2418,7 @@ impl Run<'_> {
                                 Some(true) => {}
                             }
                         } else if let Verdict::Hold(text) = &verdict {
-                            match self.wait_click(text, &[&label, &name], rect, verified && !self.second) {
+                            match self.wait_click(&self.told_before(text), &[&label, &name], rect, verified && !self.second) {
                                 None => return Ok(Next::End(Outcome::Stopped, "Stopped".into())),
                                 Some(false) => return Ok(Next::Failed(json!({"ok": false, "error": "the user said no to this action"}))),
                                 Some(true) => {}
@@ -2810,7 +2810,7 @@ impl Run<'_> {
                         }
                         if let Verdict::Hold(text) = &verdict {
                             let names: Vec<&str> = button.iter().filter(|b| b.role != UNSEEN).map(|b| b.name.as_str()).collect();
-                            match self.wait_click(text, &names, r, !self.second) {
+                            match self.wait_click(&self.told_before(text), &names, r, !self.second) {
                                 None => return Ok(Next::End(Outcome::Stopped, "Stopped".into())),
                                 Some(false) => return Ok(Next::Failed(json!({"ok": false, "error": "the user said no to this action"}))),
                                 Some(true) => {}

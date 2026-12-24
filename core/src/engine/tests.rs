@@ -2907,8 +2907,8 @@ fn only_the_user_can_ask_for_one_more_press() {
 fn with_asking_on_a_second_payment_waits_for_the_users_own_yes() {
     let mut d = shop();
     let (_, ev, _) = pay_then(&mut d, Some(text("AXStaticText", "Processing…", 300.0)), vec![click("Pay now", at(820.0, 410.0))], cfg(Mode::Act), |e, c| if matches!(e, Event::Hold { .. }) { c.answer_hold(true) });
-    let kinds: Vec<&str> = ev.iter().filter_map(|e| if let Event::Hold { kind, .. } = e { Some(kind.as_str()) } else { None }).collect();
-    assert_eq!(kinds, ["confirm", "confirm_unchecked"]);
+    let cards: Vec<(&str, &str)> = ev.iter().filter_map(|e| if let Event::Hold { kind, text, .. } = e { Some((kind.as_str(), text.as_str())) } else { None }).collect();
+    assert_eq!(cards, [("confirm", "Click “Pay now”"), ("confirm_unchecked", "This could happen twice: a button like this was pressed already. Click “Pay now”")]);
 }
 
 #[test]

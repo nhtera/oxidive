@@ -444,6 +444,12 @@ impl Run<'_> {
         }}))
     }
 
+    /// The words of a card for a press that may do again what an earlier one
+    /// did: without them it would read just like the first card.
+    pub(super) fn told_before(&self, text: &str) -> String {
+        if self.second { format!("This could happen twice: a button like this was pressed already. {text}") } else { text.to_string() }
+    }
+
     /// Whether a press is open whose end the page has not told.
     pub(super) fn waits_for_word(&self) -> bool {
         self.t.open.iter().any(|o| !o.went)
