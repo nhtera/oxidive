@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.12.35, not released
+## 0.12.35, 2026-12-24
 
 All of this is about the link to the iPhone app, which is off by default and not available to everyone yet.
 
