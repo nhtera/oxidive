@@ -3816,6 +3816,8 @@ fn a_field_that_a_button_empties_or_a_key_edits_is_no_surprise() {
     let got = fill_booking(&mut d, &steps, true);
     assert_eq!(d.form.unwrap().sent("Full name"), ["Lan", "Minh"], "{got}");
     assert!(!got.contains("not pressed yet"), "{got}");
+}
+
 /// A card is up while the button under it turns into another one.
 fn send_turns_into_delete(recheck: bool) -> (Receipt, FakeDesktop) {
     TRIAL.set((recheck, false));
