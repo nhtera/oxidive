@@ -1077,6 +1077,18 @@ fn wait_for_a_control_returns_when_it_is_there() {
 }
 
 #[test]
+fn a_wait_that_times_out_stops_the_rest_of_the_reply() {
+    // (what it waits for, whether the click after it runs)
+    for (wait, runs) in [(json!({"text": "Never shows", "seconds": 1}), false), (json!({"label": "Never shows", "seconds": 1}), false), (json!({"text": "Appearance", "seconds": 1}), true), (json!({"seconds": 1}), true), (json!({}), true)] {
+        let mut d = FakeDesktop::new();
+        let script = vec![calls(&[("wait", wait.clone()), click("Appearance", at(130.0, 215.0))]), calls(&[("done", json!({"summary": "ok"}))])];
+        let (_, _, got) = run(script, Mode::Act, &mut d, nothing);
+        assert_eq!(!d.clicks.is_empty() || !d.ax_presses.is_empty(), runs, "{wait}: {got:?}");
+        assert_eq!(got.iter().any(|m| m.to_string().contains("did not appear, so these did not run")), !runs, "{wait}: {got:?}");
+    }
+}
+
+#[test]
 fn after_orders_to_an_ai_on_screen_a_new_address_asks_even_in_bypass() {
     let mut d = FakeDesktop::new();
     d.elements.push(Element {

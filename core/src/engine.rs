@@ -5579,6 +5579,13 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
                                     results.extend(calls[i + 1..].iter().map(|c| (c.clone(), skipped("you have the game tools only from now on: let the game's own tool start it"))));
                                     break;
                                 }
+                                // What it waited for is not there: the rest was
+                                // planned for a screen that shows it.
+                                Next::Ok(v) if call.name == "wait" && v["appeared"] == false => {
+                                    results.push((call.clone(), v));
+                                    results.extend(calls[i + 1..].iter().map(|c| (c.clone(), skipped("what the wait was for did not appear, so these did not run: look at the screen and plan again"))));
+                                    break;
+                                }
                                 Next::Ok(v) => results.push((call.clone(), v)),
                                 Next::Failed(v) => {
                                     results.push((call.clone(), v));
