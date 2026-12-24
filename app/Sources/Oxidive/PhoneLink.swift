@@ -49,6 +49,8 @@ final class PhoneLink: ObservableObject, GatewayHost {
     var trusted: () -> Bool = AXIsProcessTrusted
     /// Whether the lock screen is up, or another user has the screen.
     var screenLocked: () -> Bool = PhoneLink.lockedNow
+    /// Tests turn the gateway's clock by hand.
+    var clock: (() -> Double)?
     /// The pairing question appeared, moved or went.
     var onQuestion: (() -> Void)?
     /// A small picture of what a task ended in. Tests give one of their own.
@@ -140,6 +142,7 @@ final class PhoneLink: ObservableObject, GatewayHost {
             do {
                 var c = Gateway.Config(hosts: [], folder: try StateFolder(folder))
                 c.port = port
+                if let clock { c.clock = clock }
                 // Never what was typed or said: only who came and went.
                 c.log = { [weak self] e in
                     switch e["ev"] as? String {

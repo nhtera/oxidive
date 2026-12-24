@@ -46,6 +46,8 @@ public final class Gateway {
         /// One object per event for measurements. Never a secret, and never
         /// what was said or typed.
         public var log: (([String: Any]) -> Void)?
+        /// Seconds that never go back; tests turn it by hand.
+        public var clock: () -> Double = { Double(DispatchTime.now().uptimeNanoseconds) / 1e9 }
         public init(hosts: [String], folder: StateFolder) { self.hosts = hosts; self.folder = folder }
     }
 
@@ -785,7 +787,7 @@ public final class Gateway {
         }
     }
 
-    private var clock: Double { Double(DispatchTime.now().uptimeNanoseconds) / 1e9 }
+    private var clock: Double { cfg.clock() }
 
     private func look() {
         let now = clock

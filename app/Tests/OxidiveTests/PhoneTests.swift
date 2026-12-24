@@ -1,5 +1,4 @@
 import AppKit
-import FakeMac
 import Gateway
 import OxidiveLink
 import ScreenCaptureKit
@@ -736,23 +735,26 @@ final class PhoneLinkTests: XCTestCase {
     }
 
     func testAWeakNetworkAsksForSmallerPictures() throws {
-        turnOn()
-        let g = try XCTUnwrap(link.gateway), pipe = try SlowPipe(to: link.addresses[0].port)
-        defer { pipe.stop() }
-        var l = try XCTUnwrap(link.pairingLink())
-        l.addresses = [Address(host: "127.0.0.1", port: pipe.port)]
-        client.pair(l, name: "Test iPhone")
-        wait("question") { link.asking != nil }
-        link.settle(true)
-        wait("online") { online && link.here.count == 1 }
+        // The gateway's clock is turned by hand and the phone never says that
+        // a picture arrived: how busy this Mac is does not matter.
+        let lock = NSLock()
+        var now = 100.0, shown = 0
+        link.clock = { lock.withLock { now } }
+        client.says = false
+        client.onFrame = { _, _, _ in shown += 1 }
+        try pair()
         client.send(.view(.live))
         wait("full size") { pictures.wants.last == .live && pictures.grades.last == 0 }
-        pipe.rate = 10_000
-        for _ in 0..<3 { g.show(jpeg: Data(count: 30_000)) }
-        wait("less") { pictures.grades.last! > 0 }
-        XCTAssertEqual(pictures.wants.last, .live)
-        for _ in 0..<9 where !events.contains(.weak(true)) { g.show(jpeg: Data(count: 30_000)); Thread.sleep(forTimeInterval: 0.1) }
+        try XCTUnwrap(link.gateway).show(jpeg: Data(count: 30_000))
+        wait("a picture on its way") { shown == 1 }
+        // Not in the first 5 s, and then after 3 s for each step.
+        lock.withLock { now += 5.1 }
+        wait("fewer pictures") { pictures.grades.last == 1 }
+        XCTAssertFalse(events.contains(.weak(true)), "they are as sharp as before")
+        lock.withLock { now += 3.1 }
+        wait("smaller ones") { pictures.grades.last == 2 }
         wait("the phone knows") { events.contains(.weak(true)) }
+        XCTAssertEqual(pictures.wants.last, .live)
         XCTAssertEqual(PhoneScreen.most(.live, Grade(0)).width, 1920)
         XCTAssertEqual(PhoneScreen.most(.live, Grade(0)).fps, 24)
         for v in [Viewing.small, .large, .live] {

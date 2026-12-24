@@ -15,6 +15,8 @@ public final class ScriptedPhone {
     public var onStatus: ((Status) -> Void)?
     public var onPaired: ((PairedMac) -> Void)?
     public var onEvent: ((MacEvent) -> Void)?
+    /// Off: it never says that a picture arrived.
+    public var says = true
     public var onFrame: ((UInt32, UInt64, Data) -> Void)?
     public var onPart: ((UInt32, UInt64, Area, Data) -> Void)?
     public var onVideo: ((UInt32, UInt64, VideoFrame) -> Void)?
@@ -97,7 +99,7 @@ public final class ScriptedPhone {
 
     private func got(_ p: Packet, _ a: Address) {
         switch p {
-        case .frame(let n, let at, let d): onFrame?(n, at, d); wire?.send(.json(PhoneCommand.seen(frame: n).json()))
+        case .frame(let n, let at, let d): onFrame?(n, at, d); if says { wire?.send(.json(PhoneCommand.seen(frame: n).json())) }
         case .part(let n, let at, let a, let d): onPart?(n, at, a, d); wire?.send(.json(PhoneCommand.seen(frame: n).json()))
         case .video(let n, let at, let f): onVideo?(n, at, f); wire?.send(.json(PhoneCommand.seen(frame: n).json()))
         case .voice(let u, let n, let d): onVoice?(u, n, d)
