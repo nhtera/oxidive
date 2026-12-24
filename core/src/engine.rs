@@ -4395,8 +4395,10 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
         }
         if self.cfg.mode == Mode::Act && !self.game {
             self.running.look(Instant::now(), &self.cached);
+            // A spoken request is known by what was heard of it so far.
+            let tell = !self.cfg.spoken || crate::awaited::waits(&self.heard);
             if let Some(w) = self.awaited.as_mut().filter(|_| private.is_none()) {
-                match w.look(&format!("{app}: {}", self.d.window_title().unwrap_or_default()), &self.cached, self.points) {
+                match w.look(&format!("{app}: {}", self.d.window_title().unwrap_or_default()), &self.cached, self.points, tell) {
                     crate::awaited::Told::FirstSeen => ctx["first_look_at_this_page"] = json!(crate::awaited::FIRST),
                     crate::awaited::Told::Changed(rows) => {
                         ctx["changed_since_first_seen"] = json!(rows);
@@ -5993,7 +5995,7 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         last_click: String::new(),
         weak_done_asked: false,
         running: Default::default(),
-        awaited: crate::awaited::waits(&cfg.task).then(Default::default),
+        awaited: (cfg.spoken || crate::awaited::waits(&cfg.task)).then(Default::default),
         running_told: false,
         rows: Vec::new(),
         opening: false,

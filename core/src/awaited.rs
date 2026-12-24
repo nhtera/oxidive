@@ -68,6 +68,8 @@ fn rows(els: &[Element], screen: (f64, f64)) -> Vec<Row> {
 struct Page {
     window: String,
     rows: Vec<Row>,
+    /// Whether its first look was told.
+    told: bool,
 }
 
 #[derive(Debug, Default)]
@@ -85,7 +87,9 @@ pub enum Told {
 }
 
 impl Awaited {
-    pub fn look(&mut self, window: &str, els: &[Element], screen: (f64, f64)) -> Told {
+    /// `tell`: whether the request is known to wait for something. A spoken one
+    /// may still be on its way when the first page is seen; the page is kept.
+    pub fn look(&mut self, window: &str, els: &[Element], screen: (f64, f64), tell: bool) -> Told {
         self.began.get_or_insert_with(Instant::now);
         let now = rows(els, screen);
         if now.is_empty() {
@@ -98,13 +102,18 @@ impl Awaited {
             let was = cells(&p.rows);
             was.iter().filter(|c| here.contains(c)).count() as f64 / was.len().max(here.len()).max(1) as f64
         };
-        let best = self.pages.iter().filter(|p| p.window == window).map(|p| (alike(p), p)).max_by(|a, b| a.0.total_cmp(&b.0));
-        let Some((_, page)) = best.filter(|b| b.0 >= 0.6) else {
+        let best = self.pages.iter().enumerate().filter(|(_, p)| p.window == window).map(|(i, p)| (alike(p), i)).max_by(|a, b| a.0.total_cmp(&b.0));
+        let Some((_, i)) = best.filter(|b| b.0 >= 0.6) else {
             if self.pages.len() < 40 {
-                self.pages.push(Page { window: window.into(), rows: now });
+                self.pages.push(Page { window: window.into(), rows: now, told: tell });
             }
-            return Told::FirstSeen;
+            return if tell { Told::FirstSeen } else { Told::Nothing };
         };
+        if !tell {
+            return Told::Nothing;
+        }
+        let page = &mut self.pages[i];
+        let told = std::mem::replace(&mut page.told, true);
         let mut left: Vec<&Row> = page.rows.iter().collect();
         let mut out = Vec::new();
         // A row that is exactly as it was takes its old self first.
@@ -128,7 +137,11 @@ impl Awaited {
                 out.push(line);
             }
         }
-        if out.is_empty() { Told::Nothing } else { Told::Changed(out) }
+        match out.is_empty() {
+            false => Told::Changed(out),
+            true if told => Told::Nothing,
+            true => Told::FirstSeen,
+        }
     }
 }
 
@@ -146,14 +159,27 @@ mod tests {
         let mut a = Awaited::default();
         let s = (1000.0, 600.0);
         let list = |b: &str, left: &str| page(&[&["Boat", "Pier", "State"], &["Alma", "East", "Docked"], &["Bird", "East", b], &["Cora", "West", "At sea"], &["Fog in", left]]);
-        assert_eq!(a.look("Port", &list("At sea", "90"), s), Told::FirstSeen);
-        assert_eq!(a.look("Port", &list("At sea", "71"), s), Told::Nothing, "a countdown is no news");
-        assert_eq!(a.look("Port", &page(&[&["Alma", "No flag", "Edit Alma"], &["Bird", "No flag", "Edit Bird"], &["Cora", "No flag", "Edit Cora"]]), s), Told::FirstSeen, "another page");
-        assert_eq!(a.look("Port", &list("Docked", "60"), s), Told::Changed(vec!["Bird | East | Docked (first seen as: Bird | East | At sea)".into()]));
+        assert_eq!(a.look("Port", &list("At sea", "90"), s, true), Told::FirstSeen);
+        assert_eq!(a.look("Port", &list("At sea", "71"), s, true), Told::Nothing, "a countdown is no news");
+        assert_eq!(a.look("Port", &page(&[&["Alma", "No flag", "Edit Alma"], &["Bird", "No flag", "Edit Bird"], &["Cora", "No flag", "Edit Cora"]]), s, true), Told::FirstSeen, "another page");
+        assert_eq!(a.look("Port", &list("Docked", "60"), s, true), Told::Changed(vec!["Bird | East | Docked (first seen as: Bird | East | At sea)".into()]));
         // A second notice with the same words is one that was not there.
         let mut a = Awaited::default();
-        a.look("Port", &page(&[&["Notices"], &["Ferry late"], &["Bridge up"], &["Tide low"]]), s);
-        assert_eq!(a.look("Port", &page(&[&["Notices"], &["Ferry late"], &["Ferry late"], &["Bridge up"], &["Tide low"]]), s), Told::Changed(vec!["Ferry late (not there at first)".into()]));
+        a.look("Port", &page(&[&["Notices"], &["Ferry late"], &["Bridge up"], &["Tide low"]]), s, true);
+        assert_eq!(a.look("Port", &page(&[&["Notices"], &["Ferry late"], &["Ferry late"], &["Bridge up"], &["Tide low"]]), s, true), Told::Changed(vec!["Ferry late (not there at first)".into()]));
+    }
+
+    #[test]
+    fn a_page_seen_before_the_words_came_keeps_its_first_state() {
+        let s = (1000.0, 600.0);
+        let list = |b: &str| page(&[&["Boat", "State"], &["Alma", "Docked"], &["Bird", b], &["Cora", "At sea"]]);
+        let mut a = Awaited::default();
+        assert_eq!(a.look("Port", &list("At sea"), s, false), Told::Nothing);
+        assert_eq!(a.look("Port", &list("At sea"), s, true), Told::FirstSeen, "told once the words are there");
+        assert_eq!(a.look("Port", &list("At sea"), s, true), Told::Nothing);
+        let mut a = Awaited::default();
+        a.look("Port", &list("At sea"), s, false);
+        assert_eq!(a.look("Port", &list("Docked"), s, true), Told::Changed(vec!["Bird | Docked (first seen as: Bird | At sea)".into()]), "what came while the user spoke is a change");
     }
 
     #[test]

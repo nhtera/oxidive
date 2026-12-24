@@ -4392,3 +4392,34 @@ fn a_request_that_waits_is_told_what_was_so_at_first_and_what_changed() {
     let t = told("Open Appearance");
     assert!(!t.contains("first look at this page") && !t.contains("changed_since_first_seen"), "{t}");
 }
+
+#[test]
+fn a_spoken_request_that_waits_is_told_the_same() {
+    let told = |words: &str| {
+        let mut d = FakeDesktop::new();
+        let mut after = d.elements.clone();
+        after.push(box_at("AXStaticText", "Lane 2 open", [600.0, 450.0, 100.0, 20.0]));
+        d.answer = Some((Duration::from_millis(300), Some(after)));
+        let mut c = cfg(Mode::Act);
+        (c.task, c.spoken) = ("(spoken task)".into(), true);
+        let done = || calls(&[("done", json!({"summary": "ok"}))]);
+        let script = vec![Turn::Heard(words.into()), calls(&[click("Appearance", at(50.0, 110.0))]), calls(&[("wait", json!({"seconds": 1, "saw": "nothing new"}))]), done(), done()];
+        let m = crate::live::mock_server_with(script, Duration::from_millis(1), "").unwrap();
+        let ctl = Control::new(Arc::new(Mutex::new(Vec::new())));
+        let pcm: Vec<u8> = (0..1600i16).flat_map(|i| (if i % 2 == 0 { 600i16 } else { -600 }).to_le_bytes()).collect();
+        for _ in 0..4 {
+            ctl.push_audio(base64::engine::general_purpose::STANDARD.encode(&pcm));
+        }
+        ctl.end_audio();
+        run_task(&c, &Planner { url: m.url.clone(), key: None }, &mut d, &ctl, fast(), &|_| {});
+        std::thread::sleep(Duration::from_millis(100));
+        let got = m.received.lock().unwrap().clone();
+        got.iter().map(Value::to_string).filter(|t| !t.contains("\"setup\"")).collect::<String>()
+    };
+    for words in ["Once a lane shows open, tell me", "Khi nào có làn mở thì báo tôi"] {
+        let t = told(words);
+        assert!(t.contains("Lane 2 open (not there at first)"), "{words}: {t}");
+    }
+    let t = told("Open Appearance");
+    assert!(!t.contains("first look at this page") && !t.contains("changed_since_first_seen"), "{t}");
+}
