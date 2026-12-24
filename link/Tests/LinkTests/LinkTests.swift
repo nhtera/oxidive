@@ -143,4 +143,14 @@ final class PairingTests: XCTestCase {
         XCTAssertFalse(ok(key: PhoneKey().publicKey))
         XCTAssertFalse(PhoneKey.check(sig: "junk", publicKey: k.publicKey, nonce: "n1", fingerprint: fp, subject: "p1"))
     }
+
+    /// What a hostile phone may put into the place it wants to see closely.
+    func testNoCloserPlaceOutsideTheScreen() {
+        let bad = ["\"x\":-0.1,\"y\":0,\"w\":0.5,\"h\":0.5", "\"x\":0,\"y\":0,\"w\":1e308,\"h\":0.5", "\"x\":0,\"y\":0,\"w\":1e-300,\"h\":1e-300", "\"x\":0,\"y\":0,\"w\":0,\"h\":0",
+                   "\"x\":0,\"y\":0,\"w\":-0.5,\"h\":-0.5", "\"x\":0.9,\"y\":0,\"w\":0.5,\"h\":0.5", "\"x\":0,\"y\":0.6,\"w\":0.5,\"h\":0.5", "\"x\":NaN,\"y\":0,\"w\":0.5,\"h\":0.5",
+                   "\"x\":1e999,\"y\":0,\"w\":0.5,\"h\":0.5", "\"x\":\"0\",\"y\":0,\"w\":0.5,\"h\":0.5", "\"x\":true,\"y\":0,\"w\":0.5,\"h\":0.5", "\"x\":null,\"y\":0,\"w\":0.5,\"h\":0.5",
+                   "\"x\":0,\"y\":0,\"w\":0.5", "\"x\":0,\"y\":0,\"w\":0.5,\"h\":0.5,\"z\":1", "\"x\":0,\"y\":0,\"w\":0.0999,\"h\":0.5"]
+        for b in bad { XCTAssertThrowsError(try PhoneCommand(json: Data("{\"cmd\":\"closer\",\(b)}".utf8)), b) }
+        XCTAssertNoThrow(try PhoneCommand(json: Data("{\"cmd\":\"closer\",\"x\":0.9,\"y\":0.9,\"w\":0.1,\"h\":0.1}".utf8)))
+    }
 }

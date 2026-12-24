@@ -689,6 +689,21 @@ mod tests {
         }
     }
 
+    /// Quiet speakers, and sentences that end more quietly than they began:
+    /// what is under the mark for a voice may still be one.
+    #[test]
+    fn a_part_of_a_quiet_sentence_is_not_all_of_it() {
+        // Below -48 dB all along; loud first, then below it.
+        for (first, then) in [(100, 100), (3000, 100)] {
+            let s = service(&[Does::Early(25), Does::Answers]);
+            let l = lane(&s);
+            l.start();
+            l.say(10, first);
+            l.speak(30, then);
+            assert_eq!(l.ends(), ("open notes".into(), None), "a part was taken for the whole ({first}, {then})");
+        }
+    }
+
     #[test]
     fn a_part_is_never_taken_for_the_whole() {
         let s = service(&[Does::Leaves(8)]);

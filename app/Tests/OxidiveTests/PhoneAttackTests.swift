@@ -22,16 +22,22 @@ final class PhoneAttackTests: XCTestCase {
         func phonePause(_ on: Bool) {}
         func phoneSavesRecipe() -> String? { nil }
         func phoneListens(_ on: Bool) {}
-        func phoneVoice(_ v: VoiceInput) {}
-        func phoneNotice(_ t: String) {}
+        func phoneVoice(_ v: VoiceInput) { if case .sound = v { return }; log.append("voice \(v)") }
+        func phoneNotice(_ t: String) { log.append("notice") }
     }
     private final class Pictures: PhonePictures {
         var onPicture: ((Data) -> Void)?, onVideo: ((VideoFrame) -> Void)?, onNoVideo: (() -> Void)?
         var onStopped: (() -> Void)?
-        func again() {}
+        var agains = 0
+        func again() { agains += 1 }
         var last = Viewing.none
+        /// Parts that were asked for, and what answers them; nil: at once, with nothing.
+        let lock = NSLock()
+        private var _parts = 0
+        var parts: Int { lock.withLock { _parts } }
+        var hold: ((@escaping (Data?) -> Void) -> Void)?
         func want(_ v: Viewing, _ g: Grade, video: Bool, closer: Bool) { last = v }
-        func part(_ a: Area, _ grade: Grade, most: Int, done: @escaping (Data?) -> Void) { done(nil) }
+        func part(_ a: Area, _ grade: Grade, most: Int, done: @escaping (Data?) -> Void) { lock.withLock { _parts += 1 }; if let hold { hold(done) } else { done(nil) } }
         func next(key: Bool) {}
     }
     private var folder: URL!, suite = "", defaults: UserDefaults!, link: PhoneLink!, driver = Driver(), pictures = Pictures(), phone: ScriptedPhone!, hand: PhoneHand!
@@ -170,6 +176,114 @@ final class PhoneAttackTests: XCTestCase {
         link.revoke(try XCTUnwrap(link.phones.first))
         XCTAssertTrue(link.phones.isEmpty)
         XCTAssertNil(link.notRemoved)
+    }
+
+    // MARK: a part in full detail, and pictures stopped at the Mac
+
+    private static let jpeg = Data(repeating: 7, count: 5000)
+
+    /// Each part costs the Mac up to five pictures of a sharp recording.
+    func testPlacesAskedForInAFloodAreNotAllMade() throws {
+        try pair()
+        phone.send(.view(.large))
+        XCTAssertTrue(wait { pictures.last == .large })
+        pictures.onPicture?(Self.jpeg)
+        run(0.2)
+        let n = pictures.parts, began = Date()
+        var i = 0
+        while Date().timeIntervalSince(began) < 2 {
+            for _ in 0..<20 { i += 1; phone.send(.closer(Area(x: Double(i % 50) / 100, y: 0, w: 0.3, h: 0.3))) }
+            run(0.02)
+        }
+        run(0.3)
+        print("MEASURE flood of \(i) places in 2 s: \(pictures.parts - n) parts made")
+        XCTAssertLessThanOrEqual(pictures.parts - n, 12, "about four a second")
+        XCTAssertTrue(online)
+    }
+
+    /// A part that was being made when the phone was removed, the Mac locked
+    /// or the pictures stopped goes nowhere.
+    func testAPartOnItsWayGoesNowhereOnceThePhoneMaySeeNothing() throws {
+        for what in ["sent", "removed", "locked", "stopped", "off"] {
+            tearDown()
+            setUp()
+            (events, driver, status) = ([], Driver(), .off)
+            link.driver = driver
+            var late: ((Data?) -> Void)?, got = 0
+            pictures = Pictures()
+            let h = hand!
+            link = PhoneLink(defaults: defaults, folder: folder, pictures: pictures, sink: h, port: 0, hosts: { [unowned self] in hosts })
+            link.trusted = { true }
+            link.screenLocked = { false }
+            link.runs = folder.appendingPathComponent("runs")
+            link.picture = { nil }
+            link.driver = driver
+            phone.onPart = { _, _, _, _ in got += 1 }
+            let lock = NSLock()
+            pictures.hold = { d in lock.withLock { late = d } }
+            try pair()
+            phone.send(.view(.large))
+            phone.send(.closer(Area(x: 0, y: 0, w: 0.3, h: 0.3)))
+            XCTAssertTrue(wait { pictures.last == .large })
+            pictures.onPicture?(Self.jpeg)
+            XCTAssertTrue(wait { lock.withLock { late != nil } }, what)
+            switch what {
+            case "removed": link.revoke(try XCTUnwrap(link.phones.first)); XCTAssertTrue(wait { !online })
+            case "locked": link.refresh(locked: true); run(0.3)
+            case "stopped": pictures.onStopped?(); run(0.3)
+            case "off": defaults.set(false, forKey: PhoneLink.Setting.on); link.apply(); run(0.3)
+            default: break
+            }
+            lock.withLock { late }?(Data(repeating: 1, count: 100))
+            run(0.5)
+            XCTAssertEqual(got, what == "sent" ? 1 : 0, what)
+        }
+    }
+
+    /// Whoever sits at the Mac stopped the pictures: when a phone gets them
+    /// back, it has to be seen here.
+    func testTheMacSaysThatAPhoneSeesTheScreenAgain() throws {
+        try pair()
+        phone.send(.again(now: false))
+        phone.send(.view(.small))
+        XCTAssertTrue(wait { pictures.last == .small })
+        pictures.onStopped?()
+        XCTAssertTrue(wait { pictures.last == Viewing.none })
+        driver.log = []
+        phone.send(.again(now: true))
+        XCTAssertTrue(wait { pictures.last == .small })
+        run(0.2)
+        XCTAssertTrue(driver.log.contains("notice"), "nothing at the Mac says so")
+    }
+
+    /// A phone that asks at once after every stop.
+    func testAPhoneCannotUndoStopAfterStop() throws {
+        try pair()
+        phone.send(.again(now: false))
+        phone.send(.view(.small))
+        XCTAssertTrue(wait { pictures.last == .small })
+        var back = 0
+        for _ in 0..<5 {
+            pictures.onStopped?()
+            guard wait({ pictures.last == Viewing.none }) else { break }
+            phone.send(.again(now: true))
+            run(0.3)
+            if pictures.last == .small { back += 1 } else { break }
+        }
+        print("MEASURE stopped 5 times in a row, back \(back) times")
+        XCTAssertLessThan(back, 5)
+    }
+
+    /// Turned off while someone speaks into the phone: the turn has to end at
+    /// the Mac too, or it takes the user to be speaking for ever.
+    func testTurningOffInMidSentenceEndsTheTurn() throws {
+        try pair()
+        phone.send(.voiceStart(turn: 1))
+        XCTAssertTrue(wait { driver.log.contains("voice begin") })
+        defaults.set(false, forKey: PhoneLink.Setting.on)
+        link.apply()
+        run(0.5)
+        XCTAssertEqual(driver.log.last, "voice drop")
     }
 
     /// Bar, cards, Settings and menus answer to the hand at the Mac only.
