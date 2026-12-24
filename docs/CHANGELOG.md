@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.12.34, not released yet
+## 0.12.34, 2026-12-24
 
 - An arrow key in a text is no longer taken for a move in a game. When the cursor moved and the screen hardly changed, the planner was told that "the tiles cannot go that way", and the same arrow could be left out the next time. This got in the way when it corrected its own typing. Arrows in games work as before.
 - A click whose details a planner packs one level too deep is now carried out. It used to be sent back as empty and asked for again. All checks before a click, and the questions to you, stay the same.
