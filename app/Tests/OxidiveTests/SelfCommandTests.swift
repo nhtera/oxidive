@@ -47,6 +47,24 @@ final class SelfCommandTests: XCTestCase {
         for t in ["Bài viết nó mở Safari", "sản phẩm cuộn xuống", ""] { XCTAssertFalse(AppDelegate.endsInStop(t), t) }
     }
 
+    /// What must stop a running task at once, however it is written down.
+    func testWordsThatStop() {
+        for t in ["stop", "Stop!", "STOP", "stop it now", "please stop", "Oxidive, stop", "no stop", "No, stop!", "hey stop stop", "stop right there", "stop that", "cancel", "cancel that", "abort", "enough", "that's enough",
+                  "Don't! Stop!", "Don't, stop!", "Nova, please stop now!", "dừng", "Dừng lại.", "dừng ngay", "dừng lại đi", "dừng dừng", "không, dừng lại", "không dừng lại", "đừng, dừng lại", "thôi", "thôi đi", "ngừng", "huỷ", "hủy đi", "dung lai", "đừng làm nữa", "đừng tiếp tục", "dùng lại", "dùng", "dùng đi", "dùng lại đi", "dùng ngay", "dùng, dừng lại", "dừng Safari đi", "dung", "dung lai di", "dung ngay", "dung Safari di",
+                  "dừng lại".decomposedStringWithCanonicalMapping] {
+            XCTAssertTrue(AppDelegate.meansStop(t), t)
+        }
+    }
+
+    /// Sentences with a stop word that ask for no stop.
+    func testWordsThatOnlySoundLikeStop() {
+        for t in ["Don't stop. Keep printing.", "don’t stop", "do not stop", "never stop", "Next stop, Central Park.", "the last stop", "find the bus stop", "đừng dừng lại", "đừng ngừng", "dùng Safari đi", "Dùng Chrome nhé.", "dùng cái này", "không dùng Safari", "hãy dùng trang kia",
+                  "dùng Safari đi".decomposedStringWithCanonicalMapping, "", "keep going"] {
+            XCTAssertFalse(AppDelegate.meansStop(t), t)
+            XCTAssertEqual(AppDelegate.duringTask(t, paused: false, hold: nil), "say", t)
+        }
+    }
+
     /// Before: nothing is a self-command, so each goes to the planner, and
     /// while a task runs the stop words turn some into Stop instead.
     func testBeforeStopWordsMisroute() {

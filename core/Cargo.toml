@@ -1,6 +1,6 @@
 [package]
 name = "oxidive-core"
-version = "0.12.32"
+version = "0.12.33"
 edition = "2024"
 license = "Apache-2.0"
 publish = false
@@ -20,6 +20,10 @@ enigo = "0.6"
 accessibility-sys = "0.2"
 core-foundation = "0.10"
 tungstenite = { version = "0.30", default-features = false, features = ["handshake", "native-tls"] }
+objc2 = "0.6"
+objc2-core-foundation = "0.3"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSData", "NSDictionary", "NSError", "NSString"] }
+objc2-vision = { version = "0.3", default-features = false, features = ["std", "VNObservation", "VNRecognizeTextRequest", "VNRequest", "VNRequestHandler", "VNTypes", "objc2-core-foundation"] }
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }

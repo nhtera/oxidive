@@ -61,7 +61,12 @@ impl Run<'_> {
     /// Whether pressing this commits something: by its names, or a plain
     /// "Confirm" in a task that orders, pays, sends or deletes.
     pub(super) fn commits(&self, names: &[&str]) -> bool {
-        names.iter().any(|n| safety::commits(n)) || (safety::commits(&self.cfg.task) || crate::pay::orders(&self.cfg.task)) && names.iter().any(|n| safety::plain_commit(n))
+        names.iter().any(|n| safety::commits(n)) || self.task_commits() && names.iter().any(|n| safety::plain_commit(n))
+    }
+
+    /// Whether the task itself orders, pays, sends or deletes.
+    pub(super) fn task_commits(&self) -> bool {
+        safety::commits(&self.cfg.task) || crate::pay::orders(&self.cfg.task)
     }
 
     fn shown_now(&mut self, app: &str) -> Option<Shown> {
