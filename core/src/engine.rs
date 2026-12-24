@@ -22,6 +22,7 @@ use crate::vision;
 
 mod commit;
 pub mod early;
+mod form;
 mod game;
 mod grid;
 mod names;
@@ -502,6 +503,9 @@ struct Run<'a> {
     rows: Vec<Element>,
     /// The text field the last click went to: typing should land there.
     last_field: Option<String>,
+    /// What was clicked last, and what was filled in so far.
+    aimed: Option<form::Aimed>,
+    filled: Vec<form::Filled>,
     /// The label of the last click (idea H: it is no evidence of done).
     last_click: String,
     weak_done_asked: bool,
@@ -2003,6 +2007,10 @@ impl Run<'_> {
             return Ok(Next::Failed(json!({"ok": false, "error": why})));
         }
         let mode = self.cfg.mode;
+        // What was clicked counts for the typing right after it.
+        if !matches!(call.name.as_str(), "click" | "type_text" | "wait" | "read_text" | "zoom") {
+            self.aimed = None;
+        }
         // Another app came forward without any action of ours (a closing
         // privacy prompt left Chrome in front of Shortcuts): bring the app
         // the task works in back before acting, so clicks land there.
@@ -2283,6 +2291,11 @@ impl Run<'_> {
                         // dismissed by the model (the page tools would be
                         // lost for the whole Chrome session); Allow goes by
                         // the permission rule below.
+                        if !right && !typing && !self.filled.is_empty() && (role == "AXButton" || commits || blind)
+                            && let Some(back) = self.form_changed()
+                        {
+                            return Ok(back);
+                        }
                         let low = |t: &str| t.trim().trim_end_matches(['.', '?', '!']).to_lowercase();
                         let dismiss = |t: &str| matches!(low(t).as_str(), "cancel" | "deny" | "dont allow" | "don't allow" | "block" | "not now" | "hủy" | "huỷ" | "không cho phép");
                         let answers = dismiss(&label) || dismiss(&name) || low(&label) == "allow" || low(&name) == "allow";
@@ -2355,6 +2368,7 @@ impl Run<'_> {
                         let pressing = if commits || blind { self.before_commit(&shown, Some((x, y)), verified, !commits) } else { None };
                         let fancy = button == "middle" || !mods.is_empty();
                         let plain = !right && count == 1 && !fancy;
+                        let had_keys = if plain { self.d.focused() } else { None };
                         let (changed, settle) = self.act(at, self.policy, |d| {
                             if plain && background && d.ax_press(x, y)? {
                                 by_ax = true;
@@ -2375,6 +2389,7 @@ impl Run<'_> {
                         let field = matches!(role.as_str(), "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField");
                         self.last_field = if field { Some(name.clone()) } else { None };
                         self.last_click = if name.is_empty() { label.clone() } else { name.clone() };
+                        self.aimed = plain.then(|| form::Aimed { label: label.clone(), el: el.clone(), before: had_keys, for_typing: typing });
                         if field && plain {
                             let inside = |e: &Element| e.name == name || (e.x <= x && x <= e.x + e.w && e.y <= y && y <= e.y + e.h);
                             if !self.d.focused().as_ref().is_some_and(inside) {
@@ -2606,6 +2621,11 @@ impl Run<'_> {
             "type_text" | "key" => {
                 let typing = call.name == "type_text";
                 let v = a[if typing { "text" } else { "combo" }].as_str().unwrap_or("").to_string();
+                // Before the cursor is put into a page's only field below:
+                // text meant for a list next to it went there.
+                if typing && mode == Mode::Act && let Some(instead) = self.not_there(&v, entry)? {
+                    return Ok(instead);
+                }
                 let mut focused = self.d.focused();
                 // A window that is still opening (a new document) has no
                 // focus yet: give it a moment rather than type into nothing.
@@ -2689,6 +2709,11 @@ impl Run<'_> {
                     Mode::DryRun => Ok(Next::Ok(json!({"ok": true, "dry_run": true, "would_hold": matches!(verdict, Verdict::Hold(_))}))),
                     Mode::Guide => Ok(Next::Ok(self.wait_for_user(&caption)?)),
                     Mode::Act => {
+                        if !typing && !self.filled.is_empty() && (button.is_some() || matches!(v.trim().to_lowercase().as_str(), "return" | "enter"))
+                            && let Some(back) = self.form_changed()
+                        {
+                            return Ok(back);
+                        }
                         if let Verdict::Hold(text) = &verdict {
                             let names: Vec<&str> = button.iter().filter(|b| b.role != UNSEEN).map(|b| b.name.as_str()).collect();
                             match self.wait_click(text, &names, r, true) {
@@ -2879,6 +2904,19 @@ impl Run<'_> {
                                 self.typed_missing = Some(v.trim().to_string());
                             } else {
                                 self.typed_missing = None;
+                            }
+                        }
+                        if !typing {
+                            self.edited_here();
+                        } else if !v.ends_with('\n') {
+                            if let Some(e) = self.d.focused().filter(|e| crate::target::editable(e))
+                                && let Some(now) = self.d.focused_value().filter(|t| t.contains(v.trim()))
+                            {
+                                self.filled_in(&e, &now);
+                            }
+                            let wrong = self.changed_fields(false);
+                            if !wrong.is_empty() {
+                                return Ok(Next::Failed(json!({"ok": false, "error": format!("the typing changed another field: {}. Put it right first", wrong.join("; "))})));
                             }
                         }
                         Ok(Next::Ok(result))
@@ -5802,6 +5840,8 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         typed_missing: None,
         commit: None,
         last_field: None,
+        aimed: None,
+        filled: Vec::new(),
         last_click: String::new(),
         weak_done_asked: false,
         running: Default::default(),

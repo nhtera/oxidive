@@ -857,6 +857,33 @@ impl Desktop for MacDesktop {
         }
     }
 
+    fn field_at(&mut self, x: f64, y: f64) -> Option<Element> {
+        unsafe {
+            let sys = CFType::wrap_under_create_rule(AXUIElementCreateSystemWide() as CFTypeRef);
+            let mut hit: AXUIElementRef = std::ptr::null_mut();
+            if AXUIElementCopyElementAtPosition(sys.as_CFTypeRef() as AXUIElementRef, x as f32, y as f32, &mut hit) != kAXErrorSuccess || hit.is_null() {
+                return None;
+            }
+            let mut el = CFType::wrap_under_create_rule(hit as CFTypeRef);
+            if is_own(el.as_CFTypeRef() as AXUIElementRef) {
+                return None;
+            }
+            // The text inside a field is an element of its own.
+            for _ in 0..4 {
+                let e = el.as_CFTypeRef() as AXUIElementRef;
+                let role = string_attr(e, "AXRole");
+                if role == "AXSecureTextField" || string_attr(e, "AXSubrole") == "AXSecureTextField" {
+                    return None;
+                }
+                if matches!(role.as_str(), "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField" | "AXPopUpButton") {
+                    return Some(Element { value: any_value(e), ..describe(e) });
+                }
+                el = copy_attr(e, "AXParent")?;
+            }
+            None
+        }
+    }
+
     fn focus_field(&mut self, x: f64, y: f64) -> Result<bool> {
         self.gate(To::Point(x, y))?;
         unsafe {

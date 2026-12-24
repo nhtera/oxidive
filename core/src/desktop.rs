@@ -399,6 +399,12 @@ pub trait Desktop {
     fn ax_press(&mut self, _x: f64, _y: f64) -> Result<bool> {
         Ok(false)
     }
+    /// The field or list at a point, with the text or the choice it holds
+    /// now in `value`. None for a password, for anything else, and when
+    /// another app's window is there.
+    fn field_at(&mut self, _x: f64, _y: f64) -> Option<Element> {
+        None
+    }
     /// Give the text field under this point the keyboard focus through
     /// Accessibility (a click that landed but left the focus elsewhere).
     fn focus_field(&mut self, _x: f64, _y: f64) -> Result<bool> {

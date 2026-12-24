@@ -132,7 +132,18 @@ pub fn run(a: &Value, home: &Path, stopped: &dyn Fn() -> bool, ask: &mut Ask, un
             bail!("that is {} folders; at most {MOST} in one call", given.len());
         }
         let mut made = Vec::new();
-        let wanted = given.iter().map(|g| new_place(&expand(g, home)?, home)).collect::<Result<Vec<_>>>()?;
+        if name.is_some_and(|n| n.contains('/') || n.starts_with('.')) {
+            bail!("name is the new folder's own name, without a slash or a dot in front");
+        }
+        // With a name, a path may be the folder to make it in.
+        let full = |g: &str| -> Result<std::path::PathBuf> {
+            let p = expand(g, home)?;
+            Ok(match name {
+                Some(n) if p.file_name().is_none_or(|f| f.to_string_lossy() != n) => p.join(n),
+                _ => p,
+            })
+        };
+        let wanted = given.iter().map(|g| new_place(&full(g)?, home)).collect::<Result<Vec<_>>>()?;
         let new: Vec<String> = wanted.iter().filter(|p| !p.is_dir()).map(|p| show(p, home)).collect();
         if !new.is_empty() {
             allow(Bulk { op: op.into(), files: new.len(), from: String::new(), to: String::new(), names: new })?;

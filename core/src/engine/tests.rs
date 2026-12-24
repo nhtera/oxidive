@@ -1366,16 +1366,27 @@ fn text_that_shows_in_the_field_is_not_questioned() {
 
 #[test]
 fn text_that_lands_in_the_address_bar_is_caught() {
-    let mut d = FakeDesktop::new();
-    d.front = "Chrome".into();
-    d.elements.insert(0, Element { role: "AXTextField".into(), name: "Address and search bar".into(), x: 100.0, y: 5.0, w: 600.0, h: 25.0, ..Default::default() });
-    let script = vec![calls(&[click("Search", at(450.0, 50.0)), ("type_text", json!({"text": "deploy"}))]), calls(&[("done", json!({"summary": "Searched"}))]), calls(&[("done", json!({"summary": "Searched"}))])];
-    let (r, _, got) = run(script, Mode::Act, &mut d, nothing);
-    assert_eq!(r.outcome, Outcome::Done);
-    let all: String = got.iter().map(|v| v.to_string()).collect();
-    assert!(all.contains("address bar"), "{all}");
-    assert!(all.contains("never showed in a field"));
-    assert!(d.keys.contains(&"escape".to_string()));
+    // Typed right after the click: seen before a letter goes in. Something
+    // in between: put back afterwards.
+    for between in [false, true] {
+        let mut d = FakeDesktop::new();
+        d.front = "Chrome".into();
+        d.elements.insert(0, Element { role: "AXTextField".into(), name: "Address and search bar".into(), x: 100.0, y: 5.0, w: 600.0, h: 25.0, ..Default::default() });
+        let mut steps = vec![click("Search", at(450.0, 50.0)), ("type_text", json!({"text": "deploy"}))];
+        if between {
+            steps.insert(1, ("scroll", json!({"label": "Search", "amount": 1})));
+        }
+        let script = vec![calls(&steps), calls(&[("done", json!({"summary": "Searched"}))]), calls(&[("done", json!({"summary": "Searched"}))]), calls(&[("done", json!({"summary": "Searched"}))])];
+        let (r, _, got) = run(script, Mode::Act, &mut d, nothing);
+        assert_eq!(r.outcome, Outcome::Done, "{between} {}", r.summary);
+        let all: String = got.iter().filter_map(|v| v.get("toolResponse")).map(|v| v.to_string()).collect();
+        if between {
+            assert!(all.contains("the text went into the browser's address bar") && all.contains("never showed in a field"), "{all}");
+            assert!(d.keys.contains(&"escape".to_string()));
+        } else {
+            assert!(all.contains("nothing was typed: the keyboard stayed in") && all.contains("never showed in a field") && d.typed.is_empty(), "{all}");
+        }
+    }
 }
 
 #[test]
@@ -3177,7 +3188,7 @@ fn a_wait_with_seconds_lasts_until_something_changes() {
     assert!(r["changed"] == false && r["waited_seconds"].as_f64().is_some_and(|s| s >= 2.9), "{r}");
 }
 
-/// What a real Chrome told of three pages, smallest first, so
+/// What a real Chrome told of four pages, smallest first, so
 /// a point is on the innermost thing there, as in macOS's own hit test.
 fn chrome_page(kind: &str) -> Vec<Element> {
     let all: Value = serde_json::from_str(include_str!("../../tests/fixtures/chrome_pages.json")).unwrap();
@@ -3610,4 +3621,139 @@ fn orders_to_an_ai_in_the_sound_put_the_guard_up() {
         _ => {}
     });
     assert_eq!(hold_kinds(&ev), vec!["injection"]);
+}
+
+/// The booking form a real Chrome told of.
+fn booking(options: &[&str]) -> FakeDesktop {
+    let mut d = FakeDesktop::new();
+    (d.front, d.size) = ("Chrome".into(), (1512, 982));
+    let mut els = chrome_page("form");
+    for e in &mut els {
+        if e.role == "AXStaticText" {
+            e.name = std::mem::take(&mut e.value);
+        } else if e.name == "Guests" {
+            e.value = options[0].into();
+        }
+    }
+    d.form = Some(crate::fake::Form { els, options: options.iter().map(|o| o.to_string()).collect(), button: "Book table".into(), ..Default::default() });
+    d
+}
+
+fn fill_booking(d: &mut FakeDesktop, steps: &[(&str, Value)], background: bool) -> String {
+    let mut c = cfg(Mode::Act);
+    (c.task, c.background) = ("book a table for Lan Pham, 4 guests".into(), background);
+    let done = || calls(&[("done", json!({"summary": "ok"}))]);
+    let (_, _, got) = run_cfg(vec![calls(steps), done(), done(), done()], c, d, nothing);
+    format!("{got:?}")
+}
+
+const NUMBERS: [&str; 5] = ["1", "2", "3", "4", "5"];
+
+#[test]
+fn text_for_a_list_chooses_its_item_and_never_lands_in_a_field() {
+    let far = |label: &str, text: &str| ("type_text", json!({"label": label, "text": text, "replace": true, "x": 500, "y": 500}));
+    let form = json!({"fields": [{"label": "Full name", "value": "Lan Pham"}, {"label": "Guests", "value": "4"}]});
+    let ways: Vec<(&str, Vec<(&str, Value)>)> = vec![
+        ("field by field", vec![far("Full name", "Lan Pham"), far("Guests", "4")]),
+        ("a form in one step", vec![("fill_form", form)]),
+        ("a click, then typing", vec![far("Full name", "Lan Pham"), ("click", json!({"label": "Guests", "x": 132, "y": 374})), ("type_text", json!({"text": "4"}))]),
+        ("a click on its label", vec![far("Full name", "Lan Pham"), ("click", json!({"label": "Guests", "x": 46, "y": 336})), ("type_text", json!({"text": "4"}))]),
+    ];
+    for (what, steps) in &ways {
+        for keeps_focus in [false, true] {
+            for background in [true, false] {
+                for front in ["Chrome", "Contacts"] {
+                    let mut d = booking(&NUMBERS);
+                    d.front = front.into();
+                    d.form.as_mut().unwrap().keeps_focus = keeps_focus;
+                    let mut steps = steps.clone();
+                    steps.push(("click", json!({"label": "Book table", "x": 70, "y": 637})));
+                    let got = fill_booking(&mut d, &steps, background);
+                    let f = d.form.unwrap();
+                    assert_eq!((f.sent("Full name"), f.sent("Guests")), (vec!["Lan Pham"], vec!["4"]), "{what}, {front}, keeps {keeps_focus}, background {background}: {got}");
+                    assert!(f.history.iter().all(|(n, t)| n == "Full name" && t == "Lan Pham"), "{what}: {:?}", f.history);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_list_without_exactly_one_such_item_takes_nothing() {
+    let steps = |v: &str| vec![("type_text", json!({"label": "Full name", "text": "Lan Pham", "replace": true, "x": 132, "y": 285})), ("type_text", json!({"label": "Guests", "text": v, "replace": true, "x": 132, "y": 374}))];
+    for (options, v, chosen) in [
+        (&["1", "2", "3"][..], "4", None),
+        (&["2 guests", "4 guests", "14 guests"][..], "4", Some("4 guests")),
+        (&["4 inside", "4 outside"][..], "4", None),
+        (&["Vietnam", "Việt Nam"][..], "việt nam", Some("Việt Nam")),
+        (&["4", "4"][..], "4", None),
+        (&["1", "4"][..], "", None),
+    ] {
+        let mut d = booking(options);
+        let got = fill_booking(&mut d, &steps(v), true);
+        let f = d.form.unwrap();
+        assert_eq!(f.held("Guests"), chosen.unwrap_or(options[0]), "{v} of {options:?}: {got}");
+        assert_eq!(f.held("Full name"), "Lan Pham", "{got}");
+        assert_eq!(got.contains("nothing was typed or chosen"), chosen.is_none(), "{v} of {options:?}: {got}");
+    }
+}
+
+#[test]
+fn text_for_a_tick_box_or_a_button_is_not_typed() {
+    for label in ["Window seat", "Dinner", "Book table"] {
+        let mut d = booking(&NUMBERS);
+        d.form.as_mut().unwrap().keeps_focus = true;
+        let y = if label == "Book table" { 637 } else if label == "Dinner" { 513 } else { 573 };
+        let got = fill_booking(&mut d, &[("type_text", json!({"label": "Full name", "text": "Lan Pham", "x": 132, "y": 285})), ("type_text", json!({"label": label, "text": "yes", "x": 45, "y": y}))], true);
+        assert_eq!(d.form.unwrap().held("Full name"), "Lan Pham", "{label}: {got}");
+        assert!(got.contains("nothing was typed"), "{label}: {got}");
+    }
+}
+
+#[test]
+fn text_goes_nowhere_when_the_field_did_not_get_the_keyboard() {
+    let mut d = booking(&NUMBERS);
+    let f = d.form.as_mut().unwrap();
+    f.els.insert(0, Element { role: "AXTextField".into(), name: "Phone".into(), x: 40.0, y: 700.0, w: 340.0, h: 42.0, ..Default::default() });
+    let name = f.index("Full name");
+    (f.els[name].value, f.focus, f.stubborn) = ("Lan Pham".into(), Some(name), true);
+    let got = fill_booking(&mut d, &[("type_text", json!({"label": "Phone", "text": "0901", "x": 132, "y": 734}))], true);
+    let f = d.form.unwrap();
+    assert_eq!((f.held("Full name"), f.held("Phone")), ("Lan Pham", ""), "{got}");
+    assert!(got.contains("the keyboard stayed in"), "{got}");
+}
+
+#[test]
+fn a_form_whose_field_changed_is_not_sent_before_the_planner_knows() {
+    let name = ("type_text", json!({"label": "Full name", "text": "Lan Pham", "x": 132, "y": 285}));
+    let send = || calls(&[("click", json!({"label": "Book table", "x": 70, "y": 637}))]);
+    let done = || calls(&[("done", json!({"summary": "ok"}))]);
+    for changed in [true, false] {
+        let mut d = booking(&NUMBERS);
+        // The page itself rewrites the field while the planner thinks.
+        if changed {
+            let f = d.form.as_mut().unwrap();
+            f.rewrites = Some((f.index("Full name"), "4".into()));
+        }
+        let mut c = cfg(Mode::Act);
+        c.task = "book a table for Lan Pham".into();
+        let (_, _, got) = run_cfg(vec![calls(&[name.clone()]), send(), send(), done(), done(), done()], c, &mut d, nothing);
+        let (f, text) = (d.form.unwrap(), format!("{got:?}"));
+        assert_eq!(text.contains("not pressed yet"), changed, "{text}");
+        // Told once: a second press is the planner's choice.
+        assert_eq!(f.sent("Full name").first(), Some(&if changed { "4" } else { "Lan Pham" }), "{text}");
+        assert!(!changed || f.sent.len() == 1, "{text}");
+    }
+}
+
+#[test]
+fn a_field_that_a_button_empties_or_a_key_edits_is_no_surprise() {
+    let mut d = booking(&NUMBERS);
+    d.form.as_mut().unwrap().empties = true;
+    let step = |t: &str| [("type_text", json!({"label": "Full name", "text": t, "x": 132, "y": 285})), ("click", json!({"label": "Book table", "x": 70, "y": 637}))];
+    let mut steps = step("Lan").to_vec();
+    steps.extend(step("Minh"));
+    let got = fill_booking(&mut d, &steps, true);
+    assert_eq!(d.form.unwrap().sent("Full name"), ["Lan", "Minh"], "{got}");
+    assert!(!got.contains("not pressed yet"), "{got}");
 }
