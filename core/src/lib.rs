@@ -4,6 +4,7 @@
 pub mod again;
 pub mod between;
 pub mod chase;
+pub mod capture;
 pub mod chrome;
 #[cfg(unix)]
 pub mod chrome_hold;
