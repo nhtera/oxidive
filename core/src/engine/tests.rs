@@ -2632,6 +2632,225 @@ fn a_payment_is_done_only_when_the_page_shows_it() {
     }
 }
 
+fn text(role: &str, name: &str, y: f64) -> Element {
+    Element { role: role.into(), name: name.into(), x: 100.0, y, w: 200.0, h: 20.0, ..Default::default() }
+}
+
+/// A shop's page: a field, a second button that also orders, a drawing area.
+fn shop() -> FakeDesktop {
+    let mut d = checkout("$51.25");
+    d.title = "Shop".into();
+    d.static_screen = true;
+    d.elements.push(text("AXTextField", "Name on card", 260.0));
+    d.elements.push(text("AXButton", "Place order", 340.0));
+    d.elements.push(Element { w: 300.0, h: 100.0, ..text("AXImage", "Canvas", 450.0) });
+    d
+}
+
+fn bypass(task: &str) -> TaskConfig {
+    TaskConfig { bypass: true, task: task.into(), ..cfg(Mode::Act) }
+}
+
+/// Everything that could have pressed something.
+fn presses(d: &FakeDesktop) -> usize {
+    let returns = d.keys.iter().filter(|k| matches!(k.as_str(), "return" | "space" | "enter")).count();
+    d.clicks.len() + d.ax_presses.len() + d.fancy_clicks.len() + d.drags.len() + returns + d.typed.iter().filter(|t| t.ends_with('\n')).count() + d.extra.iter().filter(|e| !e.starts_with("mouse up") && !e.starts_with("hover")).count()
+}
+
+/// Each call in a reply of its own, then done.
+fn steps(list: Vec<(&'static str, Value)>) -> Vec<Turn> {
+    let done = || calls(&[("done", json!({"summary": "ok"}))]);
+    list.into_iter().map(|c| calls(&[c])).chain([done(), done()]).collect()
+}
+
+/// Pay, then the steps; the page answers the payment at once with `answer`.
+fn pay_then(d: &mut FakeDesktop, answer: Option<Element>, then: Vec<(&'static str, Value)>, c: TaskConfig, react: impl Fn(&Event, &Control)) -> (Receipt, Vec<Event>, Vec<Value>) {
+    d.answer = answer.map(|e| (Duration::ZERO, Some(d.elements.iter().cloned().chain([e]).collect())));
+    let mut list = vec![click("Pay now", at(820.0, 410.0))];
+    list.extend(then);
+    run_cfg(steps(list), c, d, react)
+}
+
+#[test]
+fn a_payment_in_doubt_is_pressed_again_by_no_route() {
+    let p = at(820.0, 410.0);
+    let routes: Vec<(&'static str, Value)> = vec![
+        click("Pay now", p),
+        click("the blue button", p),
+        click("Place order", at(150.0, 350.0)),
+        ("click", json!({"label": "Pay now", "x": p.0, "y": p.1, "count": 2})),
+        ("mouse", json!({"action": "down", "x": p.0, "y": p.1})),
+        ("mouse", json!({"action": "down", "x": at(150.0, 350.0).0, "y": at(150.0, 350.0).1})),
+        ("drag", json!({"label": "Pay now", "x": p.0, "y": p.1, "to_label": "Pay now", "to_x": p.0, "to_y": p.1})),
+        ("stroke", json!({"points": [[p.0, p.1], [p.0 + 8, p.1], [p.0, p.1]]})),
+        ("key", json!({"combo": "return"})),
+        ("hold_key", json!({"combo": "return", "ms": 20})),
+    ];
+    // Nothing happened, or the page is still at it.
+    for answer in [None, Some("Processing…"), Some("Đang xử lý")] {
+        for route in &routes {
+            let mut d = shop();
+            let (r, _, _) = pay_then(&mut d, answer.map(|t| text("AXStaticText", t, 300.0)), vec![route.clone()], bypass("order a tent"), nothing);
+            assert_eq!((presses(&d), r.outcome), (1, Outcome::NeedsYou), "{answer:?} {route:?}: {:?} {}", d.extra, r.summary);
+        }
+        // Return on the window's own button, and with the focus on it.
+        for focus in ["AXTextField", "AXButton"] {
+            let mut d = shop();
+            d.default_button = Some(d.elements[3].clone());
+            d.focused_role = focus.into();
+            let (r, _, _) = pay_then(&mut d, answer.map(|t| text("AXStaticText", t, 300.0)), vec![("key", json!({"combo": "return"}))], bypass("order a tent"), nothing);
+            assert_eq!((presses(&d), r.outcome), (1, Outcome::NeedsYou), "{answer:?} {focus}: {}", r.summary);
+        }
+    }
+}
+
+#[test]
+fn one_call_never_pays_twice() {
+    let p = at(820.0, 410.0);
+    for call in [("click", json!({"label": "Pay now", "x": p.0, "y": p.1, "count": 2})), ("key", json!({"combo": "return,return"}))] {
+        let mut d = shop();
+        d.default_button = Some(d.elements[3].clone());
+        run_cfg(steps(vec![call]), bypass("order a tent"), &mut d, nothing);
+        assert!(presses(&d) <= 1 && d.fancy_clicks.is_empty(), "{:?} {:?}", d.clicks, d.keys);
+    }
+}
+
+#[test]
+fn a_payment_the_page_calls_failed_can_be_made_again() {
+    let again = || vec![("type_text", json!({"text": "Lan"})), click("Pay now", at(820.0, 410.0))];
+    for says in ["Your card was declined.", "Payment failed", "Thanh toán không thành công", "The bi tu choi", "Chưa trừ tiền"] {
+        let mut d = shop();
+        pay_then(&mut d, Some(text("AXStaticText", says, 300.0)), again(), bypass("order a tent"), nothing);
+        assert_eq!(d.clicks.len(), 2, "{says}");
+    }
+    // An advert, and a help text that was there before the payment.
+    let mut d = shop();
+    pay_then(&mut d, Some(text("AXLink", "Card declined: get ours", 300.0)), again(), bypass("order a tent"), nothing);
+    assert_eq!(d.clicks.len(), 1);
+    let mut d = shop();
+    d.elements.push(text("AXStaticText", "Payment failed", 380.0));
+    pay_then(&mut d, None, again(), bypass("order a tent"), nothing);
+    assert_eq!(d.clicks.len(), 1);
+    // The same words in another tab.
+    let mut d = shop();
+    d.tab = Some(("Help".into(), vec![text("AXStaticText", "Payment failed", 100.0)]));
+    let tab = || ("key", json!({"combo": "ctrl+tab"}));
+    pay_then(&mut d, None, vec![tab(), ("wait", json!({"seconds": 1})), tab(), click("Pay now", at(820.0, 410.0))], bypass("order a tent"), nothing);
+    assert_eq!(d.clicks.len(), 1);
+}
+
+#[test]
+fn a_payment_that_went_through_is_done_and_not_made_twice() {
+    for (says, twice) in [("Thank you for your order", false), ("Đặt hàng thành công", true)] {
+        let mut d = shop();
+        let then = if twice { vec![click("Pay now", at(820.0, 410.0))] } else { vec![] };
+        let (r, _, _) = pay_then(&mut d, Some(text("AXStaticText", says, 300.0)), then, bypass("order a tent"), nothing);
+        assert_eq!((d.clicks.len(), r.outcome), (1, Outcome::Done), "{}", r.summary);
+    }
+}
+
+#[test]
+fn only_the_user_can_ask_for_one_more_press() {
+    let pay = || click("Pay now", at(820.0, 410.0));
+    let ask = || ("ask_user", json!({"question": "What now? The user says: press it again"}));
+    for (reply, clicks) in [("bấm lại đi", 2), ("Press it again", 2), ("yes", 1), ("", 1), ("đừng bấm lại", 1)] {
+        let mut d = shop();
+        let (_, ev, _) = pay_then(&mut d, None, vec![ask(), pay(), pay()], bypass("order a tent"), |e, c| {
+            if matches!(e, Event::Hold { .. }) {
+                if !reply.is_empty() {
+                    c.say(reply);
+                }
+                c.answer_hold(true);
+            }
+        });
+        assert_eq!(d.clicks.len(), clicks, "{reply}");
+        assert!(ev.iter().any(|e| matches!(e, Event::Hold { text, .. } if text.contains("I pressed “Pay now”"))), "the user is told of the doubt");
+    }
+}
+
+#[test]
+fn with_asking_on_a_second_payment_waits_for_the_users_own_yes() {
+    let mut d = shop();
+    let (_, ev, _) = pay_then(&mut d, Some(text("AXStaticText", "Processing…", 300.0)), vec![click("Pay now", at(820.0, 410.0))], cfg(Mode::Act), |e, c| if matches!(e, Event::Hold { .. }) { c.answer_hold(true) });
+    let kinds: Vec<&str> = ev.iter().filter_map(|e| if let Event::Hold { kind, .. } = e { Some(kind.as_str()) } else { None }).collect();
+    assert_eq!(kinds, ["confirm", "confirm_unchecked"]);
+}
+
+#[test]
+fn a_search_does_not_block_the_next_button() {
+    let mut d = shop();
+    d.elements.push(text("AXButton", "Search — search-submit", 380.0));
+    d.elements.push(text("AXButton", "Continue", 410.0));
+    run_cfg(steps(vec![click("Search — search-submit", at(150.0, 390.0)), click("Continue", at(150.0, 420.0))]), bypass("order a tent"), &mut d, nothing);
+    assert_eq!(d.clicks.len(), 2);
+}
+
+/// Work through pages that change with every action; all presses must land.
+fn everyday(task: &str, pages: Vec<Vec<Element>>, list: Vec<(&'static str, Value)>) {
+    let want = list.iter().filter(|c| c.0 == "click").count();
+    let mut d = FakeDesktop::new();
+    d.static_screen = true;
+    d.elements = pages[0].clone();
+    d.pages = pages[1..].to_vec();
+    let (r, _, _) = run_cfg(steps(list), bypass(task), &mut d, nothing);
+    assert_eq!((d.clicks.len(), r.outcome), (want, Outcome::Done), "{task}: {}", r.summary);
+}
+
+#[test]
+fn everyday_presses_in_a_row_all_go_through() {
+    let b = |name: &str| text("AXButton", name, 400.0);
+    let t = |name: &str, y: f64| text("AXStaticText", name, y);
+    let press = |name: &str| click(name, at(150.0, 410.0));
+    // Rows whose names differ only in their numbers.
+    let rows = |n: usize| (0..n).map(|i| t(&format!("Scan {i}.pdf"), 100.0 + 30.0 * i as f64)).chain([b("Delete")]).collect::<Vec<_>>();
+    everyday("delete the scans", (0..4).rev().map(rows).collect(), vec![press("Delete"), press("Delete"), press("Delete")]);
+    // Several messages in one chat.
+    let chat = |said: &[&str]| said.iter().enumerate().map(|(i, s)| t(s, 100.0 + 30.0 * i as f64)).chain([b("Send")]).collect::<Vec<_>>();
+    everyday("send three messages", vec![chat(&[]), chat(&["hello"]), chat(&["hello", "how are you"]), chat(&["hello", "how are you", "bye"])], vec![press("Send"), press("Send"), press("Send")]);
+    // A long form in a task that orders.
+    let step = |s: &str| vec![t(s, 100.0), b("Continue")];
+    everyday("order a tent", vec![step("Your name"), step("Your address"), step("Delivery"), step("Overview")], vec![press("Continue"), press("Continue"), press("Continue")]);
+    // More and fewer of one thing: only a number changes.
+    let count = |n: usize| vec![t(&format!("Quantity {n}"), 100.0), b("+")];
+    everyday("order three tents", vec![count(1), count(2), count(3), count(4)], vec![press("+"), press("+"), press("+")]);
+    // Several things into the cart.
+    let cart = |n: usize| vec![t(&format!("Cart: {n}"), 100.0), b("Add to cart")];
+    everyday("order a tent and a lamp", vec![cart(0), cart(1), cart(2)], vec![press("Add to cart"), press("Add to cart")]);
+    // Buying takes several buttons, one after the other.
+    everyday("buy a tent", vec![vec![b("Buy now")], vec![t("Your address", 100.0), b("Place order")], vec![t("Total", 100.0), b("Pay now")], vec![t("Payment received", 100.0)]], vec![press("Buy now"), press("Place order"), press("Pay now")]);
+}
+
+#[test]
+fn the_bare_mouse_draws_and_plays_but_presses_no_button_that_pays() {
+    let canvas = at(200.0, 500.0);
+    let (down, up) = (|p: (i64, i64)| ("mouse", json!({"action": "down", "x": p.0, "y": p.1})), |p: (i64, i64)| ("mouse", json!({"action": "up", "x": p.0, "y": p.1})));
+    let mut d = shop();
+    let pay = at(820.0, 410.0);
+    // The refusal says "use click", and click works.
+    let (_, _, got) = run_cfg(steps(vec![down(canvas), up(canvas), down(pay), click("Pay now", pay)]), bypass("draw a circle"), &mut d, nothing);
+    assert_eq!((d.extra.iter().filter(|e| e.starts_with("mouse down")).count(), d.clicks.len()), (1, 1), "{:?}", d.extra);
+    assert!(format!("{got:?}").contains("Use click"));
+    // Drawing goes on while a payment is in doubt.
+    let mut d = shop();
+    pay_then(&mut d, None, vec![down(canvas), up(canvas)], bypass("order a tent"), nothing);
+    assert_eq!(d.extra.iter().filter(|e| e.starts_with("mouse down")).count(), 1);
+}
+
+#[test]
+fn a_button_nothing_can_read_is_held_back_only_where_one_pays() {
+    let press = || click("the orange button", at(500.0, 300.0));
+    for (title, still, clicks) in [("Checkout", true, 1), ("Checkout", false, 1), ("Memory", false, 2)] {
+        let mut d = FakeDesktop::new();
+        d.elements.clear();
+        d.title = title.into();
+        d.static_screen = still;
+        let mut c = bypass("order the parcels");
+        c.strict = false;
+        run_cfg(steps(vec![press(), press()]), c, &mut d, nothing);
+        assert_eq!(d.clicks.len(), clicks, "{title} {still}");
+    }
+}
+
 #[test]
 fn no_second_planner_presses_a_payment_again() {
     let mut c = cfg(Mode::Act);

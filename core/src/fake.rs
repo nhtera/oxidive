@@ -108,6 +108,8 @@ pub struct FakeDesktop {
     /// (None: only the picture changes).
     pub answer: Option<(std::time::Duration, Option<Vec<Element>>)>,
     clicked_at: Option<std::time::Instant>,
+    /// Another tab: its title and controls. Ctrl+Tab changes to it and back.
+    pub tab: Option<(String, Vec<Element>)>,
     pub front: String,
     pub focused_role: String,
     /// The front window's default button.
@@ -319,6 +321,7 @@ impl FakeDesktop {
             elements_after_hold: None,
             answer: None,
             clicked_at: None,
+            tab: None,
             hold_shown: Default::default(),
             front: "System Settings".into(),
             focused_role: "AXTextField".into(),
@@ -739,6 +742,12 @@ impl Desktop for FakeDesktop {
                 "cmd+a" => f.selected = true,
                 _ => {}
             }
+        }
+        if combo == "ctrl+tab"
+            && let Some((title, els)) = &mut self.tab
+        {
+            std::mem::swap(title, &mut self.title);
+            std::mem::swap(els, &mut self.elements);
         }
         if combo == "backspace" {
             for t in [self.field.as_mut(), self.document.as_mut()].into_iter().flatten() {

@@ -373,6 +373,8 @@ struct Totals {
     /// The button that orders, pays, sends or deletes which was pressed
     /// with no answer on the screen.
     unsure: Option<String>,
+    /// Presses that may not be repeated yet.
+    open: Vec<commit::Open>,
     /// One was pressed by its place only, and the screen changed.
     unread: bool,
     undo: Vec<UndoStep>,
@@ -409,7 +411,7 @@ impl Totals {
         self.refused += o.refused;
         self.held += o.held;
         self.unverified += o.unverified;
-        self.unsure = self.unsure.take().or_else(|| o.unsure.clone());
+        self.unsure = o.unsure.clone().or_else(|| self.unsure.take());
         self.unread |= o.unread;
         self.user_pauses += o.user_pauses;
         self.guard_stops += o.guard_stops;
@@ -641,6 +643,9 @@ struct Run<'a> {
     /// That player found nothing to play: what the planner should know.
     game_miss: Option<String>,
     t: Totals,
+    /// The press at hand may repeat a payment the page reacted to: its card
+    /// never goes ahead by itself.
+    second: bool,
     start: Instant,
 }
 
@@ -2245,8 +2250,13 @@ impl Run<'_> {
                 let says_commit = says.is_some_and(|s| safety::risky(s) || safety::plain_commit(s) || self.commits(&[s]));
                 let wordless = pictured && !says.is_some_and(|s| s.chars().any(char::is_alphanumeric));
                 let commits = !right && !typing && !holds_state && (a["commits"].as_bool() == Some(true) || self.commits(&[&label, &name]) || says_commit);
-                if mode == Mode::Act && self.repeats_commit(Some((x, y)), commits) {
-                    return Ok(Next::Failed(self.not_again()));
+                // One press orders once, whatever the planner asked for.
+                let count = if commits { 1 } else { count };
+                let ticks = matches!(role.as_str(), "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField" | "AXCheckBox" | "AXRadioButton" | "AXSwitch" | "AXPopUpButton");
+                if mode == Mode::Act && !typing && !right && !ticks
+                    && let Some(no) = self.again(&name, &[&label, says.unwrap_or_default()], Some((x, y)), commits)
+                {
+                    return Ok(Next::Failed(no));
                 }
                 if verdict == Verdict::Free && mode == Mode::Act && (safety::plain_commit(&label) || safety::plain_commit(&name)) && self.risky_click(&shown, (x, y), &all, entry) {
                     verdict = Verdict::Hold(format!("Click “{shown}”"));
@@ -2361,7 +2371,7 @@ impl Run<'_> {
                                 Some(true) => {}
                             }
                         } else if let Verdict::Hold(text) = &verdict {
-                            match self.wait_click(text, &[&label, &name], rect, verified) {
+                            match self.wait_click(text, &[&label, &name], rect, verified && !self.second) {
                                 None => return Ok(Next::End(Outcome::Stopped, "Stopped".into())),
                                 Some(false) => return Ok(Next::Failed(json!({"ok": false, "error": "the user said no to this action"}))),
                                 Some(true) => {}
@@ -2494,6 +2504,11 @@ impl Run<'_> {
                         return Ok(self.left_to_user(&format!("{shown_from} → {shown_to}")));
                     }
                     return Ok(self.refuse(&from_label, format!("I can't find {from_label} here"), "not dragged: this page gives Oxidive no text to read, so it cannot tell what would be dropped where. Reach the result another way, or call done and say what is left to do".into()));
+                }
+                if mode == Mode::Act && (x - tx).abs() < 40.0 && (y - ty).abs() < 40.0
+                    && let Some(no) = self.bare_press(x, y)
+                {
+                    return Ok(Next::Failed(no));
                 }
                 if !(v1 && v2) {
                     self.t.unverified += 1;
@@ -2706,8 +2721,22 @@ impl Run<'_> {
                     Some(b) => self.commits(&[&b.name]),
                     None => false,
                 };
-                if mode == Mode::Act && self.repeats_commit(None, commits) {
-                    return Ok(Next::Failed(self.not_again()));
+                // Return in a field of a page sends its form, whether or not
+                // its button could be found.
+                let returns = if typing { v.ends_with('\n') } else { v.to_lowercase().split(',').any(|c| matches!(c.rsplit('+').next().map(str::trim), Some("return" | "enter"))) };
+                let unknown = returns && button.is_none() && focused.as_ref().is_some_and(|e| {
+                    let n = e.name.to_lowercase();
+                    matches!(e.role.as_str(), "AXTextField" | "AXComboBox" | "AXSecureTextField" | "AXCheckBox" | "AXRadioButton") && !["search", "find", "address", "tìm"].iter().any(|w| n.contains(w))
+                });
+                let returns_in = if typing { v.matches('\n').count() } else { v.split(',').count() };
+                if mode == Mode::Act && (commits || unknown && self.waits_for_word()) && returns_in > 1 {
+                    return Ok(Next::Failed(json!({"ok": false, "error": "not pressed: these keys would press a button that orders, pays, sends or deletes more than once. Press it once"})));
+                }
+                let real = button.as_ref().filter(|b| b.role != UNSEEN).map(|b| b.name.clone()).unwrap_or_default();
+                if mode == Mode::Act && (button.is_some() || unknown)
+                    && let Some(no) = self.again(&real, &[], None, commits || unknown)
+                {
+                    return Ok(Next::Failed(no));
                 }
                 if self.cfg.confirm_all && verdict == Verdict::Free {
                     verdict = Verdict::Hold(if typing { format!("Type “{}”", v.trim_end()) } else { format!("Press {v}") });
@@ -2733,7 +2762,7 @@ impl Run<'_> {
                         }
                         if let Verdict::Hold(text) = &verdict {
                             let names: Vec<&str> = button.iter().filter(|b| b.role != UNSEEN).map(|b| b.name.as_str()).collect();
-                            match self.wait_click(text, &names, r, true) {
+                            match self.wait_click(text, &names, r, !self.second) {
                                 None => return Ok(Next::End(Outcome::Stopped, "Stopped".into())),
                                 Some(false) => return Ok(Next::Failed(json!({"ok": false, "error": "the user said no to this action"}))),
                                 Some(true) => {}
@@ -3065,13 +3094,17 @@ impl Run<'_> {
                 if mode == Mode::DryRun {
                     return Ok(Next::Ok(json!({"ok": true, "dry_run": true})));
                 }
-                match self.wait_card("needs_you", &q, [-1.0, -1.0, 0.0, 0.0]) {
+                let (ask, told) = self.ask_with_doubt(&q);
+                match self.wait_card("needs_you", &ask, [-1.0, -1.0, 0.0, 0.0]) {
                     None => Ok(Next::End(Outcome::Stopped, "Stopped".into())),
-                    Some(false) => Ok(Next::End(Outcome::NeedsYou, q)),
+                    Some(false) => Ok(Next::End(Outcome::NeedsYou, ask)),
                     Some(true) => {
                         // The user had the mouse: forget where we left it.
                         self.pointer = None;
                         let reply = self.added(&q).join(" ");
+                        if told {
+                            self.user_answered(&reply);
+                        }
                         let mut r = json!({"ok": true, "note": "the user says they are done; look at the new screenshot before going on"});
                         if !reply.is_empty() {
                             r["user_says"] = json!(reply);
@@ -3489,6 +3522,11 @@ impl Run<'_> {
                 if safety::inside(&self.ctl.own_rects(), x, y) {
                     return Ok(Next::Failed(json!({"ok": false, "error": "not pressed: that point is on Oxidive's own window"})));
                 }
+                if down && mode == Mode::Act
+                    && let Some(no) = self.bare_press(x, y)
+                {
+                    return Ok(Next::Failed(no));
+                }
                 let caption = if down { "Press the mouse" } else { "Release the mouse" };
                 (self.emit)(Event::Aim { kind: "click".into(), caption: caption.into(), x: x - 12.0, y: y - 12.0, w: 24.0, h: 24.0 });
                 if mode != Mode::Act {
@@ -3571,9 +3609,9 @@ impl Run<'_> {
                 if mode != Mode::Act {
                     return Ok(Next::Ok(json!({"ok": true, "dry_run": mode == Mode::DryRun})));
                 }
-                let commits = safety::commits(&last);
-                if self.repeats_commit(None, commits) {
-                    return Ok(Next::Failed(self.not_again()));
+                let commits = self.commits(&[&last]);
+                if let Some(no) = self.again(&last, &[], None, commits) {
+                    return Ok(Next::Failed(no));
                 }
                 if safety::risky(&last) {
                     match self.wait_hold(&format!("Choose {}", path.join(" › ")), [-1.0, -1.0, 0.0, 0.0], true) {
@@ -3667,6 +3705,12 @@ impl Run<'_> {
                 if maxx - minx < 3 && maxy - miny < 3 {
                     return Ok(Next::Failed(json!({"ok": false, "error": "not drawn: the stroke has no length (all points at one spot); give points on the 0-999 screen grid"})));
                 }
+                let ends = (ipts[0], ipts[ipts.len() - 1]);
+                if mode == Mode::Act && (ends.0.0 - ends.1.0).abs() < 40 && (ends.0.1 - ends.1.1).abs() < 40
+                    && let Some(no) = self.bare_press(ends.0.0 as f64, ends.0.1 as f64)
+                {
+                    return Ok(Next::Failed(no));
+                }
                 let caption = format!("Draw{}", if label.is_empty() { String::new() } else { format!(" in {}", safety::short(&label)) });
                 (self.emit)(Event::Aim { kind: "click".into(), caption: caption.clone(), x: minx as f64, y: miny as f64, w: (maxx - minx) as f64, h: (maxy - miny) as f64 });
                 if mode != Mode::Act {
@@ -3707,6 +3751,11 @@ impl Run<'_> {
                 let focused = self.d.focused();
                 if let Some(b) = self.key_button(&combo, false, focused.as_ref(), entry) {
                     return Ok(Next::Failed(json!({"ok": false, "error": format!("not held: it would press “{}”; click that button instead, so the user can be asked", safety::short(&b.name))})));
+                }
+                if mode == Mode::Act && matches!(combo.trim().to_lowercase().as_str(), "return" | "enter")
+                    && let Some(no) = self.again("", &[], None, true)
+                {
+                    return Ok(Next::Failed(no));
                 }
                 (self.emit)(Event::Aim { kind: "key".into(), caption: format!("Hold {combo}"), x: -1.0, y: -1.0, w: 0.0, h: 0.0 });
                 if mode != Mode::Act {
@@ -4082,6 +4131,10 @@ impl Run<'_> {
             return Some(e.clone());
         }
         let ok = hits.into_iter().find(|e| safety::plain_commit(&e.name))?;
+        // While a payment is open, a plain "Continue" is told apart too.
+        if self.waits_for_word() {
+            return Some(ok);
+        }
         if !self.cfg.check_risky || self.bypass() {
             return None;
         }
@@ -5809,7 +5862,7 @@ fn a_label(a: &Value) -> Option<&str> {
 pub const ESCALATE_URL: &str = "https://generativelanguage.googleapis.com/v1beta/openai";
 
 /// One pass of a task with one planner: its outcome, its words and its totals.
-fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Control, policy: Policy, emit: &dyn Fn(Event)) -> (Outcome, String, Totals) {
+fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Control, policy: Policy, emit: &dyn Fn(Event), open: Vec<commit::Open>) -> (Outcome, String, Totals) {
     let points = d.points();
     let scale = d.grab().map(|f| f.w as f64 / points.0.max(1.0)).unwrap_or(1.0);
     let own_page = d.web_page().is_some();
@@ -5910,7 +5963,8 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         turn_fast: false,
         moves_sent: 0,
         nav_tried: false, heard: String::new(), heard_all: false, heard_whole: false, voice: Vec::new(), early: Vec::new(), player: cfg.game_player.clone(), game_miss: None,
-        t: Totals::default(),
+        t: Totals { open, ..Default::default() },
+        second: false,
         start: Instant::now(),
     };
     // Game mode's own switch, and another round of the game just played.
@@ -6124,7 +6178,7 @@ pub fn run_task(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &
         emit(Event::GameMode { active: true, choice, changed: false });
     }
     let cfg = &game_cfg;
-    let (mut outcome, mut summary, mut t) = run_once(cfg, planner, d, ctl, policy, emit);
+    let (mut outcome, mut summary, mut t) = run_once(cfg, planner, d, ctl, policy, emit, Vec::new());
     // Escalation: Gemini Live goes first; only if it gets nowhere does the
     // stronger planner take over, from the screen as it is now.
     // Neither after a press that orders, pays, sends or deletes and that
@@ -6143,7 +6197,7 @@ pub fn run_task(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &
         let key = cfg.key.clone().filter(|k| !k.is_empty()).or_else(|| std::env::var("GEMINI_API_KEY").ok());
         let p2 = Planner { url: crate::live::GOOGLE_WS.into(), key };
         emit(Event::State { state: State::Thinking, text: "The recipe met a different screen: planning from here".into(), step: t.actions, elapsed_ms: start.elapsed().as_millis() as u64 });
-        let (o2, s2, t2) = run_once(&live_cfg, &p2, d, ctl, policy, emit);
+        let (o2, s2, t2) = run_once(&live_cfg, &p2, d, ctl, policy, emit, std::mem::take(&mut t.open));
         outcome = o2;
         summary = s2;
         t.add(&t2);
@@ -6176,7 +6230,7 @@ pub fn run_task(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &
         let p2 = Planner { url: strong.planner_url.clone(), key };
         let who = crate::cli_planner::parse(&cfg.escalate_model).map(|(k, _)| crate::cli_planner::label(k).to_string()).unwrap_or_else(|| strong.model.clone());
         emit(Event::State { state: State::Thinking, text: format!("Taking over with {who}"), step: t.actions, elapsed_ms: start.elapsed().as_millis() as u64 });
-        let (o2, s2, t2) = run_once(&strong, &p2, d, ctl, policy, emit);
+        let (o2, s2, t2) = run_once(&strong, &p2, d, ctl, policy, emit, std::mem::take(&mut t.open));
         outcome = o2;
         summary = s2;
         t.add(&t2);

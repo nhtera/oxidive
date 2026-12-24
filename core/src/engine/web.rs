@@ -125,6 +125,12 @@ impl Run<'_> {
         if mode != Mode::Act && !tool.read_only {
             return Ok(Next::Ok(json!({"ok": true, "dry_run": true, "note": "not run: this tool may change things"})));
         }
+        // The page's own tool can order as well as its button.
+        let plain_name = name.replace('_', " ");
+        let commits = !tool.read_only && (tool.consequential || self.commits(&[&plain_name]));
+        if commits && let Some(no) = self.again(&plain_name, &[], None, true) {
+            return Ok(Next::Failed(no));
+        }
         // The site's own word that it needs the user, or a name that sends,
         // pays or deletes: ask. A card even in bypass mode when the site
         // asked for it or the screen gave orders to an AI, and in a
@@ -144,6 +150,7 @@ impl Run<'_> {
             }
         }
         self.state(State::Acting, caption);
+        let pressing = if commits { self.before_commit(&plain_name, None, true, false) } else { None };
         let mut out = Err(anyhow::anyhow!("not run"));
         let (changed, settle) = self.act((-9999, -9999), self.policy, |_| {
             out = chrome::with_link(app, |c| c.call_tool(page, &name, &input, Duration::from_secs(30)));
@@ -151,6 +158,12 @@ impl Run<'_> {
         })?;
         entry["settle_ms"] = json!(settle.round());
         self.t.undo_partial = true;
+        let mut told = json!({});
+        let ordered = pressing.is_some();
+        self.after_commit(pressing, &mut told);
+        if ordered {
+            self.tool_answered(out.as_ref().is_ok_and(|o| o.ok), out.as_ref().map_or("", |o| o.text.as_str()));
+        }
         match out {
             Ok(o) => {
                 let text: String = o.text.chars().take(4000).collect();
@@ -160,6 +173,9 @@ impl Run<'_> {
                 // Tools may have come or gone with the page.
                 self.web_sent.clear();
                 let mut r = json!({"ok": o.ok, "result": text, "screen_changed_percent": round1(changed)});
+                if let (Some(r), Some(t)) = (r.as_object_mut(), told.as_object()) {
+                    r.extend(t.clone());
+                }
                 if o.navigated {
                     r["page_moved"] = json!(true);
                 }
@@ -182,14 +198,16 @@ impl Run<'_> {
             Err(e) => return Ok(Next::Failed(json!({"ok": false, "error": format!("{e:#}")}))),
         };
         let commits = self.commits(&[&want, &found.name]);
-        if mode == Mode::Act && self.repeats_commit(None, commits) {
-            return Ok(Next::Failed(self.not_again()));
+        if mode == Mode::Act
+            && let Some(no) = self.again(&found.name, &[&want], None, commits)
+        {
+            return Ok(Next::Failed(no));
         }
         // The same local checks as a click on screen, from the element's real name.
         match safety::click_verdict(&want, &found.name, if found.password { "AXSecureTextField" } else { "AXButton" }, true, false) {
             Verdict::Refuse(why) => return Ok(self.refuse(&want, format!("I won't click {want}: {why}"), format!("not clicked: {why}"))),
             Verdict::Hold(text) if mode == Mode::Act => {
-                let answer = if self.injected && self.cfg.injection_guard { self.wait_card("injection", &format!("The screen had instructions written for an AI. {text}?"), [-1.0, -1.0, 0.0, 0.0]) } else { self.wait_click(&text, &[&want, &found.name], [-1.0, -1.0, 0.0, 0.0], true) };
+                let answer = if self.injected && self.cfg.injection_guard { self.wait_card("injection", &format!("The screen had instructions written for an AI. {text}?"), [-1.0, -1.0, 0.0, 0.0]) } else { self.wait_click(&text, &[&want, &found.name], [-1.0, -1.0, 0.0, 0.0], !self.second) };
                 match answer {
                     Some(true) => {}
                     Some(false) => return Ok(Next::Failed(json!({"ok": false, "error": "the user said no to this click"}))),
