@@ -69,6 +69,19 @@ impl Drop for Home {
 }
 
 #[test]
+fn a_new_folder_by_its_name_and_the_folder_it_goes_in() {
+    let h = Home::new("named");
+    for args in [json!({"op": "new_folder", "paths": ["~/Desktop"], "name": "Invoices"}), json!({"op": "new_folder", "paths": ["~/Desktop/Bills"], "name": "Bills"})] {
+        let (r, _) = h.ok(args.clone());
+        let name = args["name"].as_str().unwrap();
+        assert_eq!(r["made"], json!([format!("~/Desktop/{name}")]), "{r}");
+        assert!(h.0.join(format!("Desktop/{name}")).is_dir());
+    }
+    assert!(!h.0.join("Desktop/Bills/Bills").exists());
+    h.no(json!({"op": "new_folder", "paths": ["~/Desktop"], "name": "a/b"}));
+}
+
+#[test]
 fn sorting_a_folder_and_undoing_it_leaves_everything_as_it_was() {
     let h = Home::new("sort");
     for (f, t) in [("a.pdf", "1"), ("B.PDF", "2"), ("ảnh.png", "3"), ("c.png", "4"), ("notes.txt", "5")] {

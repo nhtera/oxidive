@@ -42,6 +42,8 @@ struct SettingsView: View {
     @AppStorage("excludedApps") private var excluded = Prefs.defaultExcluded
     @AppStorage("instructions") private var instructions = ""
     @AppStorage("recentTasks") private var recentTasks = true
+    @AppStorage("macSound") private var macSound = false
+    @ObservedObject private var sound = MacSound.shared
     @AppStorage("overlay") private var overlay = true
     @AppStorage("autoShrink") private var autoShrink = true
     @AppStorage("model") private var model = "gemini-3.8-live"
@@ -207,6 +209,21 @@ struct SettingsView: View {
                     if replyVoice == "gemini" {
                         Picker(L("Gemini voice"), selection: $geminiVoice) {
                             ForEach(GeminiVoice.voices, id: \.self) { Text($0).tag($0) }
+                        }
+                    }
+                }
+                Section(L("This Mac's own sound")) {
+                    Toggle(L("Let Oxidive hear what this Mac plays (videos, calls, pages that speak)"), isOn: $macSound)
+                    Text(L("So you can ask “what did they just say in this video?”. The last two minutes are kept in memory only and turned into text on this Mac, only when a request needs it. That text then goes to the planner; it is never taken as your command. Excluded apps are left out, and private mode turns this off. macOS shows its recording sign while this is on."))
+                        .font(.caption).foregroundStyle(.secondary)
+                    if macSound {
+                        if !privateApp.trimmingCharacters(in: .whitespaces).isEmpty {
+                            Text(L("Off for now: private mode is on.")).font(.caption).foregroundStyle(.orange)
+                        } else if let p = sound.problem {
+                            Text(p).font(.caption).foregroundStyle(.orange)
+                        }
+                        if SoundWriter.way(voiceLanguage) == nil {
+                            Text(L("Needs a speech model on this Mac for your language: download one below.")).font(.caption).foregroundStyle(.orange)
                         }
                     }
                 }

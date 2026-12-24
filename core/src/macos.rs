@@ -15,6 +15,7 @@ use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Se
 use crate::desktop::Desktop;
 
 mod nav;
+pub mod read;
 mod view;
 use crate::target::Element;
 use crate::vision::Frame;
@@ -27,6 +28,8 @@ pub struct MacDesktop {
     bar: Option<CFType>,
     heads: Vec<CFType>,
     guard: Guard,
+    /// The front window's picture, for `picture_texts`.
+    picture: read::Picture,
 }
 
 pub fn accessibility_trusted() -> bool {
@@ -43,7 +46,7 @@ impl MacDesktop {
     pub fn open() -> Result<Self> {
         let monitor = xcap::Monitor::all()?.into_iter().find(|m| m.is_primary().unwrap_or(false)).context("no primary monitor")?;
         let enigo = Enigo::new(&Settings::default()).map_err(|e| anyhow!("input: {e}"))?;
-        Ok(Self { monitor, enigo, bar: None, heads: Vec::new(), guard: Guard::from_env() })
+        Ok(Self { monitor, enigo, bar: None, heads: Vec::new(), guard: Guard::from_env(), picture: Default::default() })
     }
 }
 
@@ -135,6 +138,30 @@ impl Desktop for MacDesktop {
             walk_app(app.as_CFTypeRef() as AXUIElementRef, &mut out);
         }
         out
+    }
+
+    fn picture_texts(&mut self, excluded: &[String]) -> Vec<String> {
+        let screen = self.points();
+        front_pid().ok().and_then(|pid| self.picture.texts(pid, screen, excluded)).unwrap_or_default()
+    }
+
+    fn watcher(&mut self, excluded: Vec<String>) -> Option<crate::watch::Reader> {
+        let screen = self.points();
+        let mut picture = read::Picture::default();
+        Some(Box::new(move || {
+            let pid = front_pid().ok()?;
+            let app = unsafe { CFType::wrap_under_create_rule(AXUIElementCreateApplication(pid) as CFTypeRef) };
+            let name = unsafe { string_attr(app.as_CFTypeRef() as AXUIElementRef, "AXTitle") };
+            if crate::safety::is_excluded(&name, &excluded) {
+                return None;
+            }
+            let elements = ax_snapshot(pid).elements;
+            let mut texts = crate::watch::texts(&elements, screen);
+            if crate::watch::poor(&elements) {
+                texts.extend(picture.texts(pid, screen, &excluded).unwrap_or_default().into_iter().map(|t| (t, true)));
+            }
+            Some(texts)
+        }))
     }
 
     fn window_elements(&mut self) -> Vec<Element> {
@@ -813,6 +840,10 @@ impl Desktop for MacDesktop {
                     return Ok(false);
                 }
                 if has_action(e, "AXPress") {
+                    let size = pair_attr(e, "AXSize", kAXValueTypeCGSize).unwrap_or_default();
+                    if place_matters(&role, (size.a, size.b)) {
+                        return Ok(false);
+                    }
                     return Ok(AXUIElementPerformAction(e, CFString::new("AXPress").as_concrete_TypeRef()) == kAXErrorSuccess);
                 }
                 if role == "AXRow" {
@@ -823,6 +854,33 @@ impl Desktop for MacDesktop {
                 el = parent;
             }
             Ok(false)
+        }
+    }
+
+    fn field_at(&mut self, x: f64, y: f64) -> Option<Element> {
+        unsafe {
+            let sys = CFType::wrap_under_create_rule(AXUIElementCreateSystemWide() as CFTypeRef);
+            let mut hit: AXUIElementRef = std::ptr::null_mut();
+            if AXUIElementCopyElementAtPosition(sys.as_CFTypeRef() as AXUIElementRef, x as f32, y as f32, &mut hit) != kAXErrorSuccess || hit.is_null() {
+                return None;
+            }
+            let mut el = CFType::wrap_under_create_rule(hit as CFTypeRef);
+            if is_own(el.as_CFTypeRef() as AXUIElementRef) {
+                return None;
+            }
+            // The text inside a field is an element of its own.
+            for _ in 0..4 {
+                let e = el.as_CFTypeRef() as AXUIElementRef;
+                let role = string_attr(e, "AXRole");
+                if role == "AXSecureTextField" || string_attr(e, "AXSubrole") == "AXSecureTextField" {
+                    return None;
+                }
+                if matches!(role.as_str(), "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField" | "AXPopUpButton") {
+                    return Some(Element { value: any_value(e), ..describe(e) });
+                }
+                el = copy_attr(e, "AXParent")?;
+            }
+            None
         }
     }
 
@@ -1778,6 +1836,13 @@ unsafe fn ax_scroll(x: f64, y: f64, steps: i32) -> bool {
     }
 }
 
+/// Whether a press must say where: a drawing (canvas, map, chart) or a large
+/// area of a page that handles its own clicks. An Accessibility press has no
+/// place: a web page gets it at its corner, and nothing says that it missed.
+fn place_matters(role: &str, (w, h): (f64, f64)) -> bool {
+    matches!(role, "AXImage" | "AXCanvas" | "AXGroup" | "AXWebArea" | "AXScrollArea" | "AXUnknown" | "AXLayoutArea" | "") && (w > 64.0 || h > 64.0)
+}
+
 /// Whether an element offers an action, such as AXPress.
 unsafe fn has_action(el: AXUIElementRef, action: &str) -> bool {
     unsafe {
@@ -2209,5 +2274,22 @@ mod folder_tests {
         std::fs::remove_file(&file).unwrap();
         std::fs::remove_dir(&dir).unwrap();
         assert_eq!(folder_of(&number), "", "gone: nothing made up");
+    }
+}
+
+#[cfg(test)]
+mod press_tests {
+    use super::place_matters;
+
+    #[test]
+    fn a_press_on_a_drawing_needs_its_place() {
+        for role in ["AXImage", "AXGroup", "AXWebArea"] {
+            assert!(place_matters(role, (1512.0, 801.0)), "{role}");
+            assert!(place_matters(role, (300.0, 40.0)), "{role}");
+            assert!(!place_matters(role, (32.0, 32.0)), "{role}");
+        }
+        for role in ["AXButton", "AXLink", "AXCheckBox", "AXMenuItem", "AXPopUpButton", "AXRadioButton"] {
+            assert!(!place_matters(role, (600.0, 300.0)), "{role}");
+        }
     }
 }

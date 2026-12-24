@@ -80,6 +80,11 @@ pub struct TaskConfig {
     /// Width of the screenshots sent to the model.
     #[serde(default = "default_width")]
     pub width: usize,
+    /// Pad the screenshot to a square (black, below or to the right), for
+    /// Claude Code, which can measure y with the ruler of x. Other planners
+    /// are not affected. On unless turned off.
+    #[serde(default = "yes")]
+    pub square_look: bool,
     #[serde(default = "default_max_actions")]
     pub max_actions: usize,
     /// Send the fresh screenshot as live video after the tool results,
@@ -207,6 +212,11 @@ pub struct TaskConfig {
     /// (the default; the user can choose Off or Always on instead).
     #[serde(default = "yes")]
     pub auto_game: bool,
+    /// The app keeps the last two minutes of the Mac's own sound (a video, a
+    /// call) and can write down what was said in it: the planner may ask for
+    /// it with `hear_mac`. Off unless the user turned it on.
+    #[serde(default)]
+    pub mac_sound: bool,
     /// Folder for the control log (`control_log.rs`): the control names each
     /// click chose from, kept on this Mac. Empty (the default) writes nothing.
     #[serde(default)]
@@ -317,6 +327,18 @@ pub enum Command {
         #[serde(default)]
         done: bool,
     },
+    /// The answer to `Event::HearMac`: what was said in the Mac's own sound,
+    /// or why there are no words (`why`).
+    MacHeard {
+        id: u64,
+        #[serde(default)]
+        text: String,
+        #[serde(default)]
+        why: Option<String>,
+    },
+    /// Something said in the Mac's own sound after the first `HearMac` of a
+    /// task. Never the user's words: it is told to the planner as data.
+    MacSaid { text: String },
     /// What the Mac's own recognizer has heard so far of a spoken task, as
     /// the user speaks (the whole text so far, not only the new words).
     VoicePartial { text: String },
@@ -541,6 +563,11 @@ pub enum Event {
     /// Game mode: whether it is on for this task now, and the setting;
     /// `changed`: the user's words just changed the setting.
     GameMode { active: bool, choice: crate::game::Choice, changed: bool },
+    /// The planner wants to know what the Mac's own sound said in the last
+    /// `seconds`, in this language (a code such as en; empty: the user's).
+    /// Answered with `mac_heard`; until the task ends, what is said later
+    /// comes as `mac_said`.
+    HearMac { id: u64, seconds: u64, language: String },
     /// A navigation request was carried out here, without the planner.
     Navigated { what: String },
 }

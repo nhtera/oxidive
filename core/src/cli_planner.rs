@@ -106,36 +106,55 @@ pub fn instructions(system: &str, declarations: &Value) -> String {
     )
 }
 
-/// The calls and words in a reply. A reply that is not the JSON object is
-/// kept as words, with no calls.
+/// Words that are a broken action: call markup, or the JSON of a call. Taken
+/// for an answer they would end the task as done.
+pub fn broken_action(words: &str) -> bool {
+    let t = words.trim().trim_start_matches("```json").trim_start_matches("```").trim_start();
+    let has = |k: &str| t.contains(&format!("\"{k}\""));
+    ["<call>", "<invoke", "</invoke>", "<parameter name=", "<function_calls>"].iter().any(|m| t.contains(m))
+        || (t.contains('{') && (has("calls") || (has("name") && (has("args") || has("arguments") || has("parameters")))))
+}
+
+/// The calls and words in a reply. Prose is kept as words, with no calls. A
+/// reply that tried to act and cannot be read gives neither: silence is
+/// asked again.
 pub fn parse_answer(text: &str, turn: usize) -> (Vec<FnCall>, String) {
-    let (calls, said) = parse_reply(text, turn);
-    // Call markup with no call in it is a broken reply, not an answer: taken
-    // for words it would end the task as done. Silence is asked again.
-    if calls.is_empty() && ["<call>", "<invoke", "<function_calls>"].iter().any(|m| said.contains(m)) {
+    let (calls, said, whole) = parse_reply(text, turn);
+    if calls.is_empty() && !whole {
         return (calls, String::new());
     }
     (calls, said)
 }
 
-fn parse_reply(text: &str, turn: usize) -> (Vec<FnCall>, String) {
+/// The last part: false when some of the reply was an action that could not
+/// be read.
+fn parse_reply(text: &str, turn: usize) -> (Vec<FnCall>, String, bool) {
     let t = text.trim();
     // Some models fall back to their native call markup: read it too.
     if t.contains("<invoke name=") {
         let calls = parse_invokes(t, turn);
+        // A call that came out empty, with the whole reply in JSON after it:
+        // the JSON is what was meant.
+        let after = t.rfind("</invoke>").map_or("", |i| &t[i + "</invoke>".len()..]);
+        if calls.iter().any(|c| c.args.as_object().is_none_or(|a| a.is_empty())) && after.contains('{') {
+            let (meant, said, whole) = parse_reply(after, turn);
+            if whole && !meant.is_empty() {
+                return (meant, said, true);
+            }
+        }
         if !calls.is_empty() {
             let said = t[..t.find("<invoke").unwrap_or(0)].trim().to_string();
-            return (calls, said);
+            return (calls, said, true);
         }
     }
     // One object, or several in a row (some models send one per step):
     // the calls of all of them, in order.
-    let Some(a) = t.find('{') else { return (Vec::new(), t.to_string()) };
+    let Some(a) = t.find('{') else { return (Vec::new(), t.to_string(), !broken_action(t)) };
     let mut said = String::new();
     let mut calls = Vec::new();
     let mut any = false;
-    for v in serde_json::Deserializer::from_str(&t[a..]).into_iter::<Value>() {
-        let Ok(v) = v else { break };
+    let mut objects = serde_json::Deserializer::from_str(&t[a..]).into_iter::<Value>();
+    while let Some(Ok(v)) = objects.next() {
         any = true;
         if let Some(s) = v["say"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
             if !said.is_empty() {
@@ -143,16 +162,25 @@ fn parse_reply(text: &str, turn: usize) -> (Vec<FnCall>, String) {
             }
             said.push_str(s);
         }
+        if !v["calls"].is_array() && !v["calls"].is_null() {
+            return (calls, said, false);
+        }
         for c in v["calls"].as_array().into_iter().flatten() {
-            let Some(name) = c["name"].as_str() else { continue };
+            // What comes after a call that cannot be read was planned to
+            // follow it: none of it runs.
+            let Some(name) = c["name"].as_str() else { return (calls, said, false) };
             let args = if c["args"].is_object() { c["args"].clone() } else { json!({}) };
             calls.push(FnCall { id: format!("t{turn}c{}", calls.len()), name: name.trim().to_string(), args });
         }
     }
     if !any {
-        return (Vec::new(), t.to_string());
+        // Every reply should be one JSON object, so one that starts like it
+        // is a broken one.
+        let starts = t.trim_start_matches("```json").trim_start_matches("```").trim_start().starts_with('{');
+        return (Vec::new(), t.to_string(), !starts && !broken_action(t));
     }
-    (calls, said)
+    let rest = &t[a + objects.byte_offset().min(t.len() - a)..];
+    (calls, said, !broken_action(rest))
 }
 
 /// `<invoke name="x"><parameter name="k">v</parameter></invoke>` calls.
@@ -379,9 +407,49 @@ pub struct CliSession {
     /// Tool results waiting to go with the next screenshot.
     pending: Vec<String>,
     turn: usize,
+    /// The longest an answer has taken in this conversation; None before the first.
+    slowest: Option<Duration>,
+}
+
+/// No silence shorter than this is taken for a lost answer.
+const LEAST_PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 12 });
+
+/// How long to wait for an answer. A CLI now and then goes silent for good,
+/// in a conversation that answered within seconds until then: that shows
+/// long before `limit`. A conversation without an answer yet, a new one
+/// after such a silence too, gets all of `limit`.
+fn patience(slowest: Option<Duration>, limit: Duration) -> Duration {
+    slowest.map_or(limit, |s| (s * 4).max(LEAST_PATIENCE).min(limit))
 }
 
 impl CliSession {
+    /// A conversation with a shell script in place of Claude Code.
+    #[cfg(test)]
+    pub fn scripted(sh: &str) -> Self {
+        let mut child = Command::new("/bin/sh").args(["-c", sh]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let (tx, replies) = channel();
+        let exact = Arc::new(Mutex::new(String::new()));
+        let (out, e) = (child.stdout.take().unwrap(), exact.clone());
+        std::thread::spawn(move || read_claude(out, tx, &e));
+        Self {
+            kind: Kind::Claude,
+            stdin: Arc::new(Mutex::new(child.stdin.take().unwrap())),
+            child,
+            replies,
+            thread: String::new(),
+            next_id: Arc::new(Mutex::new(1)),
+            model: None,
+            exact,
+            dir: std::env::temp_dir(),
+            frame: None,
+            waiting_frame: false,
+            inflight: false,
+            pending: Vec::new(),
+            turn: 0,
+            slowest: None,
+        }
+    }
+
     pub fn new(url: &str, system: &str, declarations: &Value) -> Result<Self> {
         let (kind, model) = parse(url).ok_or_else(|| anyhow!("not a command-line planner: {url}"))?;
         let bin = find_binary(kind).ok_or_else(|| {
@@ -434,6 +502,7 @@ impl CliSession {
             inflight: false,
             pending: Vec::new(),
             turn: 0,
+            slowest: None,
         };
         match kind {
             Kind::Claude => {
@@ -679,6 +748,7 @@ impl Session for CliSession {
             return Ok(vec![Event::Closed]);
         }
         let start = Instant::now();
+        let limit = patience(self.slowest, limit);
         let text = loop {
             if cancel() {
                 return Ok(vec![Event::Interrupted]);
@@ -693,7 +763,11 @@ impl Session for CliSession {
             }
         };
         self.inflight = false;
+        self.slowest = self.slowest.max(Some(start.elapsed()));
         let (calls, said) = parse_answer(&text, self.turn);
+        if calls.is_empty() && said.is_empty() && !text.trim().is_empty() {
+            self.pending.push("Your last reply had no action that could be read, so nothing was done. Reply with exactly one JSON object, as described under How to answer.".into());
+        }
         let mut out = Vec::new();
         if !said.is_empty() {
             out.push(Event::Said(said));
@@ -735,6 +809,15 @@ mod tests {
     }
 
     #[test]
+    fn a_silence_is_cut_short_only_after_quick_answers() {
+        let s = Duration::from_secs;
+        assert_eq!(patience(None, s(45)), s(45), "the first answer gets all the time");
+        assert_eq!(patience(Some(Duration::from_millis(1)), s(45)), LEAST_PATIENCE);
+        assert_eq!(patience(Some(s(6)), s(45)), s(24), "a slower model gets more");
+        assert_eq!(patience(Some(s(30)), s(45)), s(45));
+    }
+
+    #[test]
     fn answers_become_calls() {
         let (calls, said) = parse_answer("```json\n{\"say\":\"Opening it\",\"calls\":[{\"name\":\"open_app\",\"args\":{\"name\":\"Calculator\"}},{\"name\":\"done\",\"args\":{\"summary\":\"ok\"}}]}\n```", 3);
         assert_eq!(said, "Opening it");
@@ -742,10 +825,41 @@ mod tests {
         assert_eq!((calls[0].name.as_str(), calls[0].args["name"].as_str(), calls[1].id.as_str()), ("open_app", Some("Calculator"), "t3c1"));
         let (calls, _) = parse_answer("Ok.\n<invoke name=\"click\">\n<parameter name=\"label\">7</parameter>\n<parameter name=\"x\">120</parameter>\n</invoke>", 2);
         assert_eq!((calls[0].name.as_str(), calls[0].args["label"].as_str(), calls[0].args["x"].as_i64()), ("click", Some("7"), Some(120)));
+        // An empty call before the real one, as Claude Code sends it at times.
+        let (calls, _) = parse_answer("<invoke name=\"click\">\n</invoke>\n</invoke>\n\n{\"say\":\"\",\"calls\":[{\"name\":\"click\",\"args\":{\"label\":\"Save\",\"x\":80}}]}", 2);
+        assert_eq!((calls.len(), calls[0].args["label"].as_str()), (1, Some("Save")));
+        // Empty and nothing after it: the call is passed on, and goes back
+        // to the planner as one without its arguments.
+        for empty in ["<invoke name=\"click\">\n</invoke>", "{\"say\":\"\",\"calls\":[{\"name\":\"click\",\"args\":{}}]}", "{\"say\":\"\",\"calls\":[{\"name\":\"click\"}]}"] {
+            let (calls, _) = parse_answer(empty, 2);
+            assert_eq!((calls.len(), calls[0].name.as_str(), &calls[0].args), (1, "click", &json!({})), "{empty}");
+        }
+        // The same call in both ways runs once.
+        let (calls, _) = parse_answer("<invoke name=\"click\">\n<parameter name=\"label\">7</parameter>\n</invoke>\n{\"say\":\"\",\"calls\":[{\"name\":\"click\",\"args\":{\"label\":\"7\"}}]}", 2);
+        assert_eq!(calls.len(), 1);
         let (calls, said) = parse_answer("{\"say\":\"A\",\"calls\":[{\"name\":\"open_url\",\"args\":{\"url\":\"https://example.com\"}}]}\n{\"say\":\"B\",\"calls\":[{\"name\":\"done\",\"args\":{}}]}", 4);
         assert_eq!((calls.len(), calls[1].name.as_str(), said.as_str()), (2, "done", "A B"));
-        for broken in ["<call>\n\n\n<call>\n\n\n<call>", "Đang sửa.<call>\n<call>", "<invoke name="] {
+        for broken in ["<call>\n\n\n<call>\n\n\n<call>", "Đang sửa.<call>\n<call>", "<invoke name=", "<parameter name=\"scroll\">\n<parameter name=\"label\">Results</parameter>\n</parameter>\n</invoke>"] {
             assert_eq!(parse_answer(broken, 1), (Vec::new(), String::new()), "{broken}");
+        }
+        for broken in [
+            // As Claude Code sent it once, and other ways to break it.
+            "{{\"say\": \"Clicking\", \"calls\": [{\"name\": \"click\", \"args\": {\"x\": 1, \"y\": 2}}]}}",
+            "{\"say\": \"Clicking\", \"calls\": [{\"name\": \"click\", \"args\": {\"x\": 1",
+            "{\"say\": \"Clicking\"} {\"calls\": [{\"name\": \"click\"",
+            "{\"say\": \"Clicking\", \"calls\": [{\"args\": {\"x\": 1}}]}",
+            "{\"say\": \"Clicking\", \"calls\": {\"name\": \"click\"}}",
+            "{\"name\": \"click\", \"args\": {\"x\": 1}}",
+            "Now I click. {\"name\": \"click\", \"args\": {x: 1}}",
+            "```json\n{say: \"Clicking\"}\n```",
+        ] {
+            assert_eq!(parse_answer(broken, 1), (Vec::new(), String::new()), "{broken}");
+        }
+        // What follows a broken call was planned to come after it.
+        let (calls, _) = parse_answer("{\"say\":\"\",\"calls\":[{\"name\":\"key\",\"args\":{}},{\"args\":{}},{\"name\":\"done\",\"args\":{}}]}", 1);
+        assert_eq!(calls.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["key"]);
+        for words in ["{\"say\": \"The file has {\\\"name\\\": 1}\", \"calls\": []}", "The size is {small}."] {
+            assert!(!parse_answer(words, 1).1.is_empty(), "{words}");
         }
         let (calls, said) = parse_answer("I am not sure what to do.", 1);
         assert!(calls.is_empty());
