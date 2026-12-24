@@ -1,6 +1,7 @@
 //! Oxidive core: plans with Gemini Live, finds each target through
 //! Accessibility, checks it with a local safety gate, acts, and waits for the
 //! screen to settle. The app shell drives it over JSON lines (`serve`).
+pub mod again;
 pub mod between;
 pub mod chrome;
 #[cfg(unix)]

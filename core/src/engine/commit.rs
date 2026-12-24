@@ -3,14 +3,15 @@
 //! nothing. "Done" stands only when the window shows an answer; if it shows
 //! none, the user is told so and the button is not pressed a second time,
 //! since that could order twice.
-use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
 use super::{Run, ms};
+use crate::again::{self, Said};
 use crate::protocol::Outcome;
 use crate::safety;
+use crate::target::Element;
 use crate::vision;
 
 /// How long a page may take to answer before "nothing changed" is said.
@@ -28,9 +29,13 @@ pub(super) struct Shown {
     app: String,
     title: String,
     windows: Vec<[f64; 4]>,
-    /// Names and values without their digits: a clock or a countdown is no
-    /// answer.
-    texts: BTreeSet<String>,
+    /// Names and values without their digits, sorted: a clock or a countdown
+    /// is no answer. Each as often as it shows, so that one file fewer among
+    /// "Scan 1", "Scan 2" is seen.
+    texts: Vec<String>,
+    /// The same with their digits, for a button nothing told the use of: a
+    /// quantity that goes up answers its "+".
+    exact: Vec<String>,
     frame: vision::Frame,
 }
 
@@ -48,7 +53,67 @@ pub(super) struct Commit {
     moving: Vec<bool>,
     when: Instant,
     answered: Option<bool>,
+    /// Its time to answer is over and it was judged.
+    closed: bool,
     by: Option<String>,
+}
+
+/// A press that may not be repeated yet: nothing answered it, or it pays and
+/// the page has not said how that ended.
+pub(super) struct Open {
+    what: String,
+    deed: &'static str,
+    at: Option<(f64, f64)>,
+    app: String,
+    /// The titles of its page, and of the pages the press itself led to.
+    pages: Vec<String>,
+    /// What the page showed before the press.
+    texts: Vec<String>,
+    /// Only the task spoke of ordering: the picture before the press, to see
+    /// whether anything has happened since.
+    weak: Option<(vision::Frame, Vec<String>)>,
+    /// Something else was done since: a new page is no longer its answer.
+    acted: bool,
+    /// The page changed after it, without saying that it went through.
+    answered: bool,
+    /// The page said that it went through; `says` while it still does.
+    went: bool,
+    says: bool,
+    /// The page says that it is still at it.
+    busy: bool,
+    /// A second press was refused, so the user hears of the doubt.
+    refused: bool,
+    /// The user, told of the doubt, wants one more press.
+    allowed: bool,
+}
+
+/// Between the role, the name and the value of a text; no page writes it.
+const SPLIT: &str = "\u{1f}";
+
+impl Open {
+    /// Nobody can tell the user how it ended.
+    fn doubtful(&self) -> bool {
+        !self.went && (!self.answered || self.refused || self.busy)
+    }
+
+    /// For a planner that takes over: what shows by now is not its answer.
+    pub(super) fn carried(open: Vec<Open>) -> Vec<Open> {
+        open.into_iter().map(|o| Open { acted: true, ..o }).collect()
+    }
+}
+
+/// A text of the page as it is compared: a clock ticking changes nothing.
+fn plain(e: &Element) -> String {
+    let still = |t: &str| t.chars().filter(|c| !c.is_ascii_digit()).collect::<String>();
+    [&e.role, &still(&e.name), &still(&e.value)].map(|t| t.as_str()).join(SPLIT)
+}
+
+fn exact(e: &Element) -> String {
+    [&e.role, &e.name, &e.value].map(|t| t.as_str()).join(SPLIT)
+}
+
+fn name_in(text: &str) -> &str {
+    text.split(SPLIT).nth(1).unwrap_or("")
 }
 
 /// Tools that change nothing on the screen: what shows after them is still
@@ -61,7 +126,7 @@ impl Run<'_> {
     /// Whether pressing this commits something: by its names, or a plain
     /// "Confirm" in a task that orders, pays, sends or deletes.
     pub(super) fn commits(&self, names: &[&str]) -> bool {
-        names.iter().any(|n| safety::commits(n)) || self.task_commits() && names.iter().any(|n| safety::plain_commit(n))
+        names.iter().any(|n| again::commits(n)) || self.task_commits() && names.iter().any(|n| safety::plain_commit(n) && !again::puts_away(n))
     }
 
     /// Whether the task itself orders, pays, sends or deletes.
@@ -70,10 +135,11 @@ impl Run<'_> {
     }
 
     fn shown_now(&mut self, app: &str) -> Option<Shown> {
-        let plain = |t: &str| t.chars().filter(|c| !c.is_ascii_digit()).collect::<String>();
         let front = self.d.front_app().unwrap_or_default();
-        let texts = if front == app { self.d.window_texts().iter().map(|e| format!("{}|{}|{}", e.role, plain(&e.name), plain(&e.value))).collect() } else { BTreeSet::new() };
-        Some(Shown { title: self.d.window_title().unwrap_or_default(), windows: self.d.app_windows(app), texts, frame: self.d.grab().ok()?, app: front })
+        let els = if front == app { self.d.window_texts() } else { Vec::new() };
+        let (mut texts, exact) = (els.iter().map(plain).collect::<Vec<_>>(), els.iter().map(exact).collect());
+        texts.sort();
+        Some(Shown { title: self.d.window_title().unwrap_or_default(), windows: self.d.app_windows(app), texts, exact, frame: self.d.grab().ok()?, app: front })
     }
 
     /// Right before the press, once every card is gone.
@@ -82,7 +148,9 @@ impl Run<'_> {
         let first = self.d.grab().ok()?;
         let before = self.shown_now(&app)?;
         let moving = vision::changed_tiles(&first, &before.frame);
-        Some(Commit { what: what.into(), at, sure, weak, acted_since: false, before, moving, when: Instant::now(), answered: None, by: None })
+        // A page that is about paying needs no words of its button.
+        let weak = weak && !again::pay_page(&before.title);
+        Some(Commit { what: what.into(), at, sure, weak, acted_since: false, before, moving, when: Instant::now(), answered: None, closed: false, by: None })
     }
 
     /// Right after the press. The planner reads what is known so far.
@@ -125,6 +193,9 @@ impl Run<'_> {
         if c.sure && was.texts != now.texts {
             return Some("the texts".into());
         }
+        if c.weak && was.exact != now.exact {
+            return Some("the texts".into());
+        }
         let holds = |r: &&[f64; 4]| c.at.is_none_or(|(x, y)| x >= r[0] && y >= r[1] && x <= r[0] + r[2] && y <= r[1] + r[3]);
         let w = was.windows.iter().find(holds).or(was.windows.first())?;
         let px = |r: [f64; 4]| {
@@ -154,11 +225,7 @@ impl Run<'_> {
     /// Give the window its time to answer, then keep the verdict: what
     /// changes after the next action is that action's doing.
     fn close_commit(&mut self) {
-        let Some(c) = &self.commit else { return };
-        if let Some(seen) = c.answered {
-            self.t.unread |= seen && !c.sure;
-            return;
-        }
+        let Some(c) = self.commit.as_ref().filter(|c| !c.closed) else { return };
         let until = c.when + PATIENCE;
         let t = Instant::now();
         let mut seen = self.commit_shows();
@@ -167,13 +234,63 @@ impl Run<'_> {
             seen = self.commit_shows();
         }
         self.t.settle += ms(t.elapsed());
+        let mut opened = false;
         if let Some(c) = &mut self.commit {
-            c.answered = Some(seen);
-            if !seen && self.t.unsure.is_none() {
-                self.t.unsure = Some(c.what.clone());
-            }
+            (c.answered, c.closed) = (Some(seen), true);
             self.t.unread |= seen && !c.sure;
+            let deed = if again::pay_page(&c.before.title) && !c.sure { "pay" } else { safety::deed(again::shown_name(&c.what)) };
+            if !seen || deed == "pay" {
+                let b = &c.before;
+                let weak = c.weak.then(|| vision::Frame { w: b.frame.w, h: b.frame.h, data: b.frame.data.clone(), bgra: b.frame.bgra }).map(|f| (f, b.exact.clone()));
+                if deed == "pay" {
+                    // "Buy now", then "Place order": the last step guards.
+                    self.t.open.retain(|o| o.deed != "pay" || !o.answered || o.went || o.app != b.app || again::same_name(&o.what, &c.what));
+                }
+                self.t.open.push(Open {
+                    what: c.what.clone(),
+                    deed,
+                    at: c.at,
+                    app: b.app.clone(),
+                    pages: vec![b.title.clone()],
+                    texts: b.texts.clone(),
+                    weak,
+                    acted: false,
+                    answered: seen,
+                    went: false,
+                    says: false,
+                    busy: false,
+                    refused: false,
+                    allowed: false,
+                });
+                opened = true;
+            }
         }
+        if opened {
+            self.read_open();
+        }
+    }
+
+    /// The answer of a page's own tool to the call that ordered or sent.
+    pub(super) fn tool_answered(&mut self, ok: bool, text: &str) {
+        let Some(c) = &mut self.commit else { return };
+        if ok {
+            c.answered = Some(true);
+            c.by = Some("the tool's own answer".into());
+        }
+        let what = c.what.clone();
+        self.close_commit();
+        if self.t.open.last().is_some_and(|o| o.what == what) {
+            match again::said(text) {
+                Some(Said::Failed) => drop(self.t.open.pop()),
+                Some(Said::Went) => {
+                    if let Some(o) = self.t.open.last_mut() {
+                        (o.answered, o.went, o.says) = (true, true, true);
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.name_unsure();
     }
 
     /// "Done" while an order, a payment, a send or a delete had no answer when
@@ -196,20 +313,201 @@ impl Run<'_> {
             Some(c) if c.weak => c.acted_since = true,
             _ => self.close_commit(),
         }
+        if self.t.open.iter().any(|o| !o.acted) {
+            self.read_open();
+            self.t.open.iter_mut().for_each(|o| o.acted = true);
+        }
     }
 
-    /// A press that would repeat one nothing has answered. `commits`: what
-    /// is pressed now commits something, whatever its name.
-    pub(super) fn repeats_commit(&mut self, at: Option<(f64, f64)>, commits: bool) -> bool {
-        let near = self.commit.as_ref().is_some_and(|c| matches!((c.at, at), (Some(a), Some(b)) if (a.0 - b.0).abs() < AROUND && (a.1 - b.1).abs() < AROUND));
-        if near {
+    /// What the user is told of at the end: a press without an answer, or one
+    /// whose end the page left open and that was asked for again.
+    fn name_unsure(&mut self) {
+        self.t.unsure = self.t.open.iter().find(|o| o.doubtful()).map(|o| o.what.clone());
+    }
+
+    /// Read the page once more for the presses still open. Only the page they
+    /// were made on, or one the press itself led to, can say how they ended:
+    /// an order list or another tab also tells of other payments.
+    fn read_open(&mut self) -> Option<(String, String, Vec<Element>)> {
+        if self.t.open.is_empty() {
+            return None;
+        }
+        let app = self.d.front_app().unwrap_or_default();
+        let title = self.d.window_title().unwrap_or_default();
+        let now = self.d.window_texts();
+        let shown: Vec<String> = now.iter().map(plain).collect();
+        let picture = if self.t.open.iter().any(|o| o.weak.is_some()) { self.d.grab().ok() } else { None };
+        self.t.open.retain_mut(|o| {
+            if o.app != app {
+                return true;
+            }
+            if let (Some((before, texts)), Some(p)) = (&o.weak, &picture) {
+                // Nothing told what that button does; the screen moved on.
+                return o.pages.contains(&title) && now.iter().map(exact).eq(texts.iter().cloned()) && vision::changed_in(before, p, (0, 0, p.w, p.h)) < 0.03;
+            }
+            if !o.acted && !o.pages.contains(&title) {
+                // It only went into the cart.
+                if again::cart_page(&title) {
+                    return false;
+                }
+                o.pages.push(title.clone());
+            }
+            if !o.pages.contains(&title) {
+                o.says = false;
+                return true;
+            }
+            // A text counts when it is new since the press, and not on a
+            // link or a button (an advert, a help page, "Order again").
+            let fresh = now.iter().zip(&shown).filter(|(e, t)| !o.texts.contains(t) && !matches!(e.role.as_str(), "AXLink" | "AXButton" | "AXMenuItem" | "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField" | "AXTab"));
+            o.busy = now.iter().zip(&shown).any(|(e, t)| !o.texts.contains(t) && again::busy(&e.name));
+            match again::said_by(fresh.flat_map(|(e, _)| [e.name.as_str(), e.value.as_str()]).chain((o.pages[0] != title).then_some(title.as_str()))) {
+                Some(Said::Failed) => return o.went,
+                Some(Said::Went) => (o.answered, o.went, o.says) = (true, true, true),
+                _ => o.says = false,
+            }
+            // What is gone from the page was deleted.
+            let gone = o.deed == "delete" && !o.acted && !now.is_empty() && o.texts.iter().any(|t| !again::same_name(name_in(t), &o.what) && !shown.contains(t));
+            // A payment stays known; the rest is over once it went through.
+            !gone && (!o.went || o.deed == "pay")
+        });
+        self.name_unsure();
+        Some((app, title, now))
+    }
+
+    /// The one check for every way to press a button: `Some` is the answer to
+    /// the planner when this press could do again what an open one did.
+    /// `real`: the control's own name (empty: nothing could read it), `said`:
+    /// the planner's words for it. `commits`: it orders, pays, sends or
+    /// deletes, or may.
+    pub(super) fn again(&mut self, real: &str, said: &[&str], at: Option<(f64, f64)>, commits: bool) -> Option<Value> {
+        self.second = false;
+        let near = |a: Option<(f64, f64)>| matches!((a, at), (Some(a), Some(b)) if (a.0 - b.0).abs() < AROUND && (a.1 - b.1).abs() < AROUND);
+        // Also the press before in a list of keys ("return, return").
+        if self.commit.as_ref().is_some_and(|c| !c.weak || near(c.at)) {
             self.close_commit();
         }
-        self.t.unsure.is_some() && (commits || near)
+        let (app, title, now) = self.read_open()?;
+        let names: Vec<&str> = [real].into_iter().chain(said.iter().copied()).filter(|n| !n.trim().is_empty()).collect();
+        if !real.is_empty() && again::puts_away(real) {
+            return None;
+        }
+        let deed = names.iter().map(|n| safety::deed(again::shown_name(n))).find(|d| !d.is_empty()).unwrap_or("");
+        // "Send the form once more?" of a browser that loads a page again.
+        let retry = names.iter().any(|n| again::retries(n)) || now.iter().any(|e| again::resubmits(&e.name));
+        let asks = !self.bypass() && !self.hands_free() && names.iter().any(|n| safety::risky(n));
+        let shown: Vec<String> = now.iter().map(plain).collect();
+        let mut second = false;
+        let i = self.t.open.iter().position(|o| {
+            if o.app != app {
+                // The same shop in another browser.
+                return o.weak.is_none() && !o.answered && o.deed == "pay" && deed == "pay" && commits;
+            }
+            let (here, near) = (o.pages.contains(&title), near(o.at));
+            let named = names.iter().any(|n| again::same_name(n, &o.what));
+            if o.weak.is_some() {
+                return here && near;
+            }
+            // A button that was not there before the press is the next step,
+            // unless it does the same once more.
+            let next = !real.is_empty() && !named && !retry && !again::busy(real) && !o.texts.iter().any(|t| again::same_name(name_in(t), real));
+            let alike = deed == o.deed || deed.is_empty() || o.deed.is_empty();
+            if !o.answered {
+                return here && (named || near || retry || commits && alike && !next) || !here && commits && deed == "pay" && o.deed == "pay";
+            }
+            let hit = if o.went {
+                // The page from before the press again (Back): the same order.
+                let same = title == o.pages[0] && o.texts.iter().filter(|t| shown.contains(t)).count() * 10 >= o.texts.len() * 9;
+                here && (o.says || same) && (named || near && !next || commits && alike && !next)
+            } else {
+                named || here && (retry || near && !next || commits && alike && !next)
+            };
+            // The page reacted, and the user is asked on a card that never
+            // goes ahead by itself: their decision.
+            second |= hit && asks;
+            hit && !asks
+        });
+        self.second = second;
+        let i = i?;
+        if self.t.open[i].allowed {
+            self.t.open.remove(i);
+            self.name_unsure();
+            return self.again(real, said, at, commits);
+        }
+        self.t.open[i].refused = true;
+        self.name_unsure();
+        let o = &self.t.open[i];
+        let what = &o.what;
+        Some(json!({"ok": false, "error": if o.went {
+            format!("not pressed: “{what}” went through already, the page said so. Pressing now would do it twice. Call done and say what the page shows")
+        } else {
+            format!("not pressed: “{what}” was pressed before and the page has not said whether it went through, so pressing now could order, pay, send or delete twice. No other way to press it either. Find out what happened: wait and read this page for a confirmation or an error, or look at the list of orders, payments or sent messages. If this page says that it failed, correct what it names and press again. If you cannot tell, ask the user with ask_user, or call done and say that you pressed it and do not know whether it went through")
+        }}))
     }
 
-    pub(super) fn not_again(&self) -> Value {
-        json!({"ok": false, "error": format!("not pressed: “{}” was pressed before and nothing on the screen showed an answer, so pressing now could order, pay, send or delete twice. Only the user decides that. Call done and say that you pressed it but saw no change", self.t.unsure.as_deref().unwrap_or(""))})
+    /// Whether a press is open whose end the page has not told.
+    pub(super) fn waits_for_word(&self) -> bool {
+        self.t.open.iter().any(|o| !o.went)
+    }
+
+    /// The doubt in one sentence, for the user.
+    fn doubt(&self) -> Option<String> {
+        let o = self.t.open.iter().find(|o| o.doubtful())?;
+        let what = &o.what;
+        Some(if o.answered {
+            self.tell(&format!("Tôi đã bấm “{what}” một lần nhưng trang không cho biết đã thành công hay chưa, bạn kiểm tra giúp. Tôi không bấm lại."), &format!("I pressed “{what}” once, but the page did not say whether it went through. Please check it; I did not press again."))
+        } else {
+            self.tell(&format!("Tôi đã bấm “{what}” nhưng không thấy trang thay đổi, bạn kiểm tra giúp. Tôi không bấm lại."), &format!("I pressed “{what}” but did not see the page change. Please check it; I did not press again."))
+        })
+    }
+
+    /// A question of the planner while a press is in doubt: Oxidive's own
+    /// words about it go with it, so an answer is given knowing of it.
+    pub(super) fn ask_with_doubt(&mut self, question: &str) -> (String, bool) {
+        if self.commit.as_ref().is_some_and(|c| !c.weak) {
+            self.close_commit();
+        }
+        self.read_open();
+        match self.doubt() {
+            Some(d) => (format!("{question}\n{d}"), true),
+            None => (question.to_string(), false),
+        }
+    }
+
+    /// The user was told of the doubt and answered. Clear words to press
+    /// again count once, for the press they were told of.
+    pub(super) fn user_answered(&mut self, reply: &str) {
+        if again::wants_again(reply)
+            && let Some(o) = self.t.open.iter_mut().find(|o| o.doubtful())
+        {
+            o.allowed = true;
+        }
+    }
+
+    /// Before the bare pointer goes down on a spot (mouse, or a drag or a
+    /// stroke that ends where it began). A button that pays, sends or deletes
+    /// is pressed by click, which asks and checks.
+    pub(super) fn bare_press(&mut self, x: f64, y: f64) -> Option<Value> {
+        let presses = |e: &Element| matches!(e.role.as_str(), "AXButton" | "AXLink" | "AXMenuItem" | "AXMenuButton");
+        let holds = |e: &Element| x >= e.x && y >= e.y && x <= e.x + e.w && y <= e.y + e.h;
+        // The words on a button can be an element of their own.
+        let mut hit = self.d.element_at(x, y).filter(|e| presses(e) || e.role == "AXStaticText");
+        if hit.as_ref().is_none_or(|e| !presses(e))
+            && let Some(b) = self.d.window_elements().into_iter().filter(|e| presses(e) && holds(e)).min_by(|a, b| (a.w * a.h).total_cmp(&(b.w * b.h)))
+        {
+            hit = Some(b);
+        }
+        let name = hit.map(|e| e.name).unwrap_or_default();
+        let commits = !name.is_empty() && self.commits(&[&name]);
+        if let Some(no) = self.again(&name, &[], Some((x, y)), commits) {
+            return Some(no);
+        }
+        // A page about paying that gives no text to read.
+        if name.is_empty() && self.d.window_title().is_some_and(|t| again::pay_page(&t)) && crate::target::silent_page(&self.d.elements()) {
+            return Some(json!({"ok": false, "error": "not pressed: this page is about paying and gives no text to read, so a press there goes only through click. Use click"}));
+        }
+        let short = again::shown_name(&name);
+        (again::commits(&name) && !safety::deed(short).is_empty() && !short.contains('.') && short.split_whitespace().count() <= 4)
+            .then(|| json!({"ok": false, "error": format!("not pressed: “{}” is there, and a button that orders, pays, sends or deletes is pressed only with click and its name, so it can be checked first. Use click", safety::short(&name))}))
     }
 
     /// The end of the run, however it ended.
@@ -217,11 +515,11 @@ impl Run<'_> {
         if outcome != Outcome::Stopped && !self.commit.as_ref().is_some_and(|c| c.acted_since) {
             self.close_commit();
         }
-        if let (Some(what), false) = (&self.t.unsure, outcome == Outcome::Stopped) {
-            return (
-                Outcome::NeedsYou,
-                self.tell(&format!("Tôi đã bấm “{what}” nhưng không thấy trang thay đổi, bạn kiểm tra giúp. Tôi không bấm lại."), &format!("I pressed “{what}” but did not see the page change. Please check it; I did not press again.")),
-            );
+        self.read_open();
+        if outcome != Outcome::Stopped
+            && let Some(doubt) = self.doubt()
+        {
+            return (Outcome::NeedsYou, doubt);
         }
         if self.t.unread && outcome == Outcome::Done {
             let more = self.tell("Tôi không đọc được tên nút đã bấm, chỉ thấy trang thay đổi, bạn xem lại giúp.", "I could not read the name of the button I pressed, only see the page change. Please check it.");
