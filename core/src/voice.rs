@@ -496,7 +496,7 @@ mod tests {
                             all.lock().unwrap().push((n + 1, bytes, Instant::now()));
                             if let Does::Stalls(ms) = does {
                                 std::thread::sleep(Duration::from_millis(ms));
-                                let _ = ws.send(Message::Text(json!({"serverContent": {"inputTranscription": {"text": " called draft"}}}).to_string().into()));
+                                say(json!({"serverContent": {"inputTranscription": {"text": " called draft"}}}));
                             }
                             if matches!(does, Does::Early(_) | Does::Stalls(_)) {
                                 continue;
