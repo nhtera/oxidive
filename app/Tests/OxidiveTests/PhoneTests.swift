@@ -1,7 +1,7 @@
 import AppKit
-import FakeMac
 import Gateway
 import OxidiveLink
+import ScreenCaptureKit
 import ScriptedPhone
 import SwiftUI
 import XCTest
@@ -290,11 +290,15 @@ final class PhoneLinkTests: XCTestCase {
         var onPicture: ((Data) -> Void)?
         var wants: [Viewing] = [], grades: [Int] = []
         var onVideo: ((VideoFrame) -> Void)?, onNoVideo: (() -> Void)?
+        var onStopped: (() -> Void)?, agains = 0
+        func again() { agains += 1 }
         var videos: [Bool] = []
         private let lock = NSLock()
         private var _asks: [Bool] = []
         var asks: [Bool] { lock.withLock { _asks } }
-        func want(_ v: Viewing, _ grade: Grade, video: Bool) { wants.append(v); grades.append(grade.level); videos.append(video) }
+        func want(_ v: Viewing, _ grade: Grade, video: Bool, closer: Bool) { wants.append(v); grades.append(grade.level); videos.append(video); closers.append(closer) }
+        var closers: [Bool] = []
+        func part(_ a: Area, _ grade: Grade, most: Int, done: @escaping (Data?) -> Void) { done(Data("part".utf8)) }
         func next(key: Bool) { lock.withLock { _asks.append(key) } }
     }
 
@@ -432,6 +436,45 @@ final class PhoneLinkTests: XCTestCase {
                 for w in ["NetService", "NWBrowser", ".service = ", "bonjour"] { XCTAssertFalse(text.contains(w), "\(w) in \(f.lastPathComponent)") }
             }
         }
+    }
+
+    /// Stopped from macOS's menu: off until the phone's person asks.
+    func testAStopAtTheMacKeepsTheRecordingOffUntilAskedFor() throws {
+        try pair()
+        func stopped() -> Bool? { events.compactMap { if case .ready(let i) = $0 { i.stopped ?? false } else { nil } }.last }
+        client.send(.again(now: false))
+        client.send(.view(.small))
+        wait("wanted") { pictures.wants.last == .small }
+        let n = pictures.agains
+        pictures.onStopped?()
+        wait("off") { pictures.wants.last == Viewing.none && stopped() == true }
+        client.send(.view(.large))
+        client.send(.start(task: "Open Mail"))
+        client.send(.stop)
+        wait("a task and Stop") { driver.log.contains("stop") }
+        XCTAssertEqual(pictures.wants.last, Viewing.none)
+        XCTAssertEqual(pictures.agains, n)
+        client.send(.again(now: true))
+        wait("on") { pictures.wants.last == .large && stopped() == false }
+        XCTAssertEqual(pictures.agains, n + 1)
+    }
+
+    /// Only the person's own stop counts as one; a recording that failed, or
+    /// a display that slept or changed, begins again by itself.
+    func testOnlyAPersonsStopKeepsTheRecordingOff() {
+        let s = PhoneScreen()
+        var told = 0
+        s.onStopped = { told += 1 }
+        func error(_ c: SCStreamError.Code) -> Error { NSError(domain: SCStreamErrorDomain, code: c.rawValue) }
+        for e in [error(.failedToStart), error(.internalError), error(.noDisplayList), NSError(domain: "other", code: SCStreamError.Code.userStopped.rawValue)] { s.ended(e) }
+        XCTAssertFalse(s.off)
+        XCTAssertEqual(told, 0)
+        s.ended(error(.userStopped))
+        s.ended(error(.userStopped))
+        XCTAssertTrue(s.off)
+        XCTAssertEqual(told, 1)
+        s.again()
+        XCTAssertFalse(s.off)
     }
 
     func testPairingNeedsAYesAtTheMac() throws {
@@ -692,23 +735,26 @@ final class PhoneLinkTests: XCTestCase {
     }
 
     func testAWeakNetworkAsksForSmallerPictures() throws {
-        turnOn()
-        let g = try XCTUnwrap(link.gateway), pipe = try SlowPipe(to: link.addresses[0].port)
-        defer { pipe.stop() }
-        var l = try XCTUnwrap(link.pairingLink())
-        l.addresses = [Address(host: "127.0.0.1", port: pipe.port)]
-        client.pair(l, name: "Test iPhone")
-        wait("question") { link.asking != nil }
-        link.settle(true)
-        wait("online") { online && link.here.count == 1 }
+        // The gateway's clock is turned by hand and the phone never says that
+        // a picture arrived: how busy this Mac is does not matter.
+        let lock = NSLock()
+        var now = 100.0, shown = 0
+        link.clock = { lock.withLock { now } }
+        client.says = false
+        client.onFrame = { _, _, _ in shown += 1 }
+        try pair()
         client.send(.view(.live))
         wait("full size") { pictures.wants.last == .live && pictures.grades.last == 0 }
-        pipe.rate = 10_000
-        for _ in 0..<3 { g.show(jpeg: Data(count: 30_000)) }
-        wait("less") { pictures.grades.last! > 0 }
-        XCTAssertEqual(pictures.wants.last, .live)
-        for _ in 0..<9 where !events.contains(.weak(true)) { g.show(jpeg: Data(count: 30_000)); Thread.sleep(forTimeInterval: 0.1) }
+        try XCTUnwrap(link.gateway).show(jpeg: Data(count: 30_000))
+        wait("a picture on its way") { shown == 1 }
+        // Not in the first 5 s, and then after 3 s for each step.
+        lock.withLock { now += 5.1 }
+        wait("fewer pictures") { pictures.grades.last == 1 }
+        XCTAssertFalse(events.contains(.weak(true)), "they are as sharp as before")
+        lock.withLock { now += 3.1 }
+        wait("smaller ones") { pictures.grades.last == 2 }
         wait("the phone knows") { events.contains(.weak(true)) }
+        XCTAssertEqual(pictures.wants.last, .live)
         XCTAssertEqual(PhoneScreen.most(.live, Grade(0)).width, 1920)
         XCTAssertEqual(PhoneScreen.most(.live, Grade(0)).fps, 24)
         for v in [Viewing.small, .large, .live] {
@@ -720,6 +766,110 @@ final class PhoneLinkTests: XCTestCase {
             XCTAssertEqual(Array(widths[1...]), Set(widths).sorted(by: >), "smaller each time")
             XCTAssertTrue(all.allSatisfy { $0.width % 2 == 0 && $0.fps >= 2 })
         }
+    }
+
+    /// Drawn here, never recorded: 3456 x 2160 with a line of small text.
+    private func screen(_ words: String) throws -> CVPixelBuffer {
+        var p: CVPixelBuffer?
+        CVPixelBufferCreate(nil, 3456, 2160, kCVPixelFormatType_32BGRA, [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &p)
+        let b = try XCTUnwrap(p)
+        CVPixelBufferLockBaseAddress(b, [])
+        defer { CVPixelBufferUnlockBaseAddress(b, []) }
+        let c = try XCTUnwrap(CGContext(data: CVPixelBufferGetBaseAddress(b), width: 3456, height: 2160, bitsPerComponent: 8, bytesPerRow: CVPixelBufferGetBytesPerRow(b), space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                        bitmapInfo: CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue))
+        c.setFillColor(.white)
+        c.fill(CGRect(x: 0, y: 0, width: 3456, height: 2160))
+        // The top left quarter is red.
+        c.setFillColor(CGColor(srgbRed: 1, green: 0, blue: 0, alpha: 1))
+        c.fill(CGRect(x: 0, y: 1080, width: 1728, height: 1080))
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: c, flipped: false)
+        for y in stride(from: 20, to: 1060, by: 34) { (words as NSString).draw(at: NSPoint(x: 1760, y: CGFloat(y)), withAttributes: [.font: NSFont.systemFont(ofSize: 26)]) }
+        NSGraphicsContext.current = nil
+        return b
+    }
+
+    func testAPartIsCutFromThePictureThatWentOut() throws {
+        let s = PhoneScreen(), px = try screen("Báo giá tháng 12 cho chị Lan, 14.500.000 đồng, giao thứ sáu")
+        s.windows = { [("Finder", 1)] }
+        var whole: Data?
+        let lock = NSLock()
+        s.onPicture = { d in lock.withLock { whole = d } }
+        func part(_ a: Area, _ g: Grade = Grade(), most: Int = .max) -> Data? {
+            let e = expectation(description: "part")
+            var out: Data?
+            s.part(a, g, most: most) { out = $0; e.fulfill() }
+            wait(for: [e], timeout: 5)
+            return out
+        }
+        XCTAssertNil(part(Area(x: 0, y: 0, w: 0.5, h: 0.5)), "nothing was recorded yet")
+        s.queue.sync { s.arrived(px) }
+        let all = try XCTUnwrap(NSBitmapImageRep(data: try XCTUnwrap(lock.withLock { whole })))
+        XCTAssertEqual(all.pixelsWide, 1600)
+        XCTAssertEqual(all.pixelsHigh, 1000)
+        // The right place, counted from the top left.
+        let red = try XCTUnwrap(NSBitmapImageRep(data: try XCTUnwrap(part(Area(x: 0.1, y: 0.1, w: 0.2, h: 0.2)))))
+        XCTAssertEqual(red.pixelsWide, 692, accuracy: 2)
+        let c = try XCTUnwrap(red.colorAt(x: 300, y: 200)?.usingColorSpace(.sRGB))
+        XCTAssertGreaterThan(c.redComponent, 0.9)
+        // The same red as in the whole picture.
+        XCTAssertEqual(c.greenComponent, try XCTUnwrap(all.colorAt(x: 300, y: 200)?.usingColorSpace(.sRGB)).greenComponent, accuracy: 0.02)
+        let began = Date(), text = Area(x: 0.5, y: 0.5, w: 0.4, h: 0.4)
+        let d = try XCTUnwrap(part(text)), took = Date().timeIntervalSince(began)
+        XCTAssertEqual(try XCTUnwrap(NSBitmapImageRep(data: d)).pixelsWide, 1384, accuracy: 2)
+        print("MEASURE 3456 px screen: whole 1600 px \(whole?.count ?? 0) bytes; part of 2.5x \(d.count) bytes in \(Int(took * 1000)) ms; of 5x \(part(Area(x: 0.6, y: 0.6, w: 0.2, h: 0.2))?.count ?? 0) bytes; weak \(part(text, Grade(3))?.count ?? 0) bytes")
+        // Dense text: it still has to fit, and to be sharper than the whole is there.
+        let room = try XCTUnwrap(lock.withLock { whole }).count, fits = try XCTUnwrap(part(text, most: room))
+        XCTAssertLessThanOrEqual(fits.count, room)
+        let width = try XCTUnwrap(NSBitmapImageRep(data: fits)).pixelsWide
+        XCTAssertGreaterThan(Double(width), 1600 * 0.4 * 1.15)
+        print("MEASURE the same part in at most \(room) bytes: \(fits.count) bytes, \(width) px")
+        XCTAssertNil(part(text, most: 1000), "nothing rather than something worse")
+        if let to = ProcessInfo.processInfo.environment["PHONE_SHOTS"] { try fits.write(to: URL(fileURLWithPath: to + "/fits.jpg")); try d.write(to: URL(fileURLWithPath: to + "/part.jpg")); try XCTUnwrap(whole).write(to: URL(fileURLWithPath: to + "/whole.jpg")) }
+    }
+
+    /// An app that the user leaves out: neither its picture nor a part of it,
+    /// nor a part of the one before it was there.
+    func testNoPartWhileAnExcludedAppIsOnTheScreen() throws {
+        UserDefaults.standard.register(defaults: ["excludedApps": "1Password"])
+        defer { UserDefaults.standard.register(defaults: ["excludedApps": ""]) }
+        let s = PhoneScreen(), px = try screen("x")
+        var there = false, pictures = 0
+        s.windows = { there ? [("Finder", 1), ("1Password", 2)] : [("Finder", 1)] }
+        s.onPicture = { _ in pictures += 1 }
+        func part() -> Data? {
+            let e = expectation(description: "part")
+            var out: Data?
+            s.part(Area(x: 0, y: 0, w: 0.5, h: 0.5), Grade(), most: .max) { out = $0; e.fulfill() }
+            wait(for: [e], timeout: 5)
+            return out
+        }
+        s.queue.sync { s.arrived(px) }
+        XCTAssertNotNil(part())
+        there = true
+        XCTAssertNil(part(), "opened since the picture was taken")
+        there = false
+        XCTAssertNil(part(), "the picture from then is gone")
+        there = true
+        s.queue.sync { s.arrived(px) }
+        XCTAssertEqual(pictures, 1)
+        XCTAssertNil(part())
+        there = false
+        s.queue.sync { s.arrived(px) }
+        XCTAssertNotNil(part())
+    }
+
+    func testCloserIsPassedOnAndGoesWithJPEGs() throws {
+        defaults.set(true, forKey: PhoneLink.Setting.video)
+        try pair()
+        XCTAssertTrue(events.contains { if case .ready(let i) = $0 { i.can(.closer) && i.can(.mic) } else { false } })
+        client.send(.decodes(video: true))
+        client.send(.view(.large))
+        wait("video") { pictures.videos.last == true }
+        client.send(.closer(Area(x: 0, y: 0, w: 0.4, h: 0.4)))
+        wait("sharper, no video") { pictures.closers.last == true && pictures.videos.last == false }
+        client.send(.closer(nil))
+        wait("as before") { pictures.closers.last == false && pictures.videos.last == true }
+        XCTAssertEqual(PhoneLink.line(["ev": "turn", "secs": 3.2, "average": -31.4, "peak": -12.0, "mic": "phone", "how": "sent"]), "iPhone turn: 3.2 s of sound, average -31 dB, peak -12 dB, microphone phone, sent")
     }
 
     func testHelpsOnlyWhenNothingArrives() throws {

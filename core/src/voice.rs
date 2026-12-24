@@ -431,6 +431,10 @@ mod tests {
         Late(u64),
         /// Heard nothing, and says that it is done.
         Empty,
+        /// Sends words with the so manieth piece of sound, then nothing more.
+        Early(usize),
+        /// Sends some words before the end, and the rest so many ms after it.
+        Stalls(u64),
     }
 
     struct Service {
@@ -476,6 +480,9 @@ mod tests {
                             use base64::Engine as _;
                             bytes += base64::engine::general_purpose::STANDARD.decode(d).unwrap().len();
                             pieces += 1;
+                            if does == Does::Early(pieces) || (matches!(does, Does::Stalls(_)) && pieces == 30) {
+                                say(json!({"serverContent": {"inputTranscription": {"text": "delete the file"}}}));
+                            }
                             if let Does::Leaves(n) = does {
                                 if pieces == 2 {
                                     say(json!({"serverContent": {"inputTranscription": {"text": "delete the file"}}}));
@@ -487,6 +494,13 @@ mod tests {
                         }
                         if v["realtimeInput"].get("activityEnd").is_some() {
                             all.lock().unwrap().push((n + 1, bytes, Instant::now()));
+                            if let Does::Stalls(ms) = does {
+                                std::thread::sleep(Duration::from_millis(ms));
+                                say(json!({"serverContent": {"inputTranscription": {"text": " called draft"}}}));
+                            }
+                            if matches!(does, Does::Early(_) | Does::Stalls(_)) {
+                                continue;
+                            }
                             if let Does::Late(ms) = does {
                                 std::thread::sleep(Duration::from_millis(ms));
                             }
@@ -521,6 +535,11 @@ mod tests {
         }
         /// So many 50 ms pieces, as fast as they are spoken. Returns when the last one was in.
         fn speak(&self, pieces: usize, loud: i16) -> Instant {
+            self.say(pieces, loud);
+            self.tx.send(VoiceMsg::End).unwrap();
+            Instant::now()
+        }
+        fn say(&self, pieces: usize, loud: i16) {
             use base64::Engine as _;
             let pcm: Vec<u8> = (0..800).flat_map(|i| (if i % 40 < 20 { loud } else { -loud }).to_le_bytes()).collect();
             let data = base64::engine::general_purpose::STANDARD.encode(pcm);
@@ -529,8 +548,6 @@ mod tests {
                 std::thread::sleep((Duration::from_millis(50) * (i as u32 + 1)).saturating_sub(began.elapsed()));
                 self.tx.send(VoiceMsg::Audio(data.clone())).unwrap();
             }
-            self.tx.send(VoiceMsg::End).unwrap();
-            Instant::now()
         }
         /// The last words of the turn and the reason when there are none.
         fn ends(&self) -> (String, Option<String>) {
@@ -631,6 +648,32 @@ mod tests {
             }
             assert_eq!(s.got.lock().unwrap().last().unwrap().1, 24 * 1600);
             assert_eq!(s.got.lock().unwrap().len(), does.len() - 1);
+        }
+    }
+
+    /// Words that came before the end may be a part, however long nothing
+    /// follows: more was said after them, loudly or too quietly to count.
+    #[test]
+    fn words_before_the_end_are_not_taken_for_all_of_them() {
+        for (first, then) in [(3000, 3000), (100, 100), (3000, 100)] {
+            let s = service(&[Does::Early(25), Does::Answers]);
+            let l = lane(&s);
+            l.start();
+            l.say(10, first);
+            l.speak(30, then);
+            assert_eq!(l.ends(), ("open notes".into(), None), "a part was taken for the whole ({first}, {then})");
+        }
+    }
+
+    #[test]
+    fn the_rest_of_the_words_is_waited_for_when_the_service_stalls() {
+        for ms in [1000, 1800, 2500] {
+            let s = service(&[Does::Stalls(ms), Does::Answers]);
+            let l = lane(&s);
+            l.start();
+            l.say(20, 3000);
+            l.speak(20, 0);
+            assert_eq!(l.ends(), ("delete the file called draft".into(), None), "after {ms} ms");
         }
     }
 
