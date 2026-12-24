@@ -59,6 +59,9 @@ public struct MacInfo: Codable, Equatable, Sendable {
     /// The recording was stopped at the Mac, and this phone's person has not
     /// asked to see it again. Nil from an older Mac, and while it is not so.
     public var stopped: Bool?
+    /// It was stopped twice in a short time: asking does not help, someone at
+    /// the Mac has to allow it. Nil from an older Mac, and while it is not so.
+    public var held: Bool?
     public func can(_ f: Feature) -> Bool { can?.contains(f.rawValue) ?? false }
     public init(name: String, language: String, addresses: [Address] = [], pictures: Bool = true, control: Bool = true, locked: Bool = false, can: [Feature]? = nil) {
         self.can = can?.map(\.rawValue)

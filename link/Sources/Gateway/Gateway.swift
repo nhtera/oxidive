@@ -2,8 +2,6 @@ import Foundation
 import Network
 import OxidiveLink
 
-/// The Mac's side of the link: lets paired phones in, passes on what they may
-/// ask for, and shows them what the host reports.
 /// Of sound as it comes in, in dB below full scale.
 struct Loudness {
     private var most = 0.0, squares = 0.0, samples = 0
@@ -25,6 +23,8 @@ struct Loudness {
     private static func db(_ v: Double) -> Double { v <= 0 ? -96 : max(-96, 20 * log10(v)) }
 }
 
+/// The Mac's side of the link: lets paired phones in, passes on what they may
+/// ask for, and shows them what the host reports.
 public final class Gateway {
     public struct Config {
         /// This Mac's own addresses to listen on; nothing else is opened.
@@ -48,6 +48,8 @@ public final class Gateway {
         public var log: (([String: Any]) -> Void)?
         /// Seconds that never go back; tests turn it by hand.
         public var clock: () -> Double = { Double(DispatchTime.now().uptimeNanoseconds) / 1e9 }
+        /// The time of day, as it has to hold across a restart.
+        public var now: () -> Date = Date.init
         public init(hosts: [String], folder: StateFolder) { self.hosts = hosts; self.folder = folder }
     }
 
@@ -77,7 +79,7 @@ public final class Gateway {
         var sent = 0, skipped = 0
         /// It shows video; it has nothing to build on; a picture was asked for, true for a whole one.
         var decodes = false, lost = true, asked: Bool?
-        /// The part it looks at closely; whether a newer one waits, one is being made, and when the last one went.
+        /// The part it looks at closely; whether a newer one waits, one is being made, and when the last one was begun.
         var part: Area?, partOwed = false, making = false, partWaits = false, partAt = -Double.infinity
         /// When the last whole one went, and whether the next is held back for parts.
         var wholeAt = -Double.infinity, holds = false
@@ -114,8 +116,17 @@ public final class Gateway {
     private var friends: Set<String> = []
     private var wasLocked = false
     /// How often the pictures were stopped at the Mac, and after which stop
-    /// each phone's person asked for them again. For as long as this runs.
-    private var stops = 0, asked: [String: Int] = [:]
+    /// each phone's person asked for them again. Kept in a file: a restart or
+    /// an update does not bring back what somebody stopped.
+    private struct Stops: Codable {
+        var count = 0, asked: [String: Int] = [:], last: Date?
+        /// Stopped twice in a short time: only someone at the Mac brings them back.
+        var held = false
+    }
+    private var stops: Stops
+    private static let stopsFile = "stopped.json"
+    /// A second stop within this time says that asking is not enough.
+    private static let twice = 300.0
     /// When each phone last left in good order.
     private var leftAt: [String: Double] = [:]
     /// A phone that comes back by itself tries at once, a person needs longer.
@@ -158,6 +169,8 @@ public final class Gateway {
         codes = PairingCode(folder: cfg.folder)
         queue.setSpecific(key: inQueue, value: true)
         wasLocked = host.info.locked
+        // One that cannot be read was a stop all the same.
+        stops = cfg.folder.read(Self.stopsFile) ?? (cfg.folder.has(Self.stopsFile) ? Stops(count: 1) : Stops())
     }
 
     private func sync<T>(_ f: () throws -> T) rethrows -> T {
@@ -307,17 +320,49 @@ public final class Gateway {
     /// phone connects anew. Not for a recording that failed by itself.
     public func picturesStopped() {
         queue.async { [self] in
-            stops += 1
+            let now = cfg.now()
+            // Either way: the clock of the Mac may have been set back.
+            let second = stops.last.map { abs(now.timeIntervalSince($0)) < Self.twice } ?? false
+            stops.count += 1
+            (stops.last, stops.held) = (now, stops.held || second)
+            keepStops()
             picture = nil
-            cfg.log?(["ev": "stopped"])
+            cfg.log?(["ev": "stopped", "reason": stops.held ? "until allowed at the Mac" : ""])
+            if stops.held { host.picturesHeld(true) }
             for p in peers.values { p.fresh = false }
             // Nobody presses what they cannot see.
             giveBack(finished: false)
             tellInfo()
             presenceChanged()
-            for p in peers.values where p.phone != nil && p.looked && !p.asks { send(.notice(host.whyStopped), p) }
+            for p in peers.values where p.phone != nil && p.looked && !p.asks { send(.notice(whyShut), p) }
         }
     }
+
+    /// Nobody gets pictures until someone at the Mac allows them.
+    public var held: Bool { sync { stops.held } }
+
+    /// Someone at the Mac allows pictures again, after which phones that look get them at once.
+    public func allowPictures() {
+        queue.async { [self] in
+            guard stops.held else { return }
+            stops = Stops()
+            keepStops()
+            picture = nil
+            cfg.log?(["ev": "allowed"])
+            var back: [Phone] = []
+            for p in peers.values where sees(p) { if let ph = p.phone, !back.contains(ph) { back.append(ph) } }
+            host.picturesHeld(false)
+            host.picturesAgain(for: back)
+            tellInfo()
+            presenceChanged()
+        }
+    }
+
+    private func keepStops() {
+        guard stops.count > 0 else { return cfg.folder.remove(Self.stopsFile) }
+        do { try cfg.folder.write(stops, Self.stopsFile) } catch { cfg.log?(["ev": "stop not kept"]) }
+    }
+    private var whyShut: String { stops.held ? host.whyHeld : host.whyStopped }
 
     /// Whether the host can give video at all. JPEG until it says so.
     public func offersVideo(_ on: Bool) { queue.async { self.video = on; self.presenceChanged() } }
@@ -361,23 +406,26 @@ public final class Gateway {
     private func told(_ i: MacInfo, _ p: Peer) -> MacInfo {
         var i = i
         i.stopped = isShut(p) ? true : nil
+        i.held = stops.held ? true : nil
         return i
     }
 
     /// The pictures were stopped, and this phone's person has not asked since.
     private func isShut(_ p: Peer) -> Bool {
-        guard stops > 0, let id = p.phone?.id else { return false }
-        return asked[id] != stops
+        guard stops.count > 0, let id = p.phone?.id else { return false }
+        return stops.held || stops.asked[id] != stops.count
     }
     private func sees(_ p: Peer) -> Bool { p.phone != nil && p.viewing != .none && !isShut(p) }
 
     private func again(_ p: Peer) {
-        guard let id = p.phone?.id, isShut(p) else { return }
+        guard let ph = p.phone, isShut(p) else { return }
+        guard !stops.held, !wasLocked, !host.info.locked else { return send(.notice(whyShut), p) }
         // One from before the stop is not shown as if it were now.
         if !peers.values.contains(where: sees) { picture = nil }
-        asked[id] = stops
-        cfg.log?(["ev": "again", "phone": id])
-        host.picturesAgain()
+        stops.asked[ph.id] = stops.count
+        keepStops()
+        cfg.log?(["ev": "again", "phone": ph.id])
+        host.picturesAgain(for: [ph])
     }
 
     /// A locked Mac shows nothing and takes nothing but Stop. What phones
@@ -641,7 +689,7 @@ public final class Gateway {
     /// at earlier tasks, and say what it wants to see later.
     private static func whileLocked(_ c: PhoneCommand) -> Bool {
         switch c {
-        case .stop, .hold(_, go: false), .listening, .voiceEnd, .voiceDrop, .view, .closer, .mic, .again, .seen, .decodes, .control(on: false), .history, .run, .thumb, .recipes, .ping: true
+        case .stop, .hold(_, go: false), .listening, .voiceEnd, .voiceDrop, .view, .closer, .mic, .again(now: false), .seen, .decodes, .control(on: false), .history, .run, .thumb, .recipes, .ping: true
         default: false
         }
     }
@@ -653,6 +701,8 @@ public final class Gateway {
             case .move, .click, .grab, .drop, .scroll, .key, .type: return
             case .control: send(.control(false, x: 0, y: 0), p)
             case .voiceStart: send(.heard("", done: true), p)
+            // Its button is as it was.
+            case .again: send(.ready(told(info, p)), p)
             default: break
             }
             return send(.notice(host.whyLocked), p)
@@ -696,7 +746,7 @@ public final class Gateway {
             p.viewing = v
             // An older phone has no button: opening the app again is its way
             // to ask, coming back after a drop is not.
-            if !p.looked, !p.asks, isShut(p) { if p.fresh { again(p) } else { send(.notice(host.whyStopped), p) } }
+            if !p.looked, !p.asks, isShut(p) { if p.fresh { again(p) } else { send(.notice(whyShut), p) } }
             p.looked = true
             presenceChanged()
             if v != .none { offer(p); offerPart(p) }
@@ -740,7 +790,7 @@ public final class Gateway {
     private func take(_ p: Peer) {
         guard host.info.control, !isShut(p) else {
             send(.control(false, x: 0, y: 0), p)
-            if isShut(p), !p.asks { send(.notice(host.whyStopped), p) }
+            if isShut(p), !p.asks { send(.notice(whyShut), p) }
             return
         }
         if let c = controller, c !== p {
@@ -864,6 +914,8 @@ public final class Gateway {
         guard let a = p.part, mayGetPart(p), let picture, case .frame(let n, _, let whole) = picture else { return }
         p.making = true
         p.partOwed = false
+        // From when it is made, which is what costs: many are never sent.
+        p.partAt = clock
         host.part(a, p.pace.grade, most: whole.count) { [weak self, weak p] d in
             self?.queue.async {
                 guard let self, let p else { return }
@@ -872,7 +924,6 @@ public final class Gateway {
                 // newer picture took the room.
                 if let d, d.count <= whole.count, p.part == a, self.mayGetPart(p), !p.pace.slow || self.changedAt + Self.still <= self.clock {
                     self.frame &+= 1
-                    p.partAt = self.clock
                     p.pace.sent(self.frame, at: self.clock)
                     p.wire.send(.part(seq: self.frame, sentAt: UInt64(Date().timeIntervalSince1970 * 1000), a, jpeg: d))
                 } else if d != nil, self.picture.map({ if case .frame(n, _, _) = $0 { false } else { true } }) ?? false {

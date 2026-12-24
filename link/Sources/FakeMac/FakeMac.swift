@@ -146,7 +146,7 @@ public final class FakeMac: GatewayHost {
     /// As if someone stopped the recording from macOS's menu. Pictures go on
     /// on purpose: no phone may get them.
     public func stopPictures() { gateway?.picturesStopped() }
-    public func picturesAgain() { queue.async { self.draw() } }
+    public func picturesAgain(for phones: [Phone]) { queue.async { self.draw() } }
 
     // MARK: scripts
 

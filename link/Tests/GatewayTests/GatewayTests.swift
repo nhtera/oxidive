@@ -744,6 +744,52 @@ final class GatewayTests: XCTestCase {
         XCTAssertEqual(notices(p), 3)
     }
 
+    /// Stopped twice in a short time: opening the app again, or pairing anew,
+    /// does not help an older phone either, until it is allowed at the Mac.
+    func testAnOlderPhoneWaitsForTheMacAfterTwoStops() throws {
+        let g = try serve { $0.moving = 10 }
+        let p = try pairedPhone()
+        p.client.send(.view(.small))
+        wait("pictures") { p.frames.count > 2 }
+        mac.stopPictures()
+        wait("told in words") { self.notices(p) == 1 }
+        XCTAssertFalse(g.held)
+        try reopen(p, after: 2.3)
+        let n = p.frames.count
+        p.client.send(.view(.small))
+        wait("pictures") { p.frames.count > n + 2 }
+        mac.stopPictures()
+        wait("told again") { self.notices(p) == 2 }
+        XCTAssertTrue(g.held)
+        XCTAssertEqual(p.events.last { if case .notice = $0 { true } else { false } }, .notice(mac.whyHeld))
+        Thread.sleep(forTimeInterval: 0.3)
+        let m = p.frames.count
+        try reopen(p, after: 2.3)
+        p.client.send(.view(.large))
+        wait("told why") { self.notices(p) == 3 }
+        let q = try pairedPhone()
+        q.client.send(.view(.large))
+        wait("a new one is told too") { self.notices(q) >= 1 }
+        XCTAssertEqual(p.frames.count, m)
+        XCTAssertEqual(q.frames.count, 0)
+        g.allowPictures()
+        wait("both see it") { p.frames.count > m + 2 && q.frames.count > 2 }
+        XCTAssertFalse(g.held)
+        XCTAssertFalse(folder.has("stopped.json"))
+    }
+
+    /// A file that cannot be read any more still means that somebody stopped it.
+    func testAStopThatCannotBeReadIsStillAStop() throws {
+        try Data("x".utf8).write(to: folder.url.appendingPathComponent("stopped.json"))
+        _ = try serve { $0.moving = 10 }
+        let p = try pairedPhone()
+        p.client.send(.again(now: false))
+        p.client.send(.view(.small))
+        wait("told") { self.stopped(p) == true }
+        p.client.send(.again(now: true))
+        wait("pictures") { p.frames.count > 2 }
+    }
+
     /// A still screen: one part, once, and no whole picture more than before.
     func testAPartOfAStillScreenIsSentOnce() throws {
         _ = try serve()

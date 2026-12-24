@@ -23,7 +23,8 @@ final class PhoneAttackTests: XCTestCase {
         func phoneSavesRecipe() -> String? { nil }
         func phoneListens(_ on: Bool) {}
         func phoneVoice(_ v: VoiceInput) { if case .sound = v { return }; log.append("voice \(v)") }
-        func phoneNotice(_ t: String) { log.append("notice") }
+        var said: [String] = []
+        func phoneNotice(_ t: String) { log.append("notice"); said.append(t) }
     }
     private final class Pictures: PhonePictures {
         var onPicture: ((Data) -> Void)?, onVideo: ((VideoFrame) -> Void)?, onNoVideo: (() -> Void)?
@@ -41,7 +42,7 @@ final class PhoneAttackTests: XCTestCase {
         func next(key: Bool) {}
     }
     private var folder: URL!, suite = "", defaults: UserDefaults!, link: PhoneLink!, driver = Driver(), pictures = Pictures(), phone: ScriptedPhone!, hand: PhoneHand!
-    private var hosts = ["127.0.0.1"], status = ScriptedPhone.Status.off, pressed: [CGEvent] = [], events: [MacEvent] = []
+    private var hosts = ["127.0.0.1"], status = ScriptedPhone.Status.off, pressed: [CGEvent] = [], events: [MacEvent] = [], saved: PairedMac?
 
     override func setUp() {
         folder = FileManager.default.temporaryDirectory.appendingPathComponent("pa-\(UUID().uuidString)")
@@ -62,6 +63,7 @@ final class PhoneAttackTests: XCTestCase {
         phone = ScriptedPhone(queue: .main)
         phone.onStatus = { [weak self] in self?.status = $0 }
         phone.onEvent = { [weak self] in self?.events.append($0) }
+        phone.onPaired = { [weak self] in self?.saved = $0 }
     }
     override func tearDown() {
         phone.disconnect()
@@ -82,6 +84,13 @@ final class PhoneAttackTests: XCTestCase {
         XCTAssertTrue(wait { link.asking != nil })
         link.settle(true)
         XCTAssertTrue(wait { online && link.here.count == 1 })
+    }
+    /// Where the Mac is now: each start takes another port here.
+    private func reconnect(_ m: PairedMac?) throws {
+        var m = try XCTUnwrap(m)
+        m.addresses = link.addresses
+        phone.connect(m)
+        XCTAssertTrue(wait { online })
     }
     private func answers(_ port: UInt16) -> Bool {
         let s = socket(AF_INET, SOCK_STREAM, 0)
@@ -240,38 +249,139 @@ final class PhoneAttackTests: XCTestCase {
         }
     }
 
-    /// Whoever sits at the Mac stopped the pictures: when a phone gets them
-    /// back, it has to be seen here.
-    func testTheMacSaysThatAPhoneSeesTheScreenAgain() throws {
+    private var info: MacInfo? { events.compactMap { if case .ready(let i) = $0 { i } else { nil } }.last }
+    private func looks() throws {
         try pair()
         phone.send(.again(now: false))
         phone.send(.view(.small))
         XCTAssertTrue(wait { pictures.last == .small })
+    }
+    private func stop() {
         pictures.onStopped?()
-        XCTAssertTrue(wait { pictures.last == Viewing.none })
-        driver.log = []
-        phone.send(.again(now: true))
-        XCTAssertTrue(wait { pictures.last == .small })
-        run(0.2)
-        XCTAssertTrue(driver.log.contains("notice"), "nothing at the Mac says so")
+        XCTAssertTrue(wait { pictures.last == Viewing.none && info?.stopped == true })
+    }
+    private func seeAgain(_ name: String = "t") -> String { String(format: L("%@ can see this Mac's screen again."), name) }
+
+    /// Whoever sits at the Mac stopped the pictures: when a phone gets them
+    /// back, it is said here, each time and with its name.
+    func testTheMacSaysThatAPhoneSeesTheScreenAgain() throws {
+        var now = Date()
+        link.now = { now }
+        try looks()
+        for n in 1...2 {
+            stop()
+            XCTAssertNil(info?.held)
+            phone.send(.again(now: true))
+            XCTAssertTrue(wait { pictures.last == .small && driver.said.filter { $0 == self.seeAgain() }.count == n }, "\(driver.said)")
+            // Asking for what it has says nothing more.
+            phone.send(.again(now: true))
+            run(0.2)
+            XCTAssertEqual(driver.said.count, n)
+            now += 301
+        }
+        XCTAssertFalse(link.held, "more than five minutes apart")
     }
 
-    /// A phone that asks at once after every stop.
-    func testAPhoneCannotUndoStopAfterStop() throws {
-        try pair()
+    /// Stopped twice within five minutes: no phone gets them until someone at
+    /// the Mac says so, whatever it sends, also after Oxidive began anew.
+    func testASecondStopHoldsUntilItIsAllowedAtTheMac() throws {
+        var now = Date()
+        link.now = { now }
+        try looks()
+        stop()
+        phone.send(.again(now: true))
+        XCTAssertTrue(wait { pictures.last == .small })
+        now += 299
+        stop()
+        XCTAssertTrue(wait { link.held && info?.held == true })
+        func refused(_ what: String) {
+            for c in [PhoneCommand.again(now: true), .view(.large), .closer(Area(x: 0, y: 0, w: 0.3, h: 0.3)), .control(on: true), .again(now: true)] { phone.send(c) }
+            run(0.4)
+            XCTAssertEqual(pictures.last, Viewing.none, what)
+            XCTAssertNil(link.controlling, what)
+        }
+        refused("asked")
+        XCTAssertTrue(events.contains(.notice(link.whyHeld)), "the phone is told why")
+        // An hour later, and after a restart.
+        now += 3600
+        refused("later")
+        let again = PhoneLink(defaults: defaults, folder: folder, pictures: pictures, sink: hand, port: 0, hosts: { [unowned self] in hosts })
+        let mac = saved
+        phone.disconnect()
+        link.letGo(quitting: true)
+        (again.trusted, again.screenLocked, again.runs, again.picture, again.driver, again.now) = ({ true }, { false }, link.runs, { nil }, driver, { now })
+        link = again
+        link.apply()
+        XCTAssertTrue(wait { !link.addresses.isEmpty })
+        XCTAssertTrue(link.held)
+        try reconnect(mac)
+        phone.send(.again(now: false))
+        refused("after a restart")
+        // The question has the rules of a question card.
+        let said = driver.said.count
+        link.refresh(locked: true)
+        link.askToShow()
+        XCTAssertNil(link.asking, "not on a locked Mac")
+        link.refresh(locked: false)
+        link.askToShow()
+        XCTAssertNotNil(link.asking)
+        XCTAssertNil(link.asking?.digits)
+        link.approve()
+        XCTAssertNotNil(link.asking, "at once is too soon")
+        link.settle(false)
+        refused("said no")
+        link.askToShow()
+        run(0.5)
+        link.approve()
+        XCTAssertNil(link.asking)
+        XCTAssertTrue(wait { pictures.last == .large && !link.held })
+        XCTAssertTrue(wait { info?.held == nil && info?.stopped == nil })
+        XCTAssertEqual(driver.said.count, said + 1)
+        XCTAssertEqual(driver.said.last, seeAgain())
+        // It counts from the beginning: one stop is one stop.
+        stop()
+        phone.send(.again(now: true))
+        XCTAssertTrue(wait { pictures.last == .large })
+    }
+
+    /// One stop is kept over a restart too, and the phone may ask.
+    func testAStopIsKeptOverARestart() throws {
+        try looks()
+        stop()
+        let mac = saved
+        phone.disconnect()
+        defaults.set(false, forKey: PhoneLink.Setting.on)
+        link.apply()
+        defaults.set(true, forKey: PhoneLink.Setting.on)
+        link.apply()
+        XCTAssertTrue(wait { !link.addresses.isEmpty })
+        XCTAssertFalse(link.held)
+        events = []
+        try reconnect(mac)
         phone.send(.again(now: false))
         phone.send(.view(.small))
+        run(0.4)
+        XCTAssertEqual(pictures.last, Viewing.none)
+        XCTAssertEqual(info?.stopped, true)
+        phone.send(.again(now: true))
         XCTAssertTrue(wait { pictures.last == .small })
-        var back = 0
-        for _ in 0..<5 {
-            pictures.onStopped?()
-            guard wait({ pictures.last == Viewing.none }) else { break }
-            phone.send(.again(now: true))
-            run(0.3)
-            if pictures.last == .small { back += 1 } else { break }
-        }
-        print("MEASURE stopped 5 times in a row, back \(back) times")
-        XCTAssertLessThan(back, 5)
+    }
+
+    /// Nobody is at a locked Mac to see that a phone looks again.
+    func testALockedMacDoesNotBringThePicturesBack() throws {
+        try looks()
+        stop()
+        link.refresh(locked: true)
+        XCTAssertTrue(wait { info?.locked == true })
+        events = []
+        phone.send(.again(now: true))
+        XCTAssertTrue(wait { events.contains(.notice(link.whyLocked)) && info?.stopped == true })
+        link.refresh(locked: false)
+        run(0.4)
+        XCTAssertEqual(pictures.last, Viewing.none, "it came back by itself after unlocking")
+        XCTAssertFalse(driver.said.contains(seeAgain()))
+        phone.send(.again(now: true))
+        XCTAssertTrue(wait { pictures.last == .small })
     }
 
     /// Turned off while someone speaks into the phone: the turn has to end at

@@ -13,6 +13,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// which the user's own Oxidive shares.
     private var statusItem: NSStatusItem?
     private var sharedItem: NSMenuItem!
+    /// There only while iPhones may not see the screen.
+    private var heldItem: NSMenuItem!
     private var recentItem: NSMenuItem!
     private var recipesItem: NSMenuItem!
     private var bar: BarPanel!
@@ -548,6 +550,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         sharedItem = NSMenuItem(title: L("Screen shared with the planner"), action: nil, keyEquivalent: "")
         sharedItem.isHidden = true
         menu.addItem(sharedItem)
+        heldItem = NSMenuItem(title: L("Let iPhones see the screen again…"), action: #selector(menuLetPhonesSee), keyEquivalent: "")
+        heldItem.target = self
+        heldItem.isHidden = !PhoneLink.shared.held
+        menu.addItem(heldItem)
         menu.addItem(.separator())
         voiceModeItem = NSMenuItem(title: L("Voice mode"), action: nil, keyEquivalent: "")
         gameModeItem = NSMenuItem(title: L("Game mode"), action: nil, keyEquivalent: "")
@@ -602,6 +608,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func menuGameMode(_ i: NSMenuItem) {
         if let c = (i.representedObject as? String).flatMap(GameChoice.init) { GameChoice.set(c) }
     }
+    @objc private func menuLetPhonesSee() { PhoneLink.shared.askToShow() }
     @objc private func menuSettings() { openSettings() }
     @objc private func menuUpdate() {
         if updater.available != nil { updater.installWhenIdle() } else { updater.check(manual: true) }
@@ -2140,6 +2147,7 @@ extension AppDelegate: PhoneDriver {
     private func startPhones() {
         PhoneLink.shared.driver = self
         PhoneLink.shared.onQuestion = { [weak self] in self?.sendOwnRects() }
+        PhoneLink.shared.$held.sink { [weak self] on in self?.heldItem?.isHidden = !on }.store(in: &subs)
         PhoneHand.Own.passesThrough(overlay)
         NSEvent.addLocalMonitorForEvents(matching: PhoneHand.kinds, handler: PhoneHand.forWindows)
         for n in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {

@@ -41,8 +41,9 @@ final class PhoneLink: ObservableObject, GatewayHost {
         static let video = "phoneVideo"
         static let thumbs = "phoneThumbs"
     }
-    /// A phone that wants in, and the digits both screens show.
-    struct Asking: Equatable { var name: String; var digits: String }
+    /// A phone that wants in, and the digits both screens show. No digits:
+    /// whether phones may see the screen again after it was stopped twice.
+    struct Asking: Equatable { var name: String; var digits: String? }
 
     weak var driver: PhoneDriver?
     /// Whether macOS lets Oxidive use the mouse and keyboard. Asks nothing.
@@ -51,6 +52,7 @@ final class PhoneLink: ObservableObject, GatewayHost {
     var screenLocked: () -> Bool = PhoneLink.lockedNow
     /// Tests turn the gateway's clock by hand.
     var clock: (() -> Double)?
+    var now: (() -> Date)?
     /// The pairing question appeared, moved or went.
     var onQuestion: (() -> Void)?
     /// A small picture of what a task ended in. Tests give one of their own.
@@ -62,6 +64,8 @@ final class PhoneLink: ObservableObject, GatewayHost {
     @Published private(set) var phones: [Phone] = []
     @Published private(set) var here: Set<String> = []
     @Published private(set) var asking: Asking?
+    /// The screen was stopped twice here: it stays off until it is allowed here.
+    @Published private(set) var held = false
     @Published private(set) var controlling: String?
     @Published private(set) var addresses: [Address] = []
     @Published private(set) var problem: String?
@@ -143,6 +147,7 @@ final class PhoneLink: ObservableObject, GatewayHost {
                 var c = Gateway.Config(hosts: [], folder: try StateFolder(folder))
                 c.port = port
                 if let clock { c.clock = clock }
+                if let now { c.now = now }
                 // Never what was typed or said: only who came and went.
                 c.log = { [weak self] e in
                     switch e["ev"] as? String {
@@ -155,11 +160,12 @@ final class PhoneLink: ObservableObject, GatewayHost {
                 }
                 let g = try Gateway(c, host: self)
                 gateway = g
+                held = g.held
                 pictures.onPicture = { [weak g] in g?.show(jpeg: $0) }
                 pictures.onVideo = { [weak g] in g?.show(video: $0) }
                 pictures.onNoVideo = { [weak g] in g?.offersVideo(false) }
                 pictures.onStopped = { [weak g] in g?.picturesStopped() }
-                // Turned on in Settings, by someone at this Mac.
+                // The gateway remembers a stop, so nothing is recorded for that.
                 pictures.again()
                 Talking.elsewhere = { [weak self] in self?.speak($0) ?? false }
             } catch {
@@ -198,7 +204,7 @@ final class PhoneLink: ObservableObject, GatewayHost {
         if let g = gateway { gateway = nil; g.stop() }
         settle(false)
         driver?.phoneListens(false)
-        (addresses, here, controlling, problem, notRemoved) = ([], [], nil, nil, nil)
+        (addresses, here, controlling, problem, notRemoved, held) = ([], [], nil, nil, nil, false)
         keepAwake()
     }
 
@@ -259,6 +265,7 @@ final class PhoneLink: ObservableObject, GatewayHost {
     var whyLocked: String { L("This Mac is locked. Unlock it there first; Stop still works.") }
 
     var whyStopped: String { L("The screen was stopped on the Mac. Speaking and Stop still work. To see it again, close this app and open it again.") }
+    var whyHeld: String { L("The screen was stopped twice on the Mac. It stays off until someone allows it there, in the Oxidive menu. Speaking and Stop still work.") }
 
     /// A press or words were kept from the Mac: the phone is told, not once
     /// per key.
@@ -314,9 +321,19 @@ final class PhoneLink: ObservableObject, GatewayHost {
         }
     }
 
+    /// Asks here whether phones may see the screen again. From the menu and
+    /// Settings; the answer has the rules of the pairing question.
+    func askToShow() {
+        guard held, gateway != nil, asking == nil, !info.locked, !PhoneHand.pressing else { return }
+        answer = { [weak self] yes in if yes { self?.gateway?.allowPictures() } }
+        question.show(at: ProcessInfo.processInfo.systemUptime)
+        asking = Asking(name: "", digits: nil)
+        ask()
+    }
+
     func confirmOver() { DispatchQueue.main.async { self.settle(nil) } }
 
-    /// The button that lets a phone in: pressed by a hand at this Mac, that
+    /// The button that says yes: pressed by a hand at this Mac, that
     /// has had time to see the question.
     func approve() {
         guard !PhoneHand.pressing, question.clickCounts(at: ProcessInfo.processInfo.systemUptime, byMouse: NSApp?.currentEvent?.type == .leftMouseUp) else { return }
@@ -350,7 +367,7 @@ final class PhoneLink: ObservableObject, GatewayHost {
         guard driver != nil, self === PhoneLink.shared else { return }
         let p = QuestionPanel(contentRect: NSRect(x: 0, y: 0, width: 380, height: 250), styleMask: [.titled, .nonactivatingPanel], backing: .buffered, defer: false)
         p.question = question
-        p.title = L("Connect an iPhone")
+        p.title = asking?.digits == nil ? L("Screen on iPhones") : L("Connect an iPhone")
         p.level = .floating
         p.isReleasedWhenClosed = false
         p.sharingType = Windows.sharing
@@ -547,7 +564,21 @@ final class PhoneLink: ObservableObject, GatewayHost {
         }
     }
 
-    func picturesAgain() { DispatchQueue.main.async { [self] in if gateway != nil { pictures.again() } } }
+    func picturesAgain(for phones: [Phone]) {
+        DispatchQueue.main.async { [self] in
+            guard gateway != nil else { return }
+            pictures.again()
+            guard !phones.isEmpty else { return }
+            driver?.phoneNotice(String(format: L("%@ can see this Mac's screen again."), phones.map(\.name).joined(separator: ", ")))
+        }
+    }
+    func picturesHeld(_ on: Bool) {
+        DispatchQueue.main.async { [self] in
+            guard gateway != nil else { return }
+            held = on
+            if on { driver?.phoneNotice(L("iPhones do not see the screen until you allow it in the Oxidive menu.")) }
+        }
+    }
     func nextPicture(key: Bool) { pictures.next(key: key) }
     func part(_ a: Area, _ grade: Grade, most: Int, done: @escaping (Data?) -> Void) { pictures.part(a, grade, most: most, done: done) }
 

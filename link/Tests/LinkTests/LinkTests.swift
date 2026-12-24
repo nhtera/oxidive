@@ -26,7 +26,7 @@ final class MessageTests: XCTestCase {
         let new = MacInfo(name: "Mac", language: "vi-VN", can: Feature.allCases), d = try JSONEncoder().encode(new)
         XCTAssertEqual(try JSONDecoder().decode(Old.self, from: d).name, "Mac")
         XCTAssertTrue(new.can(.closer) && new.can(.mic) && new.can(.again))
-        XCTAssertFalse(String(decoding: d, as: UTF8.self).contains("stopped"), "said only while it is so")
+        XCTAssertFalse(String(decoding: d, as: UTF8.self).contains("stopped") || String(decoding: d, as: UTF8.self).contains("held"), "said only while it is so")
         let old = try JSONDecoder().decode(MacInfo.self, from: Data(#"{"name":"Mac","language":"vi-VN","addresses":[],"pictures":true,"control":true,"locked":false}"#.utf8))
         XCTAssertFalse(old.can(.closer) || old.can(.mic))
         XCTAssertFalse(String(decoding: try JSONEncoder().encode(old), as: UTF8.self).contains("can\""))

@@ -12,6 +12,8 @@ final class PhoneTurns {
     private let busy: () -> Double?
     private var waiting: [VoiceInput] = []
     private var late: DispatchWorkItem?
+    /// One was handed on that has not ended yet.
+    private var open = false
 
     init(busy: @escaping () -> Double?, out: @escaping (VoiceInput) -> Void) { (self.busy, self.out) = (busy, out) }
 
@@ -29,8 +31,10 @@ final class PhoneTurns {
     /// The words that were waited for are there.
     func free() { if late != nil { go() } }
 
+    /// A turn that has begun is dropped, or its end would never come.
     func clear() {
         waiting = []
+        if open { open = false; out(.drop) }
         late?.cancel()
         late = nil
     }
@@ -47,6 +51,11 @@ final class PhoneTurns {
             }
             if v == .begin { anyway = false }
             waiting.removeFirst()
+            switch v {
+            case .begin: open = true
+            case .end, .drop: open = false
+            default: break
+            }
             out(v)
         }
     }
