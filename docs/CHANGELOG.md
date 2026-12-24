@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.12.35, not released
+
+All of this is about the link to the iPhone app, which is off by default and not available to everyone yet.
+
+- When the iPhone shows a part of the screen enlarged, that part comes in full detail. It is cut from the same picture as the whole, so excluded apps stay out and nothing is sent while the Mac is locked. An iPhone app from before gets the same pictures as before.
+- When someone at the Mac stops the recording from the macOS menu, the picture on the iPhone stays off until its user asks for it again. It used to come back by itself. Speaking and Stop still work. The stop is kept when Oxidive restarts or is updated, and pictures cannot be asked for while the Mac is locked.
+- Oxidive now says on the Mac which iPhone can see the screen again, each time.
+- After a second stop within five minutes, no iPhone sees the screen until you allow it on the Mac: menu bar > "Let iPhones see the screen again…", or Settings > iPhone. The iPhone says so.
+- What is said into an iPhone comes before the sound of the Mac itself, as it does with the Mac's own microphone.
+- The notice about a weak network no longer goes away while pictures still arrive late.
+- When the link is turned off in the middle of a sentence, Oxidive stops listening for the rest of it.
+- For each sentence from an iPhone the log keeps its length, its loudness, the kind of microphone and how it ended, never the words.
+- Known limit: an iPhone app from before this version has no button to ask for the picture. Opening it again asks. If the connection was silent for a while and the app connected again by itself, that can count as opening it; the Mac says so then too.
+- Tested: automated tests with a scripted phone over real connections on one Mac. Not yet tested in this version: a real iPhone, the stop in the real macOS menu, the new notices and the question on a real screen.
+
 ## 0.12.34, 2026-12-24
 
 - An arrow key in a text is no longer taken for a move in a game. When the cursor moved and the screen hardly changed, the planner was told that "the tiles cannot go that way", and the same arrow could be left out the next time. This got in the way when it corrected its own typing. Arrows in games work as before.
