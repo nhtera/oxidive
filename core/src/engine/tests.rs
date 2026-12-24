@@ -2845,7 +2845,6 @@ fn a_search_does_not_block_the_next_button() {
 fn everyday(task: &str, pages: Vec<Vec<Element>>, list: Vec<(&'static str, Value)>) {
     let want = list.iter().filter(|c| c.0 == "click").count();
     let mut d = FakeDesktop::new();
-    d.static_screen = true;
     d.elements = pages[0].clone();
     d.pages = pages[1..].to_vec();
     let (r, _, _) = run_cfg(steps(list), bypass(task), &mut d, nothing);
@@ -2899,11 +2898,12 @@ fn a_button_nothing_can_read_is_held_back_only_where_one_pays() {
         let mut d = FakeDesktop::new();
         d.elements.clear();
         d.title = title.into();
-        d.static_screen = still;
+        d.static_screen = true;
+        d.answer = (!still).then_some((Duration::ZERO, None));
         let mut c = bypass("order the parcels");
         c.strict = false;
-        run_cfg(steps(vec![press(), press()]), c, &mut d, nothing);
-        assert_eq!(d.clicks.len(), clicks, "{title} {still}");
+        let (_, _, got) = run_cfg(steps(vec![press(), press()]), c, &mut d, nothing);
+        assert_eq!(d.clicks.len(), clicks, "{title} {still}: {:?}", got.iter().map(|m| m.to_string()).filter(|m| m.contains("functionResponses")).collect::<Vec<_>>());
     }
 }
 

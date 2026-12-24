@@ -462,7 +462,11 @@ impl Run<'_> {
 
     /// A question of the planner while a press is in doubt: Oxidive's own
     /// words about it go with it, so an answer is given knowing of it.
-    pub(super) fn ask_with_doubt(&self, question: &str) -> (String, bool) {
+    pub(super) fn ask_with_doubt(&mut self, question: &str) -> (String, bool) {
+        if self.commit.as_ref().is_some_and(|c| !c.weak) {
+            self.close_commit();
+        }
+        self.read_open();
         match self.doubt() {
             Some(d) => (format!("{question}\n{d}"), true),
             None => (question.to_string(), false),

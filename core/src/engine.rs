@@ -2232,8 +2232,9 @@ impl Run<'_> {
                 }
                 // Nothing here could read the button: the task's words, or
                 // the planner, who sees the picture, say what it may do.
-                // Not on a button: nobody types into that.
-                let typing = a["for_typing"].as_bool() == Some(true) && !matches!(role.as_str(), "AXButton" | "AXLink" | "AXMenuItem");
+                // A button is pressed by such a click, too: nobody types there.
+                let for_typing = a["for_typing"].as_bool() == Some(true);
+                let typing = for_typing && !matches!(role.as_str(), "AXButton" | "AXLink" | "AXMenuItem");
                 // On a page that hides its words a "Yes" may be the last word
                 // on deleting something: the question it answers is unread.
                 let last_word = !verified && el.is_none() && (safety::plain_commit(&label) || !label.chars().any(char::is_alphanumeric)) && crate::target::silent_page(&all);
@@ -2418,7 +2419,7 @@ impl Run<'_> {
                         let field = matches!(role.as_str(), "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField");
                         self.last_field = if field { Some(name.clone()) } else { None };
                         self.last_click = if name.is_empty() { label.clone() } else { name.clone() };
-                        self.aimed = plain.then(|| form::Aimed { label: label.clone(), el: el.clone(), before: had_keys, for_typing: typing });
+                        self.aimed = plain.then(|| form::Aimed { label: label.clone(), el: el.clone(), before: had_keys, for_typing });
                         if field && plain {
                             let inside = |e: &Element| e.name == name || (e.x <= x && x <= e.x + e.w && e.y <= y && y <= e.y + e.h);
                             if !self.d.focused().as_ref().is_some_and(inside) {
