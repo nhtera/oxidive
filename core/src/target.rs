@@ -112,9 +112,11 @@ pub const BY_PICTURE: &str = "aim only, the page names none of its controls";
 /// all of themselves from Accessibility while a dialog or menu is open.
 pub fn silent_page(all: &[Element]) -> bool {
     let Some(page) = all.iter().filter(|e| e.role == "AXWebArea" && e.w * e.h >= 40_000.0).max_by(|a, b| (a.w * a.h).total_cmp(&(b.w * b.h))) else { return false };
+    // The window around it, and Chrome's group in that, carry the page's title.
+    let holds = |e: &Element| e.x <= page.x && e.y <= page.y && e.x + e.w >= page.x + page.w && e.y + e.h >= page.y + page.h;
     !all.iter().any(|e| {
         let (x, y) = e.center();
-        e.role != "AXWebArea" && e.w > 0.0 && e.h > 0.0 && !(norm(&e.name).is_empty() && norm(&e.value).is_empty()) && x > page.x && x < page.x + page.w && y > page.y && y < page.y + page.h
+        e.role != "AXWebArea" && !holds(e) && e.w > 0.0 && e.h > 0.0 && !(norm(&e.name).is_empty() && norm(&e.value).is_empty()) && x > page.x && x < page.x + page.w && y > page.y && y < page.y + page.h
     })
 }
 

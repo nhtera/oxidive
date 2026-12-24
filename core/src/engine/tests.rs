@@ -3143,17 +3143,36 @@ fn a_wait_with_seconds_lasts_until_something_changes() {
     assert!(r["changed"] == false && r["waited_seconds"].as_f64().is_some_and(|s| s >= 2.9), "{r}");
 }
 
+/// What a real Chrome told of three pages, smallest first, so
+/// a point is on the innermost thing there, as in macOS's own hit test.
+fn chrome_page(kind: &str) -> Vec<Element> {
+    let all: Value = serde_json::from_str(include_str!("../../tests/fixtures/chrome_pages.json")).unwrap();
+    let mut els: Vec<Element> = all[kind].as_array().unwrap().iter().map(|e| {
+        let (s, n) = (|k: &str| e[k].as_str().unwrap().to_string(), |k: &str| e[k].as_f64().unwrap());
+        Element { role: s("role"), name: s("name"), value: s("value"), x: n("x"), y: n("y"), w: n("w"), h: n("h") }
+    }).collect();
+    els.sort_by(|a, b| (a.w * a.h).total_cmp(&(b.w * b.h)));
+    els
+}
+
 /// A Chrome page with a dialog drawn on it. Some pages hide all of it from
 /// Accessibility: then only the page itself is left, and the picture.
 fn dialog_page(names: &[&str]) -> FakeDesktop {
     let mut d = FakeDesktop::new();
     d.front = "Chrome".into();
-    d.elements = vec![
-        Element { role: "AXTextField".into(), name: "Address and search bar".into(), x: 100.0, y: 5.0, w: 600.0, h: 25.0, ..Default::default() },
-        Element { role: "AXWebArea".into(), name: "Parcels".into(), x: 0.0, y: 80.0, w: 1000.0, h: 500.0, ..Default::default() },
-    ];
-    d.elements.extend(names.iter().enumerate().map(|(i, n)| Element { role: "AXStaticText".into(), name: n.to_string(), x: 300.0, y: 250.0 + 40.0 * i as f64, w: 200.0, h: 30.0, ..Default::default() }));
+    d.elements = chrome_page("hidden");
+    let shown = names.iter().enumerate().map(|(i, n)| Element { role: "AXStaticText".into(), name: n.to_string(), x: 300.0, y: 250.0 + 40.0 * i as f64, w: 200.0, h: 30.0, ..Default::default() });
+    d.elements.splice(0..0, shown);
     d
+}
+
+#[test]
+fn only_a_page_that_names_nothing_on_it_is_silent() {
+    // Chrome names its window and a group in it after the page: they hold
+    // the page and are not on it. A real trial refused every click for them.
+    for (kind, silent) in [("hidden", true), ("heading", false), ("buttons", false)] {
+        assert_eq!(crate::target::silent_page(&chrome_page(kind)), silent, "{kind}");
+    }
 }
 
 /// Click the dialog's button by its place, then call done `dones` times.
@@ -3370,7 +3389,7 @@ fn what_was_sent_or_deleted_on_a_silent_page_is_never_called_done() {
             c.bypass = bypass;
             let mut d = dialog_page(&[]);
             if bypass {
-                d.elements[1].name = String::new();
+                d.elements.iter_mut().find(|e| e.role == "AXWebArea").unwrap().name = String::new();
             }
             d.static_screen = still;
             d.answer = (!still).then_some((Duration::ZERO, None));
