@@ -67,7 +67,7 @@ enum Lang {
         "Do not connect": "Không cho nối",
         "Same number, connect": "Đúng số, cho nối",
         "Screen on iPhones": "Màn hình trên iPhone",
-        "The screen was stopped twice on the Mac. It stays off until someone allows it there, in the Oxidive menu. Speaking and Stop still work.": "Hình màn hình đã bị dừng hai lần trên Mac. Hình sẽ tắt cho đến khi có người cho phép ngay trên Mac, trong menu Oxidive. Nói và nút Dừng vẫn dùng được.",
+        "The screen was stopped twice on the Mac. It stays off until someone allows it there, in the Oxidive menu. Speaking and Stop still work.": "Chia sẻ màn hình đã bị dừng hai lần trên Mac. iPhone sẽ không thấy màn hình cho đến khi có người cho phép trong menu Oxidive trên Mac. Bạn vẫn nói và bấm Dừng được.",
         "%@ can see this Mac's screen again.": "%@ lại xem được màn hình máy Mac này.",
         "iPhones do not see the screen until you allow it in the Oxidive menu.": "iPhone sẽ không xem được màn hình cho đến khi bạn cho phép trong menu Oxidive.",
         "You stopped the screen twice, so iPhones do not see it.": "Bạn đã dừng hình màn hình hai lần nên iPhone không xem được.",
