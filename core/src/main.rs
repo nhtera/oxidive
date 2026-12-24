@@ -1450,6 +1450,13 @@ fn safety_short(s: &str) -> String {
 
 fn main() -> Result<()> {
     install_panic_hook();
+    let r = command();
+    // The screen watcher may be taking a picture still.
+    oxidive_core::capture::end();
+    r
+}
+
+fn command() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let fake = args.iter().any(|a| a == "--fake");
     match args.first().map(String::as_str) {

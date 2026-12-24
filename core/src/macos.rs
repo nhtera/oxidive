@@ -111,7 +111,7 @@ impl Desktop for MacDesktop {
     }
 
     fn grab(&mut self) -> Result<Frame> {
-        let img = self.monitor.capture_image()?;
+        let img = crate::capture::take(|| self.monitor.capture_image()).context("ending")??;
         let (w, h) = (img.width() as usize, img.height() as usize);
         Ok(Frame { w, h, data: img.into_raw(), bgra: false })
     }
@@ -616,7 +616,7 @@ impl Desktop for MacDesktop {
         let (pw, ph) = self.points();
         let (x0, y0) = (x.clamp(0.0, pw - 1.0), y.clamp(0.0, ph - 1.0));
         let (w, h) = (w.min(pw - x0).max(1.0), h.min(ph - y0).max(1.0));
-        let img = self.monitor.capture_region(x0 as u32, y0 as u32, w as u32, h as u32)?;
+        let img = crate::capture::take(|| self.monitor.capture_region(x0 as u32, y0 as u32, w as u32, h as u32)).context("ending")??;
         let (iw, ih) = (img.width() as usize, img.height() as usize);
         Ok(Frame { w: iw, h: ih, data: img.into_raw(), bgra: false })
     }

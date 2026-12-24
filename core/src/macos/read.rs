@@ -68,7 +68,8 @@ impl Picture {
             *self = Self::default();
             return None;
         }
-        let img = xcap::Monitor::all().ok()?.into_iter().find(|m| m.is_primary().unwrap_or(false))?.capture_image().ok()?;
+        let m = xcap::Monitor::all().ok()?.into_iter().find(|m| m.is_primary().unwrap_or(false))?;
+        let img = crate::capture::take(|| m.capture_image())?.ok()?;
         let f = Frame { w: img.width() as usize, h: img.height() as usize, data: img.into_raw(), bgra: false };
         let s = f.w as f64 / screen.0;
         let (x, y) = (r[0].max(0.0), r[1].max(0.0));

@@ -3,6 +3,7 @@
 //! screen to settle. The app shell drives it over JSON lines (`serve`).
 pub mod again;
 pub mod between;
+pub mod capture;
 pub mod chrome;
 #[cfg(unix)]
 pub mod chrome_hold;
