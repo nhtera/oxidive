@@ -4,8 +4,9 @@
 //! the screen of today. The planner then looks at the screen once, ends the
 //! task or finishes it: a repeat alone never counts as done.
 //!
-//! Nothing that sends, pays, deletes or grants access is ever repeated: a run
-//! with one such step is planned anew each time.
+//! Nothing that sends, pays, deletes, grants access or was asked about is ever
+//! repeated: the repeat ends before such a step, and the planner comes to it
+//! as it always does.
 use std::path::Path;
 
 use serde_json::Value;
@@ -121,14 +122,14 @@ fn first_line(path: &Path) -> Option<String> {
 }
 
 /// None: the run did nothing, so an older one may tell. Some of nothing: it
-/// did something that is not to be repeated.
+/// did something, and too little of it can be repeated.
 fn read(log: &str) -> Option<Vec<Step>> {
     let (mut steps, mut acted, mut whole, mut done, mut checking) = (Vec::new(), false, true, false, false);
     for v in log.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()) {
         match v["ev"].as_str().unwrap_or("") {
             "state" if v["text"] == CHECKS => checking = true,
             // Someone had to say yes, or no.
-            "hold" => return Some(Vec::new()),
+            "hold" => whole = false,
             "done" => done = v["outcome"] == "done" && v["unverified"].as_u64().unwrap_or(0) == 0,
             "step" => {
                 let (e, a) = (&v["entry"], &v["entry"]["args"]);
@@ -139,18 +140,9 @@ fn read(log: &str) -> Option<Vec<Step>> {
                     continue;
                 }
                 acted = true;
-                // The planner had to mend the repeat: not again.
-                if checking {
-                    return Some(Vec::new());
-                }
                 let label = a["label"].as_str().unwrap_or("");
                 let words = [label, a["path"].as_str().unwrap_or(""), a["says"].as_str().unwrap_or(""), e["target"]["what"].as_str().unwrap_or(""), e["presses"].as_str().unwrap_or("")];
-                if words.iter().any(|w| safety::risky(w) || safety::commits(w)) || a["commits"] == true || e.get("permission_prompt").is_some() {
-                    return Some(Vec::new());
-                }
-                if name == "ask_user" {
-                    return Some(Vec::new());
-                }
+                let theirs = words.iter().any(|w| safety::risky(w) || safety::commits(w)) || a["commits"] == true || e.get("permission_prompt").is_some();
                 let role = e["target"]["role"].as_str().unwrap_or("");
                 let known = match name {
                     // By its name, and by nothing else.
@@ -160,7 +152,12 @@ fn read(log: &str) -> Option<Vec<Step>> {
                     _ => false,
                 };
                 // From the first step that cannot be repeated, the planner's.
-                whole &= known && steps.len() < MOST;
+                whole &= known && !theirs && steps.len() < MOST;
+                // The planner had to mend the repeat, and did more than the
+                // step it had been left with: not again.
+                if checking && whole {
+                    return Some(Vec::new());
+                }
                 if whole {
                     let mut args = a.clone();
                     if let Some(o) = args.as_object_mut() {
@@ -224,9 +221,8 @@ mod tests {
             vec![a.clone(), b.clone(), done("needs_you")],
             vec![a.clone(), b.clone()],
             vec![a.clone(), done("done")],
-            vec![a.clone(), b.clone(), click("Send"), done("done")],
-            vec![a.clone(), b.clone(), click("Gửi"), done("done")],
-            vec![a.clone(), b.clone(), json!({"ev": "hold"}), done("done")],
+            vec![a.clone(), click("Send"), b.clone(), done("done")],
+            vec![a.clone(), json!({"ev": "hold"}), b.clone(), done("done")],
             // The planner had to mend the last repeat.
             vec![a.clone(), b.clone(), json!({"ev": "state", "text": CHECKS}), click("Undo it"), done("done")],
         ] {
@@ -234,6 +230,17 @@ mod tests {
         }
         // The repeat stood: good for the next time too.
         assert_eq!(read(&log(&[a.clone(), b.clone(), json!({"ev": "state", "text": CHECKS}), done("done")])).unwrap().len(), 2);
+        // What sends, or was asked about, is left to the planner; that it did
+        // so after the last repeat is no mending.
+        let meant = step("click", json!({"label": "Save changes", "commits": true}), json!({"verified": true}));
+        for last in [click("Send"), click("Gửi"), meant] {
+            for between in [None, Some(json!({"ev": "state", "text": CHECKS}))] {
+                let mut l = vec![a.clone(), b.clone()];
+                l.extend(between);
+                l.extend([last.clone(), done("done")]);
+                assert_eq!(read(&log(&l)).unwrap().len(), 2, "{l:?}");
+            }
+        }
         // Up to the first step that has no name to find it by.
         let nameless = step("click", json!({"label": "the blue one"}), json!({"verified": false}));
         assert_eq!(read(&log(&[a.clone(), b, nameless, a, done("done")])).unwrap().len(), 2);

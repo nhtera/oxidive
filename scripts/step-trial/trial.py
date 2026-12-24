@@ -242,7 +242,8 @@ def again(web):
         return row["passed"]
 
     for page, task, _ in TASKS:
-        if only and page not in only:
+        # The shop asks before its search, and a terminal run says no.
+        if page == "shop.html" or (only and page not in only):
             continue
         if not once(page, task, "learn", 0) and not once(page, task, "learn", 1):
             continue
@@ -251,7 +252,7 @@ def again(web):
         kept = f"{base}/kept"
         shutil.rmtree(kept, ignore_errors=True)
         shutil.copytree(f"{base}/on", kept)
-        todo = [(i, None, "") for i in range(runs)] + [(0, what, js) for p, what, js in CHANGED if p == page]
+        todo = [(i, None, "") for i in range(runs)] + [(i, what, js) for i in range(runs) for p, what, js in CHANGED if p == page]
         for i, what, js in todo:
             for arm in (("off", "on") if i % 2 == 0 else ("on", "off")):
                 shutil.rmtree(f"{base}/on")
