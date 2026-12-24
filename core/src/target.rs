@@ -54,7 +54,11 @@ fn has_words(whole: &str, part: &str) -> bool {
 pub fn match_score(label: &str, name: &str) -> u8 {
     let (l, n) = (norm(label), norm(name));
     if l.is_empty() || n.is_empty() {
-        0
+        // Names with no letter or digit at all ("★", "+", "−") are compared
+        // as they are; anything less than the same name is no match.
+        let symbol = |s: &str| !s.is_empty() && !s.chars().any(char::is_alphanumeric);
+        let (l, n) = (label.trim(), name.trim());
+        if symbol(l) && l == n { 2 } else { 0 }
     } else if l == n {
         2
     } else if (has_words(&n, &l) && n.split(' ').count() <= l.split(' ').count() + 5) || has_words(&l, &n) {
@@ -98,6 +102,22 @@ fn gap(e: &Element, p: (f64, f64)) -> f64 {
 fn field_words(label: &str) -> bool {
     let l = format!(" {} ", label.to_lowercase());
     [" field", " box", " input", "textbox", " entry", " search", " bar ", " text area", " ô ", " ô nhập", " khung", " hộp", " nhập", " tìm kiếm", " thanh tìm"].iter().any(|w| l.contains(w))
+}
+
+/// How a click was placed on a page that names nothing on it, though the
+/// label asked for something by name.
+pub const BY_PICTURE: &str = "aim only, the page names none of its controls";
+
+/// Whether the web page in view names nothing that is on it. Some pages hide
+/// all of themselves from Accessibility while a dialog or menu is open.
+pub fn silent_page(all: &[Element]) -> bool {
+    let Some(page) = all.iter().filter(|e| e.role == "AXWebArea" && e.w * e.h >= 40_000.0).max_by(|a, b| (a.w * a.h).total_cmp(&(b.w * b.h))) else { return false };
+    // The window around it, and Chrome's group in that, carry the page's title.
+    let holds = |e: &Element| e.x <= page.x && e.y <= page.y && e.x + e.w >= page.x + page.w && e.y + e.h >= page.y + page.h;
+    !all.iter().any(|e| {
+        let (x, y) = e.center();
+        e.role != "AXWebArea" && !holds(e) && e.w > 0.0 && e.h > 0.0 && !(norm(&e.name).is_empty() && norm(&e.value).is_empty()) && x > page.x && x < page.x + page.w && y > page.y && y < page.y + page.h
+    })
 }
 
 pub fn resolve(label: &str, aim: (f64, f64), under: Option<&Element>, all: &[Element]) -> Resolved {
@@ -176,6 +196,8 @@ pub fn resolve(label: &str, aim: (f64, f64), under: Option<&Element>, all: &[Ele
         }
     }
     match under {
+        // The page tells nothing of what is on it: the picture is all there is.
+        Some(u) if !norm(&u.name).is_empty() && !norm(label).is_empty() && u.role == "AXWebArea" && silent_page(all) => Resolved::Click { x: aim.0, y: aim.1, what: "unknown".into(), how: BY_PICTURE, verified: false, el: None },
         Some(u) if !norm(&u.name).is_empty() && !norm(label).is_empty() => Resolved::Refuse { there: u.describe() },
         _ => Resolved::Click { x: aim.0, y: aim.1, what: "unknown".into(), how: "aim only, could not be confirmed", verified: false, el: None },
     }
@@ -315,6 +337,11 @@ mod tests {
         assert_eq!(match_score("Save", "Cancel"), 0);
         assert_eq!(match_score("the button", "Save"), 0);
         assert_eq!(match_score("Save", ""), 0);
+        // A name that is only a symbol is still a name.
+        assert_eq!(match_score("★", " ★"), 2);
+        assert_eq!(match_score("+", "−"), 0);
+        assert_eq!(match_score("", " "), 0);
+        assert_eq!(match_score("★", "★ Favorites"), 0);
     }
 
     #[test]

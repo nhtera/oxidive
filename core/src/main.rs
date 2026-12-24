@@ -75,6 +75,14 @@ fn open_desktop(fake: bool) -> Result<Box<dyn Desktop>> {
         #[cfg(debug_assertions)]
         {
             d.shot = std::env::var("OXIDIVE_FAKE_SHOT").ok();
+            if let Ok(dir) = std::env::var("OXIDIVE_FAKE_DECK") {
+                let dir = PathBuf::from(dir);
+                let screens = serde_json::from_str(&std::fs::read_to_string(dir.join("deck.json"))?)?;
+                let log = PathBuf::from(std::env::var("OXIDIVE_FAKE_DECK_LOG").unwrap_or_default());
+                d.deck = Some(oxidive_core::fake::Deck { dir, screens, at: 0, log });
+                d.front = "Safari".into();
+                d.show_screen(0);
+            }
         }
         #[cfg(debug_assertions)]
         if let Ok(path) = std::env::var("OXIDIVE_FAKE_PAGE") {
@@ -420,7 +428,7 @@ fn serve(fake: bool) -> Result<()> {
                     std::thread::spawn(move || {
                         // Only a real planner: a stand-in lives with its task.
                         if let Ok((planner, None)) = planner_for(&cfg, fake) {
-                            oxidive_core::engine::prewarm(&planner, &cfg.model, cfg.web_link, &cfg.language);
+                            oxidive_core::engine::prewarm(&planner, &cfg.model, cfg.web_link, cfg.mac_sound, &cfg.language);
                         }
                     });
                 }
@@ -450,6 +458,16 @@ fn serve(fake: bool) -> Result<()> {
             Command::VoiceAlso { text, done } => {
                 if let Some(c) = running.as_ref() {
                     c.set_also(&text, done);
+                }
+            }
+            Command::MacHeard { id, text, why } => {
+                if let Some(c) = running {
+                    c.mac_heard(id, text, why);
+                }
+            }
+            Command::MacSaid { text } => {
+                if let Some(c) = running {
+                    c.mac_said(&text);
                 }
             }
             Command::VoiceFinal { text } => {
@@ -580,6 +598,7 @@ fn run(args: &[String], fake: bool) -> Result<()> {
         "task": task, "mode": mode,
         "speed": arg(args, "--speed").unwrap_or_else(|| "balanced".into()),
         "width": arg(args, "--width").and_then(|w| w.parse::<usize>().ok()).unwrap_or(512),
+        "square_look": !args.iter().any(|a| a == "--no-square-look"),
         "frame_in_stream": arg(args, "--frame-in").as_deref() != Some("response"),
         "max_actions": arg(args, "--max-actions").and_then(|w| w.parse::<usize>().ok()).unwrap_or(40),
         "pointer_cmd": std::env::var("OXIDIVE_POINTER").unwrap_or_default(),
@@ -650,7 +669,7 @@ fn run(args: &[String], fake: bool) -> Result<()> {
     }
     // --prewarm: open the planner session first, as the command bar does.
     if args.iter().any(|a| a == "--prewarm") {
-        oxidive_core::engine::prewarm(&planner, &cfg.model, cfg.web_link, &cfg.language);
+        oxidive_core::engine::prewarm(&planner, &cfg.model, cfg.web_link, cfg.mac_sound, &cfg.language);
     }
     // Terminal runs are recorded too, so they can be replayed.
     let rec = if fake { None } else { recorder(&cfg.task) };
@@ -1324,6 +1343,46 @@ fn ax_bench(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// What watching the front window between looks costs and catches: reads it
+/// as a task would for `--secs`, and prints each text with when it was first
+/// and last there.
+#[cfg(target_os = "macos")]
+fn watch_bench(args: &[String]) -> Result<()> {
+    use std::time::{Duration, Instant};
+    let secs: u64 = arg(args, "--secs").and_then(|v| v.parse().ok()).unwrap_or(60);
+    // CPU seconds used so far by a process, from ps ("0:01.23").
+    let cpu = |pid: &str| -> f64 {
+        let out = std::process::Command::new("/bin/ps").args(["-o", "time=", "-p", pid]).output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+        out.split(':').fold(0.0, |a, p| a * 60.0 + p.parse::<f64>().unwrap_or(0.0))
+    };
+    let me = std::process::id().to_string();
+    let mut d = open_desktop(false)?;
+    let app = d.front_app().unwrap_or_default();
+    let mut read = d.watcher(Vec::new()).context("nothing to watch")?;
+    // The first reading loads macOS's text model: measured apart.
+    let t = Instant::now();
+    let first = read().map_or(0, |t| t.len());
+    let first_ms = t.elapsed().as_secs_f64() * 1e3;
+    let (c0, t0) = (cpu(&me), Instant::now());
+    let mut seen: std::collections::BTreeMap<String, (u64, u64)> = Default::default();
+    let mut ms: Vec<f64> = Vec::new();
+    while t0.elapsed() < Duration::from_secs(secs) {
+        let t = Instant::now();
+        let at = t0.elapsed().as_millis() as u64;
+        for (text, _) in read().unwrap_or_default() {
+            seen.entry(text).or_insert((at, at)).1 = at;
+        }
+        let took = t.elapsed();
+        ms.push(took.as_secs_f64() * 1e3);
+        std::thread::sleep(oxidive_core::watch::pause(took));
+    }
+    let wall = t0.elapsed().as_secs_f64();
+    ms.sort_by(f64::total_cmp);
+    println!("{}", json!({"app": app, "first_texts": first, "first_ms": first_ms, "readings": ms.len(), "read_ms_median": ms[ms.len() / 2], "read_ms_most": ms.last(),
+        "cpu_percent": (cpu(&me) - c0) / wall * 100.0, "seen": seen}));
+    Ok(())
+}
+
 /// Rival idea 3, measured without input: how often the screen changes in
 /// the time a planner thinks, as a whole, as a window list, and around the
 /// front app's controls (where a planned click would land).
@@ -1395,11 +1454,15 @@ fn main() -> Result<()> {
         Some("platformer") => platformer(&args, fake),
         Some("tapper") => tapper(&args, fake),
         Some("web") => web(&args),
+        #[cfg(target_os = "macos")]
         Some("ax-bench") => ax_bench(&args),
         #[cfg(target_os = "macos")]
         Some("ax-multi-bench") => ax_multi_bench(&args),
         #[cfg(target_os = "macos")]
         Some("hit-bench") => hit_bench(&args),
+        #[cfg(target_os = "macos")]
+        Some("watch-bench") => watch_bench(&args),
+        #[cfg(target_os = "macos")]
         Some("stale-bench") => stale_bench(&args),
         // The resident Chrome link holder (started by the first user of the link).
         #[cfg(unix)]

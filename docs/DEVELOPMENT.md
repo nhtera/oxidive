@@ -65,6 +65,9 @@ All off by default; pass them with `open --env NAME=value /Applications/Oxidive.
 | `GEMINI_API_KEY` | Key from the environment instead of the Keychain |
 | `OXIDIVE_DOCK=1` | Dock icon, so testing tools that only see regular apps can reach Oxidive |
 | `OXIDIVE_SHOW_WINDOWS=1` | Oxidive's windows can be captured (normally they are kept out of every frame) |
+| `OXIDIVE_SAW=0` | Actions carry no line about what is new on the screen |
+| `OXIDIVE_RECALL=0` | No record of earlier screens; `tool` or `auto` leaves one of the two ways back |
+| `OXIDIVE_WATCH=0` | The screen is not read between two looks |
 
 `scripts/bundle.sh` signs with the Developer ID Application identity when the Keychain has one, so macOS keeps the Accessibility and Screen Recording grants across rebuilds. Install by copying `dist/Oxidive.app` to `/Applications`.
 
@@ -90,6 +93,10 @@ Check it by hand: `oxidive-core web status | tools | call NAME '{json}' | click 
 A task spoken straight to Gemini Live has two separate outputs: the transcript (`heard` events, shown over the bar) and the model's own understanding of the sound, which decides the actions. They can differ: a right transcript does not prove that the model understood the same, and the other way round. A second transcript runs alongside (`core/src/heard.rs`, `core/src/voice.rs`), and no action runs before some recognizer has written down words. The Flight Recorder's `heard` row names the recognizer.
 
 `hands_free` on `start` and `say` marks words from the open microphone. The mark stays for the run, and `Run::bypass` in `engine.rs` then ignores the never-ask setting and the countdown. In the app, `AppDelegate.goCounts` keeps an overheard "go" from answering a card.
+
+## The Mac's own sound
+
+`app/Sources/Oxidive/MacSound.swift` keeps two minutes of it (ScreenCaptureKit, 16 kHz mono) while the `macSound` setting is on. The planner's `hear_mac` tool becomes a `hear_mac` event; the app writes the sound down on this Mac and answers with `mac_heard`. From then until the task ends, each thing said comes as `mac_said` and goes along with the next look as `between_looks` (`core/src/between.rs`), marked as data. It never goes through `say`, which is the user's.
 
 ## Voice navigation
 

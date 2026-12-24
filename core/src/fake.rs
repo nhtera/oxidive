@@ -46,7 +46,25 @@ impl crate::desktop::Wheel for FakeWheel {
     }
 }
 
+/// Trial only: a pretend app of several screens. Clicking a control with a
+/// `go` shows that screen; every click is written to `log`.
+pub struct Deck {
+    pub dir: std::path::PathBuf,
+    pub screens: serde_json::Value,
+    pub at: usize,
+    pub log: std::path::PathBuf,
+}
+
 pub struct FakeDesktop {
+    /// Texts that show by themselves, from and until (ms from the start of
+    /// the watching), for a desktop that can be watched.
+    pub passing: Option<Vec<(u64, u64, String)>>,
+    /// A countdown on the page: its words, where it stands, the seconds it
+    /// starts with, and since when it runs.
+    pub countdown: Option<(Element, f64, std::time::Instant)>,
+    /// A form that works: fields that hold text, lists, a button that sends.
+    pub form: Option<Form>,
+    pub deck: Option<Deck>,
     /// The pretend home folder of the files tool. Without one a pretend
     /// desktop (a test, `run --fake`) has no files: never the user's.
     pub home: Option<std::path::PathBuf>,
@@ -79,6 +97,8 @@ pub struct FakeDesktop {
     /// The app that owns every point (a privacy prompt's helper), if set.
     pub owner: Option<String>,
     pub size: (usize, usize),
+    /// Pixels per point of the pretend screen's pictures (2: Retina).
+    pub pixels: usize,
     pub elements: Vec<Element>,
     /// What the page shows once `hold_shown` is set (a total that changes
     /// while a card waits for the user).
@@ -103,6 +123,14 @@ pub struct FakeDesktop {
     pub quit: Vec<String>,
     /// Actions change nothing on screen (to test the stuck detector).
     pub static_screen: bool,
+    /// Every action is answered, and a moment later the screen is the one
+    /// from before again (a next question that looks like the last one).
+    pub same_again: bool,
+    /// The pages an action opens, one after the other, from the start again
+    /// after the last.
+    pub pages: Vec<Vec<Element>>,
+    page_at: usize,
+    back_at: usize,
     /// VS Code: says yes to text through Accessibility, shows nothing, and
     /// reports an empty field whatever it holds.
     pub ax_deaf: bool,
@@ -145,6 +173,109 @@ pub struct FakeDesktop {
     pub window: u32,
 }
 
+/// A form as Chrome shows one to Accessibility: a press on a list opens it
+/// and leaves the keyboard with no field, and keys go to the open list.
+#[derive(Default)]
+pub struct Form {
+    /// Every control, with the text or the choice it holds in `value`.
+    pub els: Vec<Element>,
+    pub options: Vec<String>,
+    pub focus: Option<usize>,
+    /// A native form: the focus stays in the field when a list opens.
+    pub keeps_focus: bool,
+    /// The app does not give up the focus for a click on a field.
+    pub stubborn: bool,
+    /// The page writes this into a field by itself after the first typing.
+    pub rewrites: Option<(usize, String)>,
+    /// The name of the button that sends the form.
+    pub button: String,
+    /// The button empties the fields once it took them.
+    pub empties: bool,
+    pub open: Option<usize>,
+    pub selected: bool,
+    /// What every press on the button sent.
+    pub sent: Vec<Vec<(String, String)>>,
+    /// Texts a field took that was not asked for, at any moment.
+    pub history: Vec<(String, String)>,
+}
+
+impl Form {
+    /// What a field or list holds.
+    pub fn held(&self, name: &str) -> &str {
+        self.els.iter().find(|e| e.name == name && e.role != "AXStaticText").map_or("", |e| &e.value)
+    }
+    pub fn index(&self, name: &str) -> usize {
+        self.els.iter().position(|e| e.name == name && e.role != "AXStaticText").unwrap()
+    }
+    /// What each press on the button sent for a field.
+    pub fn sent(&self, name: &str) -> Vec<&str> {
+        self.sent.iter().map(|s| s.iter().find(|(n, _)| n == name).map_or("", |(_, v)| v.as_str())).collect()
+    }
+    fn items(&self) -> Vec<Element> {
+        let Some(l) = self.open.map(|i| &self.els[i]) else { return Vec::new() };
+        self.options.iter().enumerate().map(|(k, o)| Element { role: "AXMenuItem".into(), name: o.clone(), x: l.x - 8.0, y: l.y + 6.0 + 28.0 * k as f64, w: l.w, h: 28.0, ..Default::default() }).collect()
+    }
+    fn at(els: &[Element], x: f64, y: f64) -> Option<usize> {
+        els.iter().position(|e| x >= e.x && y >= e.y && x <= e.x + e.w && y <= e.y + e.h)
+    }
+    /// Chrome lists every item of an open list a second time, at places
+    /// where another item is.
+    fn ghosts(&self) -> Vec<Element> {
+        self.items().into_iter().map(|e| Element { y: e.y - 56.0, ..e }).collect()
+    }
+    /// The controls as a look reads them: a text field does not tell its text.
+    fn shown(&self) -> Vec<Element> {
+        let bare = |e: &Element| if crate::target::editable(e) { Element { value: String::new(), ..e.clone() } } else { e.clone() };
+        self.items().into_iter().chain(self.els.iter().map(bare)).collect()
+    }
+    fn press(&mut self, x: f64, y: f64) {
+        let items = self.items();
+        if let Some(l) = self.open.take() {
+            if let Some(k) = Self::at(&items, x, y) {
+                self.els[l].value = self.options[k].clone();
+            }
+            return;
+        }
+        let Some(mut i) = Self::at(&self.els, x, y) else { return };
+        if self.els[i].role == "AXStaticText" {
+            // The label of a field or a list gives it the focus, no more.
+            let name = self.els[i].name.clone();
+            let Some(of) = self.els.iter().position(|e| e.role != "AXStaticText" && e.name == name) else { return };
+            i = of;
+            self.focus = Some(i);
+            return;
+        }
+        match self.els[i].role.as_str() {
+            "AXPopUpButton" => {
+                self.open = Some(i);
+                if !self.keeps_focus {
+                    self.focus = None;
+                }
+            }
+            "AXCheckBox" | "AXRadioButton" => self.els[i].value = "1".into(),
+            "AXButton" if self.els[i].name == self.button => {
+                self.sent.push(self.els.iter().filter(|e| !matches!(e.role.as_str(), "AXStaticText" | "AXButton")).map(|e| (e.name.clone(), e.value.clone())).collect());
+                if self.empties {
+                    self.els.iter_mut().filter(|e| crate::target::editable(e)).for_each(|e| e.value.clear());
+                }
+            }
+            _ if self.stubborn => {}
+            _ => self.focus = Some(i),
+        }
+    }
+    fn write(&mut self, text: &str) {
+        if self.open.is_some() {
+            return;
+        }
+        let Some(e) = self.focus.map(|i| &mut self.els[i]).filter(|e| crate::target::editable(e)) else { return };
+        if std::mem::take(&mut self.selected) {
+            e.value.clear();
+        }
+        e.value.push_str(text);
+        self.history.push((e.name.clone(), e.value.clone()));
+    }
+}
+
 /// A pretend process id for an app's name.
 pub fn pid_of(app: &str) -> i32 {
     app.bytes().fold(7i32, |a, b| a.wrapping_mul(31).wrapping_add(b as i32)) & 0xffff
@@ -155,7 +286,12 @@ impl FakeDesktop {
     pub fn new() -> Self {
         let el = |role: &str, name: &str, x: f64, y: f64| Element { role: role.into(), name: name.into(), x, y, w: 120.0, h: 30.0, ..Default::default() };
         Self {
+            passing: None,
+            countdown: None,
+            form: None,
+            deck: None,
             shot: None,
+            pixels: 1,
             in_front: None,
             focus_from: None,
             page: None,
@@ -194,6 +330,10 @@ impl FakeDesktop {
             quit_after_types: None,
             quit: Vec::new(),
             static_screen: false,
+            same_again: false,
+            pages: Vec::new(),
+            page_at: 0,
+            back_at: 0,
             ax_deaf: false,
             set_values: Vec::new(),
             typed: Vec::new(),
@@ -222,11 +362,44 @@ impl FakeDesktop {
         }
     }
 
+    /// Show screen `i` of the deck.
+    pub fn show_screen(&mut self, i: usize) {
+        let Some(d) = self.deck.as_mut() else { return };
+        d.at = i;
+        let s = d.screens[i].clone();
+        self.shot = Some(d.dir.join(s["png"].as_str().unwrap_or("")).display().to_string());
+        self.title = s["title"].as_str().unwrap_or("").to_string();
+        self.elements = s["elements"].as_array().into_iter().flatten().map(|e| {
+            let n = |k: &str| e[k].as_f64().unwrap_or(0.0);
+            Element { role: e["role"].as_str().unwrap_or("AXButton").into(), name: e["name"].as_str().unwrap_or("").into(), x: n("x"), y: n("y"), w: n("w"), h: n("h"), ..Default::default() }
+        }).collect();
+    }
+
+    fn deck_click(&mut self, x: f64, y: f64) {
+        let Some(d) = self.deck.as_ref() else { return };
+        let hit = d.screens[d.at]["elements"].as_array().into_iter().flatten().find(|e| {
+            let n = |k: &str| e[k].as_f64().unwrap_or(0.0);
+            !e["go"].is_null() && x >= n("x") && y >= n("y") && x <= n("x") + n("w") && y <= n("y") + n("h")
+        }).cloned();
+        let line = serde_json::json!({"screen": d.at, "click": hit.as_ref().map(|e| e["name"].clone())});
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&d.log) {
+            let _ = std::io::Write::write_all(&mut f, format!("{line}\n").as_bytes());
+        }
+        if let Some(to) = hit.and_then(|e| e["go"].as_u64()) {
+            self.show_screen(to as usize);
+        }
+    }
+
     fn changed(&mut self) {
+        if !self.pages.is_empty() {
+            self.elements = self.pages[self.page_at % self.pages.len()].clone();
+            self.page_at += 1;
+        }
         if self.static_screen {
             return;
         }
         self.version = self.version.wrapping_add(1);
+        self.back_at = self.grabs + 3;
     }
 }
 
@@ -271,6 +444,9 @@ impl Desktop for FakeDesktop {
     fn grab(&mut self) -> Result<Frame> {
         self.answer_click();
         self.grabs += 1;
+        if self.same_again && self.grabs > self.back_at {
+            self.version = 0;
+        }
         if self.user_moves_on_look == Some(self.grabs) {
             std::thread::sleep(std::time::Duration::from_millis(5));
             self.user_moved_at = Some(std::time::Instant::now());
@@ -279,7 +455,7 @@ impl Desktop for FakeDesktop {
             let i = i.to_rgba8();
             return Ok(Frame { w: i.width() as usize, h: i.height() as usize, data: i.into_raw(), bgra: false });
         }
-        let (w, h) = self.size;
+        let (w, h) = (self.size.0 * self.pixels, self.size.1 * self.pixels);
         let at = self.page.as_ref().and_then(|p| p.lock().ok().map(|p| (p.pos as i64 % 251) as u8)).unwrap_or(0);
         let f = Frame { w, h, data: vec![self.version.wrapping_add(at); w * h * 4], bgra: false };
         Ok(f)
@@ -287,14 +463,37 @@ impl Desktop for FakeDesktop {
     fn points(&self) -> (f64, f64) {
         (self.size.0 as f64, self.size.1 as f64)
     }
+    fn watcher(&mut self, _excluded: Vec<String>) -> Option<crate::watch::Reader> {
+        let passing = self.passing.clone()?;
+        let still = crate::watch::texts(&self.elements, self.points());
+        let t = std::time::Instant::now();
+        Some(Box::new(move || {
+            let now = t.elapsed().as_millis() as u64;
+            Some(still.iter().cloned().chain(passing.iter().filter(|p| p.0 <= now && now < p.1).map(|p| (p.2.clone(), false))).collect())
+        }))
+    }
+    fn picture_texts(&mut self, _excluded: &[String]) -> Vec<String> {
+        self.deck.as_ref().and_then(|d| d.screens[d.at]["ocr"].as_array().cloned()).into_iter().flatten().filter_map(|t| t.as_str().map(str::to_string)).collect()
+    }
     fn elements(&mut self) -> Vec<Element> {
+        if let Some(f) = &mut self.form {
+            if !f.history.is_empty() && let Some((i, t)) = f.rewrites.take() {
+                f.els[i].value = t;
+            }
+            return f.ghosts().into_iter().chain(f.shown()).collect();
+        }
         self.answer_click();
         if self.hold_shown.load(std::sync::atomic::Ordering::SeqCst)
             && let Some(e) = self.elements_after_hold.take()
         {
             self.elements = e;
         }
-        self.elements.clone()
+        let mut all = self.elements.clone();
+        if let Some((e, from, since)) = &self.countdown {
+            let left = (from - since.elapsed().as_secs_f64()).max(0.0).ceil();
+            all.push(Element { name: format!("{} {left}", e.name), ..e.clone() });
+        }
+        all
     }
     fn files_root(&mut self) -> Option<std::path::PathBuf> {
         self.home.clone()
@@ -310,13 +509,39 @@ impl Desktop for FakeDesktop {
     }
     fn select_field(&mut self) -> Result<bool> {
         self.gate(crate::guard::To::Keys)?;
+        if let Some(f) = &mut self.form {
+            f.selected = true;
+            return Ok(true);
+        }
         self.selected = self.selects;
         Ok(self.selects)
     }
     fn element_at(&mut self, x: f64, y: f64) -> Option<Element> {
+        if let Some(f) = &self.form {
+            let els = f.shown();
+            return Form::at(&els, x, y).map(|i| els[i].clone());
+        }
         self.elements.iter().find(|e| x >= e.x && y >= e.y && x <= e.x + e.w && y <= e.y + e.h).cloned()
     }
+    fn field_at(&mut self, x: f64, y: f64) -> Option<Element> {
+        let f = self.form.as_ref()?;
+        if f.open.is_some() {
+            return None;
+        }
+        Form::at(&f.els, x, y).map(|i| f.els[i].clone())
+    }
+    fn focus_field(&mut self, x: f64, y: f64) -> Result<bool> {
+        self.gate(crate::guard::To::Point(x, y))?;
+        let Some(f) = self.form.as_mut().filter(|f| !f.stubborn) else { return Ok(false) };
+        f.open = None;
+        f.focus = Form::at(&f.els, x, y);
+        Ok(true)
+    }
     fn focused(&mut self) -> Option<Element> {
+        if let Some(f) = &self.form {
+            let page = Element { role: "AXWebArea".into(), name: "Page".into(), ..Default::default() };
+            return Some(f.focus.map_or(page, |i| Element { value: String::new(), ..f.els[i].clone() }));
+        }
         if self.focus_from.is_some_and(|t| std::time::Instant::now() < t) {
             return None;
         }
@@ -388,6 +613,9 @@ impl Desktop for FakeDesktop {
         self.default_button.clone().into_iter().collect()
     }
     fn focused_value(&mut self) -> Option<String> {
+        if let Some(f) = &self.form {
+            return f.focus.map(|i| f.els[i].value.clone());
+        }
         if self.ax_deaf {
             return Some(String::new());
         }
@@ -404,6 +632,10 @@ impl Desktop for FakeDesktop {
         self.clicks.push((x, y));
         self.clicked_at.get_or_insert_with(std::time::Instant::now);
         self.cursor = Some((x, y));
+        self.deck_click(x as f64, y as f64);
+        if let Some(f) = &mut self.form {
+            f.press(x as f64, y as f64);
+        }
         self.changed();
         Ok(())
     }
@@ -478,6 +710,9 @@ impl Desktop for FakeDesktop {
     fn type_text(&mut self, text: &str) -> Result<()> {
         self.gate(crate::guard::To::Keys)?;
         self.typed.push(text.into());
+        if let Some(f) = &mut self.form {
+            f.write(text);
+        }
         if let Some(f) = &mut self.field {
             if std::mem::take(&mut self.selected) {
                 f.clear();
@@ -498,6 +733,13 @@ impl Desktop for FakeDesktop {
     fn key(&mut self, combo: &str) -> Result<()> {
         self.gate(crate::guard::To::Keys)?;
         self.keys.push(combo.into());
+        if let Some(f) = &mut self.form {
+            match combo {
+                "escape" => f.open = None,
+                "cmd+a" => f.selected = true,
+                _ => {}
+            }
+        }
         if combo == "backspace" {
             for t in [self.field.as_mut(), self.document.as_mut()].into_iter().flatten() {
                 t.pop();
@@ -524,12 +766,20 @@ impl Desktop for FakeDesktop {
             return Ok(false);
         }
         self.ax_presses.push((x as i32, y as i32));
+        self.deck_click(x, y);
+        if let Some(f) = &mut self.form {
+            f.press(x, y);
+        }
         self.changed();
         Ok(true)
     }
     fn ax_insert(&mut self, text: &str) -> Result<bool> {
         self.gate(crate::guard::To::Keys)?;
         self.ax_inserted.push(text.into());
+        if let Some(f) = &mut self.form {
+            f.write(text);
+            return Ok(true);
+        }
         if self.ax_deaf {
             return Ok(true);
         }
