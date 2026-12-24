@@ -409,17 +409,32 @@ pub struct CliSession {
     turn: usize,
     /// The longest an answer has taken in this conversation; None before the first.
     slowest: Option<Duration>,
+    /// Whether a silence before the first answer is cut short.
+    quick: bool,
 }
+
+/// A first answer takes 3 s in the middle and 5 s at the slow end with the
+/// models that `quick` stands for; one that takes this long hardly ever comes.
+const FIRST_PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 15 });
 
 /// No silence shorter than this is taken for a lost answer.
 const LEAST_PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 12 });
 
 /// How long to wait for an answer. A CLI now and then goes silent for good,
 /// in a conversation that answered within seconds until then: that shows
-/// long before `limit`. A conversation without an answer yet, a new one
-/// after such a silence too, gets all of `limit`.
-fn patience(slowest: Option<Duration>, limit: Duration) -> Duration {
-    slowest.map_or(limit, |s| (s * 4).max(LEAST_PATIENCE).min(limit))
+/// long before `limit`. One without an answer yet gets `FIRST_PATIENCE` when
+/// it is `quick`, else all of `limit`.
+fn patience(slowest: Option<Duration>, quick: bool, limit: Duration) -> Duration {
+    match slowest {
+        Some(s) => (s * 4).max(LEAST_PATIENCE).min(limit),
+        None if quick => FIRST_PATIENCE.min(limit),
+        None => limit,
+    }
+}
+
+/// The models whose first answers were measured. Others may need longer.
+fn answers_quickly(kind: Kind, model: Option<&str>) -> bool {
+    matches!(kind, Kind::Claude) && model.unwrap_or(CLAUDE_DEFAULT).contains("sonnet")
 }
 
 impl CliSession {
@@ -447,6 +462,7 @@ impl CliSession {
             pending: Vec::new(),
             turn: 0,
             slowest: None,
+            quick: true,
         }
     }
 
@@ -487,6 +503,7 @@ impl CliSession {
         let (tx, rx) = channel();
         let next_id = Arc::new(Mutex::new(1u64));
         let exact = Arc::new(Mutex::new(String::new()));
+        let quick = answers_quickly(kind, model.as_deref());
         let mut s = Self {
             kind,
             child,
@@ -503,6 +520,7 @@ impl CliSession {
             pending: Vec::new(),
             turn: 0,
             slowest: None,
+            quick,
         };
         match kind {
             Kind::Claude => {
@@ -748,7 +766,7 @@ impl Session for CliSession {
             return Ok(vec![Event::Closed]);
         }
         let start = Instant::now();
-        let limit = patience(self.slowest, limit);
+        let limit = patience(self.slowest, self.quick, limit);
         let text = loop {
             if cancel() {
                 return Ok(vec![Event::Interrupted]);
@@ -784,6 +802,10 @@ impl Session for CliSession {
         None
     }
 
+    fn take_your_time(&mut self) {
+        self.quick = false;
+    }
+
     fn close(mut self: Box<Self>) {
         let _ = self.child.kill();
         let _ = self.child.wait();
@@ -811,10 +833,30 @@ mod tests {
     #[test]
     fn a_silence_is_cut_short_only_after_quick_answers() {
         let s = Duration::from_secs;
-        assert_eq!(patience(None, s(45)), s(45), "the first answer gets all the time");
-        assert_eq!(patience(Some(Duration::from_millis(1)), s(45)), LEAST_PATIENCE);
-        assert_eq!(patience(Some(s(6)), s(45)), s(24), "a slower model gets more");
-        assert_eq!(patience(Some(s(30)), s(45)), s(45));
+        assert_eq!(patience(None, false, s(45)), s(45), "a first answer gets all the time");
+        assert_eq!(patience(None, true, s(45)), FIRST_PATIENCE, "unless the model is known to be quick");
+        assert_eq!(patience(Some(Duration::from_millis(1)), true, s(45)), LEAST_PATIENCE);
+        assert_eq!(patience(Some(s(6)), true, s(45)), s(24), "a slower model gets more");
+        assert_eq!(patience(Some(s(30)), true, s(45)), s(45));
+    }
+
+    #[test]
+    fn only_a_measured_model_is_hurried_and_only_once() {
+        assert!(answers_quickly(Kind::Claude, None));
+        assert!(answers_quickly(Kind::Claude, Some("claude-sonnet-5-5")));
+        assert!(!answers_quickly(Kind::Claude, Some("opus")));
+        assert!(!answers_quickly(Kind::Codex, None));
+        let slow = r#"read a; sleep 2; echo '{"type":"assistant","message":{"content":[{"type":"text","text":"{\"say\":\"hello\",\"calls\":[]}"}]}}'; echo '{"type":"result","is_error":false,"result":""}'; sleep 5"#;
+        let wait = |renewed: bool| {
+            let mut c = CliSession::scripted(slow);
+            if renewed {
+                c.take_your_time();
+            }
+            c.send_turn("hi").unwrap();
+            c.next_events(Duration::from_secs(45), &|| false).map(|e| format!("{e:?}")).map_err(|e| format!("{e:#}"))
+        };
+        assert!(wait(false).unwrap_err().contains("sent nothing"));
+        assert!(wait(true).unwrap().contains("hello"), "the one after a silence is not cut short");
     }
 
     #[test]
