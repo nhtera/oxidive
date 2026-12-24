@@ -737,6 +737,40 @@ fn the_same_action_three_times_with_nothing_changing_ends_the_run() {
     assert!(matches!(r.outcome, Outcome::NeedsYou));
 }
 
+/// A document in TextEdit with the cursor at its very end.
+fn text_document(holds: &str) -> FakeDesktop {
+    let mut d = FakeDesktop::new();
+    (d.front, d.focused_role) = ("TextEdit".into(), "AXTextArea".into());
+    d.elements = vec![Element { role: "AXTextArea".into(), name: holds.trim().into(), x: 200.0, y: 200.0, w: 500.0, h: 300.0, ..Default::default() }];
+    d.document = Some(holds.into());
+    d
+}
+
+/// An arrow moves the cursor in a text, which hardly shows on the screen: it
+/// is not a tile that cannot go that way, and the next one is pressed too.
+#[test]
+fn an_arrow_in_a_text_is_no_move_of_a_game() {
+    let mut d = text_document("milk\nbread");
+    d.static_screen = true;
+    let (_, ev, _) = run(vec![calls(&[("key", json!({"combo": "left"}))]), calls(&[("key", json!({"combo": "left"}))]), calls(&[("done", json!({"summary": "ok"}))])], Mode::Act, &mut d, nothing);
+    assert_eq!(d.keys, ["left", "left"]);
+    assert!(!ev.iter().any(|e| matches!(e, Event::Step { entry } if entry["result"]["note"].as_str().is_some_and(|n| n.contains("tiles")))), "{ev:?}");
+}
+
+/// With no text in focus an arrow is a move: one that changed nothing is told,
+/// and the next moves are told what is left.
+#[test]
+fn an_arrow_on_a_board_still_counts_as_a_move() {
+    for role in ["AXWebArea", "AXGroup", "AXWindow"] {
+        let mut d = text_document("a board");
+        (d.front, d.focused_role) = ("Google Chrome".into(), role.into());
+        d.elements[0].role = role.into();
+        d.static_screen = true;
+        let (_, ev, _) = run(vec![calls(&[("key", json!({"combo": "left"}))]), calls(&[("done", json!({"summary": "ok"}))])], Mode::Act, &mut d, nothing);
+        assert!(ev.iter().any(|e| matches!(e, Event::Step { entry } if entry["result"]["note"].as_str().is_some_and(|n| n.contains("tiles")))), "{role}: {ev:?}");
+    }
+}
+
 #[test]
 fn undo_takes_out_only_the_last_tasks_words() {
     let mut d = FakeDesktop::new();
@@ -2268,6 +2302,32 @@ fn return_in_a_browser_that_does_not_say_what_has_the_focus_waits_then_asks() {
         let asked: Vec<&str> = ev.iter().filter_map(|e| if let Event::Hold { text, .. } = e { Some(text.as_str()) } else { None }).collect();
         assert_eq!(asked, want, "{late} ms, {button}");
         assert_eq!(d.keys.is_empty(), !want.is_empty(), "{late} ms, {button}: {:?}", d.keys);
+    }
+}
+
+/// A click whose arguments came one level too deep is made, and is checked as
+/// any other: the same card for a risky button. Other shapes run as they came.
+#[test]
+fn a_click_wrapped_in_args_is_the_click_inside_with_the_same_checks() {
+    let go = |args: Value, name: &str| {
+        let mut d = FakeDesktop::new();
+        d.elements = vec![Element { role: "AXButton".into(), name: name.into(), x: 500.0, y: 400.0, w: 80.0, h: 24.0, ..Default::default() }];
+        let mut c = cfg(Mode::Act);
+        c.hands_free = true;
+        c.bypass = true;
+        let (_, ev, _) = run_cfg(vec![calls(&[("click", args)]), calls(&[("done", json!({"summary": "ok"}))]), calls(&[("done", json!({"summary": "ok"}))])], c, &mut d, |e, ctl| if matches!(e, Event::Hold { .. }) { ctl.answer_hold(false) });
+        (ev.iter().filter(|e| matches!(e, Event::Hold { .. })).count(), d.clicks.len() + d.ax_presses.len())
+    };
+    for name in ["Passes", "Pay now", "Delete", "Thanh toán"] {
+        for plain in [json!({"label": name}), json!({"label": name, "x": 540, "y": 686, "saw": "a list"})] {
+            let want = go(plain.clone(), name);
+            assert_eq!(want, if name == "Passes" { (0, 1) } else { (1, 0) }, "{plain}");
+            assert_eq!(go(json!({"args": plain}), name), want, "{name}");
+            assert_eq!(go(json!({"args": plain, "name": "click"}), name), want, "{name}, named");
+        }
+    }
+    for odd in [json!({"args": {"label": "Passes", "path": "x"}}), json!({"args": {}}), json!({"args": "Passes"}), json!({"args": {"args": {"label": "Passes"}}}), json!({"args": {"label": "Passes"}, "times": 2}), json!({"args": {"label": "Passes"}, "name": "key"}), json!({"args": {"label": "Passes"}, "name": "click", "times": 2})] {
+        assert_eq!(go(odd.clone(), "Passes").1, 0, "{odd}");
     }
 }
 

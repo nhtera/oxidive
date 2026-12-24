@@ -1,0 +1,23 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// Deploy from a Mac signed in with `wrangler login`, with no API token:
+//   site/deploy/deploy-local.sh
+// It ships the checked build output of `npm run build:site` (the 404-only
+// Worker and the prerendered pages with their _headers), the same files the
+// CI deploy job ships with the cf CLI.
+{
+  "name": "oxidive-site",
+  "account_id": "35425e6dca675c285d25ec400cb2d32c",
+  "compatibility_date": "2026-10-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "main": "../.cloudflare/output/v1/workers/default/bundle/index.js",
+  "assets": {
+    "directory": "../.cloudflare/output/v1/workers/default/assets",
+    "binding": "ASSETS",
+    "html_handling": "drop-trailing-slash"
+  },
+  // Wrangler creates the DNS record and certificate for the custom domain.
+  "routes": [{ "pattern": "oxidive.erai.dev", "custom_domain": true }],
+  "workers_dev": false,
+  "observability": { "enabled": false }
+}

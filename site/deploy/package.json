@@ -1,0 +1,14 @@
+{
+  "name": "oxidive-site-deploy",
+  "private": true,
+  "description": "The deploy job's only install: the pinned cf CLI. It ships the build job's checked artifact; no project code is installed where the token is.",
+  "dependencies": {
+    "cf": "1.2.0"
+  },
+  "engines": {
+    "node": ">=22.19"
+  },
+  "overrides": {
+    "sharp": "0.35.5"
+  }
+}
