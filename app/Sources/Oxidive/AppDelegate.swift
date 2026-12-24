@@ -78,7 +78,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var phoneListening = false
     private var applyMicrophone: (() -> Void)?
     /// What is being said comes from a phone.
-    private var phoneTurn = false
+    private var phoneTurn: Bool { get { talk.phone } set { talk.phone = newValue } }
+    private let talk = UserTalk()
     /// The words of a phone's turn that ended are still to come.
     private var phoneWords = false
     private var phoneSound = PhoneSound()
@@ -247,7 +248,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         core.start()
         core.send(["cmd": "status"])
-        MacSound.shared.talking = { [weak self] in self?.store.phase == .listening || self?.voice.keyDown == true }
+        talk.atMac = { [weak self] in self?.store.phase == .listening || self?.voice.keyDown == true }
+        talk.phoneWords = { [weak self] in self?.phoneSaid == true && self?.store.voice == .recognising }
+        talk.onPhone = { MacSound.shared.giveWay() }
+        MacSound.shared.talking = { [talk] in talk.now }
         MacSound.shared.onSaid = { [weak self] text in self?.core.send(["cmd": "mac_said", "text": text]) }
         MacSound.shared.watch()
         startPhones()

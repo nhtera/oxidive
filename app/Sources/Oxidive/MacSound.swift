@@ -381,9 +381,7 @@ final class SoundWriter {
     private let queue = DispatchQueue(label: "oxidive.sound.words", qos: .userInitiated)
     private var helper: SpeechHelper?
     private var used = 0
-    private let lock = NSLock()
-    private var task: SFSpeechRecognitionTask?
-    private var gaveWay = false
+    private let turns = SoundTurns()
 
     func write(_ sound: [Int16], _ language: String, _ talking: @escaping () -> Bool, _ done: @escaping (String, String?) -> Void) {
         queue.async { [self] in
@@ -394,7 +392,7 @@ final class SoundWriter {
             for p in pieces {
                 let text: String? = switch way {
                 case .model(let cmd): model(p, cmd)
-                case .mac(let locale): mac(p, locale, talking) ?? mac(p, locale, talking)
+                case .mac(let locale): mac(p, locale, talking)
                 }
                 if let text { words.append(text) } else { lost += 1 }
             }
@@ -416,42 +414,94 @@ final class SoundWriter {
         return nil
     }
 
+    func giveWay() { turns.giveWay() }
+
+    /// Nil when it failed, or the user went on speaking.
+    private func mac(_ pcm: [Int16], _ locale: String, _ talking: @escaping () -> Bool) -> String? {
+        turns.words({ DispatchQueue.main.sync(execute: talking) }) { done in
+            guard let rec = SFSpeechRecognizer(locale: Locale(identifier: locale)), rec.isAvailable, let b = Self.buffer(pcm) else { return nil }
+            rec.queue = OperationQueue()
+            rec.queue.maxConcurrentOperationCount = 1
+            let req = SFSpeechAudioBufferRecognitionRequest()
+            req.requiresOnDeviceRecognition = true
+            req.shouldReportPartialResults = false
+            req.addsPunctuation = true
+            var said = SaidParts()
+            let t = rec.recognitionTask(with: req) { r, e in
+                if let r {
+                    said.add(r.bestTranscription.formattedString)
+                    if r.isFinal { done(said.text) }
+                } else if let e {
+                    // 1110: no speech in it, or none after the last pause.
+                    done((e as NSError).code == 1110 ? said.text : nil)
+                }
+            }
+            req.append(b)
+            req.endAudio()
+            // The recognizer has to live as long as its task.
+            return { withExtendedLifetime(rec) { t.cancel() } }
+        }
+    }
+}
+
+/// macOS recognizes one speech at a time, and the user's own comes first: the
+/// Mac's sound breaks off when they begin, waits, and is then begun again.
+final class SoundTurns {
+    private let lock = NSLock()
+    private var stop: (() -> Void)?
+    private var gaveWay = false
+    /// How long it waits for the user each time, in steps of so many seconds.
+    var step = 0.25, steps = 40
+
+    /// The user begins to speak.
     func giveWay() {
         lock.lock(); defer { lock.unlock() }
-        guard let t = task else { return }
+        guard let stop else { return }
         gaveWay = true
-        t.cancel()
+        stop()
     }
 
-    /// Nil when it failed, or the user began to speak.
-    private func mac(_ pcm: [Int16], _ locale: String, _ talking: @escaping () -> Bool) -> String? {
-        for _ in 0..<40 where DispatchQueue.main.sync(execute: talking) { Thread.sleep(forTimeInterval: 0.25) }
-        guard let rec = SFSpeechRecognizer(locale: Locale(identifier: locale)), rec.isAvailable, let b = Self.buffer(pcm) else { return nil }
-        rec.queue = OperationQueue()
-        rec.queue.maxConcurrentOperationCount = 1
-        let req = SFSpeechAudioBufferRecognitionRequest()
-        req.requiresOnDeviceRecognition = true
-        req.shouldReportPartialResults = false
-        req.addsPunctuation = true
-        let over = DispatchSemaphore(value: 0)
-        var text: String?, said = SaidParts()
-        let t = rec.recognitionTask(with: req) { r, e in
-            if let r {
-                said.add(r.bestTranscription.formattedString)
-                if r.isFinal { text = said.text; over.signal() }
-            } else if let e {
-                // 1110: no speech in it, or none after the last pause.
-                if (e as NSError).code == 1110 { text = said.text }
-                over.signal()
+    /// `start` begins to recognize, tells the words once, and returns how to
+    /// break it off; nil when it cannot begin. Not on the main thread.
+    func words(_ talking: () -> Bool, _ start: (@escaping (String?) -> Void) -> (() -> Void)?) -> String? {
+        for _ in 0..<2 {
+            var left = steps
+            while talking() {
+                // Never into the middle of what the user says.
+                if left == 0 { return nil }
+                left -= 1
+                Thread.sleep(forTimeInterval: step)
             }
+            if let t = once(talking, start) { return t }
         }
-        lock.lock(); task = t; gaveWay = false; lock.unlock()
-        req.append(b)
-        req.endAudio()
-        if over.wait(timeout: .now() + 20) == .timedOut { t.cancel() }
-        lock.lock(); defer { task = nil; lock.unlock() }
-        return gaveWay ? nil : text
+        return nil
     }
+
+    private func once(_ talking: () -> Bool, _ start: (@escaping (String?) -> Void) -> (() -> Void)?) -> String? {
+        let over = DispatchSemaphore(value: 0), told = NSLock()
+        var text: String?, first = true
+        guard let end = start({ t in
+            told.withLock { if first { (text, first) = (t, false) } }
+            over.signal()
+        }) else { return nil }
+        lock.withLock { (stop, gaveWay) = (end, false) }
+        // They may have begun in just this moment.
+        if talking() { giveWay() }
+        if over.wait(timeout: .now() + 20) == .timedOut { end() }
+        let away = lock.withLock { stop = nil; return gaveWay }
+        return away ? nil : told.withLock { text }
+    }
+}
+
+/// Whether the user is speaking to Oxidive, at this Mac or into a phone. Main thread.
+final class UserTalk {
+    var atMac: () -> Bool = { false }
+    /// The words of a phone's turn are still being made out.
+    var phoneWords: () -> Bool = { false }
+    /// A phone's turn begins.
+    var onPhone: () -> Void = {}
+    var phone = false { didSet { if phone, !oldValue { onPhone() } } }
+    var now: Bool { atMac() || phone || phoneWords() }
 }
 
 /// The on-device speech model as a helper process (`stt/`): a file of sound
