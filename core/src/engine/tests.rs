@@ -3110,6 +3110,40 @@ fn the_same_right_click_on_questions_that_look_alike_is_not_stuck() {
 }
 
 #[test]
+fn a_done_before_a_countdown_of_the_request_ends_is_sent_back_once() {
+    let go = |says: &str, turns: Vec<Turn>| {
+        let mut d = FakeDesktop::new();
+        d.static_screen = true;
+        d.countdown = Some((Element { role: "AXStaticText".into(), name: says.into(), x: 700.0, y: 60.0, w: 200.0, h: 24.0, ..Default::default() }, 90.0, Instant::now()));
+        let mut c = cfg(Mode::Act);
+        c.task = "Give each open shop a pass before the van leaves".into();
+        run_cfg(turns, c, &mut d, nothing)
+    };
+    let wait = || calls(&[("wait", json!({"seconds": 3}))]);
+    let done = || calls(&[("done", json!({"summary": "The baker has a pass"}))]);
+    // Waits and ends, or ends anyway: sent back once, also when it names a
+    // text that Oxidive can check.
+    let checked = calls(&[("done", json!({"summary": "The baker has a pass", "check_label": "Wi-Fi", "expect": "Wi-Fi"}))]);
+    for (turns, looks) in [(vec![wait(), done(), wait(), done()], 4), (vec![wait(), done(), done()], 3), (vec![wait(), checked, done()], 3)] {
+        let (r, _, got) = go("Van leaves in", turns);
+        let text = format!("{got:?}");
+        assert_eq!((r.outcome, r.looks as usize, text.matches("still runs, with about").count()), (Outcome::Done, looks, 1), "{} {text}", r.summary);
+    }
+    // Done at the first look: the countdown is read once more then.
+    let mut d = FakeDesktop::new();
+    d.countdown = Some((Element { role: "AXStaticText".into(), name: "Van leaves in".into(), x: 700.0, y: 60.0, w: 200.0, h: 24.0, ..Default::default() }, 90.0, Instant::now()));
+    let mut c = cfg(Mode::Act);
+    c.task = "Give each open shop a pass before the van leaves".into();
+    let first = calls(&[("read_text", json!({"label": "Wi-Fi"})), ("done", json!({"summary": "The baker has a pass"}))]);
+    let (_, _, got) = run_cfg(vec![first, done(), done()], c, &mut d, |e, _| if matches!(e, Event::Step { entry } if entry["action"] == "read_text") { std::thread::sleep(Duration::from_millis(1300)) });
+    let text = format!("{got:?}");
+    assert!(text.contains("still runs, with about") && !text.contains("check the new screenshot first"), "{text}");
+    // An advert's countdown adds no look.
+    let (r, _, got) = go("Flash sale, ends in", vec![wait(), done()]);
+    assert_eq!((r.outcome, r.looks), (Outcome::Done, 2), "{got:?}");
+}
+
+#[test]
 fn a_wait_with_seconds_lasts_until_something_changes() {
     let waits = |s: u64| vec![calls(&[("wait", json!({"seconds": s}))]), calls(&[("done", json!({"summary": "ok"}))]), calls(&[("done", json!({"summary": "ok"}))])];
     let result = |ev: &[Event]| ev.iter().find_map(|e| if let Event::Step { entry } = e && entry["action"] == "wait" { Some(entry["result"].clone()) } else { None }).unwrap();

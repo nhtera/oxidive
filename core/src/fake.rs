@@ -59,6 +59,9 @@ pub struct FakeDesktop {
     /// Texts that show by themselves, from and until (ms from the start of
     /// the watching), for a desktop that can be watched.
     pub passing: Option<Vec<(u64, u64, String)>>,
+    /// A countdown on the page: its words, where it stands, the seconds it
+    /// starts with, and since when it runs.
+    pub countdown: Option<(Element, f64, std::time::Instant)>,
     pub deck: Option<Deck>,
     /// The pretend home folder of the files tool. Without one a pretend
     /// desktop (a test, `run --fake`) has no files: never the user's.
@@ -179,6 +182,7 @@ impl FakeDesktop {
         let el = |role: &str, name: &str, x: f64, y: f64| Element { role: role.into(), name: name.into(), x, y, w: 120.0, h: 30.0, ..Default::default() };
         Self {
             passing: None,
+            countdown: None,
             deck: None,
             shot: None,
             pixels: 1,
@@ -372,7 +376,12 @@ impl Desktop for FakeDesktop {
         {
             self.elements = e;
         }
-        self.elements.clone()
+        let mut all = self.elements.clone();
+        if let Some((e, from, since)) = &self.countdown {
+            let left = (from - since.elapsed().as_secs_f64()).max(0.0).ceil();
+            all.push(Element { name: format!("{} {left}", e.name), ..e.clone() });
+        }
+        all
     }
     fn files_root(&mut self) -> Option<std::path::PathBuf> {
         self.home.clone()

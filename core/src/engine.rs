@@ -505,6 +505,9 @@ struct Run<'a> {
     /// The label of the last click (idea H: it is no evidence of done).
     last_click: String,
     weak_done_asked: bool,
+    /// Countdowns on the screen, and whether a done was sent back for one.
+    running: crate::running::Running,
+    running_told: bool,
     /// The last key was Return and nothing on screen changed: a page that
     /// searches only with its button. A done right after goes back once.
     return_noop: bool,
@@ -3154,6 +3157,7 @@ impl Run<'_> {
                 let mut seen = false;
                 loop {
                     let els = self.d.elements();
+                    self.running.look(Instant::now(), &els);
                     if words_shown(&els) != known {
                         self.cached = els;
                         seen = true;
@@ -3191,6 +3195,28 @@ impl Run<'_> {
                 let summary = a["summary"].as_str().unwrap_or("").to_string();
                 if mode == Mode::Act && self.answered_late() {
                     return Ok(Next::Failed(json!({"ok": false, "error": "not yet: the screen has changed since you last looked. Look again, then call done and say what it shows now. Do not press the button again."})));
+                }
+                // A countdown that the request speaks of still runs. Whether
+                // more can come before it ends is the planner's to say: it
+                // looks once more, and waits or ends as it sees fit.
+                // Read again now: a task done after one look has seen it once.
+                if mode == Mode::Act && !self.running_told {
+                    for _ in 0..4 {
+                        let els = self.d.elements();
+                        self.running.look(Instant::now(), &els);
+                        if !self.running.unsure(Instant::now(), &self.cfg.task) || self.ctl.stopped() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(400));
+                    }
+                }
+                if mode == Mode::Act
+                    && !self.running_told
+                    && let Some((what, left)) = self.running.matters(Instant::now(), &self.cfg.task)
+                {
+                    self.running_told = true;
+                    entry["still_running"] = json!({"text": what, "seconds_left": left});
+                    return Ok(Next::Failed(json!({"ok": false, "error": format!("not finished yet: a countdown that seems to belong to this request still runs, with about {left} seconds left (it read: {what}). What the user asked about may still change before it ends. If so, go to where those changes show, call wait with seconds (it ends sooner when something shows or changes), deal with what came, and go on until the countdown is over. If nothing more can come, call done again and say plainly in the summary that it is still running.")})));
                 }
                 // NOCA's evidence-gated completion: one {label, expect} per
                 // part of the request, each read back by Oxidive. All of
@@ -4199,6 +4225,9 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
                     ctx["earlier_screens_note"] = json!(EARLIER);
                 }
             }
+        }
+        if self.cfg.mode == Mode::Act && !self.game {
+            self.running.look(Instant::now(), &self.cached);
         }
         self.watch_on(texts);
         let between = self.ctl.take_between();
@@ -5775,6 +5804,8 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         last_field: None,
         last_click: String::new(),
         weak_done_asked: false,
+        running: Default::default(),
+        running_told: false,
         rows: Vec::new(),
         opening: false,
         return_noop: false,

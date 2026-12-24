@@ -8,6 +8,7 @@
 - A page that tells macOS nothing about its contents is worked from the picture. There a button that may send, delete, order or pay is pressed only after you said yes; when "never ask" is on, that button is left to you and named at the end. Oxidive does not call such a task done when the page has not confirmed it.
 - With Claude Code, clicks by place on a wide screen land higher up no more: it now gets the picture on a square. On a page where only the picture shows the buttons, 6 of 6 clicks hit, before 0 of 6. Other planners get the same picture as before.
 - Known limit: a button that is only drawn, on a page that does tell some of its other contents, is still not clicked: Oxidive says that it can't find it.
+- When a planner calls a task done while a countdown that the request speaks of still runs, Oxidive sends it back once, with the seconds that are left. Oxidive knows a countdown by its number, which falls by one a second, also when another page covers it. The planner then waits for what may still come, or ends the task all the same: it can still end too early. Such a task can take as long as the countdown, up to ten minutes. This covers countdowns only, not loading bars or a "pending" text. Clocks, videos and adverts are not waited for.
 - A garbled or empty action from a planner does nothing and is asked for again. Five empty ones in a row end the task as not finished.
 - A planner conversation that goes silent is connected again sooner.
 - "Dùng" (use) with its accent is no longer taken for "dừng" (stop).

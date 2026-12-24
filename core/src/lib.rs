@@ -35,6 +35,7 @@ pub mod pointer;
 pub mod protocol;
 pub mod recent;
 pub mod record;
+pub mod running;
 pub mod reflex;
 pub mod runner;
 pub mod redact;
