@@ -35,6 +35,8 @@ pub enum Refused {
     Dialog(String),
     /// The game's window is no longer the one in front.
     LeftGame(String),
+    /// An "I'm not a robot" check: the user answers it, always.
+    Robot,
     /// Outside the only window this copy may touch.
     Outside(String),
 }
@@ -75,6 +77,7 @@ impl Guard {
     fn no(&mut self, r: Refused) -> Result<()> {
         let e = match &r {
             Refused::Dialog(a) => anyhow!("not sent: a macOS dialog ({a}) is on the screen, and only the user answers it"),
+            Refused::Robot => anyhow!("not sent: this checks that a person is there, and only the user answers it"),
             Refused::LeftGame(a) => anyhow!("not sent: the game is no longer in front ({a} is)"),
             Refused::Outside(a) => anyhow!("not sent: this test copy may act only on its test window, and {a} would get it"),
         };
@@ -101,6 +104,11 @@ impl Guard {
             return self.no(Refused::LeftGame(r.app.clone()));
         }
         Ok(())
+    }
+
+    /// Never sent, whatever the settings say.
+    pub fn robot(&mut self) -> Result<()> {
+        self.no(Refused::Robot)
     }
 
     /// What a test copy may use at all: only what goes through `check`, or

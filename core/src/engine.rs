@@ -1614,9 +1614,37 @@ impl Run<'_> {
                 self.state(State::Acting, self.tell("macOS đang hỏi bạn một điều: bạn trả lời nhé", "macOS is asking you something: please answer it"));
                 Next::Failed(json!({"ok": false, "error": format!("not done: a macOS dialog ({who}) is on the screen, and only the user answers it. Call ask_user and ask them to answer it, then go on")}))
             }
+            Some(crate::guard::Refused::Robot) => self.robot_card(),
             Some(crate::guard::Refused::LeftGame(who)) => Next::Failed(json!({"ok": false, "error": format!("play stopped: {who} came to the front, not the game's window. The keys are up")})),
             Some(crate::guard::Refused::Outside(who)) => Next::End(Outcome::Stopped, format!("Stopped: this test copy may act only on its test window ({who})")),
         })
+    }
+
+    /// An "I'm not a robot" check: the user answers it, and the task goes on.
+    fn robot_card(&mut self) -> Next {
+        let q = self.tell("Trang này muốn biết bạn không phải là robot, bạn tự trả lời phần đó rồi báo tôi làm tiếp nhé.", "This page wants to know that you are not a robot, so please answer that part yourself and then let me go on.");
+        match self.wait_card("needs_you", &q, [-1.0, -1.0, 0.0, 0.0]) {
+            None => Next::End(Outcome::Stopped, "Stopped".into()),
+            Some(false) => Next::End(Outcome::NeedsYou, q),
+            Some(true) => {
+                // The user had the mouse: forget where we left it.
+                self.pointer = None;
+                let reply = self.added(&q).join(" ");
+                let mut r = json!({"ok": true, "done_by_user": true, "note": "nothing was pressed: only the user answers a check that a person is there. They say they did; look at the new screenshot before going on"});
+                if !reply.is_empty() {
+                    r["user_says"] = json!(reply);
+                }
+                Next::Ok(r)
+            }
+        }
+    }
+
+    /// Hand such a check over before anything else is asked about it.
+    fn is_robot_check(&mut self) -> Next {
+        if let Some(g) = self.d.guard() {
+            let _ = g.robot();
+        }
+        Next::Failed(json!({"ok": false}))
     }
 
     /// A call that lost its arguments on the way, for a tool that needs some:
@@ -1637,6 +1665,7 @@ impl Run<'_> {
         if call.name == "type_text" && a_label(&call.args).is_some() {
             let click = FnCall { id: call.id.clone(), name: "click".into(), args: json!({"label": call.args["label"], "x": call.args["x"], "y": call.args["y"], "for_typing": true}) };
             match self.execute(&click, think_ms)? {
+                Next::Ok(r) if r["done_by_user"] == true && self.cfg.mode == Mode::Act => return Ok(Next::Ok(r)),
                 Next::Ok(_) => {}
                 other => return Ok(other),
             }
@@ -2132,6 +2161,10 @@ impl Run<'_> {
                 let (x, y, what, how, verified, el) = match r {
                     Resolved::Refuse { there } => {
                         entry["refused"] = json!(there);
+                        let at = self.d.around(aim.0, aim.1);
+                        if mode == Mode::Act && self.d.no_robot_check(&at, false).is_err() {
+                            return Ok(self.is_robot_check());
+                        }
                         let hint = nearby_names(&all, aim, 15);
                         return Ok(self.refuse(
                             &label,
@@ -2221,6 +2254,10 @@ impl Run<'_> {
                     None => (String::new(), String::new(), [x - 12.0, y - 12.0, 24.0, 24.0]),
                 };
                 let shown = safety::short(if name.is_empty() { &label } else { &name });
+                // The planner's own words count too, on a page that names nothing.
+                if mode == Mode::Act && !matches!(role.as_str(), "AXLink" | "AXHeading") && (safety::says_not_a_robot(&name) || safety::says_not_a_robot(&label) && role.is_empty() || a["says"].as_str().is_some_and(safety::says_not_a_robot)) {
+                    return Ok(self.is_robot_check());
+                }
                 let mut verdict = safety::click_verdict(&label, &name, &role, verified, self.cfg.strict);
                 if self.cfg.confirm_all && verdict == Verdict::Free {
                     verdict = Verdict::Hold(format!("Click “{shown}”"));
@@ -2250,6 +2287,13 @@ impl Run<'_> {
                 }
                 if verdict == Verdict::Free && mode == Mode::Act && (safety::plain_commit(&label) || safety::plain_commit(&name)) && self.risky_click(&shown, (x, y), &all, entry) {
                     verdict = Verdict::Hold(format!("Click “{shown}”"));
+                }
+                // No question about a press that will not happen.
+                if mode == Mode::Act && verdict != Verdict::Free {
+                    let at = self.d.around(x, y);
+                    if self.d.no_robot_check(&at, false).is_err() {
+                        return Ok(self.is_robot_check());
+                    }
                 }
                 if let Verdict::Refuse(why) = &verdict {
                     return Ok(self.refuse(&label, format!("I won't click {shown}: {why}"), format!("not clicked: {why}")));

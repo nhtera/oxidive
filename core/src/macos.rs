@@ -79,7 +79,7 @@ impl MacDesktop {
     /// A mouse button at the point the pointer is at, after one more look at
     /// what is there: the move took a moment.
     fn button(&mut self, b: Button, d: Direction, x: i32, y: i32) -> Result<()> {
-        self.gate(To::Point(x as f64, y as f64))?;
+        self.gate_press(x as f64, y as f64)?;
         self.enigo.button(b, d).map_err(|e| anyhow!("{e}"))
     }
 }
@@ -311,6 +311,36 @@ impl Desktop for MacDesktop {
             let app = front_app_element().ok()?;
             let el = copy_attr(app.as_CFTypeRef() as AXUIElementRef, "AXFocusedUIElement")?;
             Some(describe(el.as_CFTypeRef() as AXUIElementRef))
+        }
+    }
+
+    fn around(&mut self, x: f64, y: f64) -> Vec<Element> {
+        unsafe {
+            if !AXIsProcessTrusted() {
+                return Vec::new();
+            }
+            let sys = CFType::wrap_under_create_rule(AXUIElementCreateSystemWide() as CFTypeRef);
+            let mut out: AXUIElementRef = std::ptr::null_mut();
+            if AXUIElementCopyElementAtPosition(sys.as_CFTypeRef() as AXUIElementRef, x as f32, y as f32, &mut out) != kAXErrorSuccess || out.is_null() {
+                return Vec::new();
+            }
+            with_parents(CFType::wrap_under_create_rule(out as CFTypeRef))
+        }
+    }
+
+    fn around_focus(&mut self) -> Vec<Element> {
+        unsafe {
+            if !AXIsProcessTrusted() {
+                return Vec::new();
+            }
+            let Ok(app) = front_app_element() else { return Vec::new() };
+            let Some(e) = copy_attr(app.as_CFTypeRef() as AXUIElementRef, "AXFocusedUIElement") else { return Vec::new() };
+            // The page itself or a drawing on it holds no such box: a game's
+            // keys go there, many a second.
+            if matches!(string_attr(e.as_CFTypeRef() as AXUIElementRef, "AXRole").as_str(), "AXWebArea" | "AXCanvas" | "AXImage" | "AXWindow") {
+                return Vec::new();
+            }
+            with_parents(e)
         }
     }
 
@@ -569,6 +599,7 @@ impl Desktop for MacDesktop {
     fn type_text(&mut self, text: &str) -> Result<()> {
         // A few words at a time, with a look before each: a dialog that opens
         // in the middle of a long text gets none of the rest.
+        self.gate_text()?;
         for part in pieces(text) {
             self.gate(To::Keys)?;
             // enigo types an invisible U+200B before a line end or tab that
@@ -638,7 +669,7 @@ impl Desktop for MacDesktop {
     }
 
     fn set_value(&mut self, x: f64, y: f64, value: f64) -> Result<Option<f64>> {
-        self.gate(To::Point(x, y))?;
+        self.gate_press(x, y)?;
         unsafe {
             let sys = CFType::wrap_under_create_rule(AXUIElementCreateSystemWide() as CFTypeRef);
             let mut hit: AXUIElementRef = std::ptr::null_mut();
@@ -820,7 +851,7 @@ impl Desktop for MacDesktop {
     }
 
     fn ax_press(&mut self, x: f64, y: f64) -> Result<bool> {
-        self.gate(To::Point(x, y))?;
+        self.gate_press(x, y)?;
         unsafe {
             let sys = CFType::wrap_under_create_rule(AXUIElementCreateSystemWide() as CFTypeRef);
             let mut hit: AXUIElementRef = std::ptr::null_mut();
@@ -914,7 +945,7 @@ impl Desktop for MacDesktop {
     }
 
     fn ax_insert(&mut self, text: &str) -> Result<bool> {
-        self.gate(To::Keys)?;
+        self.gate_text()?;
         unsafe {
             let Ok(app) = front_app_element() else { return Ok(false) };
             let Some(f) = copy_attr(app.as_CFTypeRef() as AXUIElementRef, "AXFocusedUIElement") else { return Ok(false) };
@@ -1305,7 +1336,7 @@ impl MacDesktop {
         let main = main.context("no main key")?;
         // Letting go is always allowed.
         if !matches!(hold, Press::Up) {
-            self.gate(To::Keys)?;
+            self.gate_key(combo)?;
         }
         for m in &mods {
             self.enigo.key(*m, Direction::Press).map_err(|e| anyhow!("{e}"))?;
@@ -1662,6 +1693,25 @@ unsafe fn pair_attr(el: AXUIElementRef, name: &str, kind: u32) -> Option<Pair> {
         let mut p = Pair::default();
         AXValueGetValue(v.as_CFTypeRef() as AXValueRef, kind, &mut p as *mut Pair as *mut std::ffi::c_void).then_some(p)
     }
+}
+
+/// An element and what it lies in, up to its window.
+unsafe fn with_parents(el: CFType) -> Vec<Element> {
+    let mut out = Vec::new();
+    let mut at = Some(el);
+    while let Some(e) = at.take().filter(|_| out.len() < 24) {
+        let r = e.as_CFTypeRef() as AXUIElementRef;
+        if is_own(r) {
+            break;
+        }
+        let d = unsafe { describe(r) };
+        if matches!(d.role.as_str(), "AXWindow" | "AXApplication") {
+            break;
+        }
+        out.push(d);
+        at = unsafe { copy_attr(r, "AXParent") };
+    }
+    out
 }
 
 /// Role, best available name, and frame of one element. Never reads the
