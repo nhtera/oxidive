@@ -44,20 +44,19 @@ fn letters(t: &str) -> String {
     t.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect()
 }
 
-/// The item a value means: the one of that name, else the only one that has
-/// it as whole words ("4" for "4 guests").
-fn item<'a>(items: &'a [Element], v: &str) -> Option<&'a Element> {
+/// The items a value may mean: those of that name, else those that have it
+/// as whole words ("4" for "4 guests").
+fn meant(items: &[Element], v: &str) -> Vec<Element> {
     let v = plain(v);
     if v.is_empty() {
-        return None;
+        return Vec::new();
     }
     let words = |t: &str| format!(" {} ", t.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" "));
-    let exact: Vec<&Element> = items.iter().filter(|e| plain(&e.name) == v).collect();
-    let part = || items.iter().filter(|e| !words(&v).trim().is_empty() && words(&plain(&e.name)).contains(&words(&v))).collect::<Vec<_>>();
-    match if exact.is_empty() { part() } else { exact }.as_slice() {
-        [one] => Some(one),
-        _ => None,
+    let exact: Vec<Element> = items.iter().filter(|e| plain(&e.name) == v).cloned().collect();
+    if !exact.is_empty() || words(&v).trim().is_empty() {
+        return exact;
     }
+    items.iter().filter(|e| words(&plain(&e.name)).contains(&words(&v))).cloned().collect()
 }
 
 impl Run<'_> {
@@ -162,9 +161,24 @@ impl Run<'_> {
         if items.is_empty() {
             return Ok(Next::Failed(json!({"ok": false, "error": format!("nothing was typed: “{name}” is a list and takes no text, and its items could not be read. Look at the picture, open it with click and click the item")})));
         }
-        let Some(one) = item(&items, v).cloned() else {
+        // Chrome lists each item twice, the second time at a place where
+        // another one is: what a click there would reach decides.
+        let all = meant(&items, v);
+        let mut there: Vec<Element> = all.iter().filter(|e| self.d.element_at(e.center().0, e.center().1).is_some_and(|h| h.role == e.role && h.name == e.name && (h.y - e.y).abs() < 4.0)).cloned().collect();
+        there.dedup_by(|a, b| same(a, b));
+        let one = match (there.as_slice(), all.as_slice()) {
+            ([one], _) | ([], [one]) => Some(one.clone()),
+            _ => None,
+        };
+        let Some(one) = one else {
             let _ = self.d.key("escape");
-            let names: Vec<String> = items.iter().take(30).map(|e| safety::short(&e.name).to_string()).collect();
+            let mut names: Vec<String> = Vec::new();
+            for e in &items {
+                let n = safety::short(&e.name).to_string();
+                if names.len() < 30 && !names.contains(&n) {
+                    names.push(n);
+                }
+            }
             return Ok(Next::Failed(json!({"ok": false, "error": format!("nothing was typed or chosen: “{name}” is a list, and not exactly one of its items is “{}”", safety::short(v)), "items": names})));
         };
         let (x, y) = grid(&one, self.points);

@@ -218,6 +218,11 @@ impl Form {
     fn at(els: &[Element], x: f64, y: f64) -> Option<usize> {
         els.iter().position(|e| x >= e.x && y >= e.y && x <= e.x + e.w && y <= e.y + e.h)
     }
+    /// Chrome lists every item of an open list a second time, at places
+    /// where another item is.
+    fn ghosts(&self) -> Vec<Element> {
+        self.items().into_iter().map(|e| Element { y: e.y - 56.0, ..e }).collect()
+    }
     /// The controls as a look reads them: a text field does not tell its text.
     fn shown(&self) -> Vec<Element> {
         let bare = |e: &Element| if crate::target::editable(e) { Element { value: String::new(), ..e.clone() } } else { e.clone() };
@@ -475,7 +480,7 @@ impl Desktop for FakeDesktop {
             if !f.history.is_empty() && let Some((i, t)) = f.rewrites.take() {
                 f.els[i].value = t;
             }
-            return f.shown();
+            return f.ghosts().into_iter().chain(f.shown()).collect();
         }
         self.answer_click();
         if self.hold_shown.load(std::sync::atomic::Ordering::SeqCst)
