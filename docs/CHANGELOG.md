@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.12.34, not released yet
+
+- An arrow key in a text is no longer taken for a move in a game. When the cursor moved and the screen hardly changed, the planner was told that "the tiles cannot go that way", and the same arrow could be left out the next time. This got in the way when it corrected its own typing. Arrows in games work as before.
+- A click whose details a planner packs one level too deep is now carried out. It used to be sent back as empty and asked for again. All checks before a click, and the questions to you, stay the same.
+- Tested with real Claude Code: a line added to a list in TextEdit, ten runs each in turn. The saved file was exactly right in 10 of 10 runs, with 0.12.33 in 8 of 10; that is too few runs to say that files come out right more often. The false message came in none of the runs, before in 6. The time was the same, about 19 seconds. Not tested on a real screen: the packed click, and other planners.
+- Known limit: with a file that already ends with an empty line, Oxidive often still types one empty line too many (7 of 10 runs) and then removes it. The file can be saved with it for a few seconds.
+
 ## 0.12.33, 2026-12-24
 
 - Buttons are found more often. Oxidive understands names such as "+" and "×", numbers that a planner sends as text, and names that come without a place; a press on a drawing or a large area lands where it was aimed.
