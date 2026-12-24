@@ -4933,7 +4933,8 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
         self.t.reconnects += 1;
         self.state(State::Thinking, "Reconnecting to the planner");
         let handle = live.handle();
-        let fresh = self.connect(handle.as_deref())?;
+        let mut fresh = self.connect(handle.as_deref())?;
+        fresh.take_your_time();
         let old = std::mem::replace(live, fresh);
         old.close();
         let jpeg = self.look()?;

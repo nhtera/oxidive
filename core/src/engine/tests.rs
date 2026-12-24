@@ -3877,6 +3877,24 @@ fn a_late_answer_of_a_silent_conversation_is_dropped() {
 }
 
 #[test]
+fn a_first_silence_is_cut_short_and_its_late_answer_dropped() {
+    let mut d = FakeDesktop::new();
+    let late = click("Wi-Fi", at(50.0, 60.0));
+    let line = json!({"type": "assistant", "message": {"model": "x", "content": [{"type": "text", "text": json!({"say": "", "calls": [{"name": late.0, "args": late.1}]}).to_string()}]}}).to_string();
+    // Its answer comes just after it was given up.
+    let sh = format!("read a; sleep 1.3; echo '{line}'; echo '{}'; sleep 5", r#"{"type":"result","is_error":false,"result":""}"#);
+    NEXT_SESSION.with(|n| n.replace(Some(Box::new(crate::cli_planner::CliSession::scripted(&sh)))));
+    let script = vec![calls(&[("wait", json!({"seconds": 2}))]), calls(&[click("Wi-Fi", at(50.0, 60.0))]), calls(&[("done", json!({"summary": "ok"}))]), calls(&[("done", json!({"summary": "ok"}))])];
+    let t = Instant::now();
+    let (r, _, got) = run(script, Mode::Act, &mut d, nothing);
+    assert_eq!((r.outcome, r.reconnects), (Outcome::Done, 1), "{}", r.summary);
+    assert!(t.elapsed() < Duration::from_secs(20), "{:?}", t.elapsed());
+    assert_eq!(d.clicks.len() + d.ax_presses.len(), 1, "{:?} {:?}", d.clicks, d.ax_presses);
+    let sent = format!("{got:?}");
+    assert!(sent.contains("The connection was renewed.") && sent.contains(&cfg(Mode::Act).task), "the new one gets the task: {}", &sent[..sent.len().min(600)]);
+}
+
+#[test]
 fn next_pressed_through_new_pages_goes_on_and_through_the_same_ones_ends() {
     let page = |n: usize| {
         let mut e = FakeDesktop::new().elements;
