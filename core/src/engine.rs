@@ -20,6 +20,7 @@ use crate::settle::{Policy, ms, wait_settled_masked};
 use crate::target::{Element, Resolved, match_score, resolve};
 use crate::vision;
 
+mod again;
 mod commit;
 pub mod early;
 mod form;
@@ -431,6 +432,8 @@ impl Totals {
 
 struct Run<'a> {
     cfg: &'a TaskConfig,
+    /// Trial: last time's steps are being repeated, with no planner looking.
+    repeating: bool,
     planner: &'a Planner,
     d: &'a mut dyn Desktop,
     ctl: &'a Control,
@@ -734,6 +737,10 @@ impl Run<'_> {
     /// nothing could check ("confirm_unchecked") always waits for the user,
     /// and so does every hold of a hands-free run.
     fn wait_hold(&mut self, text: &str, r: [f64; 4], sure: bool) -> Option<bool> {
+        // What needs a yes is not repeated: the planner comes to it, and asks.
+        if self.repeating {
+            return Some(false);
+        }
         if self.bypass() {
             // Bypass: recorded, shown in the caption, not asked.
             self.t.held += 1;
@@ -812,6 +819,9 @@ impl Run<'_> {
     }
 
     fn wait_card_paying(&mut self, kind: &str, text: &str, r: [f64; 4], pay: Option<crate::pay::PayInfo>) -> Option<bool> {
+        if self.repeating {
+            return Some(false);
+        }
         self.watch_off();
         self.t.held += 1;
         let _ = self.ctl.take_hold();
@@ -2145,6 +2155,10 @@ impl Run<'_> {
                     }
                     Resolved::Click { x, y, what, how, verified, el } => (x, y, what, how, verified, el),
                 };
+                // Nor by its place on a drawing or a field that has another name.
+                if self.repeating && !(verified && el.as_ref().is_some_and(|e| match_score(&label, &e.name) > 0)) {
+                    return Ok(Next::Failed(json!({"ok": false, "error": format!("no control named {label:?} is there")})));
+                }
                 if (x, y) == NO_AIM {
                     return Ok(Next::Failed(json!({"ok": false, "error": format!("not clicked: no control named {label:?} is there now, and no x and y were given. Row numbers change when the screen does: use the newest visible_controls, or give x and y from the newest screenshot.")})));
                 }
@@ -2291,7 +2305,7 @@ impl Run<'_> {
                 if !verified {
                     self.t.unverified += 1;
                 }
-                entry["target"] = json!({"x": x.round(), "y": y.round(), "what": what, "how": how, "verified": verified, "aim_off_by": ((x - aim.0).powi(2) + (y - aim.1).powi(2)).sqrt().round()});
+                entry["target"] = json!({"x": x.round(), "y": y.round(), "what": what, "how": how, "verified": verified, "aim_off_by": ((x - aim.0).powi(2) + (y - aim.1).powi(2)).sqrt().round(), "role": role, "was": el.as_ref().filter(|_| holds_state && !role.contains("Text") && !role.contains("Search")).map(|e| e.value.clone())});
                 let caption = match (right, count) {
                     (true, _) => format!("Right-click {shown}"),
                     (false, 2) => format!("Double-click {shown}"),
@@ -5939,6 +5953,7 @@ fn new_run<'a>(cfg: &'a TaskConfig, planner: &'a Planner, d: &'a mut dyn Desktop
     let web_ok = own_page || web_ready(cfg.web_link);
     Run {
         cfg,
+        repeating: false,
         planner,
         d,
         ctl,
@@ -5995,7 +6010,8 @@ fn new_run<'a>(cfg: &'a TaskConfig, planner: &'a Planner, d: &'a mut dyn Desktop
         goal_base: None,
         dead_moves: Default::default(),
         numbers_checked: false,
-        nothing_done_checked: false,
+        // A repeat did the work before this pass began.
+        nothing_done_checked: cfg.repeated,
         work_app: None,
         last_sig: None,
         reflex_box: None,
@@ -6209,6 +6225,12 @@ fn went_nowhere(outcome: &Outcome, summary: &str) -> bool {
     }
 }
 
+/// Only a typed task that the planner would act on, on the user's screen.
+fn may_repeat(cfg: &TaskConfig) -> bool {
+    cfg.mode == Mode::Act && !cfg.spoken && !cfg.hands_free && !cfg.game && !cfg.confirm_all && cfg.private_app.trim().is_empty()
+        && crate::instant::parse(&cfg.task).is_none() && crate::nav::parse(&cfg.task).is_none() && !crate::instant::is_undo(&cfg.task)
+}
+
 /// Where the user's pointer was when the task arrived, before anything moved it.
 static START_POINTER: std::sync::Mutex<Option<(f64, f64)>> = std::sync::Mutex::new(None);
 
@@ -6235,8 +6257,30 @@ pub fn run_task(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &
     if game_cfg.game {
         emit(Event::GameMode { active: true, choice, changed: false });
     }
+    // Trial: last time's steps first; the planner then checks and finishes.
+    let mut before = None;
+    if !game_cfg.again.is_empty() && may_repeat(&game_cfg) {
+        let steps = std::mem::take(&mut game_cfg.again);
+        emit(Event::State { state: State::Acting, text: crate::again::BEGINS.into(), step: 0, elapsed_ms: 0 });
+        let nobody = Planner { url: String::new(), key: None };
+        let (told, t) = {
+            let mut run = new_run(&game_cfg, &nobody, d, ctl, policy, emit);
+            let told = run.repeat(&steps);
+            (told, run.t)
+        };
+        emit(Event::State { state: State::Thinking, text: crate::again::CHECKS.into(), step: t.actions, elapsed_ms: start.elapsed().as_millis() as u64 });
+        if let Some(told) = told {
+            game_cfg.task = format!("{}\n\n{told}", game_cfg.task);
+            game_cfg.repeated = true;
+        }
+        before = Some(t);
+    }
     let cfg = &game_cfg;
-    let (mut outcome, mut summary, mut t) = run_once(cfg, planner, d, ctl, policy, emit);
+    let (mut outcome, mut summary, mut t) = if ctl.stopped() && before.is_some() { (Outcome::Stopped, "Stopped".into(), Totals::default()) } else { run_once(cfg, planner, d, ctl, policy, emit) };
+    if let Some(mut b) = before {
+        b.add(&t);
+        t = b;
+    }
     // Escalation: Gemini Live goes first; only if it gets nowhere does the
     // stronger planner take over, from the screen as it is now.
     // Neither after a press that orders, pays, sends or deletes and that

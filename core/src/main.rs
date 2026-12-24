@@ -228,6 +228,10 @@ fn planner_with_key(cfg: &TaskConfig, fake: bool) -> Result<(Planner, Option<Moc
 }
 
 fn runs_dir() -> PathBuf {
+    // A trial keeps its recordings apart from the user's own.
+    if let Some(d) = std::env::var_os("OXIDIVE_RUNS_DIR").filter(|d| !d.is_empty()) {
+        return d.into();
+    }
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
     PathBuf::from(home).join("Library/Application Support/Oxidive/runs")
 }
@@ -240,6 +244,14 @@ fn recorder(task: &str) -> Option<Arc<Mutex<std::fs::File>>> {
     let mut f = std::fs::File::create(dir.join(format!("{stamp}.jsonl"))).ok()?;
     let _ = writeln!(f, "{}", json!({"ev": "task", "task": task, "at": stamp}));
     Some(Arc::new(Mutex::new(f)))
+}
+
+/// Trial (OXIDIVE_AGAIN=1): the steps that did this request last time.
+fn remember(cfg: &mut TaskConfig) {
+    if oxidive_core::again::on() && cfg.planner_url.strip_prefix("replay:").is_none() {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+        cfg.again = oxidive_core::again::find(&runs_dir(), &cfg.task, now);
+    }
 }
 
 fn status() -> Event {
@@ -354,6 +366,7 @@ fn serve(fake: bool) -> Result<()> {
                         }
                         emit3(e);
                     };
+                    remember(&mut cfg);
                     if let Some(note) = route(&mut cfg) {
                         // The first line is the note; any lines after it are the plan.
                         let mut lines = note.lines();
@@ -621,6 +634,7 @@ fn run(args: &[String], fake: bool) -> Result<()> {
         eprintln!("LIVE: this will click and type. Move the mouse to pause, Ctrl-C to stop.");
     }
     let mut cfg = cfg;
+    remember(&mut cfg);
     if let Some(note) = route(&mut cfg) {
         eprintln!("ROUTE: {note}");
     }

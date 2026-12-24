@@ -3882,3 +3882,43 @@ fn a_result_that_shows_only_in_the_typed_text_is_asked_about_once() {
     assert_eq!(sum_then_done(true, Some("= 12"), "12"), 0, "the result shows");
     assert_eq!(sum_then_done(true, None, "144÷12"), 0, "a whole typed text is fair proof");
 }
+
+/// Trial: last time's steps, then one look by the planner.
+#[test]
+fn a_request_done_before_begins_with_its_old_steps() {
+    use crate::again::Step;
+    let step = |name: &str, args: Value| Step { name: name.into(), args, app: String::new(), switch: None, changed: 0.0 };
+    let done = || calls(&[("done", json!({"summary": "Appearance is open"}))]);
+    let with = |again: Vec<Step>| TaskConfig { again, task: "Show the Appearance settings and look for dark".into(), ..cfg(Mode::Act) };
+    // All of it fits: the planner is asked once, and is told what was done.
+    let mut d = FakeDesktop::new();
+    let old = vec![step("click", json!({"label": "Appearance", "x": 900, "y": 900})), step("type_text", json!({"text": "dark"}))];
+    let (r, _, got) = run_cfg(vec![done()], with(old), &mut d, nothing);
+    assert_eq!((r.outcome, r.looks, d.clicks.len()), (Outcome::Done, 1, 1), "{}", r.summary);
+    assert_eq!(d.typed, vec!["dark".to_string()]);
+    assert!(r.actions >= 2);
+    assert!(got.iter().any(|v| v.to_string().contains("steps from last time")), "{got:?}");
+    // A control that is gone is not clicked by its place, and nothing after
+    // it is done; the planner goes on.
+    let mut d = FakeDesktop::new();
+    let old = vec![step("click", json!({"label": "Wi-Fi"})), step("click", json!({"label": "Bluetooth", "x": 500, "y": 500})), step("type_text", json!({"text": "never"}))];
+    let (r, _, got) = run_cfg(vec![calls(&[click("Appearance", at(50.0, 110.0))]), done()], with(old), &mut d, nothing);
+    assert_eq!(r.outcome, Outcome::Done, "{}", r.summary);
+    assert_eq!((d.clicks.len(), d.typed.len()), (2, 0));
+    assert!(got.iter().any(|v| v.to_string().contains("did not fit the screen")));
+    // What needs a yes is never repeated, not even when nothing is asked.
+    let mut d = FakeDesktop::new();
+    let mut c = with(vec![step("click", json!({"label": "Send"}))]);
+    c.bypass = true;
+    let (_, ev, _) = run_cfg(vec![done()], c, &mut d, nothing);
+    assert!(d.clicks.is_empty());
+    assert!(!ev.iter().any(|e| matches!(e, Event::Hold { .. })));
+    // A switch that is that way already is left alone.
+    for (now, clicks) in [("0", 1), ("1", 0)] {
+        let mut d = FakeDesktop::new();
+        d.elements.push(Element { role: "AXCheckBox".into(), name: "Dark mode".into(), value: now.into(), x: 40.0, y: 200.0, w: 120.0, h: 30.0 });
+        let s = Step { switch: Some(("AXCheckBox".into(), "0".into())), ..step("click", json!({"label": "Dark mode"})) };
+        run_cfg(vec![done()], with(vec![step("click", json!({"label": "Wi-Fi"})), s]), &mut d, nothing);
+        assert_eq!(d.clicks.len(), 1 + clicks, "it read {now}");
+    }
+}

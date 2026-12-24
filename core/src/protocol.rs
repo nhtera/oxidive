@@ -194,6 +194,12 @@ pub struct TaskConfig {
     /// does not expect hands the task to Gemini Live from there.
     #[serde(default)]
     pub recipe_fallback: bool,
+    /// Trial: the steps that did this very request last time, to begin with.
+    #[serde(skip)]
+    pub again: Vec<crate::again::Step>,
+    /// They have just been repeated: the planner checks and finishes.
+    #[serde(skip)]
+    pub repeated: bool,
     /// After orders addressed to an AI are read on screen, sending, deleting,
     /// paying and opening addresses not in the request ask the user first.
     #[serde(default = "yes")]

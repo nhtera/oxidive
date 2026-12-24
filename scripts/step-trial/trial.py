@@ -5,11 +5,13 @@
   trial.py taps     OXIDIVE_TAP_MS: taps on a page that polls its keys
   trial.py agent    Oxidive with Claude Code as planner, against Claude Code
                     acting itself through the step tools
+  trial.py again    OXIDIVE_AGAIN: a request asked again, planned anew against
+                    begun with last time's steps; also on pages that changed
 
 Opens its own Chrome window with an empty profile, and with OXIDIVE_ONLY lets
 Oxidive act in that Chrome only. Moves the mouse: nobody else may use the Mac.
 """
-import http.server, json, os, statistics, subprocess, sys, tempfile, threading, time
+import http.server, json, os, shutil, statistics, subprocess, sys, tempfile, threading, time, urllib.parse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -49,6 +51,9 @@ class Web(http.server.BaseHTTPRequestHandler):
             self.send_error(404)
             return
         body = open(path, encoding="utf-8").read()
+        js = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("js", [""])[0]
+        if js:
+            body += f"<script>{js}</script>"
         check = next((c for p, _, c in TASKS if p == name), None)
         if check:
             body += "<script>setInterval(()=>{let ok=false;try{ok=!!(%s)}catch(e){}fetch('/s',{method:'POST',body:JSON.stringify({ok,page:location.search})})},300)</script>" % check
@@ -186,11 +191,79 @@ def agent(web):
                 print(json.dumps(row, ensure_ascii=False), flush=True)
 
 
+# The page as it may be next time: the switch is on already; the button has
+# another name. (page, what happened, script run when it opens)
+CHANGED = [
+    ("settings.html", "switch already on", "dark.checked=true"),
+    ("todo.html", "button renamed", "add.textContent='Create item'"),
+]
+
+
+def again(web):
+    """Each task once to learn from, then RUNS times in both arms. The arms
+    keep their recordings apart, so only the "on" arm has something to repeat,
+    and Tien's own recordings are neither read nor added to."""
+    runs = int(os.environ.get("RUNS", "2"))
+    only = [p for p in os.environ.get("PAGES", "").split(",") if p]
+    env = {k: v for k, v in os.environ.items() if k not in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT")}
+    base = tempfile.mkdtemp(prefix="oxi-again-")
+
+    def once(page, task, arm, i, changed=None, script=""):
+        pid = web.open(page + (f"?js={urllib.parse.quote(script)}" if script else ""))
+        d = f"{base}/{'off' if arm == 'off' else 'on'}"
+        e = {**env, "OXIDIVE_ONLY": str(pid), "OXIDIVE_RUNS_DIR": d, "OXIDIVE_AGAIN": "1" if arm == "on" else "0"}
+        cmd = [CORE, "run", "--task", task, "--mode", "act", "--speed", "fast", "--max-actions", "40", "--planner-url", f"cli:claude:{MODEL}"]
+        t0 = time.time()
+        try:
+            p = subprocess.run(cmd, env=e, capture_output=True, text=True, timeout=150, cwd=tempfile.gettempdir())
+            out, err, late = p.stdout, p.stderr, False
+        except subprocess.TimeoutExpired:
+            out, err, late = "", "", True
+        took = time.time() - t0
+        time.sleep(0.8)
+        ev = []
+        for line in out.splitlines():
+            try:
+                ev.append(json.loads(line))
+            except ValueError:
+                pass
+        texts = [x.get("text") for x in ev if x.get("ev") == "state"]
+        cut = next((k for k, x in enumerate(ev) if x.get("text") == "Checking the repeated steps"), None)
+        ok = lambda x: x.get("ev") == "step" and x["entry"].get("result", {}).get("ok") and x["entry"].get("action") not in ("done", "wait", "read_text", "zoom")
+        done = next((x for x in ev if x.get("ev") == "done"), {})
+        row = {"test": "again", "arm": arm, "page": page, "run": i, "passed": bool(STATE.get("ok")), "said": done.get("outcome"), "seconds": round(took, 1), "looks": done.get("looks"), "actions": done.get("actions"), "timeout": late}
+        if changed:
+            row["changed"] = changed
+        if arm == "on":
+            row.update(repeated="Repeating the steps that worked last time" in texts, steps_repeated=sum(map(ok, ev[:cut])) if cut is not None else 0, steps_after=sum(map(ok, ev[cut:])) if cut is not None else None)
+        if not row["passed"]:
+            row["note"] = (done.get("summary") or err)[-300:]
+        print(json.dumps(row, ensure_ascii=False), flush=True)
+        return row["passed"]
+
+    for page, task, _ in TASKS:
+        if only and page not in only:
+            continue
+        if not once(page, task, "learn", 0) and not once(page, task, "learn", 1):
+            continue
+        # Each repeat starts from the same recording: a run that had to mend
+        # the repeat would otherwise switch it off for the next.
+        kept = f"{base}/kept"
+        shutil.rmtree(kept, ignore_errors=True)
+        shutil.copytree(f"{base}/on", kept)
+        todo = [(i, None, "") for i in range(runs)] + [(0, what, js) for p, what, js in CHANGED if p == page]
+        for i, what, js in todo:
+            for arm in (("off", "on") if i % 2 == 0 else ("on", "off")):
+                shutil.rmtree(f"{base}/on")
+                shutil.copytree(kept, f"{base}/on")
+                once(page, task, arm, i, what, js)
+
+
 if __name__ == "__main__":
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Web)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     web = Browser(srv.server_address[1])
     try:
-        {"rename": rename, "taps": taps, "agent": agent}[sys.argv[1]](web)
+        {"rename": rename, "taps": taps, "agent": agent, "again": again}[sys.argv[1]](web)
     finally:
         web.close()
