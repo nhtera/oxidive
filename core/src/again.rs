@@ -5,7 +5,8 @@ use crate::safety;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Said {
-    /// It did not go through: nothing was paid, sent or deleted.
+    /// It did not go through: nothing was paid, sent or deleted. Also a "Buy"
+    /// that only put something into the cart.
     Failed,
     Went,
     /// The page is still at it.
@@ -33,9 +34,11 @@ pub fn said(text: &str) -> Option<Said> {
     const BUSY: [&str; 8] = ["processing", "please wait", "pending", "verifying", "dang xu ly", "dang thanh toan", "vui long cho", "dang gui"];
     const DOUBT: [&str; 21] = ["if", "whether", "when", "may", "might", "could be", "unless", "yet", "still", "how", "to load", "neu", "khi", "co the", "chua ro", "chua xac nhan", "previous", "are", "cards", "would", "will be declined"];
     // Plain by themselves.
-    const FAILED: [&str; 14] = [
+    const FAILED: [&str; 21] = [
         "not charged", "not been charged", "wasnt charged", "couldnt be processed", "not be processed", "not placed", "not sent", "wasnt sent", "chua bi tru tien", "chua tru tien", "khong bi tru tien", "khong tru tien",
         "the bi tu choi", "khong duoc de trong",
+        // Nothing was paid yet either.
+        "added to cart", "added to your cart", "added to bag", "added to your bag", "added to basket", "da them vao gio", "them vao gio hang thanh cong",
     ];
     // Only next to what failed: a picture can fail to load, too.
     const WHAT: [&str; 14] = ["payment", "card", "order", "transaction", "purchase", "message", "charge", "checkout", "thanh toan", "giao dich", "don hang", "dat hang", "tin nhan", "so the"];
@@ -93,6 +96,16 @@ pub fn busy(name: &str) -> bool {
     said(name) == Some(Said::Busy)
 }
 
+/// A window whose title says that one only collects things there.
+pub fn cart_page(title: &str) -> bool {
+    any(&words(title), &["cart", "basket", "bag", "gio hang"]) && !pay_page(title)
+}
+
+/// A browser's question before it sends a form once more.
+pub fn resubmits(text: &str) -> bool {
+    any(&words(text), &["resubmission", "resubmit the form", "send this information again", "send the form again", "gui lai bieu mau"])
+}
+
 /// A window whose title says that one pays there.
 pub fn pay_page(title: &str) -> bool {
     any(&words(title), &["checkout", "check out", "payment", "pay", "thanh toan", "dat hang"])
@@ -128,9 +141,9 @@ pub fn puts_away(name: &str) -> bool {
     matches!(w.first().map(String::as_str), Some("close" | "cancel" | "back" | "dong" | "huy")) && !any(&w, &["pay", "buy", "send", "delete", "submit", "dong y", "thanh toan"])
 }
 
-/// One button under two readings.
+/// One button under two readings. The amount on it may change meanwhile.
 pub fn same_name(a: &str, b: &str) -> bool {
-    let (a, b) = (words(shown_name(a)), words(shown_name(b)));
+    let [a, b] = [a, b].map(|t| words(&shown_name(t).chars().filter(|c| !c.is_ascii_digit()).collect::<String>()));
     !a.is_empty() && a == b
 }
 
@@ -142,11 +155,11 @@ mod tests {
     fn a_page_says_plainly_that_it_failed_or_went_through() {
         for t in [
             "Your card was declined.", "Payment failed", "Payment declined: use another card", "You have not been charged", "Card number is required", "Invalid card number", "Your message was not sent",
-            "Thanh toán không thành công", "Thanh toan khong thanh cong", "Thẻ bị từ chối", "The bi tu choi", "Chưa trừ tiền", "chua tru tien", "Giao dịch thất bại", "Số thẻ không hợp lệ",
+            "Thanh toán không thành công", "Thanh toan khong thanh cong", "Thẻ bị từ chối", "The bi tu choi", "Chưa trừ tiền", "chua tru tien", "Giao dịch thất bại", "Added to cart", "Đã thêm vào giỏ hàng", "Số thẻ không hợp lệ",
         ] {
             assert_eq!(said(t), Some(Said::Failed), "{t}");
         }
-        for t in ["Thank you for your order!", "Order confirmed", "Payment received", "Đặt hàng thành công", "Dat hang thanh cong", "Message sent"] {
+        for t in ["Thank you for your order!", "Order confirmed", "Payment received", "Đặt hàng thành công", "Dat hang thanh cong", "Message sent", "Thank you for your purchase"] {
             assert_eq!(said(t), Some(Said::Went), "{t}");
         }
         for t in ["Processing…", "Please wait", "Your payment is still pending", "Đang thanh toán", "Dang xu ly"] {
@@ -182,6 +195,7 @@ mod tests {
         for t in ["Pay now", "Continue — pay-submit", "Submit", "Place order", "Find and delete", "Delete search history", "Gửi", "Đặt hàng"] {
             assert!(commits(t), "{t}");
         }
+        assert!(same_name("Pay $51.25", "Pay $51.30") && cart_page("Giỏ hàng") && !cart_page("Cart - Checkout") && resubmits("Confirm Form Resubmission"));
         assert!(same_name("Pay now — btn-1", "pay now") && !same_name("★", "●") && puts_away("Close dialog") && !puts_away("Send back"));
     }
 }

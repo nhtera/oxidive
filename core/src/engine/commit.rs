@@ -79,24 +79,41 @@ pub(super) struct Open {
     /// The page said that it went through; `says` while it still does.
     went: bool,
     says: bool,
+    /// The page says that it is still at it.
+    busy: bool,
     /// A second press was refused, so the user hears of the doubt.
     refused: bool,
     /// The user, told of the doubt, wants one more press.
     allowed: bool,
 }
 
+/// Between the role, the name and the value of a text; no page writes it.
+const SPLIT: &str = "\u{1f}";
+
+impl Open {
+    /// Nobody can tell the user how it ended.
+    fn doubtful(&self) -> bool {
+        !self.went && (!self.answered || self.refused || self.busy)
+    }
+
+    /// For a planner that takes over: what shows by now is not its answer.
+    pub(super) fn carried(open: Vec<Open>) -> Vec<Open> {
+        open.into_iter().map(|o| Open { acted: true, ..o }).collect()
+    }
+}
+
 /// A text of the page as it is compared: a clock ticking changes nothing.
 fn plain(e: &Element) -> String {
     let still = |t: &str| t.chars().filter(|c| !c.is_ascii_digit()).collect::<String>();
-    format!("{}|{}|{}", e.role, still(&e.name), still(&e.value))
+    [&e.role, &still(&e.name), &still(&e.value)].map(|t| t.as_str()).join(SPLIT)
 }
 
 fn exact(e: &Element) -> String {
-    format!("{}|{}|{}", e.role, e.name, e.value)
+    [&e.role, &e.name, &e.value].map(|t| t.as_str()).join(SPLIT)
 }
 
 fn name_in(text: &str) -> &str {
-    text.split('|').nth(1).unwrap_or("")
+    text.split(SPLIT).nth(1).unwrap_or("")
 }
 
 /// Tools that change nothing on the screen: what shows after them is still
@@ -241,6 +258,7 @@ impl Run<'_> {
                     answered: seen,
                     went: false,
                     says: false,
+                    busy: false,
                     refused: false,
                     allowed: false,
                 });
@@ -304,7 +322,7 @@ impl Run<'_> {
     /// What the user is told of at the end: a press without an answer, or one
     /// whose end the page left open and that was asked for again.
     fn name_unsure(&mut self) {
-        self.t.unsure = self.t.open.iter().find(|o| !o.went && (!o.answered || o.refused)).map(|o| o.what.clone());
+        self.t.unsure = self.t.open.iter().find(|o| o.doubtful()).map(|o| o.what.clone());
     }
 
     /// Read the page once more for the presses still open. Only the page they
@@ -328,6 +346,10 @@ impl Run<'_> {
                 return o.pages.contains(&title) && now.iter().map(exact).eq(texts.iter().cloned()) && vision::changed_in(before, p, (0, 0, p.w, p.h)) < 0.03;
             }
             if !o.acted && !o.pages.contains(&title) {
+                // It only went into the cart.
+                if again::cart_page(&title) {
+                    return false;
+                }
                 o.pages.push(title.clone());
             }
             if !o.pages.contains(&title) {
@@ -336,7 +358,8 @@ impl Run<'_> {
             }
             // A text counts when it is new since the press, and not on a
             // link or a button (an advert, a help page, "Order again").
-            let fresh = now.iter().zip(&shown).filter(|(e, t)| !o.texts.contains(t) && !matches!(e.role.as_str(), "AXLink" | "AXButton" | "AXMenuItem" | "AXTextField" | "AXTextArea" | "AXTab"));
+            let fresh = now.iter().zip(&shown).filter(|(e, t)| !o.texts.contains(t) && !matches!(e.role.as_str(), "AXLink" | "AXButton" | "AXMenuItem" | "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField" | "AXTab"));
+            o.busy = now.iter().zip(&shown).any(|(e, t)| !o.texts.contains(t) && again::busy(&e.name));
             match again::said_by(fresh.flat_map(|(e, _)| [e.name.as_str(), e.value.as_str()]).chain((o.pages[0] != title).then_some(title.as_str()))) {
                 Some(Said::Failed) => return o.went,
                 Some(Said::Went) => (o.answered, o.went, o.says) = (true, true, true),
@@ -369,13 +392,15 @@ impl Run<'_> {
             return None;
         }
         let deed = names.iter().map(|n| safety::deed(again::shown_name(n))).find(|d| !d.is_empty()).unwrap_or("");
-        let retry = names.iter().any(|n| again::retries(n));
+        // "Send the form once more?" of a browser that loads a page again.
+        let retry = names.iter().any(|n| again::retries(n)) || now.iter().any(|e| again::resubmits(&e.name));
         let asks = !self.bypass() && !self.hands_free() && names.iter().any(|n| safety::risky(n));
         let shown: Vec<String> = now.iter().map(plain).collect();
         let mut second = false;
         let i = self.t.open.iter().position(|o| {
             if o.app != app {
-                return false;
+                // The same shop in another browser.
+                return o.weak.is_none() && !o.answered && o.deed == "pay" && deed == "pay" && commits;
             }
             let (here, near) = (o.pages.contains(&title), near(o.at));
             let named = names.iter().any(|n| again::same_name(n, &o.what));
@@ -406,7 +431,7 @@ impl Run<'_> {
         if self.t.open[i].allowed {
             self.t.open.remove(i);
             self.name_unsure();
-            return None;
+            return self.again(real, said, at, commits);
         }
         self.t.open[i].refused = true;
         self.name_unsure();
@@ -426,7 +451,7 @@ impl Run<'_> {
 
     /// The doubt in one sentence, for the user.
     fn doubt(&self) -> Option<String> {
-        let o = self.t.open.iter().find(|o| !o.went && (!o.answered || o.refused))?;
+        let o = self.t.open.iter().find(|o| o.doubtful())?;
         let what = &o.what;
         Some(if o.answered {
             self.tell(&format!("Tôi đã bấm “{what}” một lần nhưng trang không cho biết đã thành công hay chưa, bạn kiểm tra giúp. Tôi không bấm lại."), &format!("I pressed “{what}” once, but the page did not say whether it went through. Please check it; I did not press again."))
@@ -448,7 +473,7 @@ impl Run<'_> {
     /// again count once, for the press they were told of.
     pub(super) fn user_answered(&mut self, reply: &str) {
         if again::wants_again(reply)
-            && let Some(o) = self.t.open.iter_mut().find(|o| !o.went && (!o.answered || o.refused))
+            && let Some(o) = self.t.open.iter_mut().find(|o| o.doubtful())
         {
             o.allowed = true;
         }
@@ -471,6 +496,10 @@ impl Run<'_> {
         let commits = !name.is_empty() && self.commits(&[&name]);
         if let Some(no) = self.again(&name, &[], Some((x, y)), commits) {
             return Some(no);
+        }
+        // A page about paying that gives no text to read.
+        if name.is_empty() && self.d.window_title().is_some_and(|t| again::pay_page(&t)) && crate::target::silent_page(&self.d.elements()) {
+            return Some(json!({"ok": false, "error": "not pressed: this page is about paying and gives no text to read, so a press there goes only through click. Use click"}));
         }
         let short = again::shown_name(&name);
         (again::commits(&name) && !safety::deed(short).is_empty() && !short.contains('.') && short.split_whitespace().count() <= 4)

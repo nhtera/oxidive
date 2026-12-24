@@ -128,7 +128,7 @@ impl Run<'_> {
         // The page's own tool can order as well as its button.
         let plain_name = name.replace('_', " ");
         let commits = !tool.read_only && (tool.consequential || self.commits(&[&plain_name]));
-        if commits && let Some(no) = self.again(&plain_name, &[], None, true) {
+        if commits && let Some(no) = self.again("", &[&plain_name], None, true) {
             return Ok(Next::Failed(no));
         }
         // The site's own word that it needs the user, or a name that sends,
@@ -137,13 +137,13 @@ impl Run<'_> {
         // hands-free run without a countdown.
         let text = format!("Use the page's tool {name}?");
         if tool.consequential || (self.injected && self.cfg.injection_guard && !tool.read_only) {
-            match self.wait_card(if self.hands_free() { "confirm_unchecked" } else { "confirm" }, &text, [-1.0, -1.0, 0.0, 0.0]) {
+            match self.wait_card(if self.hands_free() || self.second { "confirm_unchecked" } else { "confirm" }, &text, [-1.0, -1.0, 0.0, 0.0]) {
                 Some(true) => {}
                 Some(false) => return Ok(Next::Failed(json!({"ok": false, "error": "the user said no to this tool"}))),
                 None => return Ok(Next::End(Outcome::Stopped, "Stopped".into())),
             }
         } else if !tool.read_only && (safety::risky(&name.replace('_', " ")) || tool.autosubmit && safety::risky(&tool.description)) {
-            match self.wait_hold(&text, [-1.0, -1.0, 0.0, 0.0], true) {
+            match self.wait_hold(&text, [-1.0, -1.0, 0.0, 0.0], !self.second) {
                 Some(true) => {}
                 Some(false) => return Ok(Next::Failed(json!({"ok": false, "error": "the user said no to this tool"}))),
                 None => return Ok(Next::End(Outcome::Stopped, "Stopped".into())),
@@ -153,7 +153,15 @@ impl Run<'_> {
         let pressing = if commits { self.before_commit(&plain_name, None, true, false) } else { None };
         let mut out = Err(anyhow::anyhow!("not run"));
         let (changed, settle) = self.act((-9999, -9999), self.policy, |_| {
-            out = chrome::with_link(app, |c| c.call_tool(page, &name, &input, Duration::from_secs(30)));
+            // A broken link is made again and the call repeated: never one
+            // that may have changed something already.
+            let mut sent = false;
+            out = chrome::with_link(app, |c| {
+                if std::mem::replace(&mut sent, !tool.read_only) {
+                    anyhow::bail!("the link to the page broke during the call: nobody knows whether {name} ran. Look at the page before anything else");
+                }
+                c.call_tool(page, &name, &input, Duration::from_secs(30))
+            });
             Ok(())
         })?;
         entry["settle_ms"] = json!(settle.round());
@@ -225,7 +233,13 @@ impl Run<'_> {
         let mut res = Ok(());
         let pressing = if commits { self.before_commit(safety::short(&found.name).as_str(), None, true, false) } else { None };
         let (changed, settle) = self.act((-9999, -9999), self.policy, |_| {
-            res = chrome::with_link(app, |c| c.click_found(page));
+            let mut sent = false;
+            res = chrome::with_link(app, |c| {
+                if std::mem::replace(&mut sent, true) {
+                    anyhow::bail!("the link to the page broke during the click: nobody knows whether it landed. Look at the page before anything else");
+                }
+                c.click_found(page)
+            });
             Ok(())
         })?;
         entry["settle_ms"] = json!(settle.round());
@@ -236,7 +250,11 @@ impl Run<'_> {
                 self.after_commit(pressing, &mut result);
                 Ok(Next::Ok(result))
             }
-            Err(e) => Ok(Next::Failed(json!({"ok": false, "error": format!("{e:#}")}))),
+            Err(e) => {
+                let mut result = json!({"ok": false, "error": format!("{e:#}")});
+                self.after_commit(pressing, &mut result);
+                Ok(Next::Failed(result))
+            }
         }
     }
 

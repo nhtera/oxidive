@@ -2232,7 +2232,8 @@ impl Run<'_> {
                 }
                 // Nothing here could read the button: the task's words, or
                 // the planner, who sees the picture, say what it may do.
-                let typing = a["for_typing"].as_bool() == Some(true);
+                // Not on a button: nobody types into that.
+                let typing = a["for_typing"].as_bool() == Some(true) && !matches!(role.as_str(), "AXButton" | "AXLink" | "AXMenuItem");
                 // On a page that hides its words a "Yes" may be the last word
                 // on deleting something: the question it answers is unread.
                 let last_word = !verified && el.is_none() && (safety::plain_commit(&label) || !label.chars().any(char::is_alphanumeric)) && crate::target::silent_page(&all);
@@ -2253,8 +2254,9 @@ impl Run<'_> {
                 // One press orders once, whatever the planner asked for.
                 let count = if commits { 1 } else { count };
                 let ticks = matches!(role.as_str(), "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField" | "AXCheckBox" | "AXRadioButton" | "AXSwitch" | "AXPopUpButton");
-                if mode == Mode::Act && !typing && !right && !ticks
-                    && let Some(no) = self.again(&name, &[&label, says.unwrap_or_default()], Some((x, y)), commits)
+                let words: &[&str] = if typing { &[] } else { &[&label, says.unwrap_or_default()] };
+                if mode == Mode::Act && !right && !ticks
+                    && let Some(no) = self.again(&name, words, Some((x, y)), commits || blind)
                 {
                     return Ok(Next::Failed(no));
                 }
@@ -2724,10 +2726,11 @@ impl Run<'_> {
                 // Return in a field of a page sends its form, whether or not
                 // its button could be found.
                 let returns = if typing { v.ends_with('\n') } else { v.to_lowercase().split(',').any(|c| matches!(c.rsplit('+').next().map(str::trim), Some("return" | "enter"))) };
-                let unknown = returns && button.is_none() && focused.as_ref().is_some_and(|e| {
+                let unread = button.as_ref().is_some_and(|b| b.role == UNSEEN);
+                let unknown = returns && (unread || button.is_none() && focused.as_ref().is_some_and(|e| {
                     let n = e.name.to_lowercase();
                     matches!(e.role.as_str(), "AXTextField" | "AXComboBox" | "AXSecureTextField" | "AXCheckBox" | "AXRadioButton") && !["search", "find", "address", "tìm"].iter().any(|w| n.contains(w))
-                });
+                }));
                 let returns_in = if typing { v.matches('\n').count() } else { v.split(',').count() };
                 if mode == Mode::Act && (commits || unknown && self.waits_for_word()) && returns_in > 1 {
                     return Ok(Next::Failed(json!({"ok": false, "error": "not pressed: these keys would press a button that orders, pays, sends or deletes more than once. Press it once"})));
@@ -3094,6 +3097,8 @@ impl Run<'_> {
                 if mode == Mode::DryRun {
                     return Ok(Next::Ok(json!({"ok": true, "dry_run": true})));
                 }
+                // What was said before the question is no answer to it.
+                let mut reply = self.added("");
                 let (ask, told) = self.ask_with_doubt(&q);
                 match self.wait_card("needs_you", &ask, [-1.0, -1.0, 0.0, 0.0]) {
                     None => Ok(Next::End(Outcome::Stopped, "Stopped".into())),
@@ -3101,10 +3106,12 @@ impl Run<'_> {
                     Some(true) => {
                         // The user had the mouse: forget where we left it.
                         self.pointer = None;
-                        let reply = self.added(&q).join(" ");
+                        let answer = self.added(&q);
                         if told {
-                            self.user_answered(&reply);
+                            self.user_answered(&answer.join(" "));
                         }
+                        reply.extend(answer);
+                        let reply = reply.join(" ");
                         let mut r = json!({"ok": true, "note": "the user says they are done; look at the new screenshot before going on"});
                         if !reply.is_empty() {
                             r["user_says"] = json!(reply);
@@ -4128,6 +4135,12 @@ impl Run<'_> {
             }
         }
         if let Some(e) = hits.iter().find(|e| safety::risky(&e.name)) {
+            return Some(e.clone());
+        }
+        // "Try again" while nobody knows how the first try ended.
+        if self.waits_for_word()
+            && let Some(e) = hits.iter().find(|e| crate::again::retries(&e.name))
+        {
             return Some(e.clone());
         }
         let ok = hits.into_iter().find(|e| safety::plain_commit(&e.name))?;
@@ -5963,7 +5976,7 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         turn_fast: false,
         moves_sent: 0,
         nav_tried: false, heard: String::new(), heard_all: false, heard_whole: false, voice: Vec::new(), early: Vec::new(), player: cfg.game_player.clone(), game_miss: None,
-        t: Totals { open, ..Default::default() },
+        t: Totals { open: commit::Open::carried(open), ..Default::default() },
         second: false,
         start: Instant::now(),
     };

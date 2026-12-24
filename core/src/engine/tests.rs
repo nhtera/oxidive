@@ -1817,8 +1817,63 @@ fn a_hands_free_task_waits_for_a_tap_before_a_page_s_own_tool() {
     }
 }
 
+/// A page's own tool that orders. After the first call the page answers that
+/// it is at it, says nothing, or the link breaks: it is never called again,
+/// nor is the page's button pressed instead. In a process of its own, too.
+#[test]
+fn a_page_s_own_tool_orders_once() {
+    const NAME: &str = "engine::tests::a_page_s_own_tool_orders_once";
+    if let Ok(answer) = std::env::var("OXIDIVE_TEST_ORDERS") {
+        let mut c = bypass("order a tent");
+        c.web_link = true;
+        let mut d = shop();
+        d.front = "Google Chrome".into();
+        let order = || ("web_tool", json!({"name": "place_order", "input": "{}"}));
+        let (r, _, got) = run_cfg(steps(vec![order(), order(), click("Pay now", at(820.0, 410.0))]), c, &mut d, nothing);
+        assert!(got.iter().any(|m| m.to_string().contains("pressed before")), "{answer}: {got:?}");
+        assert_eq!((presses(&d), r.outcome), (0, Outcome::NeedsYou), "{answer}: {}", r.summary);
+        return;
+    }
+    for answer in ["Processing your order", "", "break"] {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = format!("ws://{}/devtools/browser/x", l.local_addr().unwrap());
+        let orders = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = orders.clone();
+        std::thread::spawn(move || {
+            for s in l.incoming().flatten() {
+                let seen = seen.clone();
+                std::thread::spawn(move || stand_in_shop(s, answer, &seen));
+            }
+        });
+        let o = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([NAME, "--exact", "--nocapture"])
+            .env("OXIDIVE_TEST_ORDERS", answer)
+            .env("OXIDIVE_CDP", at)
+            .env("OXIDIVE_LINK", "direct")
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&o.stdout);
+        assert!(o.status.success() && out.contains("1 passed"), "{answer}: {out}{}", String::from_utf8_lossy(&o.stderr));
+        assert_eq!(orders.load(Ordering::SeqCst), 1, "{answer}");
+    }
+}
+
+fn stand_in_shop(s: std::net::TcpStream, answer: &str, orders: &std::sync::atomic::AtomicUsize) {
+    let tool = json!({"name": "place_order", "description": "Place the order", "inputSchema": {}, "frameId": "F", "annotations": {}});
+    stand_in(s, &tool, |_| {
+        orders.fetch_add(1, Ordering::SeqCst);
+        (answer != "break").then(|| answer.to_string())
+    });
+}
+
 /// As much of Chrome's DevTools as one page with one tool needs.
 fn stand_in_page(s: std::net::TcpStream) {
+    let tool = json!({"name": "send_message", "description": "Send the message", "inputSchema": {}, "frameId": "F", "annotations": {"consequential": true}});
+    stand_in(s, &tool, |_| Some("the page sent it".into()));
+}
+
+/// `run`: what the tool answers; `None` breaks the link.
+fn stand_in(s: std::net::TcpStream, tool: &Value, mut run: impl FnMut(&Value) -> Option<String>) {
     let mut ws = tungstenite::accept(s).unwrap();
     while let Ok(m) = ws.read() {
         let Ok(t) = m.to_text() else { continue };
@@ -1828,11 +1883,12 @@ fn stand_in_page(s: std::net::TcpStream) {
             "Target.getTargets" => json!({"targetInfos": [{"type": "page", "targetId": "T", "title": "Contact", "url": "https://example.com/"}]}),
             "Target.attachToTarget" => json!({"sessionId": "S"}),
             "WebMCP.enable" => {
-                event = Some(json!({"method": "WebMCP.toolsAdded", "sessionId": "S", "params": {"tools": [{"name": "send_message", "description": "Send the message", "inputSchema": {}, "frameId": "F", "annotations": {"consequential": true}}]}}));
+                event = Some(json!({"method": "WebMCP.toolsAdded", "sessionId": "S", "params": {"tools": [tool]}}));
                 json!({})
             }
             "WebMCP.invokeTool" => {
-                event = Some(json!({"method": "WebMCP.toolResponded", "sessionId": "S", "params": {"invocationId": "I", "status": "Completed", "output": "the page sent it"}}));
+                let Some(said) = run(&q) else { return };
+                event = Some(json!({"method": "WebMCP.toolResponded", "sessionId": "S", "params": {"invocationId": "I", "status": "Completed", "output": said}}));
                 json!({"invocationId": "I"})
             }
             _ => json!({}),
@@ -2849,6 +2905,58 @@ fn a_button_nothing_can_read_is_held_back_only_where_one_pays() {
         run_cfg(steps(vec![press(), press()]), c, &mut d, nothing);
         assert_eq!(d.clicks.len(), clicks, "{title} {still}");
     }
+}
+
+/// The first planner paid and gave up; the page reacted without saying how it
+/// ended. The planner that takes over knows of the doubt.
+#[test]
+fn a_planner_that_takes_over_does_not_pay_again() {
+    let mut d = shop();
+    d.answer = Some((Duration::ZERO, Some(d.elements.iter().cloned().chain([text("AXStaticText", "One moment", 300.0)]).collect())));
+    let c = bypass("order a tent");
+    let ctl = Control::new(Arc::new(Mutex::new(Vec::new())));
+    let mut open = Vec::new();
+    for round in 1..=2 {
+        let m = mock_server(steps(vec![click("Pay now", at(820.0, 410.0))]), Duration::from_millis(1)).unwrap();
+        let (outcome, summary, mut t) = super::run_once(&c, &Planner { url: m.url.clone(), key: None }, &mut d, &ctl, fast(), &|_| {}, std::mem::take(&mut open));
+        assert_eq!(d.clicks.len(), 1, "planner {round}");
+        assert_eq!(outcome, if round == 1 { Outcome::Done } else { Outcome::NeedsYou }, "planner {round}: {summary}");
+        open = std::mem::take(&mut t.open);
+        assert_eq!(open.len(), 1);
+    }
+}
+
+#[test]
+fn the_ways_round_found_on_rereading_are_shut() {
+    let p = at(820.0, 410.0);
+    // A press said to be for typing, and the button with another amount.
+    for (name, call) in [("Pay now", ("click", json!({"label": "Pay now", "x": p.0, "y": p.1, "for_typing": true}))), ("Pay $51.30", click("Pay $51.30", p))] {
+        let mut d = shop();
+        d.elements[3].name = if name == "Pay now" { name.into() } else { "Pay $51.25".into() };
+        let first = d.elements[3].name.clone();
+        let mut after = d.elements.clone();
+        after[3].name = name.into();
+        after.push(text("AXStaticText", "Processing…", 300.0));
+        d.answer = Some((Duration::ZERO, Some(after)));
+        run_cfg(steps(vec![click(&first, p), call]), bypass("order a tent"), &mut d, nothing);
+        assert_eq!(d.clicks.len(), 1, "{name}");
+    }
+    // The browser asks whether to send the form once more.
+    let mut d = shop();
+    let mut after = d.elements.clone();
+    after.push(text("AXStaticText", "Confirm Form Resubmission", 300.0));
+    after.push(text("AXButton", "Continue", 380.0));
+    d.answer = Some((Duration::ZERO, Some(after)));
+    run_cfg(steps(vec![click("Pay now", p), click("Continue", at(150.0, 390.0))]), bypass("order a tent"), &mut d, nothing);
+    assert_eq!(d.clicks.len(), 1);
+    // A "Buy" that only fills the cart is pressed as often as needed.
+    let mut d = shop();
+    d.elements.push(text("AXButton", "Mua ngay", 380.0));
+    let mut after = d.elements.clone();
+    after.push(text("AXStaticText", "Đã thêm vào giỏ hàng", 300.0));
+    d.answer = Some((Duration::ZERO, Some(after)));
+    run_cfg(steps(vec![click("Mua ngay", at(150.0, 390.0)), click("Mua ngay", at(150.0, 390.0))]), bypass("mua hai cái lều"), &mut d, nothing);
+    assert_eq!(d.clicks.len(), 2);
 }
 
 #[test]
