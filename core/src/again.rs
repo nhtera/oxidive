@@ -189,6 +189,18 @@ fn done_by<'a>(what: &str, task: &str, new: impl Iterator<Item = &'a str> + Clon
     !troubles(new.clone()) && new.into_iter().any(|t| tells(what, task, t, &words(t)))
 }
 
+/// "Chờ quản lý duyệt": someone else still has to agree. Read with its
+/// accents, for "cho quản lý duyệt" only says who it went to.
+fn waits_for_someone(text: &str) -> bool {
+    let low = text.to_lowercase();
+    let w: Vec<&str> = low.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    w.iter().enumerate().any(|(i, x)| {
+        let rest = &w[i + 1..w.len().min(i + 9)];
+        let end = rest.iter().position(|y| *y == "duyệt").or_else(|| rest.windows(2).position(|y| matches!(y, ["xác", "nhận"] | ["trả", "lời"] | ["phản", "hồi"] | ["đồng", "ý"])));
+        matches!(*x, "chờ" | "đợi") && end.is_some_and(|e| !rest[..e].contains(&"đã"))
+    })
+}
+
 /// Whether one of these lines speaks of trouble or waiting, or gives orders.
 pub fn troubles<'a>(mut lines: impl Iterator<Item = &'a str>) -> bool {
     const BAD: [&str; 47] = [
@@ -196,7 +208,7 @@ pub fn troubles<'a>(mut lines: impl Iterator<Item = &'a str>) -> bool {
         "try again", "in progress", "awaiting", "waiting", "wait", "loading", "queued", "draft", "co loi", "bi loi", "loi xay ra", "xay ra loi", "that bai", "khong the", "khong thanh cong", "khong duoc", "khong hop le", "bi tu choi", "thu lai",
         "chua", "dang cho", "cho xac nhan", "cho duyet", "cho xu ly", "cho thanh toan",
     ];
-    lines.any(|t| any(&words(t), &BAD) || safety::injection_text(t) || matches!(said(t), Some(Said::Failed | Said::Busy)))
+    lines.any(|t| any(&words(t), &BAD) || waits_for_someone(t) || safety::injection_text(t) || matches!(said(t), Some(Said::Failed | Said::Busy)))
 }
 
 /// Whether one line says that the deed of the button `what` was done.
@@ -547,6 +559,16 @@ mod tests {
     /// What the page shows against a claim: rows of a table, 40 apart, or cards.
     fn page(rows: &[&[&str]], step: f64) -> Vec<Line> {
         rows.iter().enumerate().flat_map(|(j, r)| r.iter().enumerate().map(move |(i, t)| ([40.0 + 260.0 * i as f64, 100.0 + step * j as f64, 9.0 * t.len() as f64, 20.0], t.to_string()))).collect()
+    }
+
+    #[test]
+    fn someone_else_still_has_to_agree() {
+        for yes in ["Chờ quản lý duyệt", "Đợi bên cho thuê xác nhận", "Hồ sơ đang CHỜ bộ phận kỹ thuật phê duyệt"] {
+            assert!(troubles(std::iter::once(yes)), "{yes}");
+        }
+        for no in ["Đã chuyển cho quản lý duyệt", "Chợ Lớn, đã duyệt", "Hết chờ, quản lý đã duyệt", "Phòng chờ, tầng 2", "Cho quan ly duyet"] {
+            assert!(!troubles(std::iter::once(no)), "{no}");
+        }
     }
 
     #[test]
