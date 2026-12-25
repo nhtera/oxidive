@@ -62,6 +62,10 @@ pub struct FakeDesktop {
     pub over: Option<Vec<[f64; 4]>>,
     /// Windows of apps that must not be read, wherever they are.
     pub private_over: Vec<[f64; 4]>,
+    /// The parts of pictures that were read, and the front app's window
+    /// (None: the left half of the screen).
+    pub parts_read: Vec<[f64; 4]>,
+    pub window_at: Option<[f64; 4]>,
     /// Texts that show by themselves, from and until (ms from the start of
     /// the watching), for a desktop that can be watched.
     pub passing: Option<Vec<(u64, u64, String)>>,
@@ -297,6 +301,8 @@ impl FakeDesktop {
             drawn: None,
             over: Some(Vec::new()),
             private_over: Vec::new(),
+            parts_read: Vec::new(),
+            window_at: None,
             passing: None,
             countdown: None,
             form: None,
@@ -484,7 +490,8 @@ impl Desktop for FakeDesktop {
             Some(still.iter().cloned().chain(passing.iter().filter(|p| p.0 <= now && now < p.1).map(|p| (p.2.clone(), false))).collect())
         }))
     }
-    fn picture_lines(&mut self, picture: &Frame, _part: [f64; 4]) -> Vec<([f64; 4], String)> {
+    fn picture_lines(&mut self, picture: &Frame, part: [f64; 4]) -> Vec<([f64; 4], String)> {
+        self.parts_read.push(part);
         let Some((before, after)) = &self.drawn else { return Vec::new() };
         if picture.data.first() == Some(&0) { before.clone() } else { after.clone() }
     }
@@ -786,7 +793,7 @@ impl Desktop for FakeDesktop {
     }
     fn app_windows(&mut self, app: &str) -> Vec<[f64; 4]> {
         // The pretend app has one window over the left half of the screen.
-        if app.eq_ignore_ascii_case(&self.front) { vec![[0.0, 0.0, self.size.0 as f64 / 2.0, self.size.1 as f64]] } else { Vec::new() }
+        if app.eq_ignore_ascii_case(&self.front) { vec![self.window_at.unwrap_or([0.0, 0.0, self.size.0 as f64 / 2.0, self.size.1 as f64])] } else { Vec::new() }
     }
     fn ax_press(&mut self, x: f64, y: f64) -> Result<bool> {
         self.gate_press(x, y)?;

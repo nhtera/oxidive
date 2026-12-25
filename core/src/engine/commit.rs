@@ -51,8 +51,9 @@ pub(super) struct Commit {
     weak: bool,
     acted_since: bool,
     before: Shown,
-    /// A window that must not be read lay over the page before the press.
-    hidden: bool,
+    /// Where the page was, with no private window over it. None: its picture
+    /// is not read.
+    page: Option<[f64; 4]>,
     /// Parts of the screen that moved by themselves before the press.
     moving: Vec<bool>,
     when: Instant,
@@ -178,10 +179,8 @@ impl Run<'_> {
         let weak = weak && !again::pay_page(&before.title);
         // Only what lies over the page counts: a password app's icon in the
         // menu bar is there all day.
-        let all = self.d.points();
-        let page = crate::target::web_page(&self.d.elements()).map_or([0.0, 0.0, all.0, all.1], |p| [p.x, p.y, p.w, p.h]);
-        let hidden = self.d.lying_over(page, &self.cfg.excluded_apps).is_none();
-        Some(Commit { what: what.into(), at, sure, weak, acted_since: false, before, hidden, moving, when: Instant::now(), answered: None, closed: false, by: None })
+        let page = self.page_area().filter(|p| self.d.lying_over(*p, &self.cfg.excluded_apps).is_some());
+        Some(Commit { what: what.into(), at, sure, weak, acted_since: false, before, page, moving, when: Instant::now(), answered: None, closed: false, by: None })
     }
 
     /// Right after the press. The planner reads what is known so far.
@@ -578,13 +577,24 @@ impl Run<'_> {
     /// answer: what a picture says never makes a second press possible.
     pub(super) fn picture_confirms(&mut self, facts: &[String]) -> bool {
         let Some(c) = self.commit.take() else { return false };
-        let yes = !c.acted_since && !c.hidden && self.private().is_none() && self.d.front_app().as_deref() == Some(&c.before.app) && self.shows_done(&c, facts).unwrap_or(false);
+        let yes = !c.acted_since && c.page.is_some() && self.private().is_none() && self.d.front_app().as_deref() == Some(&c.before.app) && self.shows_done(&c, facts).unwrap_or(false);
         self.commit = Some(c);
         yes
     }
 
-    fn shows_done(&mut self, c: &Commit, facts: &[String]) -> Option<bool> {
+    /// Where the page is, no further than its own window: beside that is
+    /// another app.
+    fn page_area(&mut self) -> Option<[f64; 4]> {
         let page = crate::target::web_page(&self.d.elements()).map(|p| [p.x, p.y, p.w, p.h])?;
+        let app = self.d.front_app()?;
+        let w = self.d.app_windows(&app).into_iter().find(|w| w[2] > 80.0 && w[3] > 80.0)?;
+        let (x, y) = (page[0].max(w[0]), page[1].max(w[1]));
+        let (r, b) = ((page[0] + page[2]).min(w[0] + w[2]), (page[1] + page[3]).min(w[1] + w[3]));
+        (r > x && b > y).then_some([x, y, r - x, b - y])
+    }
+
+    fn shows_done(&mut self, c: &Commit, facts: &[String]) -> Option<bool> {
+        let page = self.page_area()?;
         let mut over = self.d.lying_over(page, &self.cfg.excluded_apps)?;
         let now = self.d.grab().ok()?;
         // Oxidive's own bar can show the planner's words over the page.
@@ -599,6 +609,12 @@ impl Run<'_> {
         // something to say.
         let task = if self.cfg.spoken { &self.heard } else { &self.cfg.task };
         if !again::may_confirm(&c.what, task, &lines, facts) {
+            return Some(false);
+        }
+        // That one was looked over for private windows only where the page was
+        // then. Elsewhere it is not read.
+        let was = c.page?;
+        if page[0] < was[0] - 1.0 || page[1] < was[1] - 1.0 || page[0] + page[2] > was[0] + was[2] + 1.0 || page[1] + page[3] > was[1] + was[3] + 1.0 {
             return Some(false);
         }
         let old = self.d.picture_lines(&c.before.frame, page);

@@ -4021,6 +4021,48 @@ fn a_picture_that_does_not_plainly_confirm_leaves_it_to_the_user() {
     left(r, text, presses, "a private window over the page");
 }
 
+/// Only the page is read, in its own window, and in both pictures only the
+/// part that was looked over for private windows.
+#[test]
+fn nothing_beside_the_page_is_read() {
+    let (form, shown) = (["New pickup", "Schedule Pickup"], ["Pickup scheduled", "Confirmation 828806"]);
+    let look = |d: &mut FakeDesktop, page: [f64; 4]| {
+        for e in d.elements.iter_mut().filter(|e| e.role == "AXWebArea") {
+            (e.x, e.y, e.w, e.h) = (page[0], page[1], page[2], page[3]);
+        }
+    };
+    let run = |window: [f64; 4], page: [f64; 4], later: [f64; 4]| {
+        let mut d = dialog_page(&[]);
+        look(&mut d, later);
+        let after = std::mem::take(&mut d.elements);
+        d.elements = chrome_page("hidden");
+        look(&mut d, page);
+        d.window_at = Some(window);
+        d.answer = Some((Duration::ZERO, Some(after)));
+        let lines = |t: &[&str]| t.iter().enumerate().map(|(i, t)| ([300.0, 250.0 + 40.0 * i as f64, 150.0, 24.0], t.to_string())).collect::<Vec<_>>();
+        d.drawn = Some((lines(&form), lines(&shown)));
+        let mut c = asking();
+        c.task = "Schedule a pickup for noon".into();
+        let done = || calls(&[("done", json!({"summary": "The pickup is scheduled for noon"}))]);
+        let (r, _, _) = run_cfg(vec![calls(&[("click", json!({"label": "Schedule Pickup", "commits": true, "x": 700, "y": 800}))]), done(), done(), done()], c, &mut d, say_yes);
+        (r, d.parts_read, d.clicks.len() + d.ax_presses.len())
+    };
+    let (window, page) = ([0.0, 40.0, 900.0, 540.0], [0.0, 130.0, 900.0, 450.0]);
+    let (r, parts, presses) = run(window, page, page);
+    assert_eq!((r.outcome, presses), (Outcome::Done, 1), "{}", r.summary);
+    assert_eq!(parts, vec![page, page]);
+    // The page says it is larger than its window.
+    let (r, parts, _) = run(window, [0.0, 130.0, 1000.0, 500.0], [0.0, 130.0, 1000.0, 500.0]);
+    assert_eq!(r.outcome, Outcome::Done, "{}", r.summary);
+    assert_eq!(parts, vec![page, page]);
+    // It lies elsewhere than when the button was pressed: the picture from
+    // before is not read there, and nothing is taken for confirmed.
+    let small = [0.0, 130.0, 900.0, 380.0];
+    let (r, parts, _) = run(window, small, page);
+    assert_eq!(r.outcome, Outcome::NeedsYou, "{}", r.summary);
+    assert!(parts.iter().all(|p| *p == page) && parts.len() <= 2, "{parts:?}");
+}
+
 /// A password app's icon sits in the menu bar all day. It hides nothing.
 #[test]
 fn a_private_apps_menu_bar_icon_does_not_stop_the_reading() {
