@@ -108,10 +108,15 @@ fn field_words(label: &str) -> bool {
 /// label asked for something by name.
 pub const BY_PICTURE: &str = "aim only, the page names none of its controls";
 
+/// The web page in view.
+pub fn web_page(all: &[Element]) -> Option<&Element> {
+    all.iter().filter(|e| e.role == "AXWebArea" && e.w * e.h >= 40_000.0).max_by(|a, b| (a.w * a.h).total_cmp(&(b.w * b.h)))
+}
+
 /// Whether the web page in view names nothing that is on it. Some pages hide
 /// all of themselves from Accessibility while a dialog or menu is open.
 pub fn silent_page(all: &[Element]) -> bool {
-    let Some(page) = all.iter().filter(|e| e.role == "AXWebArea" && e.w * e.h >= 40_000.0).max_by(|a, b| (a.w * a.h).total_cmp(&(b.w * b.h))) else { return false };
+    let Some(page) = web_page(all) else { return false };
     // The window around it, and Chrome's group in that, carry the page's title.
     let holds = |e: &Element| e.x <= page.x && e.y <= page.y && e.x + e.w >= page.x + page.w && e.y + e.h >= page.y + page.h;
     !all.iter().any(|e| {

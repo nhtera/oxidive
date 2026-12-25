@@ -49,6 +49,8 @@ pub(super) struct Commit {
     weak: bool,
     acted_since: bool,
     before: Shown,
+    /// A window that must not be read lay over the page before the press.
+    hidden: bool,
     /// Parts of the screen that moved by themselves before the press.
     moving: Vec<bool>,
     when: Instant,
@@ -150,7 +152,9 @@ impl Run<'_> {
         let moving = vision::changed_tiles(&first, &before.frame);
         // A page that is about paying needs no words of its button.
         let weak = weak && !again::pay_page(&before.title);
-        Some(Commit { what: what.into(), at, sure, weak, acted_since: false, before, moving, when: Instant::now(), answered: None, closed: false, by: None })
+        let all = self.d.points();
+        let hidden = self.d.lying_over([0.0, 0.0, all.0, all.1], &self.cfg.excluded_apps).is_none();
+        Some(Commit { what: what.into(), at, sure, weak, acted_since: false, before, hidden, moving, when: Instant::now(), answered: None, closed: false, by: None })
     }
 
     /// Right after the press. The planner reads what is known so far.
@@ -311,7 +315,12 @@ impl Run<'_> {
         }
         match &mut self.commit {
             Some(c) if c.weak => c.acted_since = true,
-            _ => self.close_commit(),
+            _ => {
+                self.close_commit();
+                if let Some(c) = &mut self.commit {
+                    c.acted_since = true;
+                }
+            }
         }
         if self.t.open.iter().any(|o| !o.acted) {
             self.read_open();
@@ -516,6 +525,38 @@ impl Run<'_> {
         let short = again::shown_name(&name);
         (again::commits(&name) && !safety::deed(short).is_empty() && !short.contains('.') && short.split_whitespace().count() <= 4)
             .then(|| json!({"ok": false, "error": format!("not pressed: “{}” is there, and a button that orders, pays, sends or deletes is pressed only with click and its name, so it can be checked first. Use click", safety::short(&name))}))
+    }
+
+    /// On a page that gives no text to read: whether its picture shows that
+    /// the last press was carried out, and all of `facts` (numbers, names,
+    /// what the planner expects to read). Read on this Mac, and only for this
+    /// answer: what a picture says never makes a second press possible.
+    pub(super) fn picture_confirms(&mut self, facts: &[String]) -> bool {
+        let Some(c) = self.commit.take() else { return false };
+        let yes = !c.acted_since && !c.hidden && self.private().is_none() && self.d.front_app().as_deref() == Some(&c.before.app) && self.shows_done(&c, facts).unwrap_or(false);
+        self.commit = Some(c);
+        yes
+    }
+
+    fn shows_done(&mut self, c: &Commit, facts: &[String]) -> Option<bool> {
+        let page = crate::target::web_page(&self.d.elements()).map(|p| [p.x, p.y, p.w, p.h])?;
+        let mut over = self.d.lying_over(page, &self.cfg.excluded_apps)?;
+        let now = self.d.grab().ok()?;
+        // Oxidive's own bar can show the planner's words over the page.
+        over.extend(self.ctl.own_rects());
+        let touches = |a: &[f64; 4]| over.iter().any(|b| a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3]);
+        let lines: Vec<String> = self.d.picture_lines(&now, page).into_iter().filter(|(at, _)| !touches(at)).map(|(_, t)| t).collect();
+        if lines.iter().any(|t| safety::injection_text(t)) {
+            self.injected = true;
+            return Some(false);
+        }
+        // The picture from before the press is read only if this one has
+        // something to say.
+        if !again::may_confirm(&c.what, &self.cfg.task, &lines, facts) {
+            return Some(false);
+        }
+        let old: Vec<String> = self.d.picture_lines(&c.before.frame, page).into_iter().map(|(_, t)| t).collect();
+        Some(again::confirmed(&c.what, &self.cfg.task, &old, &lines, facts))
     }
 
     /// The end of the run, however it ended.

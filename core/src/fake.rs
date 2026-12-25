@@ -56,6 +56,10 @@ pub struct Deck {
 }
 
 pub struct FakeDesktop {
+    /// The lines in the picture, until the screen first changes and after it.
+    pub drawn: Option<(Vec<([f64; 4], String)>, Vec<([f64; 4], String)>)>,
+    /// Other windows over the page (None: one that must not be read).
+    pub over: Option<Vec<[f64; 4]>>,
     /// Texts that show by themselves, from and until (ms from the start of
     /// the watching), for a desktop that can be watched.
     pub passing: Option<Vec<(u64, u64, String)>>,
@@ -288,6 +292,8 @@ impl FakeDesktop {
     pub fn new() -> Self {
         let el = |role: &str, name: &str, x: f64, y: f64| Element { role: role.into(), name: name.into(), x, y, w: 120.0, h: 30.0, ..Default::default() };
         Self {
+            drawn: None,
+            over: Some(Vec::new()),
             passing: None,
             countdown: None,
             form: None,
@@ -474,6 +480,13 @@ impl Desktop for FakeDesktop {
             let now = t.elapsed().as_millis() as u64;
             Some(still.iter().cloned().chain(passing.iter().filter(|p| p.0 <= now && now < p.1).map(|p| (p.2.clone(), false))).collect())
         }))
+    }
+    fn picture_lines(&mut self, picture: &Frame, _part: [f64; 4]) -> Vec<([f64; 4], String)> {
+        let Some((before, after)) = &self.drawn else { return Vec::new() };
+        if picture.data.first() == Some(&0) { before.clone() } else { after.clone() }
+    }
+    fn lying_over(&mut self, _part: [f64; 4], _excluded: &[String]) -> Option<Vec<[f64; 4]>> {
+        self.over.clone()
     }
     fn picture_texts(&mut self, _excluded: &[String]) -> Vec<String> {
         self.deck.as_ref().and_then(|d| d.screens[d.at]["ocr"].as_array().cloned()).into_iter().flatten().filter_map(|t| t.as_str().map(str::to_string)).collect()

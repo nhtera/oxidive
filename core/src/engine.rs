@@ -3401,14 +3401,21 @@ impl Run<'_> {
                 // result, a number or a name. The planner looks at a new
                 // picture once; after that the task ends saying that it
                 // could not be confirmed, never as done.
+                let mut drawn = false;
                 if mode == Mode::Act && self.t.actions > 0 {
                     let named = a["check_label"].as_str().is_some_and(|l| !l.trim().is_empty()) && a["expect"].as_str().is_some_and(|e| !e.trim().is_empty());
-                    let unproven = named
-                        || self.unconfirmed
-                        || self.commit.is_some()
-                        || !quoted_names(&summary).is_empty()
-                        || !made_up_numbers(&summary, &format!("{} {} {}", self.cfg.task, self.cfg.recent, self.notebook.known()), &self.seen_text).is_empty();
-                    if unproven && self.page_stays_silent() {
+                    let mut facts = quoted_names(&summary);
+                    facts.extend(made_up_numbers(&summary, &format!("{} {} {}", self.cfg.task, self.cfg.recent, self.notebook.known()), &self.seen_text));
+                    let unproven = named || self.unconfirmed || self.commit.is_some() || !facts.is_empty();
+                    let silent = unproven && self.page_stays_silent();
+                    if silent {
+                        // Its picture may show a plain answer to the last press.
+                        facts.extend(named.then(|| a["expect"].as_str().unwrap_or("").to_string()));
+                        let t = Instant::now();
+                        drawn = self.picture_confirms(&facts);
+                        entry["read_in_picture"] = json!({"confirms": drawn, "ms": ms(t.elapsed()).round()});
+                    }
+                    if silent && !drawn {
                         entry["unconfirmed"] = json!(true);
                         if !std::mem::replace(&mut self.unconfirmed, true) {
                             return Ok(Next::Failed(json!({"ok": false, "error": "not confirmed: this page gives Oxidive no text to read, so it cannot check your summary. Look closely at the new picture. If it does not plainly show the result, do what is missing or bring up a place that shows it; if it does, call done again."})));
@@ -3422,7 +3429,7 @@ impl Run<'_> {
                 // A match ends the task at once, with no extra look; a
                 // mismatch goes back with what the screen really reads.
                 if let (Some(where_), Some(expect)) = (a["check_label"].as_str().filter(|l| !l.trim().is_empty()), a["expect"].as_str().filter(|e| !e.trim().is_empty())) {
-                    if mode == Mode::Act {
+                    if mode == Mode::Act && !drawn {
                         let (seen, shown, weak) = self.shows(where_, expect, &a["x"], &a["y"])?;
                         let norm = |t: &str| t.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect::<String>();
                         if weak {
@@ -3479,7 +3486,7 @@ impl Run<'_> {
                 // A number in the answer that the task did not give and no
                 // text read on screen showed was made up (a model once read
                 // "1×56 = 56" and reported "1234 × 56 = 69104"). Ask once.
-                if !self.numbers_checked && !self.seen_text.trim().is_empty() {
+                if !drawn && !self.numbers_checked && !self.seen_text.trim().is_empty() {
                     let unseen = made_up_numbers(&summary, &format!("{} {} {}", self.cfg.task, self.cfg.recent, self.notebook.known()), &self.seen_text);
                     if !unseen.is_empty() {
                         self.numbers_checked = true;
@@ -3494,7 +3501,7 @@ impl Run<'_> {
                 // shows was not really done: the model once typed "milk",
                 // clicked Add while the field was empty, read an empty list
                 // and still reported it added. Ask once, with what shows.
-                if mode == Mode::Act && self.t.actions > 0 && !self.quotes_checked {
+                if mode == Mode::Act && self.t.actions > 0 && !drawn && !self.quotes_checked {
                     let quoted = quoted_names(&summary);
                     if !quoted.is_empty() {
                         let shown: String = self.d.elements().iter().map(|e| e.name.as_str()).collect::<Vec<_>>().join(" ");
