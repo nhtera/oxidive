@@ -3441,6 +3441,7 @@ impl Run<'_> {
                         }
                         if !weak && seen {
                             entry["checked"] = json!(format!("{where_} reads {expect}"));
+                            self.let_go();
                             // The checked text is the answer: make sure the user sees it.
                             if !norm(&summary).contains(&norm(expect)) && norm(expect) != norm(where_) {
                                 return Ok(Next::Done(format!("{} {}", summary.trim_end(), format!("It reads: \"{}\".", expect.trim()))));
@@ -3456,6 +3457,7 @@ impl Run<'_> {
                             entry["unconfirmed"] = json!(true);
                             return Ok(Next::Done(summary));
                         }
+                        self.hold_press();
                         return Ok(Next::Failed(json!({"ok": false, "error": format!(
                             "not done: you expected {where_:?} to read {expect:?}, but it reads: {}. Fix what is wrong, or report what the screen really shows.",
                             shown.chars().take(400).collect::<String>()

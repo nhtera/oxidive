@@ -4568,6 +4568,56 @@ fn done_is_sent_back_once_when_the_users_row_says_otherwise() {
     }
 }
 
+/// Oxidive read back something else than the planner's check: the same press
+/// is not made again at once, whatever the button is called.
+#[test]
+fn a_check_that_does_not_match_opens_no_second_press() {
+    let run = |button: &str, after: &str, steps: Vec<Value>| {
+        let page = |state: &str| {
+            let mut e = chrome_page("hidden");
+            let el = |role: &str, t: &str, x: f64, y: f64| Element { role: role.into(), name: t.into(), x, y, w: 160.0, h: 20.0, ..Default::default() };
+            e.splice(0..0, [el("AXStaticText", "Ann", 300.0, 250.0), el("AXStaticText", state, 520.0, 250.0), el("AXButton", "Pick Bob", 300.0, 290.0), el("AXButton", button, 300.0, 400.0)]);
+            e
+        };
+        let mut d = FakeDesktop::new();
+        (d.front, d.elements) = ("Chrome".into(), page("Version A"));
+        d.answer = Some((Duration::ZERO, Some(page(after))));
+        let mut c = asking();
+        (c.task, c.bypass) = ("Take care of it for Ann, then for Bob".into(), true);
+        let steps = steps.into_iter().map(|s| calls(&[(s[0].as_str().unwrap(), s[1].clone())])).collect();
+        let (r, _, got) = run_cfg(steps, c, &mut d, nothing);
+        let text: String = got.iter().map(Value::to_string).filter(|t| t.contains("toolResponse")).collect();
+        (r, text, d.clicks.len() + d.ax_presses.len())
+    };
+    let press = |b: &str| json!(["click", {"label": b, "commits": true}]);
+    let done = |label: &str, expect: &str| json!(["done", {"summary": "It is taken care of.", "check_label": label, "expect": expect}]);
+    for b in ["Send note", "Gửi lời mời", "Delete album", "Book table", "Submit report"] {
+        let wrong = || done("Version B", "Finished");
+        let (r, text, presses) = run(b, "Version B", vec![press(b), wrong(), press(b), press(b), wrong(), wrong()]);
+        assert!(text.contains("not done: you expected"), "{b} {text}");
+        assert_eq!((r.outcome, presses), (Outcome::NeedsYou, 1), "{b} {} {text}", r.summary);
+        // Looking around first changes nothing.
+        let (_, text, presses) = run(b, "Version B", vec![press(b), wrong(), json!(["scroll", {"direction": "down"}]), press(b), wrong()]);
+        assert_eq!(presses, 1, "{b} {text}");
+        // Something else was done in between: the next person's turn.
+        let (_, text, presses) = run(b, "Version B", vec![press(b), wrong(), json!(["click", {"label": "Pick Bob"}]), press(b), wrong()]);
+        assert_eq!(presses, 3, "{b} {text}");
+        // The page says that nothing was sent: a second try is right.
+        let (_, text, presses) = run(b, "Not sent, try again", vec![press(b), done("Not sent, try again", "Finished"), press(b), wrong()]);
+        assert_eq!(presses, 2, "{b} {text}");
+        for bad in ["Gửi không thành công, hãy thử lại", "Something failed on our side. Please try again."] {
+            let (_, text, presses) = run(b, bad, vec![press(b), done(bad, "Finished"), press(b), wrong()]);
+            assert_eq!(presses, 2, "{b} {bad} {text}");
+        }
+        // Good news that the check does not bear out may be someone else's.
+        let (_, text, presses) = run(b, "Đã gửi lúc 9:12", vec![press(b), done("Đã gửi lúc 9:12", "Finished"), press(b), wrong()]);
+        assert_eq!(presses, 1, "{b} {text}");
+        // Refused, then the check matches after all.
+        let (r, text, presses) = run(b, "Version B", vec![press(b), wrong(), press(b), done("Version B", "Version B")]);
+        assert_eq!((r.outcome, presses), (Outcome::Done, 1), "{b} {} {text}", r.summary);
+    }
+}
+
 #[test]
 fn a_spoken_request_is_told_once_what_to_do_with_a_pending_answer() {
     let told = |words: &[&str], instructions: &str| after_words(words, instructions).iter().filter(|t| t.contains("still pending")).count();

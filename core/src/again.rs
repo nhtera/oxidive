@@ -79,6 +79,16 @@ pub fn said(text: &str) -> Option<Said> {
     }
 }
 
+/// Whether a text says that it did not work and may be tried again, about
+/// anything at all. Only for a press that no money hangs on.
+pub fn try_again(text: &str) -> bool {
+    let w = words(text);
+    w.len() <= 40
+        && any(&w, &["failed", "unsuccessful", "not sent", "didnt work", "went wrong", "khong thanh cong", "that bai", "chua gui duoc", "khong gui duoc"])
+        && any(&w, &["try again", "retry", "thu lai", "gui lai", "lam lai"])
+        && !any(&w, &["if", "neu", "do not", "dont", "dung", "khong nen"])
+}
+
 /// What several texts say together: nothing when they disagree, or while one
 /// of them says that the page is still at it.
 pub fn said_by<'a>(texts: impl Iterator<Item = &'a str>) -> Option<Said> {
@@ -537,6 +547,16 @@ mod tests {
     /// What the page shows against a claim: rows of a table, 40 apart, or cards.
     fn page(rows: &[&[&str]], step: f64) -> Vec<Line> {
         rows.iter().enumerate().flat_map(|(j, r)| r.iter().enumerate().map(move |(i, t)| ([40.0 + 260.0 * i as f64, 100.0 + step * j as f64, 9.0 * t.len() as f64, 20.0], t.to_string()))).collect()
+    }
+
+    #[test]
+    fn only_a_plain_failure_with_a_second_try_is_one() {
+        for yes in ["Not sent, try again", "Đặt chỗ thất bại. Vui lòng thử lại.", "The upload was unsuccessful, please retry"] {
+            assert!(try_again(yes), "{yes}");
+        }
+        for no in ["Failed to send", "Try again", "If it failed, try again", "It failed. Do not try again.", "Sent 9:20", "Waiting for approval", "Nếu gửi không thành công, hãy thử lại"] {
+            assert!(!try_again(no), "{no}");
+        }
     }
 
     #[test]

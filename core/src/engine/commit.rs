@@ -91,6 +91,9 @@ pub(super) struct Open {
     allowed: bool,
     /// What the page showed against the planner's "done".
     against: Option<String>,
+    /// A "done" after it was sent back, so the planner may try it again.
+    /// True once something else was done since: then it is another press.
+    held: Option<bool>,
 }
 
 /// Between the role, the name and the value of a text; no page writes it.
@@ -287,6 +290,7 @@ impl Run<'_> {
                     refused: false,
                     allowed: false,
                     against: None,
+                    held: None,
                 });
                 opened = true;
             }
@@ -334,6 +338,11 @@ impl Run<'_> {
     pub(super) fn before_tool(&mut self, tool: &str) {
         if only_looks(tool) {
             return;
+        }
+        if tool != "scroll" {
+            // A press refused already stays refused until the user is told.
+            self.t.open.retain(|o| o.held != Some(true) || o.refused);
+            self.t.open.iter_mut().filter(|o| o.held.is_some()).for_each(|o| o.held = Some(true));
         }
         match &mut self.commit {
             Some(c) if c.weak => c.acted_since = true,
@@ -391,6 +400,11 @@ impl Run<'_> {
             // A text counts when it is new since the press, and not on a
             // link or a button (an advert, a help page, "Order again").
             let fresh = now.iter().zip(&shown).filter(|(e, t)| !o.texts.contains(t) && !matches!(e.role.as_str(), "AXLink" | "AXButton" | "AXMenuItem" | "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField" | "AXTab"));
+            if o.held.is_some() {
+                // Good news may be of another row: the check did not match.
+                let says: Vec<&str> = fresh.flat_map(|(e, _)| [e.name.as_str(), e.value.as_str()]).collect();
+                return again::said_by(says.iter().copied()) != Some(Said::Failed) && !says.iter().any(|t| again::try_again(t));
+            }
             o.busy = now.iter().zip(&shown).any(|(e, t)| !o.texts.contains(t) && again::busy(&e.name));
             match again::said_by(fresh.flat_map(|(e, _)| [e.name.as_str(), e.value.as_str()]).chain((o.pages[0] != title).then_some(title.as_str()))) {
                 Some(Said::Failed) => return o.went,
@@ -446,7 +460,9 @@ impl Run<'_> {
             if !o.answered {
                 return here && (named || near || retry || commits && alike && !next) || !here && commits && deed == "pay" && o.deed == "pay";
             }
-            let hit = if o.went {
+            let hit = if o.held.is_some() {
+                here && (named || near && !next || retry)
+            } else if o.went {
                 // The page from before the press again (Back): the same order.
                 let same = title == o.pages[0] && o.texts.iter().filter(|t| shown.contains(t)).count() * 10 >= o.texts.len() * 9
                     // A browser's own rows make its pages alike.
@@ -586,6 +602,27 @@ impl Run<'_> {
         Some(again::confirmed(&c.what, task, &old, &lines, facts))
     }
 
+    /// "Done" is sent back because its check did not match. The page changed
+    /// after the press, which says nothing of how it ended: the same press is
+    /// not the way to fix it, unless the page says that it failed.
+    pub(super) fn hold_press(&mut self) {
+        self.close_commit();
+        let Some(c) = self.commit.as_ref().filter(|c| !c.weak && !c.acted_since) else { return };
+        if self.t.open.iter().any(|o| o.what == c.what) {
+            return;
+        }
+        let deed = safety::deed(again::shown_name(&c.what));
+        let open = Open { what: c.what.clone(), deed, at: c.at, app: c.before.app.clone(), pages: vec![c.before.title.clone()], texts: c.before.texts.clone(), weak: None, acted: false, answered: true, went: false, says: false, busy: false, refused: false, allowed: false, against: None, held: Some(false) };
+        self.t.open.push(open);
+        self.read_open();
+    }
+
+    /// The check matched after all.
+    pub(super) fn let_go(&mut self) {
+        self.t.open.retain(|o| o.held.is_none());
+        self.name_unsure();
+    }
+
     /// "Done" after a press, on a web page that can be read: what the page
     /// shows against it. From then on that press is not made again, unless
     /// the user says so.
@@ -604,7 +641,7 @@ impl Run<'_> {
         self.t.open.retain(|o| o.against.is_none());
         if row.is_some() {
             let deed = safety::deed(again::shown_name(&what));
-            self.t.open.push(Open { what, deed, at, app, pages: vec![title], texts, weak: None, acted: true, answered: true, went: false, says: false, busy: false, refused: false, allowed: false, against: row.clone() });
+            self.t.open.push(Open { what, deed, at, app, pages: vec![title], texts, weak: None, acted: true, answered: true, went: false, says: false, busy: false, refused: false, allowed: false, against: row.clone(), held: None });
         }
         self.name_unsure();
         row
