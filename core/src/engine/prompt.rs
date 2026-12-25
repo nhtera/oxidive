@@ -141,6 +141,20 @@ fn text_lane_system() -> String {
 #[cfg(test)]
 mod text_lane_tests {
     #[test]
+    fn a_typed_request_is_told_not_to_ask_again_what_was_answered() {
+        for t in ["Ask Dana to take the late shift.", "Nhờ anh Dũng trông xe tối nay.", "Ask Ann. If she declines, ask Bo."] {
+            let o = super::opening(&serde_json::from_value(serde_json::json!({"task": t})).unwrap());
+            assert_eq!(o.matches("this very request").count(), 1, "{o}");
+            for kept in ["another person, another day or another thing", "no answer yet", "is still to be done"] {
+                assert!(o.contains(kept), "{kept}: {o}");
+            }
+            // The user's own word comes first.
+            assert!(o.find("once more or as a reminder, send it").unwrap() < o.find("this very request").unwrap(), "{o}");
+        }
+        assert!(!super::opening(&serde_json::from_value(serde_json::json!({"task": "", "spoken": true})).unwrap()).contains("this very request"), "a spoken one is told with a look");
+    }
+
+    #[test]
     fn only_a_request_that_waits_for_nothing_is_told_to_report_a_pending_answer() {
         let told = |task: &str, spoken: bool| super::opening(&serde_json::from_value(serde_json::json!({"task": task, "spoken": spoken})).unwrap()).contains("still pending");
         for t in ["Schedule a pickup at Oak Street for today at 12:00.", "Đặt lịch khám cho Lan lúc 9 giờ sáng mai.", "Send my leave request to Ann."] {
@@ -163,6 +177,14 @@ mod text_lane_tests {
 
     /// Words that ask for the answer are not all known here, nor in every
     /// language: the line must leave that to the planner, never deny it.
+    #[test]
+    fn a_message_is_finished_when_it_is_sent_and_only_an_approval_is_watched() {
+        let (sent, watched) = super::PENDING.split_once("watch it for a minute").unwrap();
+        assert!(sent.contains("a message to a person is not such a thing, it is complete once sent"), "{sent}");
+        assert!(sent.contains("only complete once someone approves or accepts it"), "{sent}");
+        assert!(watched.contains("never that it is approved"), "{watched}");
+    }
+
     #[test]
     fn what_is_said_of_a_pending_answer_never_denies_what_was_asked() {
         for t in ["Envoie ma demande à Anne et attends sa réponse.", "Send my leave request to Ann and tell me what she answers.", "Gửi đơn cho chị Lan rồi báo tôi biết chị trả lời sao."] {
@@ -340,8 +362,15 @@ pub(super) fn language_name(code: &str) -> Option<&'static str> {
 /// Said when no word for waiting was found: without it a booking that someone
 /// else has to accept was watched without end, and the user not told. Such
 /// words are only known in part, so it is said as a condition.
-pub(super) const PENDING: &str = "\nIf the request, in any language, asks you to wait or to find out someone's answer, do that and leave the rest of this line aside. Otherwise, when what you sent, asked for or booked now needs someone else's answer (it shows pending, requested, waiting for approval), \
+pub(super) const PENDING: &str = "\nIf the request, in any language, asks you to wait or to find out someone's answer, do that and leave the rest of this line aside. Otherwise, when something you booked, ordered or handed in is only complete once someone approves or accepts it (it shows pending, requested, waiting for approval; a message to a person is not such a thing, it is complete once sent), \
 watch it for a minute in all, no longer. If it is still open then, do not send, press or ask again: call done and say plainly that it was sent and is still pending, never that it is approved, confirmed or finished.";
+
+/// The page may hold the answer the user is after: asking once more is a bother to somebody.
+pub(super) const ANSWERED: &str = "\nIf the request, in any language, says to ask, tell or invite someone again, once more or as a reminder, send it whatever they answered before, and leave the rest of this line aside. \
+Otherwise, before you send a person a request, an invitation or a question, read what the page already shows for that person. \
+If it shows that this same person has answered this very request (the same thing, for the same day), with a yes or a no, do not send it again: call done, tell the user that answer and that you sent nothing. \
+This holds only for an answer. Send as asked when there is no answer yet, when the answer is from another person, another day or another thing, or when you are not sure that it is the same request. \
+It is only about messages to people: a booking, an order or a form that is merely listed, new or not handed in, is still to be done.";
 
 pub(super) fn opening(cfg: &TaskConfig) -> String {
     let mut s = if cfg.spoken {
@@ -377,6 +406,9 @@ pub(super) fn opening(cfg: &TaskConfig) -> String {
     // nothing new: there a pending answer is what it waits for.
     if !cfg.spoken && !crate::awaited::stays(&cfg.task) && !crate::awaited::stays(&cfg.instructions) {
         s.push_str(PENDING);
+    }
+    if !cfg.spoken {
+        s.push_str(ANSWERED);
     }
     if cfg.mode == Mode::DryRun {
         s.push_str("\nThis is a dry run: call, in one reply, every step you can already see is needed.");

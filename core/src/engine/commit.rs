@@ -53,6 +53,10 @@ pub(super) struct Commit {
     /// How many tools that change something came after it.
     tools: usize,
     before: Shown,
+    /// What the window showed when the first of those began.
+    rest: Option<Shown>,
+    /// One of those steps may have done something the window does not show.
+    did: bool,
     /// Where the page was, with no private window over it. None: its picture
     /// is not read.
     page: Option<[f64; 4]>,
@@ -189,7 +193,7 @@ impl Run<'_> {
         // Only what lies over the page counts: a password app's icon in the
         // menu bar is there all day.
         let page = self.page_area().filter(|p| self.d.lying_over(*p, &self.cfg.excluded_apps).is_some());
-        Some(Commit { what: what.into(), at, sure, weak, acted_since: false, tools: 0, before, page, moving, when: Instant::now(), answered: None, closed: false, by: None })
+        Some(Commit { what: what.into(), at, sure, weak, acted_since: false, tools: 0, before, rest: None, did: false, page, moving, when: Instant::now(), answered: None, closed: false, by: None })
     }
 
     /// Right after the press. The planner reads what is known so far.
@@ -237,6 +241,14 @@ impl Run<'_> {
         }
         if c.sure && was.texts != now.texts {
             return Some("the texts".into());
+        }
+        // Only a number went up: that answers a button that adds, no other.
+        if c.sure && again::adds(&c.what) && !again::pay_page(&was.title) {
+            let only = |a: &[String], b: &[String]| a.iter().filter(|t| !b.contains(t)).map(|t| name_in(t).to_string()).collect::<Vec<_>>();
+            let (gone, came) = (only(&was.exact, &now.exact), only(&now.exact, &was.exact));
+            if again::counted_up(&gone.iter().map(String::as_str).collect::<Vec<_>>(), &came.iter().map(String::as_str).collect::<Vec<_>>()) {
+                return Some("a count".into());
+            }
         }
         if c.weak && was.exact != now.exact {
             return Some("the texts".into());
@@ -371,6 +383,16 @@ impl Run<'_> {
                 if let Some(c) = &mut self.commit {
                     c.acted_since = true;
                 }
+            }
+        }
+        // What the planner does from here on may be for the next item, or
+        // change nothing at all: `at_once` compares.
+        if tool != "scroll"
+            && let Some(app) = self.commit.as_ref().filter(|c| c.tools == 1 && !c.weak && c.answered == Some(true)).map(|c| c.before.app.clone())
+        {
+            let rest = self.shown_now(&app);
+            if let Some(c) = &mut self.commit {
+                c.rest = rest;
             }
         }
         if self.t.open.iter().any(|o| !o.acted) {
@@ -517,15 +539,60 @@ impl Run<'_> {
         }}))
     }
 
+    /// After a tool. A click on plain words and Escape do nothing by
+    /// themselves; any other step may have, also where the page is silent.
+    pub(super) fn after_tool(&mut self, call: &crate::live::FnCall, result: Option<&Value>) {
+        if only_looks(&call.name) || call.name == "scroll" {
+            return;
+        }
+        let words = |w: &str| ["AXStaticText", "AXHeading", "AXCell", "AXRow", "AXImage"].iter().any(|r| w.starts_with(r));
+        let idle = match call.name.as_str() {
+            "click" => result.is_some_and(|r| r["clicked"].as_str().is_some_and(words) || r["role"].as_str().is_some_and(words)),
+            "key" => call.args["combo"].as_str().is_some_and(|k| matches!(k.trim().to_lowercase().as_str(), "escape" | "esc")),
+            _ => false,
+        };
+        // The press itself is no step after it.
+        if let Some(c) = self.commit.as_mut().filter(|c| c.tools > 0) {
+            c.did |= !idle;
+        }
+    }
+
+    /// Whether the window still shows what it did when the first step after the
+    /// press began: then no step since picked, typed or opened anything.
+    fn unmoved(&mut self) -> bool {
+        let Some(app) = self.commit.as_ref().filter(|c| c.rest.is_some()).map(|c| c.before.app.clone()) else { return false };
+        let Some(now) = self.shown_now(&app) else { return false };
+        let Some(c) = &self.commit else { return false };
+        let Some(rest) = &c.rest else { return false };
+        if (&rest.app, &rest.title, rest.windows.len(), &rest.exact) != (&now.app, &now.title, now.windows.len(), &now.exact) {
+            return false;
+        }
+        // A picked row shows in its colour only. The light of the pointer on
+        // a button is smaller.
+        let holds = |r: &&[f64; 4]| c.at.is_none_or(|(x, y)| x >= r[0] && y >= r[1] && x <= r[0] + r[2] && y <= r[1] + r[3]);
+        let Some(w) = rest.windows.iter().find(holds).or(rest.windows.first()) else { return true };
+        let px = |r: [f64; 4]| {
+            let at = |v: f64| (v.max(0.0) * self.scale) as usize;
+            (at(r[0]), at(r[1]), at(r[2]), at(r[3]))
+        };
+        let own: Vec<_> = self.ctl.own_rects().into_iter().map(px).collect();
+        vision::changed_outside(&rest.frame, &now.frame, px(*w), &own, &c.moving) < 0.01
+    }
+
     /// The very button of the last press, for the same item, with nothing done
-    /// in between, on a page that changed but told neither yes nor no: only
+    /// in between that changed the page, on a page that changed but told neither yes nor no: only
     /// the user can say whether to press once more. `None`: not such a press.
     fn at_once(&mut self, real: &str, said: &[&str], at: Option<(f64, f64)>) -> Option<Option<Value>> {
         let name = if real.is_empty() { said.iter().copied().find(|n| !n.trim().is_empty())? } else { real };
         let app = self.d.front_app().unwrap_or_default();
         let title = self.d.window_title().unwrap_or_default();
         // This very press is counted, too.
-        let c = self.commit.as_ref().filter(|c| !c.weak && c.tools <= 1 && c.answered == Some(true) && c.by.as_deref() != Some("the tool's own answer") && again::same_name(name, &c.what))?;
+        let alone = match &self.commit {
+            Some(c) if c.tools <= 1 => true,
+            Some(c) => !c.did && again::same_name(name, &c.what) && self.unmoved(),
+            None => false,
+        };
+        let c = self.commit.as_ref().filter(|c| alone && !c.weak && c.answered == Some(true) && c.by.as_deref() != Some("the tool's own answer") && again::same_name(name, &c.what))?;
         if c.before.app != app || c.before.title != title || again::puts_away(name) || self.t.open.iter().any(|o| again::same_name(&o.what, &c.what)) {
             return None;
         }

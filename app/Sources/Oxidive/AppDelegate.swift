@@ -180,6 +180,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 return
             }
             if e["ev"] as? String == "hear_mac" { return self.hearMac(e) }
+            if e["ev"] as? String == "make_room" { return self.makeRoom(e) }
             if ["done", "error"].contains(e["ev"] as? String ?? "") { MacSound.shared.forget() }
             if self.dropped(e) { return }
             // A try that was called off is not over for the phones: the
@@ -775,9 +776,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// The small pill sits in the bottom-right corner of the bar's screen.
     private func cornerFrame() -> NSRect {
-        let size = barSize()
-        let vf = (bar.screen ?? NSScreen.main)?.visibleFrame ?? .zero
-        return NSRect(x: vf.maxX - size.width - 10, y: vf.minY + 10, width: size.width, height: size.height)
+        AppDelegate.pillFrame(barSize(), in: (bar.screen ?? NSScreen.main)?.visibleFrame ?? .zero, clear: room)
+    }
+
+    /// In the bottom-left corner while the task has something to click in the
+    /// other one (`clear`).
+    static func pillFrame(_ size: NSSize, in vf: NSRect, clear: NSRect?) -> NSRect {
+        let right = NSRect(x: vf.maxX - size.width - 10, y: vf.minY + 10, width: size.width, height: size.height)
+        guard let clear, right.intersects(clear) else { return right }
+        let left = NSRect(x: vf.minX + 10, y: right.minY, width: size.width, height: size.height)
+        return left.intersects(clear) ? right : left
     }
 
     /// Grow or shrink the bar with its content (hold card, receipt), keeping
@@ -948,12 +956,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// The user's own click or shortcut; it holds for the rest of the task.
     private func userSetCompact(_ on: Bool) {
         keptOpen = !on
+        reopen?.cancel()
+        reopen = nil
         store.opened = !on
         foldAgain = false
         // The click took the keyboard; the running task needs it back.
         yieldKeyboard()
         setCompact(on)
         planShrink()
+    }
+
+    /// What the task has to click and the bar may not cover, in screen
+    /// coordinates. Until the task ends.
+    private var room: NSRect?
+    private var reopen: DispatchWorkItem?
+
+    /// The core has something to click under the bar (`make_room`): the bar
+    /// folds to its pill, the pill goes to the other corner. Not while the
+    /// user needs it: the core then leaves the click.
+    private func makeRoom(_ e: [String: Any]) {
+        let n = { (k: String) in CGFloat((e[k] as? NSNumber)?.doubleValue ?? 0) }
+        guard bar.isVisible, !bar.isKeyWindow, AppDelegate.mayShrink(store), let top = NSScreen.screens.first?.frame.height else { return }
+        room = NSRect(x: n("x"), y: top - n("y") - n("h"), width: n("w"), height: n("h"))
+        if store.compact {
+            resizeBar()
+        } else {
+            setCompact(true)
+        }
+        // Someone who keeps the bar open gets it back once the clicks there
+        // are over.
+        guard keptOpen || !UserDefaults.standard.bool(forKey: "autoShrink") || reopen != nil else { return }
+        reopen?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.reopen = nil
+            self?.setCompact(false)
+        }
+        reopen = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4, execute: work)
     }
 
     /// How long the bar stays once there is nothing left to do in it: two
@@ -1138,6 +1177,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             keptOpen = false
             foldAgain = false
             store.opened = false
+            room = nil
+            reopen?.cancel()
+            reopen = nil
         }
         setIcon(p)
         if p.working || !store.ink.isEmpty {

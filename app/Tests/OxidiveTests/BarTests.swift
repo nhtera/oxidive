@@ -195,4 +195,26 @@ final class BarShots: XCTestCase {
             try XCTUnwrap(rep.representation(using: .png, properties: [:])).write(to: URL(fileURLWithPath: "\(dir)/\(name).png"))
         }
     }
+
+    /// The pill leaves the corner where the task has something to click, and
+    /// stays off the point in every case where a corner is free.
+    func testThePillLeavesTheCornerTheTaskClicksIn() {
+        let vf = NSRect(x: 0, y: 70, width: 1440, height: 800), size = NSSize(width: 220, height: 58)
+        let at = { (clear: NSRect?) in AppDelegate.pillFrame(size, in: vf, clear: clear) }
+        XCTAssertEqual(at(nil).maxX, 1430)
+        XCTAssertEqual(at(NSRect(x: 600, y: 90, width: 24, height: 24)), at(nil), "the middle is free anyway")
+        let corner = NSRect(x: 1380, y: 90, width: 24, height: 24)
+        XCTAssertFalse(at(corner).intersects(corner))
+        XCTAssertEqual(at(corner).minX, 10)
+        XCTAssertEqual(at(NSRect(x: 20, y: 90, width: 24, height: 24)), at(nil))
+    }
+
+    /// A question, typing and Guide keep the bar where it is.
+    func testTheBarMakesNoRoomWhileTheUserNeedsIt() {
+        let may = { (set: (Store) -> Void) in let s = Store(); s.phase = .acting; set(s); return AppDelegate.mayShrink(s) }
+        XCTAssertTrue(may { _ in })
+        XCTAssertFalse(may { $0.hold = "Click “Pay”" })
+        XCTAssertFalse(may { $0.draft = "wait" })
+        XCTAssertFalse(may { $0.mode = .guide })
+    }
 }

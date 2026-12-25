@@ -385,6 +385,17 @@ impl Session for HttpSession {
         Ok(out)
     }
 
+    fn can_give_up(&self) -> bool {
+        true
+    }
+
+    /// The server keeps nothing between requests: the next one carries the
+    /// whole conversation, this turn's message included.
+    fn give_up(&mut self) -> Result<()> {
+        self.inflight = None;
+        Ok(())
+    }
+
     fn handle(&self) -> Option<String> {
         None
     }

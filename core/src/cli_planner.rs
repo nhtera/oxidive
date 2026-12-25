@@ -409,6 +409,11 @@ pub struct CliSession {
     turn: usize,
     /// The longest an answer has taken in this conversation; None before the first.
     slowest: Option<Duration>,
+    /// Answers given up that are still to come: each turn ends with one,
+    /// also when it was cut off, and these are dropped.
+    given_up: usize,
+    /// Codex: the turn it works on now; empty between turns.
+    running: Arc<Mutex<String>>,
     /// Whether a silence before the first answer is cut short.
     quick: bool,
 }
@@ -441,14 +446,26 @@ impl CliSession {
     /// A conversation with a shell script in place of Claude Code.
     #[cfg(test)]
     pub fn scripted(sh: &str) -> Self {
+        Self::scripted_as(Kind::Claude, sh)
+    }
+
+    /// The same for either CLI.
+    #[cfg(test)]
+    pub fn scripted_as(kind: Kind, sh: &str) -> Self {
         let mut child = Command::new("/bin/sh").args(["-c", sh]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
         let (tx, replies) = channel();
         let exact = Arc::new(Mutex::new(String::new()));
         let (out, e) = (child.stdout.take().unwrap(), exact.clone());
-        std::thread::spawn(move || read_claude(out, tx, &e));
+        let stdin = Arc::new(Mutex::new(child.stdin.take().unwrap()));
+        let running = Arc::new(Mutex::new(String::new()));
+        let (i, turn) = (stdin.clone(), running.clone());
+        std::thread::spawn(move || match kind {
+            Kind::Claude => read_claude(out, tx, &e),
+            Kind::Codex => read_codex(out, i, tx, channel().0, &e, &turn),
+        });
         Self {
-            kind: Kind::Claude,
-            stdin: Arc::new(Mutex::new(child.stdin.take().unwrap())),
+            kind,
+            stdin,
             child,
             replies,
             thread: String::new(),
@@ -462,6 +479,8 @@ impl CliSession {
             pending: Vec::new(),
             turn: 0,
             slowest: None,
+            given_up: 0,
+            running: running.clone(),
             quick: true,
         }
     }
@@ -504,6 +523,7 @@ impl CliSession {
         let next_id = Arc::new(Mutex::new(1u64));
         let exact = Arc::new(Mutex::new(String::new()));
         let quick = answers_quickly(kind, model.as_deref());
+        let running = Arc::new(Mutex::new(String::new()));
         let mut s = Self {
             kind,
             child,
@@ -520,6 +540,8 @@ impl CliSession {
             pending: Vec::new(),
             turn: 0,
             slowest: None,
+            given_up: 0,
+            running: running.clone(),
             quick,
         };
         match kind {
@@ -528,7 +550,7 @@ impl CliSession {
             }
             Kind::Codex => {
                 let (rpc_tx, rpc_rx) = channel();
-                std::thread::spawn(move || read_codex(stdout, stdin, tx, rpc_tx, &exact));
+                std::thread::spawn(move || read_codex(stdout, stdin, tx, rpc_tx, &exact, &running));
                 s.codex_start(&rpc_rx, &text)?;
             }
         }
@@ -673,7 +695,7 @@ fn read_claude(out: impl std::io::Read, tx: Sender<Result<String>>, exact: &Mute
 
 /// Codex app-server: answers to our requests go to `rpc`; each finished
 /// turn's last message goes to `tx`. Every approval it asks for is declined.
-fn read_codex(out: impl std::io::Read, stdin: Arc<Mutex<ChildStdin>>, tx: Sender<Result<String>>, rpc: Sender<(u64, Result<Value>)>, exact: &Mutex<String>) {
+fn read_codex(out: impl std::io::Read, stdin: Arc<Mutex<ChildStdin>>, tx: Sender<Result<String>>, rpc: Sender<(u64, Result<Value>)>, exact: &Mutex<String>, running: &Mutex<String>) {
     let mut text = String::new();
     for line in BufReader::new(out).lines() {
         let Ok(line) = line else { break };
@@ -693,6 +715,7 @@ fn read_codex(out: impl std::io::Read, stdin: Arc<Mutex<ChildStdin>>, tx: Sender
             continue;
         }
         match method {
+            "turn/started" => *running.lock().unwrap() = v["params"]["turn"]["id"].as_str().unwrap_or("").to_string(),
             "item/completed" => {
                 let item = &v["params"]["item"];
                 if item["type"] == "agentMessage" {
@@ -701,6 +724,7 @@ fn read_codex(out: impl std::io::Read, stdin: Arc<Mutex<ChildStdin>>, tx: Sender
             }
             "turn/completed" => {
                 let turn = &v["params"]["turn"];
+                running.lock().unwrap().clear();
                 let r = if turn["status"] == "failed" {
                     Err(anyhow!("Codex: {}", turn["error"]["message"].as_str().unwrap_or("the turn failed")))
                 } else {
@@ -775,6 +799,8 @@ impl Session for CliSession {
                 bail!("{} sent nothing for {} s", label(self.kind), limit.as_secs());
             }
             match self.replies.recv_timeout(Duration::from_millis(50)) {
+                // The end of a turn that was given up, as an error or not.
+                Ok(_) if self.given_up > 0 => self.given_up -= 1,
                 Ok(r) => break r?,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(_) => bail!("{} stopped", label(self.kind)),
@@ -796,6 +822,50 @@ impl Session for CliSession {
 
     fn model(&self) -> Option<String> {
         Some(self.exact.lock().unwrap().clone()).filter(|m| !m.is_empty())
+    }
+
+    fn can_give_up(&self) -> bool {
+        true
+    }
+
+    /// Both CLIs take an order to stop the turn and keep the conversation:
+    /// checked with Claude Code 2.1.358 and Codex 0.180.0. A turn that had
+    /// just ended is no trouble: its answer is dropped like the others. A CLI
+    /// that ignores the order answers late, and nothing is lost.
+    fn give_up(&mut self) -> Result<()> {
+        if !std::mem::take(&mut self.inflight) {
+            return Ok(());
+        }
+        match self.kind {
+            Kind::Claude => {
+                let id = format!("stop-{}", self.turn);
+                writeln!(self.stdin.lock().unwrap(), "{}", json!({"type": "control_request", "request_id": id, "request": {"subtype": "interrupt"}}))?;
+                self.given_up += 1;
+            }
+            Kind::Codex => {
+                // The turn's id comes a few milliseconds after it was sent.
+                let start = Instant::now();
+                loop {
+                    match self.replies.recv_timeout(Duration::from_millis(5)) {
+                        // An earlier turn that was given up.
+                        Ok(_) if self.given_up > 0 => self.given_up -= 1,
+                        Ok(_) => return Ok(()),
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(_) => bail!("{} stopped", label(self.kind)),
+                    }
+                    let turn = self.running.lock().unwrap().clone();
+                    if self.given_up == 0 && !turn.is_empty() {
+                        self.rpc("turn/interrupt", json!({"threadId": self.thread, "turnId": turn}))?;
+                        self.given_up += 1;
+                        return Ok(());
+                    }
+                    if start.elapsed() > Duration::from_secs(2) {
+                        bail!("Codex did not start its turn");
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn handle(&self) -> Option<String> {

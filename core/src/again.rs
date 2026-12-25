@@ -225,6 +225,14 @@ pub fn asks_many(task: &str) -> bool {
     low.split(|c: char| !c.is_alphanumeric()).any(|w| MANY.contains(&w))
 }
 
+/// A button that puts one more somewhere ("Add to cart") and orders, pays,
+/// sends or deletes nothing: a count that goes up is its answer.
+pub fn adds(button: &str) -> bool {
+    let name = shown_name(button);
+    let low = name.to_lowercase();
+    low.split(|c: char| !c.is_alphanumeric()).any(|w| w == "add" || w == "thêm") && safety::deed(name).is_empty() && !commits(name)
+}
+
 /// Whether a text only counts one further: "Cart: 1" to "Cart: 2".
 pub fn counted_up(gone: &[&str], came: &[&str]) -> bool {
     let clock = |t: &str| t.as_bytes().windows(3).any(|w| w[1] == b':' && w[0].is_ascii_digit() && w[2].is_ascii_digit());
@@ -786,6 +794,13 @@ mod tests {
         }
         for t in ["Invite Joel to the team", "Nộp bài tập chương 3", "Gửi quà cho bà"] {
             assert!(!asks_many(t), "{t}");
+        }
+        for b in ["Add to cart", "Add to basket", "Add", "Thêm vào giỏ hàng", "Thêm"] {
+            assert!(adds(b), "{b}");
+        }
+        // A number that goes up elsewhere proves none of these.
+        for b in ["Buy now", "Add and pay", "Place order", "Đặt hàng", "Mua ngay", "Thêm và thanh toán", "Book table", "Confirm", "Send", "Delete", "Add card and order", "Address"] {
+            assert!(!adds(b), "{b}");
         }
         assert!(counted_up(&["Cart: 1"], &["Cart: 2"]));
         assert!(!counted_up(&["Cart: 2"], &["Cart: 1"]) && !counted_up(&["9:41"], &["9:42"]) && !counted_up(&["Guest"], &["Guest, today"]));

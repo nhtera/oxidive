@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.12.38, 2026-12-26
+
+- New behaviour: when the page already shows that the same person has answered this very request, Oxidive tells you that answer and sends nothing. An answer about something else, for another day or from another person does not count. Say "ask again" or "remind them" and it is sent.
+- After a plain message, Oxidive no longer waits up to a minute for an answer. 0.12.37 sometimes did. A booking, an order or a request that someone has to approve is still watched for a minute, and when you ask for the reply it still waits for it.
+- New behaviour: when Oxidive's own bar lies over what it is about to click, the bar moves out of the way. It folds to its pill, or the pill goes to the other corner, and an open bar comes back after a few seconds. It stays where it is while a question is open and while you type or speak. Before, that button was not pressed.
+- New behaviour: when a harmless button does not react, Oxidive may try two other ways to press it before it asks you. Buttons that order, pay, send or delete are not among them.
+- Words you say or type while Oxidive is working are taken at once: with Claude after about 0.05 seconds, where it was 0.55. Words that come in just as a task ends are no longer lost. With Gemini Live and OpenAI's Responses API, Oxidive still finishes the answer under way first.
+- Oxidive asks before the same press again also when a step in between did nothing, or when only another row on the page changed.
+- A basket that counts up is taken as the answer to "Add to basket".
+- Known limit: on a page that hides its words, a task may stop at a plain "Next", because Oxidive cannot read what that button leads to. It says which button is left to you.
+- Known limit: when a line is added to a text that already ends with a line break, an empty line may stay above it. Oxidive usually takes it out again; once in the tests it did not, and said so.
+- Known limit: a long task ends after ten actions that did not work, counted over the whole task, and reading a long page by scrolling and zooming can be taken for going round in circles. Oxidive then stops and asks for help.
+- Known limit: some apps draw a button without giving macOS its name. Oxidive can press such a button without noticing that the words on it speak of buying or a price, also when it is set to ask first. Stay with it where a press could cost money.
+- Known limit: with websites opened in the background browser, a request that the page still calls pending can be reported as done.
+- Tested on a real screen: 14 of 14 local test pages and both buttons under the bar with a scripted planner; with Claude, 4 of 4 message tasks and 4 of 7 everyday tasks. Of the other three, two stopped at "Next" as described and one left the empty line; that one was right in three further tries. On hidden test pages with Claude, 0.12.37 sent a needless second request in 13 of 24 runs and this version in 0 of 34. Not tested on a real screen in this version: Codex and Gemini as planners, spoken requests, the bar while you type or speak, and real shops.
+
 ## 0.12.37, 2026-12-25
 
 - With "never ask" on, Oxidive no longer presses Delete, Pay, Send or Next in a browser window that has just opened and has not yet told macOS what is on its page. It gives the browser up to two seconds. If there is still no text to read, the button is left to you, as on any page that hides its words. Before, such a press went through, also in 0.12.36. When the page is already there, nothing gets slower.

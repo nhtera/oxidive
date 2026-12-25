@@ -3,13 +3,13 @@ use crate::fake::FakeDesktop;
 use base64::Engine as _;
 use crate::live::{Turn, calls, mock_server};
 
-fn cfg(mode: Mode) -> TaskConfig {
+pub(super) fn cfg(mode: Mode) -> TaskConfig {
     let mut c: TaskConfig = serde_json::from_value(json!({"task": "Open Appearance", "speed": "fast"})).unwrap();
     c.mode = mode;
     c
 }
 
-fn fast() -> Policy {
+pub(super) fn fast() -> Policy {
     Policy { quiet: Duration::from_millis(15), react: Duration::from_millis(60), patience: Duration::from_millis(60), timeout: Duration::from_millis(500), near: 0, first_change: false }
 }
 
@@ -43,11 +43,11 @@ fn run_as(query: &str, script: Vec<Turn>, c: TaskConfig, d: &mut FakeDesktop, re
 fn nothing(_: &Event, _: &Control) {}
 
 // Fake screen is 1000x600 points; a 0-999 grid maps x 1:1 and y by 0.6.
-fn at(x: f64, y: f64) -> (i64, i64) {
+pub(super) fn at(x: f64, y: f64) -> (i64, i64) {
     (x as i64, (y / 0.6) as i64)
 }
 
-fn click(label: &str, p: (i64, i64)) -> (&'static str, Value) {
+pub(super) fn click(label: &str, p: (i64, i64)) -> (&'static str, Value) {
     ("click", json!({"label": label, "x": p.0, "y": p.1}))
 }
 
@@ -958,6 +958,88 @@ fn excluded_apps_and_own_windows_are_never_clicked() {
     let (r, _, _) = run(script, Mode::Act, &mut d, |e, c| if matches!(e, Event::Sharing { on: true }) { *c.own_rects.lock().unwrap() = vec![[0.0, 0.0, 300.0, 300.0]] });
     assert!(d.clicks.is_empty());
     assert_eq!(r.refused, 1);
+}
+
+/// A harmless button that cannot be found gets two other ways before the user
+/// is asked. One that pays, orders, sends or deletes stops at the second.
+#[test]
+fn a_harmless_button_that_is_not_there_gets_two_other_ways() {
+    let run = |label: &str, commits: bool, times: usize, found: bool| {
+        let mut d = FakeDesktop::new();
+        let miss = || calls(&[("click", json!({"label": label, "x": at(50.0, 150.0).0, "y": at(50.0, 150.0).1, "commits": commits}))]);
+        let mut script: Vec<Turn> = (0..times).map(|_| miss()).collect();
+        if found {
+            script.push(calls(&[click("Appearance", at(50.0, 110.0))]));
+        }
+        script.push(calls(&[("done", json!({"summary": "x"}))]));
+        script.push(calls(&[("done", json!({"summary": "x"}))]));
+        let (r, _, ctx) = run(script, Mode::Act, &mut d, |e, c| if matches!(e, Event::Hold { .. }) { c.answer_hold(false) });
+        (d.clicks.len() + d.ax_presses.len(), r.outcome, r.refused, format!("{ctx:?}"))
+    };
+    for l in ["Zebra stripes", "Hoa văn ngựa vằn"] {
+        let (acts, outcome, refused, told) = run(l, false, 3, true);
+        assert_eq!((acts, outcome, refused), (1, Outcome::Done, 3), "{l}: {told}");
+        assert!(told.contains("before the user is asked"), "{told}");
+        let (acts, outcome, refused, _) = run(l, false, 6, false);
+        assert_eq!((acts, outcome, refused), (0, Outcome::NeedsYou, 4), "{l}: the user is asked in the end");
+    }
+    for (l, commits) in [("Pay now", false), ("Place order", false), ("Submit form", false), ("Gửi thư", false), ("Delete photo", false), ("Xoá ảnh", false), ("Thanh toán", false), ("Allow", false), ("Zebra stripes", true)] {
+        let (acts, outcome, refused, _) = run(l, commits, 6, false);
+        assert_eq!((acts, outcome, refused), (0, Outcome::NeedsYou, 2), "{l}");
+    }
+}
+
+/// A refusal for safety is nothing to find another way round.
+#[test]
+fn a_refusal_for_safety_still_stops_at_the_second() {
+    let mut d = FakeDesktop::new();
+    let press = || calls(&[click("Appearance", at(50.0, 110.0))]);
+    let (r, _, ctx) = run(vec![press(), press(), press(), press()], Mode::Act, &mut d, |e, c| {
+        if matches!(e, Event::Sharing { on: true }) {
+            *c.own_rects.lock().unwrap() = vec![[0.0, 0.0, 1000.0, 600.0]];
+        }
+    });
+    assert_eq!((d.clicks.len(), r.outcome, r.refused), (0, Outcome::NeedsYou, 2));
+    assert!(!format!("{ctx:?}").contains("before the user is asked"));
+}
+
+/// Oxidive's bar lies over what is to be clicked: the app is asked to clear
+/// the spot, and nothing is clicked before it did.
+#[test]
+fn a_control_under_the_bar_is_clicked_once_the_bar_is_out_of_the_way() {
+    let done = || calls(&[("done", json!({"summary": "x"}))]);
+    // `goes`: the app moves the bar. With a question open, it does not.
+    let run = |script: Vec<Turn>, mode: Mode, goes: bool| {
+        let mut d = FakeDesktop::new();
+        let asked = std::cell::RefCell::new(Vec::new());
+        let (r, _, _) = run(script, mode, &mut d, |e, c| match e {
+            Event::Sharing { on: true } => *c.own_rects.lock().unwrap() = vec![[0.0, 0.0, 300.0, 300.0]],
+            Event::MakeRoom { x, y, w, h } => {
+                asked.borrow_mut().push([*x, *y, *w, *h]);
+                if goes {
+                    *c.own_rects.lock().unwrap() = vec![[900.0, 560.0, 80.0, 30.0]];
+                }
+            }
+            _ => {}
+        });
+        (d.clicks.len() + d.drags.len(), r.refused, asked.into_inner())
+    };
+    // By name, by its place only, and both ends of a drag.
+    let named = || vec![calls(&[click("Appearance", at(50.0, 110.0))]), done()];
+    let (acts, refused, asked) = run(named(), Mode::Act, true);
+    assert_eq!((acts, refused, asked.len()), (1, 0, 1), "{asked:?}");
+    let r = asked[0];
+    assert!(r[0] >= 0.0 && r[2] > 0.0 && r[3] > 0.0, "{asked:?}");
+    let drag = || vec![calls(&[("drag", json!({"label": "Appearance", "x": 40, "y": 190, "to_label": "Wi-Fi", "to_x": 40, "to_y": 260}))]), done()];
+    let (acts, _, asked) = run(drag(), Mode::Act, true);
+    assert_eq!((acts, asked.len()), (1, 1), "{asked:?}");
+    // The bar stays (a question is open, the user types): not clicked.
+    for script in [named(), drag()] {
+        let (acts, refused, asked) = run(script, Mode::Act, false);
+        assert_eq!((acts, refused, asked.len()), (0, 1, 1), "{asked:?}");
+    }
+    // A run that clicks nothing moves nothing.
+    assert!(run(named(), Mode::DryRun, true).2.is_empty());
 }
 
 #[test]
@@ -3085,6 +3167,43 @@ fn no_second_planner_presses_a_payment_again() {
     assert_eq!((r.outcome, clicks), (Outcome::NeedsYou, 1), "{}", r.summary);
 }
 
+/// "Basket: 0" to "Basket: 1": that answers "Add to cart", and a second item
+/// goes in unasked. It says nothing of an order, nor does a clock.
+#[test]
+fn a_basket_that_counts_up_answers_the_button_that_adds() {
+    let run = |button: &'static str, texts: [&str; 3]| {
+        let page = |t: &str| {
+            let mut e = chrome_page("hidden");
+            let el = |role: &str, t: &str, y: f64| Element { role: role.into(), name: t.into(), x: 300.0, y, w: 160.0, h: 20.0, ..Default::default() };
+            e.splice(0..0, [el("AXStaticText", "Tools", 250.0), el("AXStaticText", t, 290.0), el("AXButton", button, 500.0)]);
+            e
+        };
+        let mut d = FakeDesktop::new();
+        d.static_screen = true;
+        (d.front, d.elements, d.pages) = ("Chrome".into(), page(texts[0]), vec![page(texts[1]), page(texts[2]), page(texts[2])]);
+        let mut c = asking();
+        (c.task, c.bypass) = ("Put a rake and a hose in the basket".into(), true);
+        let press = || calls(&[("click", json!({"label": button, "commits": true}))]);
+        let asked = std::cell::Cell::new(0);
+        let (r, _, _) = run_cfg(vec![press(), press(), calls(&[("done", json!({"summary": "Both are in the basket."}))])], c, &mut d, |e, ctl| {
+            if matches!(e, Event::Hold { .. }) {
+                asked.set(asked.get() + 1);
+                ctl.answer_hold(false);
+            }
+        });
+        (d.clicks.len() + d.ax_presses.len(), asked.get(), r.outcome)
+    };
+    let basket = ["Basket: 0", "Basket: 1", "Basket: 2"];
+    assert_eq!(run("Add to cart", basket), (2, 0, Outcome::Done));
+    assert_eq!(run("Thêm vào giỏ", ["Giỏ hàng 0", "Giỏ hàng 1", "Giỏ hàng 2"]), (2, 0, Outcome::Done));
+    for b in ["Place order", "Buy now", "Book table"] {
+        let (presses, _, outcome) = run(b, basket);
+        assert_eq!((presses, outcome), (1, Outcome::NeedsYou), "{b}");
+    }
+    let (presses, _, outcome) = run("Add to cart", ["9:41", "9:42", "9:43"]);
+    assert_eq!((presses, outcome), (1, Outcome::NeedsYou), "a clock");
+}
+
 #[test]
 fn a_clock_that_ticks_is_no_answer_to_a_payment() {
     let mut d = checkout("$51.25");
@@ -3243,6 +3362,12 @@ fn forty_steps_over_a_live_planner_that_drops_keep_the_correction_and_the_text()
 /// A stand-in for a chat API and for OpenAI's Responses API: each request
 /// gets the next step. Returns its address and the requests, in order.
 fn api(steps: Vec<(&'static str, Value)>) -> (String, Arc<Mutex<Vec<Value>>>) {
+    slow_api(steps, |_| Duration::ZERO)
+}
+
+/// `api` that thinks for as long as `think` says about each request (from 1).
+/// A step named "say" is answered in plain words.
+pub(super) fn slow_api(steps: Vec<(&'static str, Value)>, think: fn(usize) -> Duration) -> (String, Arc<Mutex<Vec<Value>>>) {
     use std::io::{Read, Write};
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = l.local_addr().unwrap();
@@ -3284,7 +3409,8 @@ fn api(steps: Vec<(&'static str, Value)>) -> (String, Arc<Mutex<Vec<Value>>>) {
                                 json!({"content": "quick other"})
                             } else {
                                 let (n, (name, args)) = next(body);
-                                json!({"content": null, "tool_calls": [{"id": format!("c{n}"), "type": "function", "function": {"name": name, "arguments": args.to_string()}}]})
+                                std::thread::sleep(think(n));
+                                if name == "say" { json!({"content": args}) } else { json!({"content": null, "tool_calls": [{"id": format!("c{n}"), "type": "function", "function": {"name": name, "arguments": args.to_string()}}]}) }
                             };
                             let reply = json!({"choices": [{"message": message}]}).to_string();
                             let _ = write!(c, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{reply}", reply.len());
@@ -4753,6 +4879,57 @@ fn the_same_press_again_at_once_asks_the_user() {
     assert_eq!((presses, asked.len()), (2, 0), "another one is no repeat {asked:?} {text}");
 }
 
+/// A step that changed nothing on the page does not make the same press
+/// another one; a step that picked another item does.
+#[test]
+fn a_step_that_changes_nothing_does_not_hide_a_repeat() {
+    let page = |texts: &[(&str, f64, f64)]| {
+        let mut e = chrome_page("hidden");
+        let el = |role: &str, t: &str, x: f64, y: f64| Element { role: role.into(), name: t.into(), x, y, w: 160.0, h: 20.0, ..Default::default() };
+        e.splice(0..0, texts.iter().map(|t| el("AXStaticText", t.0, t.1, t.2)).chain([el("AXButton", "Schedule Pickup", 300.0, 500.0), el("AXButton", "Next person", 600.0, 500.0)]));
+        e
+    };
+    let run = |task: &str, pages: &[Vec<Element>], between: &[(&'static str, Value)]| {
+        let mut d = FakeDesktop::new();
+        (d.front, d.elements, d.pages) = ("Chrome".into(), pages[0].clone(), pages[1..].to_vec());
+        d.static_screen = true;
+        let mut c = asking();
+        (c.task, c.bypass) = (task.into(), true);
+        let press = ("click", json!({"label": "Schedule Pickup", "commits": true}));
+        let mut turns = vec![calls(&[press.clone()])];
+        turns.extend(between.iter().map(|b| calls(std::slice::from_ref(b))));
+        turns.extend([calls(&[press]), calls(&[("done", json!({"summary": "It is scheduled."}))])]);
+        let asked = std::cell::Cell::new(0);
+        let (r, _, got) = run_cfg(turns, c, &mut d, |e, ctl| {
+            if matches!(e, Event::Hold { .. }) {
+                asked.set(asked.get() + 1);
+                ctl.answer_hold(false);
+            }
+        });
+        let text: String = got.iter().map(Value::to_string).filter(|t| t.contains("toolResponse")).collect();
+        (asked.get(), r.outcome, text)
+    };
+    let own = |y: f64| [("Oak Street", 300.0, y), ("New", 500.0, y)];
+    let before = page(&own(250.0));
+    // Only another row came.
+    let after = page(&[&[("Elm Street", 300.0, 250.0), ("Pickup scheduled", 500.0, 250.0)][..], &own(290.0)[..]].concat());
+    let task = "Schedule a pickup at Oak Street";
+    let oak = ("click", json!({"label": "Oak Street"}));
+    let escape = ("key", json!({"combo": "escape"}));
+    for between in [vec![oak.clone()], vec![escape.clone()], vec![oak, escape]] {
+        let (asked, outcome, text) = run(task, &[before.clone(), after.clone(), after.clone(), after.clone()], &between);
+        assert_eq!((asked, outcome), (1, Outcome::NeedsYou), "{between:?} {text}");
+    }
+    // A button may do something that the page does not show.
+    let next = ("click", json!({"label": "Next person"}));
+    let (asked, _, text) = run(task, &[before.clone(), after.clone(), after.clone(), after.clone()], &[next]);
+    assert_eq!(asked, 0, "{text}");
+    // The step in between brought another person: no repeat.
+    let form = |who: &'static str, said: &'static str| page(&[(who, 300.0, 250.0), (said, 300.0, 290.0)]);
+    let (asked, _, text) = run("Schedule a pickup for Mina and Joel", &[form("For: Mina", ""), form("For: Mina", "Mina added"), form("For: Joel", "Mina added"), form("For: Joel", "Joel added")], &[("click", json!({"label": "Next person"}))]);
+    assert_eq!(asked, 0, "{text}");
+}
+
 /// Oxidive read back something else than the planner's check: the same press
 /// is not made again at once, whatever the button is called.
 #[test]
@@ -4816,6 +4993,16 @@ fn a_spoken_request_is_told_once_what_to_do_with_a_pending_answer() {
         assert_eq!(told(words, ""), 0, "{words:?}");
     }
     assert_eq!(told(&["Send my leave request to Ann"], "Always wait for the answer"), 0);
+}
+
+#[test]
+fn a_spoken_request_is_told_once_not_to_ask_again_what_was_answered() {
+    for words in [&["Ask Dana to take the late shift"][..], &["Ask Ann to come", ", if she declines ask Bo"]] {
+        let sent = after_words(words, "");
+        let at: Vec<_> = sent.iter().enumerate().filter(|(_, t)| t.contains("this very request")).map(|(i, _)| i).collect();
+        let first = sent.iter().position(|t| t.contains("clicked"));
+        assert!(at.len() == 1 && first.is_none_or(|f| at[0] <= f), "{words:?}: {at:?} {first:?} {sent:?}");
+    }
 }
 
 #[test]

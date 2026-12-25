@@ -491,6 +491,9 @@ pub enum Event {
     State { state: State, text: String, step: usize, elapsed_ms: u64 },
     /// Where the ghost cursor goes and what the caption says. Points, top-left origin.
     Aim { kind: String, caption: String, x: f64, y: f64, w: f64, h: f64 },
+    /// Oxidive's own bar covers what is to be clicked: please clear this spot
+    /// (points, top-left origin). `own_rects` tells once it is free.
+    MakeRoom { x: f64, y: f64, w: f64, h: f64 },
     /// Ink on the overlay (Guide): a circle, arrow or highlight around a
     /// control, with a short note. Points, top-left origin. `clear` wipes
     /// earlier ink first.
