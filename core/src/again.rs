@@ -200,10 +200,36 @@ pub fn told_done<'a>(what: &str, task: &str, new: impl Iterator<Item = &'a str> 
     done_by(what, task, new.clone()) || !troubles(new.clone()) && (said_by(new.clone()) == Some(Said::Went) || new.into_iter().any(|t| has(&words(t), "all set") || thanks(t)))
 }
 
+/// Whether a text speaks at all of the button's deed as done, whatever else
+/// it says. Enough to ask the user, never to call it done.
+pub fn speaks_of(what: &str, text: &str) -> bool {
+    let (w, name) = (words(text), words(shown_name(what)));
+    !name.is_empty() && (has(&w, &format!("da {}", name.join(" "))) || name.iter().flat_map(|v| done_forms(v)).any(|v| w.contains(&v)))
+}
+
 /// Whether every word of a text on the page is one of the request.
 pub fn of_task(text: &str, task: &str) -> bool {
     let (w, asked) = (words(text), words(task));
     !w.is_empty() && w.iter().all(|x| asked.contains(x))
+}
+
+/// Whether a request is for more than one: "three messages", "a tent and a
+/// lamp", "tất cả".
+pub fn asks_many(task: &str) -> bool {
+    const MANY: [&str; 33] = [
+        "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "several", "all", "every", "each", "both", "and", "twice", "times", "hai", "ba", "bốn", "năm", "sáu", "bảy", "tám", "chín", "mười", "tất", "mọi", "các",
+        "những", "hết", "từng", "và",
+    ];
+    // With accents: "bà" is no "ba".
+    let low = task.to_lowercase();
+    low.split(|c: char| !c.is_alphanumeric()).any(|w| MANY.contains(&w))
+}
+
+/// Whether a text only counts one further: "Cart: 1" to "Cart: 2".
+pub fn counted_up(gone: &[&str], came: &[&str]) -> bool {
+    let clock = |t: &str| t.as_bytes().windows(3).any(|w| w[1] == b':' && w[0].is_ascii_digit() && w[2].is_ascii_digit());
+    let parts = |t: &str| (t.chars().filter(|c| !c.is_ascii_digit()).collect::<String>(), t.chars().filter(char::is_ascii_digit).collect::<String>().parse::<u64>().ok());
+    gone.iter().any(|g| came.iter().any(|c| !clock(c) && matches!((parts(g), parts(c)), ((a, Some(n)), (b, Some(m))) if a == b && m == n + 1)))
 }
 
 /// Whether a summary says itself that something was not done.
@@ -355,6 +381,19 @@ pub fn against(what: &str, task: &str, summary: &str, old: &[Line], now: &[Line]
         return None;
     }
     now.iter().find(|l| new(l) && bad(l) && alone(l)).map(|l| tell(&[l]))
+}
+
+/// The texts that stand at the height of a button.
+pub fn row_at(all: &[Line], y: f64) -> Vec<&Line> {
+    all.iter().filter(|l| l.0[1] - 6.0 <= y && y <= l.0[1] + l.0[3] + 6.0).collect()
+}
+
+/// Whether two buttons stand beside the same item: by a text that no other
+/// row had. `None`: nothing there tells the rows apart.
+pub fn same_row(old: &[Line], y: f64, now: &[Line], y2: f64) -> Option<bool> {
+    let once = |l: &&Line| old.iter().filter(|o| norm(&o.1) == norm(&l.1)).count() == 1;
+    let was: Vec<&Line> = row_at(old, y).into_iter().filter(once).collect();
+    (!was.is_empty()).then(|| row_at(now, y2).iter().any(|l| was.iter().any(|w| norm(&w.1) == norm(&l.1))))
 }
 
 /// "schedule" as something done: "scheduled".
@@ -715,6 +754,7 @@ mod tests {
         ] {
             assert!(!told(what, task, &new), "{new:?}");
         }
+        assert!(speaks_of("Đăng ký", "Đã đăng ký 5 km, số áo 118") && speaks_of("Invite", "2 people invited") && !speaks_of("Đăng ký", "Nhận áo từ thứ sáu") && !speaks_of("Invite", "Invite more"));
         assert!(says_not("Tôi chưa nộp được đơn") && says_not("I couldn't send it") && !says_not("Đã đặt vé đi chùa Hương") && !says_not("The form was submitted"));
     }
 
@@ -727,5 +767,17 @@ mod tests {
         assert_eq!(see("My seat", "Reserved"), None);
         // Said of someone else, it still speaks against it.
         assert!(see("Judo", "Reserved").is_some());
+    }
+
+    #[test]
+    fn a_job_of_many_goes_on_when_the_page_counts() {
+        for t in ["Send three messages", "Order a tent and a lamp", "Xoá hết ảnh mờ", "Mời từng người"] {
+            assert!(asks_many(t), "{t}");
+        }
+        for t in ["Invite Joel to the team", "Nộp bài tập chương 3", "Gửi quà cho bà"] {
+            assert!(!asks_many(t), "{t}");
+        }
+        assert!(counted_up(&["Cart: 1"], &["Cart: 2"]));
+        assert!(!counted_up(&["Cart: 2"], &["Cart: 1"]) && !counted_up(&["9:41"], &["9:42"]) && !counted_up(&["Guest"], &["Guest, today"]));
     }
 }

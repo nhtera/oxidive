@@ -2959,8 +2959,14 @@ fn everyday(task: &str, pages: Vec<Vec<Element>>, list: Vec<(&'static str, Value
     let mut d = FakeDesktop::new();
     d.elements = pages[0].clone();
     d.pages = pages[1..].to_vec();
-    let (r, _, _) = run_cfg(steps(list), bypass(task), &mut d, nothing);
-    assert_eq!((d.clicks.len(), r.outcome), (want, Outcome::Done), "{task}: {}", r.summary);
+    let asked = std::cell::Cell::new(0);
+    let (r, _, _) = run_cfg(steps(list), bypass(task), &mut d, |e, c| {
+        if matches!(e, Event::Hold { .. }) {
+            asked.set(asked.get() + 1);
+            c.answer_hold(false);
+        }
+    });
+    assert_eq!((d.clicks.len(), asked.get(), r.outcome), (want, 0, Outcome::Done), "{task}: {}", r.summary);
 }
 
 #[test]
@@ -4618,6 +4624,63 @@ fn done_is_sent_back_once_when_the_users_row_says_otherwise() {
         assert_eq!((r.outcome, presses), (Outcome::Done, 1), "{after} {} {text}", r.summary);
         assert!(!text.contains("does not bear out"), "{after} {text}");
     }
+}
+
+/// The same button pressed again at once. The page changed after the first
+/// press without saying how it ended: Oxidive asks the user, once.
+#[test]
+fn the_same_press_again_at_once_asks_the_user() {
+    // `at`: where the second press goes; `after`: the texts after the first.
+    let run = |before: &[(&str, f64, f64)], after: &[(&str, f64, f64)], buttons: [&[(f64, f64)]; 2], at: [(f64, f64); 2], yes: bool, between: Option<Value>| {
+        let page = |texts: &[(&str, f64, f64)], buttons: &[(f64, f64)]| {
+            let mut e = chrome_page("hidden");
+            let el = |role: &str, t: &str, x: f64, y: f64| Element { role: role.into(), name: t.into(), x, y, w: 120.0, h: 20.0, ..Default::default() };
+            e.splice(0..0, texts.iter().map(|t| el("AXStaticText", t.0, t.1, t.2)).chain(buttons.iter().map(|b| el("AXButton", "Invite", b.0, b.1))));
+            e
+        };
+        let mut d = FakeDesktop::new();
+        (d.front, d.elements) = ("Chrome".into(), page(before, buttons[0]));
+        d.answer = Some((Duration::ZERO, Some(page(after, buttons[1]))));
+        let mut c = asking();
+        (c.task, c.bypass) = ("Invite everybody to the team".into(), true);
+        // Places are told on a grid of 1000 by 1000.
+        let size = crate::desktop::Desktop::points(&d);
+        let press = |p: (f64, f64)| ("click", json!({"label": "Invite", "commits": true, "x": (p.0 + 60.0) / size.0 * 1000.0, "y": (p.1 + 10.0) / size.1 * 1000.0}));
+        let mut turns = vec![calls(&[press(at[0])])];
+        turns.extend(between.map(|b| calls(&[(b[0].as_str().unwrap(), b[1].clone())])));
+        turns.extend([calls(&[press(at[1])]), calls(&[press(at[1])]), calls(&[("done", json!({"summary": "Everybody is invited."}))])]);
+        let asked = std::cell::RefCell::new(Vec::new());
+        let (r, _, got) = run_cfg(turns, c, &mut d, |e, ctl| {
+            if let Event::Hold { kind, text, .. } = e {
+                asked.borrow_mut().push(format!("{kind}: {text}"));
+                ctl.answer_hold(yes);
+            }
+        });
+        let text: String = got.iter().map(Value::to_string).filter(|t| t.contains("toolResponse")).collect();
+        (r, text, d.clicks.len() + d.ax_presses.len(), asked.into_inner())
+    };
+    let b: &[(f64, f64)] = &[(300.0, 400.0)];
+    let (old, new) = ([("Mina", 300.0, 250.0), ("Guest", 500.0, 250.0)], [("Mina", 300.0, 250.0), ("Guest, today", 500.0, 250.0)]);
+    let same = [(300.0, 400.0); 2];
+    // No: not pressed again, asked once, and the user hears of it.
+    let (r, text, presses, asked) = run(&old, &new, [b, b], same, false, None);
+    assert_eq!((r.outcome, presses, asked.len()), (Outcome::NeedsYou, 1, 1), "{asked:?} {} {text}", r.summary);
+    assert!(asked[0].starts_with("confirm_unchecked") && asked[0].contains("“Invite”") && asked[0].ends_with('?'), "{asked:?}");
+    // Yes: that one press works. Nothing answers it, so the next is refused.
+    let (_, text, presses, asked) = run(&old, &new, [b, b], same, true, None);
+    assert_eq!((presses, asked.len()), (2, 1), "{asked:?} {text}");
+    // Looking, waiting and scrolling in between change nothing.
+    for look in [json!(["wait", {"seconds": 1}]), json!(["scroll", {"direction": "down"}])] {
+        assert_eq!(run(&old, &new, [b, b], same, false, Some(look.clone())).2, 1, "{look}");
+    }
+    // The page says that it failed: no question.
+    let (_, text, presses, asked) = run(&old, &[old[0], ("The invitation failed, please try again", 300.0, 300.0)], [b, b], same, false, None);
+    assert!(presses >= 2 && asked.is_empty(), "{asked:?} {text}");
+    // The next person's button, in a list.
+    let list = [("Mina", 300.0, 250.0), ("Joel", 300.0, 290.0)];
+    let bs: &[(f64, f64)] = &[(600.0, 250.0), (600.0, 290.0)];
+    let (_, text, presses, asked) = run(&list, &list, [bs, bs], [bs[0], bs[1]], false, None);
+    assert_eq!((presses, asked.len()), (2, 0), "another one is no repeat {asked:?} {text}");
 }
 
 /// Oxidive read back something else than the planner's check: the same press

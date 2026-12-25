@@ -50,6 +50,8 @@ pub(super) struct Commit {
     /// the button. It counts when it is the last thing done.
     weak: bool,
     acted_since: bool,
+    /// How many tools that change something came after it.
+    tools: usize,
     before: Shown,
     /// Where the page was, with no private window over it. None: its picture
     /// is not read.
@@ -112,7 +114,6 @@ impl Open {
     }
 }
 
-/// A text of the page as it is compared: a clock ticking changes nothing.
 /// A press that orders, sends, books or deletes, and that did not happen.
 pub(super) struct Missed {
     what: String,
@@ -120,6 +121,7 @@ pub(super) struct Missed {
     texts: Vec<String>,
 }
 
+/// A text of the page as it is compared: a clock ticking changes nothing.
 fn plain(e: &Element) -> String {
     let still = |t: &str| t.chars().filter(|c| !c.is_ascii_digit()).collect::<String>();
     [&e.role, &still(&e.name), &still(&e.value)].map(|t| t.as_str()).join(SPLIT)
@@ -187,7 +189,7 @@ impl Run<'_> {
         // Only what lies over the page counts: a password app's icon in the
         // menu bar is there all day.
         let page = self.page_area().filter(|p| self.d.lying_over(*p, &self.cfg.excluded_apps).is_some());
-        Some(Commit { what: what.into(), at, sure, weak, acted_since: false, before, page, moving, when: Instant::now(), answered: None, closed: false, by: None })
+        Some(Commit { what: what.into(), at, sure, weak, acted_since: false, tools: 0, before, page, moving, when: Instant::now(), answered: None, closed: false, by: None })
     }
 
     /// Right after the press. The planner reads what is known so far.
@@ -355,6 +357,9 @@ impl Run<'_> {
             return;
         }
         if tool != "scroll" {
+            if let Some(c) = &mut self.commit {
+                c.tools += 1;
+            }
             // A press refused already stays refused until the user is told.
             self.t.open.retain(|o| o.held != Some(true) || o.refused);
             self.t.open.iter_mut().filter(|o| o.held.is_some()).for_each(|o| o.held = Some(true));
@@ -447,6 +452,9 @@ impl Run<'_> {
         if self.commit.as_ref().is_some_and(|c| !c.weak || near(c.at)) {
             self.close_commit();
         }
+        if commits && let Some(no) = self.at_once(real, said, at) {
+            return no;
+        }
         let (app, title, now) = self.read_open()?;
         let names: Vec<&str> = [real].into_iter().chain(said.iter().copied()).filter(|n| !n.trim().is_empty()).collect();
         if !real.is_empty() && again::puts_away(real) {
@@ -507,6 +515,74 @@ impl Run<'_> {
         } else {
             format!("not pressed: “{what}” was pressed before and the page has not said whether it went through, so pressing now could order, pay, send or delete twice. No other way to press it either. Find out what happened: wait and read this page for a confirmation or an error, or look at the list of orders, payments or sent messages. If this page says that it failed, correct what it names and press again. If you cannot tell, ask the user with ask_user, or call done and say that you pressed it and do not know whether it went through")
         }}))
+    }
+
+    /// The very button of the last press, for the same item, with nothing done
+    /// in between, on a page that changed but told neither yes nor no: only
+    /// the user can say whether to press once more. `None`: not such a press.
+    fn at_once(&mut self, real: &str, said: &[&str], at: Option<(f64, f64)>) -> Option<Option<Value>> {
+        let name = if real.is_empty() { said.iter().copied().find(|n| !n.trim().is_empty())? } else { real };
+        let app = self.d.front_app().unwrap_or_default();
+        let title = self.d.window_title().unwrap_or_default();
+        // This very press is counted, too.
+        let c = self.commit.as_ref().filter(|c| !c.weak && c.tools <= 1 && c.answered == Some(true) && c.by.as_deref() != Some("the tool's own answer") && again::same_name(name, &c.what))?;
+        if c.before.app != app || c.before.title != title || again::puts_away(name) || self.t.open.iter().any(|o| again::same_name(&o.what, &c.what)) {
+            return None;
+        }
+        let (what, was_at, old, texts) = (c.what.clone(), c.at, c.before.lines.clone(), c.before.texts.clone());
+        let was = c.before.exact.clone();
+        let els = self.d.window_texts();
+        let now = page_lines(&els);
+        let fresh: Vec<&str> = els
+            .iter()
+            .filter(|e| !texts.contains(&plain(e)) && !matches!(e.role.as_str(), "AXLink" | "AXButton" | "AXMenuItem" | "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField" | "AXTab"))
+            .flat_map(|e| [e.name.as_str(), e.value.as_str()])
+            .filter(|t| !t.trim().is_empty())
+            .collect();
+        // It says that it failed, or asks something: then this is no repeat.
+        if again::said_by(fresh.iter().copied()) == Some(Said::Failed) || fresh.iter().any(|t| again::try_again(t) || t.contains('?')) {
+            return None;
+        }
+        let near = matches!((was_at, at), (Some(a), Some(b)) if (a.0 - b.0).abs() < AROUND && (a.1 - b.1).abs() < AROUND);
+        let mut still_there = |p: (f64, f64)| self.d.window_elements().iter().any(|e| e.role == "AXButton" && again::same_name(&e.name, &what) && p.0 >= e.x && p.1 >= e.y && p.0 <= e.x + e.w && p.1 <= e.y + e.h);
+        let task = if self.cfg.spoken { &self.heard } else { &self.cfg.task };
+        // Row by row the job gets done: this press is for the next one.
+        let word = |t: &&String| !t.starts_with("AXButton") && !t.starts_with("AXWebArea") && !name_in(t).trim().is_empty();
+        let shown: Vec<String> = els.iter().map(exact).collect();
+        let (had, has): (Vec<&String>, Vec<&String>) = (was.iter().filter(word).collect(), shown.iter().filter(word).collect());
+        let gone: Vec<&str> = had.iter().filter(|t| !has.contains(t)).map(|t| name_in(t)).collect();
+        let came: Vec<&str> = has.iter().filter(|t| !had.contains(t)).map(|t| name_in(t)).collect();
+        let deleted = safety::deed(again::shown_name(&what)) == "delete" && !gone.is_empty() && came.is_empty() && !gone.iter().any(|t| again::of_task(t, task));
+        if deleted || again::asks_many(task) && (had.len() != has.len() || again::counted_up(&gone, &came)) {
+            return None;
+        }
+        let done = again::told_done(&what, task, fresh.iter().copied()) || fresh.iter().any(|t| again::speaks_of(&what, t));
+        let same = match (was_at, at) {
+            (Some(a), Some(b)) if !old.is_empty() && !(again::row_at(&old, a.1).is_empty() && again::row_at(&now, b.1).is_empty()) => again::same_row(&old, a.1, &now, b.1).unwrap_or(near) || near && done,
+            // Another button of that name.
+            (Some(a), Some(_)) if !near && still_there(a) => false,
+            _ => {
+                let stay = had.len() - gone.len();
+                stay * 2 >= had.len() || done
+            }
+        };
+        if !same {
+            return None;
+        }
+        // The user is about to be asked on a card that waits for them.
+        if !self.bypass() && !self.hands_free() && safety::risky(name) {
+            self.second = true;
+            return Some(None);
+        }
+        let ask = self.tell(&format!("Tôi đã bấm “{what}” một lần. Trang có thay đổi nhưng không nói rõ đã xong chưa. Bấm lại nhé?"), &format!("I pressed “{what}” once. The page changed but does not say clearly whether it worked. Press it again?"));
+        let r = at.map_or([-1.0, -1.0, 0.0, 0.0], |(x, y)| [x - 12.0, y - 12.0, 24.0, 24.0]);
+        if self.wait_card("confirm_unchecked", &ask, r) == Some(true) {
+            return Some(None);
+        }
+        let deed = safety::deed(again::shown_name(&what));
+        self.t.open.push(Open { what: what.clone(), deed, at: was_at, app, pages: vec![title], texts, weak: None, acted: true, answered: true, went: false, says: false, busy: false, refused: true, allowed: false, against: None, held: None });
+        self.name_unsure();
+        Some(Some(json!({"ok": false, "error": format!("not pressed: “{what}” was pressed once already, and the user said no to pressing it again. Look at what the page shows, then call done and say that")})))
     }
 
     /// The words of a card for a press that may do again what an earlier one
