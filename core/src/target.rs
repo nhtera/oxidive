@@ -108,10 +108,15 @@ fn field_words(label: &str) -> bool {
 /// label asked for something by name.
 pub const BY_PICTURE: &str = "aim only, the page names none of its controls";
 
+/// The web page in view.
+pub fn web_page(all: &[Element]) -> Option<&Element> {
+    all.iter().filter(|e| e.role == "AXWebArea" && e.w * e.h >= 40_000.0).max_by(|a, b| (a.w * a.h).total_cmp(&(b.w * b.h)))
+}
+
 /// Whether the web page in view names nothing that is on it. Some pages hide
 /// all of themselves from Accessibility while a dialog or menu is open.
 pub fn silent_page(all: &[Element]) -> bool {
-    let Some(page) = all.iter().filter(|e| e.role == "AXWebArea" && e.w * e.h >= 40_000.0).max_by(|a, b| (a.w * a.h).total_cmp(&(b.w * b.h))) else { return false };
+    let Some(page) = web_page(all) else { return false };
     // The window around it, and Chrome's group in that, carry the page's title.
     let holds = |e: &Element| e.x <= page.x && e.y <= page.y && e.x + e.w >= page.x + page.w && e.y + e.h >= page.y + page.h;
     !all.iter().any(|e| {
@@ -199,6 +204,8 @@ pub fn resolve(label: &str, aim: (f64, f64), under: Option<&Element>, all: &[Ele
         // The page tells nothing of what is on it: the picture is all there is.
         Some(u) if !norm(&u.name).is_empty() && !norm(label).is_empty() && u.role == "AXWebArea" && silent_page(all) => Resolved::Click { x: aim.0, y: aim.1, what: "unknown".into(), how: BY_PICTURE, verified: false, el: None },
         Some(u) if !norm(&u.name).is_empty() && !norm(label).is_empty() => Resolved::Refuse { there: u.describe() },
+        // The hit test names nothing yet, on a page that names nothing.
+        _ if silent_page(all) && web_page(all).is_some_and(|p| gap(p, aim) <= 0.0) => Resolved::Click { x: aim.0, y: aim.1, what: "unknown".into(), how: BY_PICTURE, verified: false, el: None },
         _ => Resolved::Click { x: aim.0, y: aim.1, what: "unknown".into(), how: "aim only, could not be confirmed", verified: false, el: None },
     }
 }

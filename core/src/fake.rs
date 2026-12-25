@@ -56,6 +56,16 @@ pub struct Deck {
 }
 
 pub struct FakeDesktop {
+    /// The lines in the picture, until the screen first changes and after it.
+    pub drawn: Option<(Vec<([f64; 4], String)>, Vec<([f64; 4], String)>)>,
+    /// Other windows over the page (None: one that must not be read).
+    pub over: Option<Vec<[f64; 4]>>,
+    /// Windows of apps that must not be read, wherever they are.
+    pub private_over: Vec<[f64; 4]>,
+    /// The parts of pictures that were read, and the front app's window
+    /// (None: the left half of the screen).
+    pub parts_read: Vec<[f64; 4]>,
+    pub window_at: Option<[f64; 4]>,
     /// Texts that show by themselves, from and until (ms from the start of
     /// the watching), for a desktop that can be watched.
     pub passing: Option<Vec<(u64, u64, String)>>,
@@ -103,6 +113,8 @@ pub struct FakeDesktop {
     /// What the page shows once `hold_shown` is set (a total that changes
     /// while a card waits for the user).
     pub elements_after_hold: Option<Vec<Element>>,
+    /// What the screen shows from that moment on (a page still opening).
+    pub elements_at: Option<(std::time::Instant, Vec<Element>)>,
     pub hold_shown: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// How the page answers a click: after this long, with these controls
     /// (None: only the picture changes).
@@ -288,6 +300,11 @@ impl FakeDesktop {
     pub fn new() -> Self {
         let el = |role: &str, name: &str, x: f64, y: f64| Element { role: role.into(), name: name.into(), x, y, w: 120.0, h: 30.0, ..Default::default() };
         Self {
+            drawn: None,
+            over: Some(Vec::new()),
+            private_over: Vec::new(),
+            parts_read: Vec::new(),
+            window_at: None,
             passing: None,
             countdown: None,
             form: None,
@@ -323,6 +340,7 @@ impl FakeDesktop {
             clicked_at: None,
             tab: None,
             hold_shown: Default::default(),
+            elements_at: None,
             front: "System Settings".into(),
             focused_role: "AXTextField".into(),
             default_button: None,
@@ -475,6 +493,17 @@ impl Desktop for FakeDesktop {
             Some(still.iter().cloned().chain(passing.iter().filter(|p| p.0 <= now && now < p.1).map(|p| (p.2.clone(), false))).collect())
         }))
     }
+    fn picture_lines(&mut self, picture: &Frame, part: [f64; 4]) -> Vec<([f64; 4], String)> {
+        self.parts_read.push(part);
+        let Some((before, after)) = &self.drawn else { return Vec::new() };
+        if picture.data.first() == Some(&0) { before.clone() } else { after.clone() }
+    }
+    fn lying_over(&mut self, part: [f64; 4], _excluded: &[String]) -> Option<Vec<[f64; 4]>> {
+        if self.private_over.iter().any(|w| w[0] < part[0] + part[2] && part[0] < w[0] + w[2] && w[1] < part[1] + part[3] && part[1] < w[1] + w[3]) {
+            return None;
+        }
+        self.over.clone()
+    }
     fn picture_texts(&mut self, _excluded: &[String]) -> Vec<String> {
         self.deck.as_ref().and_then(|d| d.screens[d.at]["ocr"].as_array().cloned()).into_iter().flatten().filter_map(|t| t.as_str().map(str::to_string)).collect()
     }
@@ -486,6 +515,9 @@ impl Desktop for FakeDesktop {
             return f.ghosts().into_iter().chain(f.shown()).collect();
         }
         self.answer_click();
+        if let Some((_, e)) = self.elements_at.take_if(|(t, _)| std::time::Instant::now() >= *t) {
+            self.elements = e;
+        }
         if self.hold_shown.load(std::sync::atomic::Ordering::SeqCst)
             && let Some(e) = self.elements_after_hold.take()
         {
@@ -767,7 +799,7 @@ impl Desktop for FakeDesktop {
     }
     fn app_windows(&mut self, app: &str) -> Vec<[f64; 4]> {
         // The pretend app has one window over the left half of the screen.
-        if app.eq_ignore_ascii_case(&self.front) { vec![[0.0, 0.0, self.size.0 as f64 / 2.0, self.size.1 as f64]] } else { Vec::new() }
+        if app.eq_ignore_ascii_case(&self.front) { vec![self.window_at.unwrap_or([0.0, 0.0, self.size.0 as f64 / 2.0, self.size.1 as f64])] } else { Vec::new() }
     }
     fn ax_press(&mut self, x: f64, y: f64) -> Result<bool> {
         self.gate_press(x, y)?;

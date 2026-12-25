@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.12.37, 2026-12-25
+
+- With "never ask" on, Oxidive no longer presses Delete, Pay, Send or Next in a browser window that has just opened and has not yet told macOS what is on its page. It gives the browser up to two seconds. If there is still no text to read, the button is left to you, as on any page that hides its words. Before, such a press went through, also in 0.12.36. When the page is already there, nothing gets slower.
+- "Done" is checked against the page. When the row on the page that your request is about says something else, such as "New" or "Failed", Oxidive looks again before it reports success. It also does not call a task done when the button for it was never pressed.
+- A request that is still waiting for someone's yes is reported as pending, instead of being watched without end or called done.
+- When a page gives no text, Oxidive reads the answer to its press in the picture of the page, on your Mac. Only the page's own part of the picture is read, only where no private window lies over it, and a sentence counts only when it is about your own item.
+- Oxidive asks before it presses the same button again right away, also after a check that did not match (see the limit below). Pressing the same button for another row, such as inviting a second person, needs no question.
+- Vietnamese names that differ only in their accents are told apart when the page is checked.
+- Known limit: on a page that hides its words, a task may stop at a plain "Next", because Oxidive cannot read what that button leads to. It says which button is left to you.
+- Known limit: with websites opened in the background browser, a request that the page still calls pending can be reported as done. This does not happen in your normal browser window in the same test.
+- Known limit: when a press changes only another row and yours still says it is new, Oxidive can press the same button again without asking, also in 0.12.36. It then tells you that yours did not go through.
+- Known limit: when Oxidive's own bar lies over a button, Oxidive does not press that button. Move the bar aside and ask again.
+- Tested on a real screen with local test pages and a scripted planner: 14 of 14 in this version. With Claude, before the first fix above was added: 6 of 7 everyday tasks, the seventh stopping at "Next" as described, and 10 of 12 hidden test pages, where 0.12.36 got 11. In both misses the report to the user was true and the test's word list did not know it. Not yet tested on a real screen in this version: Claude, Codex and Gemini as planners, and real shops.
+
 ## 0.12.36, 2026-12-25
 
 - Oxidive no longer presses twice where that could order, pay, send or delete twice. When a page has not said whether the first press went through, a second one is held back, whichever way the planner tries it: by name, by place, or with Return. Oxidive waits for the page's answer. If none comes, it says that it pressed once and does not know how it ended, and leaves the check to you. After a clear refusal, such as a declined card, it may try again. When Oxidive asks before each payment, the card for a second press says that this could happen twice.

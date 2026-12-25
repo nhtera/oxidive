@@ -283,6 +283,16 @@ pub trait Desktop {
     fn picture_texts(&mut self, _excluded: &[String]) -> Vec<String> {
         Vec::new()
     }
+    /// The lines of text in a part of a picture of the screen, read on this
+    /// Mac, and where they are, in points. Empty: not read here.
+    fn picture_lines(&mut self, _picture: &crate::vision::Frame, _part: [f64; 4]) -> Vec<([f64; 4], String)> {
+        Vec::new()
+    }
+    /// Other apps' windows that lie over a part of the front window. None: one
+    /// of them must not be read, so neither may the picture.
+    fn lying_over(&mut self, _part: [f64; 4], _excluded: &[String]) -> Option<Vec<[f64; 4]>> {
+        Some(Vec::new())
+    }
     /// Reads the front window's texts from a thread of its own (`watch.rs`).
     /// `excluded` apps are not read. None: this desktop can't be watched.
     fn watcher(&mut self, _excluded: Vec<String>) -> Option<crate::watch::Reader> {
