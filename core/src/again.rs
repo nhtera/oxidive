@@ -344,7 +344,9 @@ pub fn against(what: &str, task: &str, summary: &str, old: &[Line], now: &[Line]
             return Some(tell(&lines));
         }
         let same = was.as_ref().is_some_and(|w| w.0 == n && w.1.len() == lines.len() && lines.iter().all(|l| before(&l.1)));
-        if same && now.iter().any(|l| new(l) && done(&words(&l.1)) && !items(l, now).iter().flatten().any(|i| shared.contains(i)) && now.iter().any(|o| o != l && items(o, now).iter().any(|i| i.contains(&l) && i.len() > 1))) {
+        // "Your place: saved" is the user's own, whatever row it stands in.
+        let yours = |l: &Line| items(l, now).iter().flatten().any(|i| any(&words(&i.1), &["your", "my", "cua ban", "cua toi"]));
+        if same && now.iter().any(|l| new(l) && done(&words(&l.1)) && !yours(l) && !items(l, now).iter().flatten().any(|i| shared.contains(i)) && now.iter().any(|o| o != l && items(o, now).iter().any(|i| i.contains(&l) && i.len() > 1))) {
             return Some(tell(&lines));
         }
     }
@@ -714,5 +716,16 @@ mod tests {
             assert!(!told(what, task, &new), "{new:?}");
         }
         assert!(says_not("Tôi chưa nộp được đơn") && says_not("I couldn't send it") && !says_not("Đã đặt vé đi chùa Hương") && !says_not("The form was submitted"));
+    }
+
+    #[test]
+    fn a_row_named_yours_is_not_another_ones() {
+        let row = |y: f64, a: &str, b: &str| vec![([40.0, y, 90.0, 20.0], a.to_string()), ([280.0, y, 90.0, 20.0], b.to_string())];
+        let page = |rows: &[(&str, &str)]| rows.iter().enumerate().flat_map(|(i, r)| row(130.0 + 42.0 * i as f64, r.0, r.1)).collect::<Vec<Line>>();
+        let see = |a: &str, b: &str| against("Save my place", "Reserve a seat in the pottery class", "A seat in the pottery class is reserved", &page(&[("Pottery", "Tuesday 18:00")]), &page(&[("Pottery", "Tuesday 18:00"), (a, b)]));
+        assert_eq!(see("Your place", "Saved"), None);
+        assert_eq!(see("My seat", "Reserved"), None);
+        // Said of someone else, it still speaks against it.
+        assert!(see("Judo", "Reserved").is_some());
     }
 }
