@@ -234,6 +234,17 @@ pub trait Session: Send {
         false
     }
     fn next_events(&mut self, limit: Duration, cancel: &dyn Fn() -> bool) -> Result<Vec<Event>>;
+    /// Whether an answer under way can be given up at no cost to the
+    /// conversation (`give_up`). Without it, the answer is waited for.
+    fn can_give_up(&self) -> bool {
+        false
+    }
+    /// Give up the answer under way, because the user said something: it is
+    /// never returned, and the next turn can be sent at once. The model still
+    /// knows everything it was sent.
+    fn give_up(&mut self) -> Result<()> {
+        Ok(())
+    }
     /// Whatever the model sent in the next moment (at most one read, about
     /// 0.1 s), without waiting for more: the user's words as they are heard.
     fn poll_events(&mut self) -> Result<Vec<Event>> {

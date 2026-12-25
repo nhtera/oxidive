@@ -3,13 +3,13 @@ use crate::fake::FakeDesktop;
 use base64::Engine as _;
 use crate::live::{Turn, calls, mock_server};
 
-fn cfg(mode: Mode) -> TaskConfig {
+pub(super) fn cfg(mode: Mode) -> TaskConfig {
     let mut c: TaskConfig = serde_json::from_value(json!({"task": "Open Appearance", "speed": "fast"})).unwrap();
     c.mode = mode;
     c
 }
 
-fn fast() -> Policy {
+pub(super) fn fast() -> Policy {
     Policy { quiet: Duration::from_millis(15), react: Duration::from_millis(60), patience: Duration::from_millis(60), timeout: Duration::from_millis(500), near: 0, first_change: false }
 }
 
@@ -43,11 +43,11 @@ fn run_as(query: &str, script: Vec<Turn>, c: TaskConfig, d: &mut FakeDesktop, re
 fn nothing(_: &Event, _: &Control) {}
 
 // Fake screen is 1000x600 points; a 0-999 grid maps x 1:1 and y by 0.6.
-fn at(x: f64, y: f64) -> (i64, i64) {
+pub(super) fn at(x: f64, y: f64) -> (i64, i64) {
     (x as i64, (y / 0.6) as i64)
 }
 
-fn click(label: &str, p: (i64, i64)) -> (&'static str, Value) {
+pub(super) fn click(label: &str, p: (i64, i64)) -> (&'static str, Value) {
     ("click", json!({"label": label, "x": p.0, "y": p.1}))
 }
 
@@ -3237,6 +3237,12 @@ fn forty_steps_over_a_live_planner_that_drops_keep_the_correction_and_the_text()
 /// A stand-in for a chat API and for OpenAI's Responses API: each request
 /// gets the next step. Returns its address and the requests, in order.
 fn api(steps: Vec<(&'static str, Value)>) -> (String, Arc<Mutex<Vec<Value>>>) {
+    slow_api(steps, |_| Duration::ZERO)
+}
+
+/// `api` that thinks for as long as `think` says about each request (from 1).
+/// A step named "say" is answered in plain words.
+pub(super) fn slow_api(steps: Vec<(&'static str, Value)>, think: fn(usize) -> Duration) -> (String, Arc<Mutex<Vec<Value>>>) {
     use std::io::{Read, Write};
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = l.local_addr().unwrap();
@@ -3278,7 +3284,8 @@ fn api(steps: Vec<(&'static str, Value)>) -> (String, Arc<Mutex<Vec<Value>>>) {
                                 json!({"content": "quick other"})
                             } else {
                                 let (n, (name, args)) = next(body);
-                                json!({"content": null, "tool_calls": [{"id": format!("c{n}"), "type": "function", "function": {"name": name, "arguments": args.to_string()}}]})
+                                std::thread::sleep(think(n));
+                                if name == "say" { json!({"content": args}) } else { json!({"content": null, "tool_calls": [{"id": format!("c{n}"), "type": "function", "function": {"name": name, "arguments": args.to_string()}}]}) }
                             };
                             let reply = json!({"choices": [{"message": message}]}).to_string();
                             let _ = write!(c, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{reply}", reply.len());
