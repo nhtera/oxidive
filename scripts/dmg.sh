@@ -16,6 +16,8 @@ if [ ! -x "$VENV/bin/dmgbuild" ]; then
 fi
 rm -f "$DMG"
 "$VENV/bin/dmgbuild" -s "$ROOT/assets/dmg/settings.py" -D app="$APP" -D here="$ROOT/assets/dmg" Oxidive "$DMG"
+# dmgbuild goes on when the app could not be copied: leave no such image behind.
+"$ROOT/scripts/check_dmg.sh" "$DMG" "$APP" || { rm -f "$DMG"; exit 1; }
 [ "${OXIDIVE_DMG_PREVIEW:-}" = 1 ] && { echo "preview: $DMG"; exit 0; }
 IDENTITY=$(security find-identity -v -p codesigning | awk -F'"' '/Developer ID Application/ {print $2; exit}')
 codesign --force --timestamp --sign "$IDENTITY" "$DMG"
@@ -32,4 +34,5 @@ rm -f "$OUT"
 xcrun stapler staple "$DMG"
 xcrun stapler validate "$DMG"
 spctl -a -vv -t install "$DMG"
+"$ROOT/scripts/check_dmg.sh" "$DMG" "$APP" || { rm -f "$DMG"; exit 1; }
 echo "dmg: $DMG"
