@@ -18,6 +18,13 @@ pub fn waits(request: &str) -> bool {
     ["once", "when", "whenever", "if", "until", "as soon as", "after", "unless", "khi", "nếu", "neu", "đợi", "chờ", "đến lúc", "cho den khi"].iter().any(|w| t.contains(&format!(" {w} ")))
 }
 
+/// Whether the user wants Oxidive to stay with it: a condition as above, or
+/// plain words for waiting and watching.
+pub fn stays(request: &str) -> bool {
+    let t = format!(" {} ", request.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" "));
+    waits(request) || ["wait", "waiting", "keep", "stay", "watch", "monitor", "till", "eye on", "theo dõi", "canh", "trông", "đến khi", "tới khi", "đến lúc", "tới lúc"].iter().any(|w| t.contains(&format!(" {w} ")))
+}
+
 #[derive(Debug, Clone)]
 struct Row {
     cells: Vec<(f64, String)>,
