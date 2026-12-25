@@ -138,6 +138,52 @@ pub trait Desktop {
             said
         })
     }
+    /// What is at a point, innermost first, then what it lies in.
+    fn around(&mut self, x: f64, y: f64) -> Vec<Element> {
+        let holds = |e: &Element| x >= e.x && y >= e.y && x <= e.x + e.w && y <= e.y + e.h;
+        let first = self.element_at(x, y);
+        first.into_iter().chain(self.elements().into_iter().filter(holds)).collect()
+    }
+    /// What has the keyboard focus, then what it lies in.
+    fn around_focus(&mut self) -> Vec<Element> {
+        self.focused().into_iter().collect()
+    }
+    /// Asked before anything is pressed at a point: the gate, and no "I'm not
+    /// a robot" check is ever answered for the user.
+    fn gate_press(&mut self, x: f64, y: f64) -> Result<()> {
+        self.gate(crate::guard::To::Point(x, y))?;
+        let at = self.around(x, y);
+        self.no_robot_check(&at, false)
+    }
+    /// The same before a key: space and Return press what has the focus, and
+    /// a paste fills it.
+    fn gate_key(&mut self, combo: &str) -> Result<()> {
+        self.gate(crate::guard::To::Keys)?;
+        let main = combo.rsplit('+').next().unwrap_or("").trim().to_lowercase();
+        let presses = matches!(main.as_str(), "space" | "return" | "enter" | "");
+        if !presses && main != "v" {
+            return Ok(());
+        }
+        let at = self.around_focus();
+        self.no_robot_check(&at, !presses)
+    }
+    /// The same before text goes to what has the focus.
+    fn gate_text(&mut self) -> Result<()> {
+        self.gate(crate::guard::To::Keys)?;
+        let at = self.around_focus();
+        self.no_robot_check(&at, true)
+    }
+    fn no_robot_check(&mut self, at: &[Element], text: bool) -> Result<()> {
+        let screen = self.points();
+        let field = |e: &Element| crate::safety::robot_answer(&e.role, &e.name);
+        let bare = at.first().filter(|e| e.role == "AXCheckBox" && e.name.trim().is_empty()).cloned();
+        let theirs = crate::safety::robot_check(at, screen) || (text && at.first().is_some_and(field)) || bare.is_some_and(|b| crate::safety::robot_words_beside(&b, &self.window_texts()));
+        match self.guard() {
+            Some(g) if theirs => g.robot(),
+            None if theirs => Err(anyhow::anyhow!("not sent: only the user answers a check that a person is there")),
+            _ => Ok(()),
+        }
+    }
     /// Asked before an app or a page is opened, or a window placed.
     fn gate_open(&mut self, what: &str) -> Result<()> {
         self.guard().map_or(Ok(()), |g| g.check_open(what))

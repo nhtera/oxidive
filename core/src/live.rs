@@ -248,6 +248,9 @@ pub trait Session: Send {
     fn model(&self) -> Option<String> {
         None
     }
+    /// Said to a connection that replaces a silent one: its first answer is
+    /// waited for in full.
+    fn take_your_time(&mut self) {}
     /// A token to resume the conversation on a new connection, if any.
     fn handle(&self) -> Option<String>;
     fn close(self: Box<Self>);

@@ -108,6 +108,8 @@ pub struct FakeDesktop {
     /// (None: only the picture changes).
     pub answer: Option<(std::time::Duration, Option<Vec<Element>>)>,
     clicked_at: Option<std::time::Instant>,
+    /// Another tab: its title and controls. Ctrl+Tab changes to it and back.
+    pub tab: Option<(String, Vec<Element>)>,
     pub front: String,
     pub focused_role: String,
     /// The front window's default button.
@@ -319,6 +321,7 @@ impl FakeDesktop {
             elements_after_hold: None,
             answer: None,
             clicked_at: None,
+            tab: None,
             hold_shown: Default::default(),
             front: "System Settings".into(),
             focused_role: "AXTextField".into(),
@@ -628,7 +631,7 @@ impl Desktop for FakeDesktop {
         Some(format!("{}{}", self.typed.concat(), self.ax_inserted.concat()))
     }
     fn click(&mut self, x: i32, y: i32) -> Result<()> {
-        self.gate(crate::guard::To::Point(x as f64, y as f64))?;
+        self.gate_press(x as f64, y as f64)?;
         self.clicks.push((x, y));
         self.clicked_at.get_or_insert_with(std::time::Instant::now);
         self.cursor = Some((x, y));
@@ -640,14 +643,14 @@ impl Desktop for FakeDesktop {
         Ok(())
     }
     fn click_with(&mut self, x: i32, y: i32, right: bool, count: u32) -> Result<()> {
-        self.gate(crate::guard::To::Point(x as f64, y as f64))?;
+        self.gate_press(x as f64, y as f64)?;
         self.fancy_clicks.push((x, y, right, count));
         self.cursor = Some((x, y));
         self.changed();
         Ok(())
     }
     fn click_full(&mut self, x: i32, y: i32, button: &str, count: u32, mods: &[String]) -> Result<()> {
-        self.gate(crate::guard::To::Point(x as f64, y as f64))?;
+        self.gate_press(x as f64, y as f64)?;
         self.extra.push(format!("click {button} x{count} [{}] at {x},{y}", mods.join("+")));
         self.cursor = Some((x, y));
         self.changed();
@@ -684,7 +687,7 @@ impl Desktop for FakeDesktop {
     }
     fn mouse_button(&mut self, x: i32, y: i32, down: bool) -> Result<()> {
         if down {
-            self.gate(crate::guard::To::Point(x as f64, y as f64))?;
+            self.gate_press(x as f64, y as f64)?;
         }
         self.extra.push(format!("mouse {} at {x},{y}", if down { "down" } else { "up" }));
         self.cursor = Some((x, y));
@@ -692,14 +695,14 @@ impl Desktop for FakeDesktop {
         Ok(())
     }
     fn drag(&mut self, from: (i32, i32), to: (i32, i32)) -> Result<()> {
-        self.gate(crate::guard::To::Point(from.0 as f64, from.1 as f64))?;
+        self.gate_press(from.0 as f64, from.1 as f64)?;
         self.drags.push((from, to));
         self.cursor = Some(to);
         self.changed();
         Ok(())
     }
     fn set_value(&mut self, x: f64, y: f64, value: f64) -> Result<Option<f64>> {
-        self.gate(crate::guard::To::Point(x, y))?;
+        self.gate_press(x, y)?;
         self.set_values.push((x as i32, y as i32, value));
         self.changed();
         Ok(Some(value))
@@ -708,7 +711,7 @@ impl Desktop for FakeDesktop {
         !self.quit.iter().any(|q| q == app)
     }
     fn type_text(&mut self, text: &str) -> Result<()> {
-        self.gate(crate::guard::To::Keys)?;
+        self.gate_text()?;
         self.typed.push(text.into());
         if let Some(f) = &mut self.form {
             f.write(text);
@@ -731,7 +734,7 @@ impl Desktop for FakeDesktop {
         Ok(())
     }
     fn key(&mut self, combo: &str) -> Result<()> {
-        self.gate(crate::guard::To::Keys)?;
+        self.gate_key(combo)?;
         self.keys.push(combo.into());
         if let Some(f) = &mut self.form {
             match combo {
@@ -739,6 +742,12 @@ impl Desktop for FakeDesktop {
                 "cmd+a" => f.selected = true,
                 _ => {}
             }
+        }
+        if combo == "ctrl+tab"
+            && let Some((title, els)) = &mut self.tab
+        {
+            std::mem::swap(title, &mut self.title);
+            std::mem::swap(els, &mut self.elements);
         }
         if combo == "backspace" {
             for t in [self.field.as_mut(), self.document.as_mut()].into_iter().flatten() {
@@ -761,7 +770,7 @@ impl Desktop for FakeDesktop {
         if app.eq_ignore_ascii_case(&self.front) { vec![[0.0, 0.0, self.size.0 as f64 / 2.0, self.size.1 as f64]] } else { Vec::new() }
     }
     fn ax_press(&mut self, x: f64, y: f64) -> Result<bool> {
-        self.gate(crate::guard::To::Point(x, y))?;
+        self.gate_press(x, y)?;
         if self.element_at(x, y).is_none() {
             return Ok(false);
         }
@@ -774,7 +783,7 @@ impl Desktop for FakeDesktop {
         Ok(true)
     }
     fn ax_insert(&mut self, text: &str) -> Result<bool> {
-        self.gate(crate::guard::To::Keys)?;
+        self.gate_text()?;
         self.ax_inserted.push(text.into());
         if let Some(f) = &mut self.form {
             f.write(text);

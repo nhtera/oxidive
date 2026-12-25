@@ -373,6 +373,8 @@ struct Totals {
     /// The button that orders, pays, sends or deletes which was pressed
     /// with no answer on the screen.
     unsure: Option<String>,
+    /// Presses that may not be repeated yet.
+    open: Vec<commit::Open>,
     /// One was pressed by its place only, and the screen changed.
     unread: bool,
     undo: Vec<UndoStep>,
@@ -409,7 +411,7 @@ impl Totals {
         self.refused += o.refused;
         self.held += o.held;
         self.unverified += o.unverified;
-        self.unsure = self.unsure.take().or_else(|| o.unsure.clone());
+        self.unsure = o.unsure.clone().or_else(|| self.unsure.take());
         self.unread |= o.unread;
         self.user_pauses += o.user_pauses;
         self.guard_stops += o.guard_stops;
@@ -641,6 +643,9 @@ struct Run<'a> {
     /// That player found nothing to play: what the planner should know.
     game_miss: Option<String>,
     t: Totals,
+    /// The press at hand may repeat a payment the page reacted to: its card
+    /// never goes ahead by itself.
+    second: bool,
     start: Instant,
 }
 
@@ -1614,9 +1619,37 @@ impl Run<'_> {
                 self.state(State::Acting, self.tell("macOS đang hỏi bạn một điều: bạn trả lời nhé", "macOS is asking you something: please answer it"));
                 Next::Failed(json!({"ok": false, "error": format!("not done: a macOS dialog ({who}) is on the screen, and only the user answers it. Call ask_user and ask them to answer it, then go on")}))
             }
+            Some(crate::guard::Refused::Robot) => self.robot_card(),
             Some(crate::guard::Refused::LeftGame(who)) => Next::Failed(json!({"ok": false, "error": format!("play stopped: {who} came to the front, not the game's window. The keys are up")})),
             Some(crate::guard::Refused::Outside(who)) => Next::End(Outcome::Stopped, format!("Stopped: this test copy may act only on its test window ({who})")),
         })
+    }
+
+    /// An "I'm not a robot" check: the user answers it, and the task goes on.
+    fn robot_card(&mut self) -> Next {
+        let q = self.tell("Trang này muốn biết bạn không phải là robot, bạn tự trả lời phần đó rồi báo tôi làm tiếp nhé.", "This page wants to know that you are not a robot, so please answer that part yourself and then let me go on.");
+        match self.wait_card("needs_you", &q, [-1.0, -1.0, 0.0, 0.0]) {
+            None => Next::End(Outcome::Stopped, "Stopped".into()),
+            Some(false) => Next::End(Outcome::NeedsYou, q),
+            Some(true) => {
+                // The user had the mouse: forget where we left it.
+                self.pointer = None;
+                let reply = self.added(&q).join(" ");
+                let mut r = json!({"ok": true, "done_by_user": true, "note": "nothing was pressed: only the user answers a check that a person is there. They say they did; look at the new screenshot before going on"});
+                if !reply.is_empty() {
+                    r["user_says"] = json!(reply);
+                }
+                Next::Ok(r)
+            }
+        }
+    }
+
+    /// Hand such a check over before anything else is asked about it.
+    fn is_robot_check(&mut self) -> Next {
+        if let Some(g) = self.d.guard() {
+            let _ = g.robot();
+        }
+        Next::Failed(json!({"ok": false}))
     }
 
     /// A call that lost its arguments on the way, for a tool that needs some:
@@ -1637,6 +1670,7 @@ impl Run<'_> {
         if call.name == "type_text" && a_label(&call.args).is_some() {
             let click = FnCall { id: call.id.clone(), name: "click".into(), args: json!({"label": call.args["label"], "x": call.args["x"], "y": call.args["y"], "for_typing": true}) };
             match self.execute(&click, think_ms)? {
+                Next::Ok(r) if r["done_by_user"] == true && self.cfg.mode == Mode::Act => return Ok(Next::Ok(r)),
                 Next::Ok(_) => {}
                 other => return Ok(other),
             }
@@ -2132,6 +2166,10 @@ impl Run<'_> {
                 let (x, y, what, how, verified, el) = match r {
                     Resolved::Refuse { there } => {
                         entry["refused"] = json!(there);
+                        let at = self.d.around(aim.0, aim.1);
+                        if mode == Mode::Act && self.d.no_robot_check(&at, false).is_err() {
+                            return Ok(self.is_robot_check());
+                        }
                         let hint = nearby_names(&all, aim, 15);
                         return Ok(self.refuse(
                             &label,
@@ -2221,13 +2259,19 @@ impl Run<'_> {
                     None => (String::new(), String::new(), [x - 12.0, y - 12.0, 24.0, 24.0]),
                 };
                 let shown = safety::short(if name.is_empty() { &label } else { &name });
+                // The planner's own words count too, on a page that names nothing.
+                if mode == Mode::Act && !matches!(role.as_str(), "AXLink" | "AXHeading") && (safety::says_not_a_robot(&name) || safety::says_not_a_robot(&label) && role.is_empty() || a["says"].as_str().is_some_and(safety::says_not_a_robot)) {
+                    return Ok(self.is_robot_check());
+                }
                 let mut verdict = safety::click_verdict(&label, &name, &role, verified, self.cfg.strict);
                 if self.cfg.confirm_all && verdict == Verdict::Free {
                     verdict = Verdict::Hold(format!("Click “{shown}”"));
                 }
                 // Nothing here could read the button: the task's words, or
                 // the planner, who sees the picture, say what it may do.
-                let typing = a["for_typing"].as_bool() == Some(true);
+                // A button is pressed by such a click, too: nobody types there.
+                let for_typing = a["for_typing"].as_bool() == Some(true);
+                let typing = for_typing && !matches!(role.as_str(), "AXButton" | "AXLink" | "AXMenuItem");
                 // On a page that hides its words a "Yes" may be the last word
                 // on deleting something: the question it answers is unread.
                 let last_word = !verified && el.is_none() && (safety::plain_commit(&label) || !label.chars().any(char::is_alphanumeric)) && crate::target::silent_page(&all);
@@ -2245,11 +2289,24 @@ impl Run<'_> {
                 let says_commit = says.is_some_and(|s| safety::risky(s) || safety::plain_commit(s) || self.commits(&[s]));
                 let wordless = pictured && !says.is_some_and(|s| s.chars().any(char::is_alphanumeric));
                 let commits = !right && !typing && !holds_state && (a["commits"].as_bool() == Some(true) || self.commits(&[&label, &name]) || says_commit);
-                if mode == Mode::Act && self.repeats_commit(Some((x, y)), commits) {
-                    return Ok(Next::Failed(self.not_again()));
+                // One press orders once, whatever the planner asked for.
+                let count = if commits { 1 } else { count };
+                let ticks = matches!(role.as_str(), "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField" | "AXCheckBox" | "AXRadioButton" | "AXSwitch" | "AXPopUpButton");
+                let words: &[&str] = if typing { &[] } else { &[&label, says.unwrap_or_default()] };
+                if mode == Mode::Act && !right && !ticks
+                    && let Some(no) = self.again(&name, words, Some((x, y)), commits || blind)
+                {
+                    return Ok(Next::Failed(no));
                 }
                 if verdict == Verdict::Free && mode == Mode::Act && (safety::plain_commit(&label) || safety::plain_commit(&name)) && self.risky_click(&shown, (x, y), &all, entry) {
                     verdict = Verdict::Hold(format!("Click “{shown}”"));
+                }
+                // No question about a press that will not happen.
+                if mode == Mode::Act && verdict != Verdict::Free {
+                    let at = self.d.around(x, y);
+                    if self.d.no_robot_check(&at, false).is_err() {
+                        return Ok(self.is_robot_check());
+                    }
                 }
                 if let Verdict::Refuse(why) = &verdict {
                     return Ok(self.refuse(&label, format!("I won't click {shown}: {why}"), format!("not clicked: {why}")));
@@ -2361,7 +2418,7 @@ impl Run<'_> {
                                 Some(true) => {}
                             }
                         } else if let Verdict::Hold(text) = &verdict {
-                            match self.wait_click(text, &[&label, &name], rect, verified) {
+                            match self.wait_click(&self.told_before(text), &[&label, &name], rect, verified && !self.second) {
                                 None => return Ok(Next::End(Outcome::Stopped, "Stopped".into())),
                                 Some(false) => return Ok(Next::Failed(json!({"ok": false, "error": "the user said no to this action"}))),
                                 Some(true) => {}
@@ -2406,7 +2463,7 @@ impl Run<'_> {
                         let field = matches!(role.as_str(), "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField");
                         self.last_field = if field { Some(name.clone()) } else { None };
                         self.last_click = if name.is_empty() { label.clone() } else { name.clone() };
-                        self.aimed = plain.then(|| form::Aimed { label: label.clone(), el: el.clone(), before: had_keys, for_typing: typing });
+                        self.aimed = plain.then(|| form::Aimed { label: label.clone(), el: el.clone(), before: had_keys, for_typing });
                         if field && plain {
                             let inside = |e: &Element| e.name == name || (e.x <= x && x <= e.x + e.w && e.y <= y && y <= e.y + e.h);
                             if !self.d.focused().as_ref().is_some_and(inside) {
@@ -2494,6 +2551,11 @@ impl Run<'_> {
                         return Ok(self.left_to_user(&format!("{shown_from} → {shown_to}")));
                     }
                     return Ok(self.refuse(&from_label, format!("I can't find {from_label} here"), "not dragged: this page gives Oxidive no text to read, so it cannot tell what would be dropped where. Reach the result another way, or call done and say what is left to do".into()));
+                }
+                if mode == Mode::Act && (x - tx).abs() < 40.0 && (y - ty).abs() < 40.0
+                    && let Some(no) = self.bare_press(x, y)
+                {
+                    return Ok(Next::Failed(no));
                 }
                 if !(v1 && v2) {
                     self.t.unverified += 1;
@@ -2706,8 +2768,23 @@ impl Run<'_> {
                     Some(b) => self.commits(&[&b.name]),
                     None => false,
                 };
-                if mode == Mode::Act && self.repeats_commit(None, commits) {
-                    return Ok(Next::Failed(self.not_again()));
+                // Return in a field of a page sends its form, whether or not
+                // its button could be found.
+                let returns = if typing { v.ends_with('\n') } else { v.to_lowercase().split(',').any(|c| matches!(c.rsplit('+').next().map(str::trim), Some("return" | "enter"))) };
+                let unread = button.as_ref().is_some_and(|b| b.role == UNSEEN);
+                let unknown = returns && (unread || button.is_none() && focused.as_ref().is_some_and(|e| {
+                    let n = e.name.to_lowercase();
+                    matches!(e.role.as_str(), "AXTextField" | "AXComboBox" | "AXSecureTextField" | "AXCheckBox" | "AXRadioButton") && !["search", "find", "address", "tìm"].iter().any(|w| n.contains(w))
+                }));
+                let returns_in = if typing { v.matches('\n').count() } else { v.split(',').count() };
+                if mode == Mode::Act && (commits || unknown && self.waits_for_word()) && returns_in > 1 {
+                    return Ok(Next::Failed(json!({"ok": false, "error": "not pressed: these keys would press a button that orders, pays, sends or deletes more than once. Press it once"})));
+                }
+                let real = button.as_ref().filter(|b| b.role != UNSEEN).map(|b| b.name.clone()).unwrap_or_default();
+                if mode == Mode::Act && (button.is_some() || unknown)
+                    && let Some(no) = self.again(&real, &[], None, commits || unknown)
+                {
+                    return Ok(Next::Failed(no));
                 }
                 if self.cfg.confirm_all && verdict == Verdict::Free {
                     verdict = Verdict::Hold(if typing { format!("Type “{}”", v.trim_end()) } else { format!("Press {v}") });
@@ -2733,7 +2810,7 @@ impl Run<'_> {
                         }
                         if let Verdict::Hold(text) = &verdict {
                             let names: Vec<&str> = button.iter().filter(|b| b.role != UNSEEN).map(|b| b.name.as_str()).collect();
-                            match self.wait_click(text, &names, r, true) {
+                            match self.wait_click(&self.told_before(text), &names, r, !self.second) {
                                 None => return Ok(Next::End(Outcome::Stopped, "Stopped".into())),
                                 Some(false) => return Ok(Next::Failed(json!({"ok": false, "error": "the user said no to this action"}))),
                                 Some(true) => {}
@@ -3065,13 +3142,21 @@ impl Run<'_> {
                 if mode == Mode::DryRun {
                     return Ok(Next::Ok(json!({"ok": true, "dry_run": true})));
                 }
-                match self.wait_card("needs_you", &q, [-1.0, -1.0, 0.0, 0.0]) {
+                // What was said before the question is no answer to it.
+                let mut reply = self.added("");
+                let (ask, told) = self.ask_with_doubt(&q);
+                match self.wait_card("needs_you", &ask, [-1.0, -1.0, 0.0, 0.0]) {
                     None => Ok(Next::End(Outcome::Stopped, "Stopped".into())),
-                    Some(false) => Ok(Next::End(Outcome::NeedsYou, q)),
+                    Some(false) => Ok(Next::End(Outcome::NeedsYou, ask)),
                     Some(true) => {
                         // The user had the mouse: forget where we left it.
                         self.pointer = None;
-                        let reply = self.added(&q).join(" ");
+                        let answer = self.added(&q);
+                        if told {
+                            self.user_answered(&answer.join(" "));
+                        }
+                        reply.extend(answer);
+                        let reply = reply.join(" ");
                         let mut r = json!({"ok": true, "note": "the user says they are done; look at the new screenshot before going on"});
                         if !reply.is_empty() {
                             r["user_says"] = json!(reply);
@@ -3489,6 +3574,11 @@ impl Run<'_> {
                 if safety::inside(&self.ctl.own_rects(), x, y) {
                     return Ok(Next::Failed(json!({"ok": false, "error": "not pressed: that point is on Oxidive's own window"})));
                 }
+                if down && mode == Mode::Act
+                    && let Some(no) = self.bare_press(x, y)
+                {
+                    return Ok(Next::Failed(no));
+                }
                 let caption = if down { "Press the mouse" } else { "Release the mouse" };
                 (self.emit)(Event::Aim { kind: "click".into(), caption: caption.into(), x: x - 12.0, y: y - 12.0, w: 24.0, h: 24.0 });
                 if mode != Mode::Act {
@@ -3571,9 +3661,9 @@ impl Run<'_> {
                 if mode != Mode::Act {
                     return Ok(Next::Ok(json!({"ok": true, "dry_run": mode == Mode::DryRun})));
                 }
-                let commits = safety::commits(&last);
-                if self.repeats_commit(None, commits) {
-                    return Ok(Next::Failed(self.not_again()));
+                let commits = self.commits(&[&last]);
+                if let Some(no) = self.again(&last, &[], None, commits) {
+                    return Ok(Next::Failed(no));
                 }
                 if safety::risky(&last) {
                     match self.wait_hold(&format!("Choose {}", path.join(" › ")), [-1.0, -1.0, 0.0, 0.0], true) {
@@ -3667,6 +3757,12 @@ impl Run<'_> {
                 if maxx - minx < 3 && maxy - miny < 3 {
                     return Ok(Next::Failed(json!({"ok": false, "error": "not drawn: the stroke has no length (all points at one spot); give points on the 0-999 screen grid"})));
                 }
+                let ends = (ipts[0], ipts[ipts.len() - 1]);
+                if mode == Mode::Act && (ends.0.0 - ends.1.0).abs() < 40 && (ends.0.1 - ends.1.1).abs() < 40
+                    && let Some(no) = self.bare_press(ends.0.0 as f64, ends.0.1 as f64)
+                {
+                    return Ok(Next::Failed(no));
+                }
                 let caption = format!("Draw{}", if label.is_empty() { String::new() } else { format!(" in {}", safety::short(&label)) });
                 (self.emit)(Event::Aim { kind: "click".into(), caption: caption.clone(), x: minx as f64, y: miny as f64, w: (maxx - minx) as f64, h: (maxy - miny) as f64 });
                 if mode != Mode::Act {
@@ -3707,6 +3803,11 @@ impl Run<'_> {
                 let focused = self.d.focused();
                 if let Some(b) = self.key_button(&combo, false, focused.as_ref(), entry) {
                     return Ok(Next::Failed(json!({"ok": false, "error": format!("not held: it would press “{}”; click that button instead, so the user can be asked", safety::short(&b.name))})));
+                }
+                if mode == Mode::Act && matches!(combo.trim().to_lowercase().as_str(), "return" | "enter")
+                    && let Some(no) = self.again("", &[], None, true)
+                {
+                    return Ok(Next::Failed(no));
                 }
                 (self.emit)(Event::Aim { kind: "key".into(), caption: format!("Hold {combo}"), x: -1.0, y: -1.0, w: 0.0, h: 0.0 });
                 if mode != Mode::Act {
@@ -4081,7 +4182,17 @@ impl Run<'_> {
         if let Some(e) = hits.iter().find(|e| safety::risky(&e.name)) {
             return Some(e.clone());
         }
+        // "Try again" while nobody knows how the first try ended.
+        if self.waits_for_word()
+            && let Some(e) = hits.iter().find(|e| crate::again::retries(&e.name))
+        {
+            return Some(e.clone());
+        }
         let ok = hits.into_iter().find(|e| safety::plain_commit(&e.name))?;
+        // While a payment is open, a plain "Continue" is told apart too.
+        if self.waits_for_word() {
+            return Some(ok);
+        }
         if !self.cfg.check_risky || self.bypass() {
             return None;
         }
@@ -4866,7 +4977,8 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
         self.t.reconnects += 1;
         self.state(State::Thinking, "Reconnecting to the planner");
         let handle = live.handle();
-        let fresh = self.connect(handle.as_deref())?;
+        let mut fresh = self.connect(handle.as_deref())?;
+        fresh.take_your_time();
         let old = std::mem::replace(live, fresh);
         old.close();
         let jpeg = self.look()?;
@@ -5512,6 +5624,13 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
                                     results.extend(calls[i + 1..].iter().map(|c| (c.clone(), skipped("you have the game tools only from now on: let the game's own tool start it"))));
                                     break;
                                 }
+                                // What it waited for is not there: the rest was
+                                // planned for a screen that shows it.
+                                Next::Ok(v) if call.name == "wait" && v["appeared"] == false => {
+                                    results.push((call.clone(), v));
+                                    results.extend(calls[i + 1..].iter().map(|c| (c.clone(), skipped("what the wait was for did not appear, so these did not run: look at the screen and plan again"))));
+                                    break;
+                                }
                                 Next::Ok(v) => results.push((call.clone(), v)),
                                 Next::Failed(v) => {
                                     results.push((call.clone(), v));
@@ -5809,7 +5928,7 @@ fn a_label(a: &Value) -> Option<&str> {
 pub const ESCALATE_URL: &str = "https://generativelanguage.googleapis.com/v1beta/openai";
 
 /// One pass of a task with one planner: its outcome, its words and its totals.
-fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Control, policy: Policy, emit: &dyn Fn(Event)) -> (Outcome, String, Totals) {
+fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Control, policy: Policy, emit: &dyn Fn(Event), open: Vec<commit::Open>) -> (Outcome, String, Totals) {
     let points = d.points();
     let scale = d.grab().map(|f| f.w as f64 / points.0.max(1.0)).unwrap_or(1.0);
     let own_page = d.web_page().is_some();
@@ -5910,7 +6029,8 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         turn_fast: false,
         moves_sent: 0,
         nav_tried: false, heard: String::new(), heard_all: false, heard_whole: false, voice: Vec::new(), early: Vec::new(), player: cfg.game_player.clone(), game_miss: None,
-        t: Totals::default(),
+        t: Totals { open: commit::Open::carried(open), ..Default::default() },
+        second: false,
         start: Instant::now(),
     };
     // Game mode's own switch, and another round of the game just played.
@@ -6124,7 +6244,7 @@ pub fn run_task(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &
         emit(Event::GameMode { active: true, choice, changed: false });
     }
     let cfg = &game_cfg;
-    let (mut outcome, mut summary, mut t) = run_once(cfg, planner, d, ctl, policy, emit);
+    let (mut outcome, mut summary, mut t) = run_once(cfg, planner, d, ctl, policy, emit, Vec::new());
     // Escalation: Gemini Live goes first; only if it gets nowhere does the
     // stronger planner take over, from the screen as it is now.
     // Neither after a press that orders, pays, sends or deletes and that
@@ -6143,7 +6263,7 @@ pub fn run_task(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &
         let key = cfg.key.clone().filter(|k| !k.is_empty()).or_else(|| std::env::var("GEMINI_API_KEY").ok());
         let p2 = Planner { url: crate::live::GOOGLE_WS.into(), key };
         emit(Event::State { state: State::Thinking, text: "The recipe met a different screen: planning from here".into(), step: t.actions, elapsed_ms: start.elapsed().as_millis() as u64 });
-        let (o2, s2, t2) = run_once(&live_cfg, &p2, d, ctl, policy, emit);
+        let (o2, s2, t2) = run_once(&live_cfg, &p2, d, ctl, policy, emit, std::mem::take(&mut t.open));
         outcome = o2;
         summary = s2;
         t.add(&t2);
@@ -6176,7 +6296,7 @@ pub fn run_task(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &
         let p2 = Planner { url: strong.planner_url.clone(), key };
         let who = crate::cli_planner::parse(&cfg.escalate_model).map(|(k, _)| crate::cli_planner::label(k).to_string()).unwrap_or_else(|| strong.model.clone());
         emit(Event::State { state: State::Thinking, text: format!("Taking over with {who}"), step: t.actions, elapsed_ms: start.elapsed().as_millis() as u64 });
-        let (o2, s2, t2) = run_once(&strong, &p2, d, ctl, policy, emit);
+        let (o2, s2, t2) = run_once(&strong, &p2, d, ctl, policy, emit, std::mem::take(&mut t.open));
         outcome = o2;
         summary = s2;
         t.add(&t2);

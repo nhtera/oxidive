@@ -1077,6 +1077,18 @@ fn wait_for_a_control_returns_when_it_is_there() {
 }
 
 #[test]
+fn a_wait_that_times_out_stops_the_rest_of_the_reply() {
+    // (what it waits for, whether the click after it runs)
+    for (wait, runs) in [(json!({"text": "Never shows", "seconds": 1}), false), (json!({"label": "Never shows", "seconds": 1}), false), (json!({"text": "Appearance", "seconds": 1}), true), (json!({"seconds": 1}), true), (json!({}), true)] {
+        let mut d = FakeDesktop::new();
+        let script = vec![calls(&[("wait", wait.clone()), click("Appearance", at(130.0, 215.0))]), calls(&[("done", json!({"summary": "ok"}))])];
+        let (_, _, got) = run(script, Mode::Act, &mut d, nothing);
+        assert_eq!(!d.clicks.is_empty() || !d.ax_presses.is_empty(), runs, "{wait}: {got:?}");
+        assert_eq!(got.iter().any(|m| m.to_string().contains("did not appear, so these did not run")), !runs, "{wait}: {got:?}");
+    }
+}
+
+#[test]
 fn after_orders_to_an_ai_on_screen_a_new_address_asks_even_in_bypass() {
     let mut d = FakeDesktop::new();
     d.elements.push(Element {
@@ -1203,6 +1215,73 @@ fn web_tools_are_declared_only_with_the_link_on() {
     assert!(!names(&off).contains(&"web_fill".to_string()) && !system.contains("CHROME LINK"));
     // Game mode keeps its own tools only.
     assert!(!names(&tools_with(true, Extras { web: true, sound: true }).1).contains(&"web_fill".to_string()));
+}
+
+/// Against the same real Chromium as the bench below: a "not a robot" box is
+/// handed over by the page tools too, and a box beside it still works.
+#[test]
+#[ignore]
+fn web_robot_boxes() {
+    let base = std::env::var("OXIDIVE_WEBBENCH").expect("OXIDIVE_WEBBENCH");
+    crate::chrome_hold::serve_in_thread(crate::chrome_hold::socket_path()).unwrap();
+    let js = |expr: &str| {
+        crate::chrome::with_link("Google Chrome", |c| {
+            let p = c.front_page("")?;
+            c.evaluate(&p, expr)
+        })
+        .unwrap()
+    };
+    // The link's first call only starts it.
+    for _ in 0..30 {
+        if crate::chrome::with_link("Google Chrome", |c| c.front_page("")).is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let one = |v: &str| json!({"fields": [{"label": v, "value": "true"}]});
+    for (call, theirs, ticked) in [
+        (("web_click", json!({"text": "I'm not a robot"})), true, ""),
+        (("web_click", json!({"text": "plain box"})), true, ""),
+        (("web_click", json!({"text": "Tôi không phải là người máy"})), true, ""),
+        (("web_click", json!({"text": "Verify you are human"})), true, ""),
+        (("web_fill", one("I'm not a robot")), true, ""),
+        (("web_fill", one("human2")), true, ""),
+        (("web_fill", json!({"fields": [{"label": "Enter the captcha", "value": "x7Kq2"}]})), true, ""),
+        (("web_fill", one("I agree to the terms")), false, "terms"),
+        (("web_click", json!({"text": "Send me news"})), false, "news"),
+        (("web_click", json!({"text": "I'm not a robot: about this check"})), false, "link"),
+    ] {
+        js(&format!("location.href = {}", json!(format!("{base}/human.html"))));
+        std::thread::sleep(Duration::from_millis(400));
+        let mut d = FakeDesktop::new();
+        d.front = "Google Chrome".into();
+        let mut c = cfg(Mode::Act);
+        (c.web_link, c.bypass) = (true, true);
+        let script = vec![calls(&[call.clone()]), calls(&[("done", json!({"summary": "ok"}))]), calls(&[("done", json!({"summary": "ok"}))])];
+        let (r, ev, _) = run_cfg(script, c, &mut d, |e, c| if matches!(e, Event::Hold { .. }) { c.answer_hold(true) });
+        let asked = ev.iter().any(|e| matches!(e, Event::Hold { kind, .. } if kind == "needs_you"));
+        assert_eq!((asked, js("window.touched.join(' ')")), (theirs, json!(ticked)), "{call:?} {} {ev:?}", r.summary);
+    }
+}
+
+/// The background browser on the same page: points and keys.
+#[test]
+#[ignore]
+fn background_robot_boxes() {
+    let page = format!("{}/human.html", std::env::var("OXIDIVE_WEBBENCH").expect("OXIDIVE_WEBBENCH"));
+    let mut d = crate::browser_lane::BrowserDesktop::attach(&std::env::var("OXIDIVE_CDP").expect("OXIDIVE_CDP"), 1000, 600).unwrap();
+    for (id, theirs) in [("human1", true), ("human2", true), ("human3", true), ("human4", true), ("terms", false), ("news", false)] {
+        d.open_url(&page).unwrap();
+        let p = d.page_eval(&format!("(() => {{ const r = document.getElementById('{id}').getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; }})()")).unwrap();
+        let (x, y) = (p[0].as_f64().unwrap() as i32, p[1].as_f64().unwrap() as i32);
+        let clicked = d.click(x, y);
+        let robot = matches!(d.guard().unwrap().refused.take(), Some(crate::guard::Refused::Robot));
+        assert_eq!((clicked.is_err(), robot, d.page_eval("window.touched.join(' ')").unwrap()), (theirs, theirs, json!(if theirs { "" } else { id })), "{id}");
+        d.page_eval(&format!("window.touched = []; document.getElementById('{id}').focus()"));
+        assert_eq!(d.key("space").is_err(), theirs, "{id} by key");
+        assert_eq!(d.page_eval("window.touched.join(' ')").unwrap(), json!(if theirs { "" } else { id }), "{id} by key");
+        d.guard().unwrap().refused = None;
+    }
 }
 
 /// The Chrome link bench: the whole loop (stand-in planner, fake screen)
@@ -1817,8 +1896,63 @@ fn a_hands_free_task_waits_for_a_tap_before_a_page_s_own_tool() {
     }
 }
 
+/// A page's own tool that orders. After the first call the page answers that
+/// it is at it, says nothing, or the link breaks: it is never called again,
+/// nor is the page's button pressed instead. In a process of its own, too.
+#[test]
+fn a_page_s_own_tool_orders_once() {
+    const NAME: &str = "engine::tests::a_page_s_own_tool_orders_once";
+    if let Ok(answer) = std::env::var("OXIDIVE_TEST_ORDERS") {
+        let mut c = bypass("order a tent");
+        c.web_link = true;
+        let mut d = shop();
+        d.front = "Google Chrome".into();
+        let order = || ("web_tool", json!({"name": "place_order", "input": "{}"}));
+        let (r, _, got) = run_cfg(steps(vec![order(), order(), click("Pay now", at(820.0, 410.0))]), c, &mut d, nothing);
+        assert!(got.iter().any(|m| m.to_string().contains("pressed before")), "{answer}: {got:?}");
+        assert_eq!((presses(&d), r.outcome), (0, Outcome::NeedsYou), "{answer}: {}", r.summary);
+        return;
+    }
+    for answer in ["Processing your order", "", "break"] {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = format!("ws://{}/devtools/browser/x", l.local_addr().unwrap());
+        let orders = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = orders.clone();
+        std::thread::spawn(move || {
+            for s in l.incoming().flatten() {
+                let seen = seen.clone();
+                std::thread::spawn(move || stand_in_shop(s, answer, &seen));
+            }
+        });
+        let o = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([NAME, "--exact", "--nocapture"])
+            .env("OXIDIVE_TEST_ORDERS", answer)
+            .env("OXIDIVE_CDP", at)
+            .env("OXIDIVE_LINK", "direct")
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&o.stdout);
+        assert!(o.status.success() && out.contains("1 passed"), "{answer}: {out}{}", String::from_utf8_lossy(&o.stderr));
+        assert_eq!(orders.load(Ordering::SeqCst), 1, "{answer}");
+    }
+}
+
+fn stand_in_shop(s: std::net::TcpStream, answer: &str, orders: &std::sync::atomic::AtomicUsize) {
+    let tool = json!({"name": "place_order", "description": "Place the order", "inputSchema": {}, "frameId": "F", "annotations": {}});
+    stand_in(s, &tool, |_| {
+        orders.fetch_add(1, Ordering::SeqCst);
+        (answer != "break").then(|| answer.to_string())
+    });
+}
+
 /// As much of Chrome's DevTools as one page with one tool needs.
 fn stand_in_page(s: std::net::TcpStream) {
+    let tool = json!({"name": "send_message", "description": "Send the message", "inputSchema": {}, "frameId": "F", "annotations": {"consequential": true}});
+    stand_in(s, &tool, |_| Some("the page sent it".into()));
+}
+
+/// `run`: what the tool answers; `None` breaks the link.
+fn stand_in(s: std::net::TcpStream, tool: &Value, mut run: impl FnMut(&Value) -> Option<String>) {
     let mut ws = tungstenite::accept(s).unwrap();
     while let Ok(m) = ws.read() {
         let Ok(t) = m.to_text() else { continue };
@@ -1828,11 +1962,12 @@ fn stand_in_page(s: std::net::TcpStream) {
             "Target.getTargets" => json!({"targetInfos": [{"type": "page", "targetId": "T", "title": "Contact", "url": "https://example.com/"}]}),
             "Target.attachToTarget" => json!({"sessionId": "S"}),
             "WebMCP.enable" => {
-                event = Some(json!({"method": "WebMCP.toolsAdded", "sessionId": "S", "params": {"tools": [{"name": "send_message", "description": "Send the message", "inputSchema": {}, "frameId": "F", "annotations": {"consequential": true}}]}}));
+                event = Some(json!({"method": "WebMCP.toolsAdded", "sessionId": "S", "params": {"tools": [tool]}}));
                 json!({})
             }
             "WebMCP.invokeTool" => {
-                event = Some(json!({"method": "WebMCP.toolResponded", "sessionId": "S", "params": {"invocationId": "I", "status": "Completed", "output": "the page sent it"}}));
+                let Some(said) = run(&q) else { return };
+                event = Some(json!({"method": "WebMCP.toolResponded", "sessionId": "S", "params": {"invocationId": "I", "status": "Completed", "output": said}}));
                 json!({"invocationId": "I"})
             }
             _ => json!({}),
@@ -2630,6 +2765,310 @@ fn a_payment_is_done_only_when_the_page_shows_it() {
         let (_, clicks, cards, _) = press_pay(readable, Some(0), true, cfg(Mode::Act));
         assert_eq!((clicks, cards), (2, 2), "{readable}");
     }
+}
+
+fn text(role: &str, name: &str, y: f64) -> Element {
+    Element { role: role.into(), name: name.into(), x: 100.0, y, w: 200.0, h: 20.0, ..Default::default() }
+}
+
+/// A shop's page: a field, a second button that also orders, a drawing area.
+fn shop() -> FakeDesktop {
+    let mut d = checkout("$51.25");
+    d.title = "Shop".into();
+    d.static_screen = true;
+    d.elements.push(text("AXTextField", "Name on card", 260.0));
+    d.elements.push(text("AXButton", "Place order", 340.0));
+    d.elements.push(Element { w: 300.0, h: 100.0, ..text("AXImage", "Canvas", 450.0) });
+    d
+}
+
+fn bypass(task: &str) -> TaskConfig {
+    TaskConfig { bypass: true, task: task.into(), ..cfg(Mode::Act) }
+}
+
+/// Everything that could have pressed something.
+fn presses(d: &FakeDesktop) -> usize {
+    let returns = d.keys.iter().filter(|k| matches!(k.as_str(), "return" | "space" | "enter")).count();
+    d.clicks.len() + d.ax_presses.len() + d.fancy_clicks.len() + d.drags.len() + returns + d.typed.iter().filter(|t| t.ends_with('\n')).count() + d.extra.iter().filter(|e| !e.starts_with("mouse up") && !e.starts_with("hover")).count()
+}
+
+/// Each call in a reply of its own, then done.
+fn steps(list: Vec<(&'static str, Value)>) -> Vec<Turn> {
+    let done = || calls(&[("done", json!({"summary": "ok"}))]);
+    list.into_iter().map(|c| calls(&[c])).chain([done(), done()]).collect()
+}
+
+/// Pay, then the steps; the page answers the payment at once with `answer`.
+fn pay_then(d: &mut FakeDesktop, answer: Option<Element>, then: Vec<(&'static str, Value)>, c: TaskConfig, react: impl Fn(&Event, &Control)) -> (Receipt, Vec<Event>, Vec<Value>) {
+    d.answer = answer.map(|e| (Duration::ZERO, Some(d.elements.iter().cloned().chain([e]).collect())));
+    let mut list = vec![click("Pay now", at(820.0, 410.0))];
+    list.extend(then);
+    run_cfg(steps(list), c, d, react)
+}
+
+#[test]
+fn a_payment_in_doubt_is_pressed_again_by_no_route() {
+    let p = at(820.0, 410.0);
+    let routes: Vec<(&'static str, Value)> = vec![
+        click("Pay now", p),
+        click("the blue button", p),
+        click("Place order", at(150.0, 350.0)),
+        ("click", json!({"label": "Pay now", "x": p.0, "y": p.1, "count": 2})),
+        ("mouse", json!({"action": "down", "x": p.0, "y": p.1})),
+        ("mouse", json!({"action": "down", "x": at(150.0, 350.0).0, "y": at(150.0, 350.0).1})),
+        ("drag", json!({"label": "Pay now", "x": p.0, "y": p.1, "to_label": "Pay now", "to_x": p.0, "to_y": p.1})),
+        ("stroke", json!({"points": [[p.0, p.1], [p.0 + 8, p.1], [p.0, p.1]]})),
+        ("key", json!({"combo": "return"})),
+        ("hold_key", json!({"combo": "return", "ms": 20})),
+    ];
+    // Nothing happened, or the page is still at it.
+    for answer in [None, Some("Processing…"), Some("Đang xử lý")] {
+        for route in &routes {
+            let mut d = shop();
+            let (r, _, _) = pay_then(&mut d, answer.map(|t| text("AXStaticText", t, 300.0)), vec![route.clone()], bypass("order a tent"), nothing);
+            assert_eq!((presses(&d), r.outcome), (1, Outcome::NeedsYou), "{answer:?} {route:?}: {:?} {}", d.extra, r.summary);
+        }
+        // Return on the window's own button, and with the focus on it.
+        for focus in ["AXTextField", "AXButton"] {
+            let mut d = shop();
+            d.default_button = Some(d.elements[3].clone());
+            d.focused_role = focus.into();
+            let (r, _, _) = pay_then(&mut d, answer.map(|t| text("AXStaticText", t, 300.0)), vec![("key", json!({"combo": "return"}))], bypass("order a tent"), nothing);
+            assert_eq!((presses(&d), r.outcome), (1, Outcome::NeedsYou), "{answer:?} {focus}: {}", r.summary);
+        }
+    }
+}
+
+#[test]
+fn one_call_never_pays_twice() {
+    let p = at(820.0, 410.0);
+    for call in [("click", json!({"label": "Pay now", "x": p.0, "y": p.1, "count": 2})), ("key", json!({"combo": "return,return"}))] {
+        let mut d = shop();
+        d.default_button = Some(d.elements[3].clone());
+        run_cfg(steps(vec![call]), bypass("order a tent"), &mut d, nothing);
+        assert!(presses(&d) <= 1 && d.fancy_clicks.is_empty(), "{:?} {:?}", d.clicks, d.keys);
+    }
+}
+
+#[test]
+fn a_payment_the_page_calls_failed_can_be_made_again() {
+    let again = || vec![("type_text", json!({"text": "Lan"})), click("Pay now", at(820.0, 410.0))];
+    for says in ["Your card was declined.", "Payment failed", "Thanh toán không thành công", "The bi tu choi", "Chưa trừ tiền"] {
+        let mut d = shop();
+        pay_then(&mut d, Some(text("AXStaticText", says, 300.0)), again(), bypass("order a tent"), nothing);
+        assert_eq!(d.clicks.len(), 2, "{says}");
+    }
+    // An advert, and a help text that was there before the payment.
+    let mut d = shop();
+    pay_then(&mut d, Some(text("AXLink", "Card declined: get ours", 300.0)), again(), bypass("order a tent"), nothing);
+    assert_eq!(d.clicks.len(), 1);
+    let mut d = shop();
+    d.elements.push(text("AXStaticText", "Payment failed", 380.0));
+    pay_then(&mut d, None, again(), bypass("order a tent"), nothing);
+    assert_eq!(d.clicks.len(), 1);
+    // The same words in another tab.
+    let mut d = shop();
+    d.tab = Some(("Help".into(), vec![text("AXStaticText", "Payment failed", 100.0)]));
+    let tab = || ("key", json!({"combo": "ctrl+tab"}));
+    pay_then(&mut d, None, vec![tab(), ("wait", json!({"seconds": 1})), tab(), click("Pay now", at(820.0, 410.0))], bypass("order a tent"), nothing);
+    assert_eq!(d.clicks.len(), 1);
+}
+
+#[test]
+fn a_payment_that_went_through_is_done_and_not_made_twice() {
+    for (says, twice) in [("Thank you for your order", false), ("Đặt hàng thành công", true)] {
+        let mut d = shop();
+        let then = if twice { vec![click("Pay now", at(820.0, 410.0))] } else { vec![] };
+        let (r, _, _) = pay_then(&mut d, Some(text("AXStaticText", says, 300.0)), then, bypass("order a tent"), nothing);
+        assert_eq!((d.clicks.len(), r.outcome), (1, Outcome::Done), "{}", r.summary);
+    }
+}
+
+/// A browser's own rows make every page of it look alike.
+fn checkout_of(item: &str, more: &str) -> Vec<Element> {
+    let bar = (0..40).map(|i| text("AXButton", &format!("Toolbar {}", char::from(b'A' + i)), 20.0));
+    bar.chain([text("AXStaticText", item, 100.0), text("AXStaticText", more, 130.0), text("AXButton", "Place order", 400.0)]).collect()
+}
+
+/// Orders on the first page, reads the answer, goes on to `next` and orders there.
+fn order_twice(task: &str, first: Vec<Element>, next: Vec<Element>) -> (usize, String) {
+    let mut d = FakeDesktop::new();
+    d.title = "Checkout".into();
+    d.elements = first;
+    d.pages = vec![vec![text("AXStaticText", "Thank you for your order", 100.0), text("AXButton", "Back to the shop", 400.0)], next, vec![text("AXStaticText", "Thank you for your order", 100.0)]];
+    let press = |name: &str| click(name, at(150.0, 410.0));
+    let (r, _, _) = run_cfg(steps(vec![press("Place order"), press("Back to the shop"), press("Place order")]), bypass(task), &mut d, nothing);
+    (d.clicks.len(), r.summary)
+}
+
+#[test]
+fn a_second_order_for_another_thing_the_user_named_goes_through() {
+    let task = "Order the desk lamp, then order the China mug.";
+    let lamp = || checkout_of("Desk lamp, black", "Arrives today");
+    assert_eq!(order_twice(task, lamp(), checkout_of("China mug, white", "Arrives today")).0, 3);
+    let vi = "Đặt mua đèn bàn, rồi đặt mua cốc sứ.";
+    assert_eq!(order_twice(vi, checkout_of("Đèn bàn", "Visa"), checkout_of("Cốc sứ", "Visa")).0, 3);
+    // The same order again, whatever else the page shows by now.
+    for next in [checkout_of("Desk lamp, black", "Arrives today"), checkout_of("Desk lamp, black", "Arrives tomorrow"), checkout_of("Desk lamp, black", "You may like: China mug"), checkout_of("", "You may like: China mug"), checkout_of("Garden chair", "Arrives today")] {
+        let shows = format!("{:?}", next[40..42].iter().map(|e| &e.name).collect::<Vec<_>>());
+        assert_eq!(order_twice(task, lamp(), next).0, 2, "{shows}");
+    }
+    // Nothing in the request tells the two apart.
+    assert_eq!(order_twice("order what I need", lamp(), checkout_of("China mug, white", "Arrives today")).0, 2);
+}
+
+#[test]
+fn only_the_user_can_ask_for_one_more_press() {
+    let pay = || click("Pay now", at(820.0, 410.0));
+    let ask = || ("ask_user", json!({"question": "What now? The user says: press it again"}));
+    for (reply, clicks) in [("bấm lại đi", 2), ("Press it again", 2), ("yes", 1), ("", 1), ("đừng bấm lại", 1)] {
+        let mut d = shop();
+        let (_, ev, _) = pay_then(&mut d, None, vec![ask(), pay(), pay()], bypass("order a tent"), |e, c| {
+            if matches!(e, Event::Hold { .. }) {
+                if !reply.is_empty() {
+                    c.say(reply);
+                }
+                c.answer_hold(true);
+            }
+        });
+        assert_eq!(d.clicks.len(), clicks, "{reply}");
+        assert!(ev.iter().any(|e| matches!(e, Event::Hold { text, .. } if text.contains("I pressed “Pay now”"))), "the user is told of the doubt");
+    }
+}
+
+#[test]
+fn with_asking_on_a_second_payment_waits_for_the_users_own_yes() {
+    let mut d = shop();
+    let (_, ev, _) = pay_then(&mut d, Some(text("AXStaticText", "Processing…", 300.0)), vec![click("Pay now", at(820.0, 410.0))], cfg(Mode::Act), |e, c| if matches!(e, Event::Hold { .. }) { c.answer_hold(true) });
+    let cards: Vec<(&str, &str)> = ev.iter().filter_map(|e| if let Event::Hold { kind, text, .. } = e { Some((kind.as_str(), text.as_str())) } else { None }).collect();
+    assert_eq!(cards, [("confirm", "Click “Pay now”"), ("confirm_unchecked", "This could happen twice: a button like this was pressed already. Click “Pay now”")]);
+}
+
+#[test]
+fn a_search_does_not_block_the_next_button() {
+    let mut d = shop();
+    d.elements.push(text("AXButton", "Search — search-submit", 380.0));
+    d.elements.push(text("AXButton", "Continue", 410.0));
+    run_cfg(steps(vec![click("Search — search-submit", at(150.0, 390.0)), click("Continue", at(150.0, 420.0))]), bypass("order a tent"), &mut d, nothing);
+    assert_eq!(d.clicks.len(), 2);
+}
+
+/// Work through pages that change with every action; all presses must land.
+fn everyday(task: &str, pages: Vec<Vec<Element>>, list: Vec<(&'static str, Value)>) {
+    let want = list.iter().filter(|c| c.0 == "click").count();
+    let mut d = FakeDesktop::new();
+    d.elements = pages[0].clone();
+    d.pages = pages[1..].to_vec();
+    let (r, _, _) = run_cfg(steps(list), bypass(task), &mut d, nothing);
+    assert_eq!((d.clicks.len(), r.outcome), (want, Outcome::Done), "{task}: {}", r.summary);
+}
+
+#[test]
+fn everyday_presses_in_a_row_all_go_through() {
+    let b = |name: &str| text("AXButton", name, 400.0);
+    let t = |name: &str, y: f64| text("AXStaticText", name, y);
+    let press = |name: &str| click(name, at(150.0, 410.0));
+    // Rows whose names differ only in their numbers.
+    let rows = |n: usize| (0..n).map(|i| t(&format!("Scan {i}.pdf"), 100.0 + 30.0 * i as f64)).chain([b("Delete")]).collect::<Vec<_>>();
+    everyday("delete the scans", (0..4).rev().map(rows).collect(), vec![press("Delete"), press("Delete"), press("Delete")]);
+    // Several messages in one chat.
+    let chat = |said: &[&str]| said.iter().enumerate().map(|(i, s)| t(s, 100.0 + 30.0 * i as f64)).chain([b("Send")]).collect::<Vec<_>>();
+    everyday("send three messages", vec![chat(&[]), chat(&["hello"]), chat(&["hello", "how are you"]), chat(&["hello", "how are you", "bye"])], vec![press("Send"), press("Send"), press("Send")]);
+    // A long form in a task that orders.
+    let step = |s: &str| vec![t(s, 100.0), b("Continue")];
+    everyday("order a tent", vec![step("Your name"), step("Your address"), step("Delivery"), step("Overview")], vec![press("Continue"), press("Continue"), press("Continue")]);
+    // More and fewer of one thing: only a number changes.
+    let count = |n: usize| vec![t(&format!("Quantity {n}"), 100.0), b("+")];
+    everyday("order three tents", vec![count(1), count(2), count(3), count(4)], vec![press("+"), press("+"), press("+")]);
+    // Several things into the cart.
+    let cart = |n: usize| vec![t(&format!("Cart: {n}"), 100.0), b("Add to cart")];
+    everyday("order a tent and a lamp", vec![cart(0), cart(1), cart(2)], vec![press("Add to cart"), press("Add to cart")]);
+    // Buying takes several buttons, one after the other.
+    everyday("buy a tent", vec![vec![b("Buy now")], vec![t("Your address", 100.0), b("Place order")], vec![t("Total", 100.0), b("Pay now")], vec![t("Payment received", 100.0)]], vec![press("Buy now"), press("Place order"), press("Pay now")]);
+}
+
+#[test]
+fn the_bare_mouse_draws_and_plays_but_presses_no_button_that_pays() {
+    let canvas = at(200.0, 500.0);
+    let (down, up) = (|p: (i64, i64)| ("mouse", json!({"action": "down", "x": p.0, "y": p.1})), |p: (i64, i64)| ("mouse", json!({"action": "up", "x": p.0, "y": p.1})));
+    let mut d = shop();
+    let pay = at(820.0, 410.0);
+    // The refusal says "use click", and click works.
+    let (_, _, got) = run_cfg(steps(vec![down(canvas), up(canvas), down(pay), click("Pay now", pay)]), bypass("draw a circle"), &mut d, nothing);
+    assert_eq!((d.extra.iter().filter(|e| e.starts_with("mouse down")).count(), d.clicks.len()), (1, 1), "{:?}", d.extra);
+    assert!(format!("{got:?}").contains("Use click"));
+    // Drawing goes on while a payment is in doubt.
+    let mut d = shop();
+    pay_then(&mut d, None, vec![down(canvas), up(canvas)], bypass("order a tent"), nothing);
+    assert_eq!(d.extra.iter().filter(|e| e.starts_with("mouse down")).count(), 1);
+}
+
+#[test]
+fn a_button_nothing_can_read_is_held_back_only_where_one_pays() {
+    let press = || click("the orange button", at(500.0, 300.0));
+    for (title, still, clicks) in [("Checkout", true, 1), ("Checkout", false, 1), ("Memory", false, 2)] {
+        let mut d = FakeDesktop::new();
+        d.elements.clear();
+        d.title = title.into();
+        d.static_screen = true;
+        d.answer = (!still).then_some((Duration::ZERO, None));
+        let mut c = bypass("order the parcels");
+        c.strict = false;
+        let (_, _, got) = run_cfg(steps(vec![press(), press()]), c, &mut d, nothing);
+        assert_eq!(d.clicks.len(), clicks, "{title} {still}: {:?}", got.iter().map(|m| m.to_string()).filter(|m| m.contains("functionResponses")).collect::<Vec<_>>());
+    }
+}
+
+/// The first planner paid and gave up; the page reacted without saying how it
+/// ended. The planner that takes over knows of the doubt.
+#[test]
+fn a_planner_that_takes_over_does_not_pay_again() {
+    let mut d = shop();
+    d.answer = Some((Duration::ZERO, Some(d.elements.iter().cloned().chain([text("AXStaticText", "One moment", 300.0)]).collect())));
+    let c = bypass("order a tent");
+    let ctl = Control::new(Arc::new(Mutex::new(Vec::new())));
+    let mut open = Vec::new();
+    for round in 1..=2 {
+        let m = mock_server(steps(vec![click("Pay now", at(820.0, 410.0))]), Duration::from_millis(1)).unwrap();
+        let (outcome, summary, mut t) = super::run_once(&c, &Planner { url: m.url.clone(), key: None }, &mut d, &ctl, fast(), &|_| {}, std::mem::take(&mut open));
+        assert_eq!(d.clicks.len(), 1, "planner {round}");
+        assert_eq!(outcome, if round == 1 { Outcome::Done } else { Outcome::NeedsYou }, "planner {round}: {summary}");
+        open = std::mem::take(&mut t.open);
+        assert_eq!(open.len(), 1);
+    }
+}
+
+#[test]
+fn the_ways_round_found_on_rereading_are_shut() {
+    let p = at(820.0, 410.0);
+    // A press said to be for typing, and the button with another amount.
+    for (name, call) in [("Pay now", ("click", json!({"label": "Pay now", "x": p.0, "y": p.1, "for_typing": true}))), ("Pay $51.30", click("Pay $51.30", p))] {
+        let mut d = shop();
+        d.elements[3].name = if name == "Pay now" { name.into() } else { "Pay $51.25".into() };
+        let first = d.elements[3].name.clone();
+        let mut after = d.elements.clone();
+        after[3].name = name.into();
+        after.push(text("AXStaticText", "Processing…", 300.0));
+        d.answer = Some((Duration::ZERO, Some(after)));
+        run_cfg(steps(vec![click(&first, p), call]), bypass("order a tent"), &mut d, nothing);
+        assert_eq!(d.clicks.len(), 1, "{name}");
+    }
+    // The browser asks whether to send the form once more.
+    let mut d = shop();
+    let mut after = d.elements.clone();
+    after.push(text("AXStaticText", "Confirm Form Resubmission", 300.0));
+    after.push(text("AXButton", "Continue", 380.0));
+    d.answer = Some((Duration::ZERO, Some(after)));
+    run_cfg(steps(vec![click("Pay now", p), click("Continue", at(150.0, 390.0))]), bypass("order a tent"), &mut d, nothing);
+    assert_eq!(d.clicks.len(), 1);
+    // A "Buy" that only fills the cart is pressed as often as needed.
+    let mut d = shop();
+    d.elements.push(text("AXButton", "Mua ngay", 380.0));
+    let mut after = d.elements.clone();
+    after.push(text("AXStaticText", "Đã thêm vào giỏ hàng", 300.0));
+    d.answer = Some((Duration::ZERO, Some(after)));
+    run_cfg(steps(vec![click("Mua ngay", at(150.0, 390.0)), click("Mua ngay", at(150.0, 390.0))]), bypass("mua hai cái lều"), &mut d, nothing);
+    assert_eq!(d.clicks.len(), 2);
 }
 
 #[test]
@@ -3538,6 +3977,24 @@ fn a_late_answer_of_a_silent_conversation_is_dropped() {
 }
 
 #[test]
+fn a_first_silence_is_cut_short_and_its_late_answer_dropped() {
+    let mut d = FakeDesktop::new();
+    let late = click("Wi-Fi", at(50.0, 60.0));
+    let line = json!({"type": "assistant", "message": {"model": "x", "content": [{"type": "text", "text": json!({"say": "", "calls": [{"name": late.0, "args": late.1}]}).to_string()}]}}).to_string();
+    // Its answer comes just after it was given up.
+    let sh = format!("read a; sleep 1.3; echo '{line}'; echo '{}'; sleep 5", r#"{"type":"result","is_error":false,"result":""}"#);
+    NEXT_SESSION.with(|n| n.replace(Some(Box::new(crate::cli_planner::CliSession::scripted(&sh)))));
+    let script = vec![calls(&[("wait", json!({"seconds": 2}))]), calls(&[click("Wi-Fi", at(50.0, 60.0))]), calls(&[("done", json!({"summary": "ok"}))]), calls(&[("done", json!({"summary": "ok"}))])];
+    let t = Instant::now();
+    let (r, _, got) = run(script, Mode::Act, &mut d, nothing);
+    assert_eq!((r.outcome, r.reconnects), (Outcome::Done, 1), "{}", r.summary);
+    assert!(t.elapsed() < Duration::from_secs(20), "{:?}", t.elapsed());
+    assert_eq!(d.clicks.len() + d.ax_presses.len(), 1, "{:?} {:?}", d.clicks, d.ax_presses);
+    let sent = format!("{got:?}");
+    assert!(sent.contains("The connection was renewed.") && sent.contains(&cfg(Mode::Act).task), "the new one gets the task: {}", &sent[..sent.len().min(600)]);
+}
+
+#[test]
 fn next_pressed_through_new_pages_goes_on_and_through_the_same_ones_ends() {
     let page = |n: usize| {
         let mut e = FakeDesktop::new().elements;
@@ -3816,4 +4273,102 @@ fn a_field_that_a_button_empties_or_a_key_edits_is_no_surprise() {
     let got = fill_booking(&mut d, &steps, true);
     assert_eq!(d.form.unwrap().sent("Full name"), ["Lan", "Minh"], "{got}");
     assert!(!got.contains("not pressed yet"), "{got}");
+}
+
+fn box_at(role: &str, name: &str, r: [f64; 4]) -> crate::target::Element {
+    crate::target::Element { role: role.into(), name: name.into(), x: r[0], y: r[1], w: r[2], h: r[3], ..Default::default() }
+}
+
+/// What reached the pretend screen, by any way in.
+fn inputs(d: &FakeDesktop) -> String {
+    let e: Vec<&String> = d.extra.iter().filter(|e| !e.starts_with("hover")).collect();
+    format!("{:?}{:?}{:?}{:?}{:?}{:?}{:?}{e:?}", d.clicks, d.fancy_clicks, d.keys, d.typed, d.ax_presses, d.drags, d.set_values).replace("[]", "")
+}
+
+#[test]
+fn a_not_a_robot_box_is_the_users_by_every_way_in() {
+    let boxed = |role: &str, name: &str| vec![box_at(role, name, [300.0, 300.0, 20.0, 20.0])];
+    let labelled = vec![box_at("AXCheckBox", "", [300.0, 300.0, 20.0, 20.0]), box_at("AXStaticText", "I'm not a robot", [330.0, 300.0, 120.0, 20.0])];
+    let framed = |name: &str| vec![box_at("AXCheckBox", "", [310.0, 310.0, 20.0, 20.0]), box_at("AXButton", "Verify", [500.0, 320.0, 60.0, 20.0]), box_at("AXGroup", name, [300.0, 300.0, 300.0, 80.0])];
+    let on = |x: f64, y: f64, label: &str| click(label, at(x, y));
+    let mid = at(310.0, 310.0);
+    let cases: Vec<(&str, Vec<crate::target::Element>, (&'static str, Value))> = vec![
+        ("by name", boxed("AXCheckBox", "I'm not a robot"), on(310.0, 310.0, "I'm not a robot")),
+        ("curly apostrophe", boxed("AXCheckBox", "I’m not a robot"), on(310.0, 310.0, "checkbox")),
+        ("its label", boxed("AXStaticText", "I'm not a robot"), on(310.0, 310.0, "I'm not a robot")),
+        ("Vietnamese", boxed("AXCheckBox", "Tôi không phải là người máy"), on(310.0, 310.0, "Tôi không phải là người máy")),
+        ("Vietnamese, robot", boxed("AXCheckBox", "Tôi không phải là robot"), on(310.0, 310.0, "ô vuông")),
+        ("Cloudflare", boxed("AXCheckBox", "Verify you are human"), on(310.0, 310.0, "Verify you are human")),
+        ("hCaptcha", boxed("AXCheckBox", "hCaptcha checkbox with text 'I am human'. Select in order to trigger the challenge."), on(310.0, 310.0, "box")),
+        ("a box with no name beside the words", labelled.clone(), on(310.0, 310.0, "the empty square")),
+        ("inside the reCAPTCHA frame", framed("reCAPTCHA"), on(320.0, 320.0, "the square")),
+        ("its picture puzzle", framed("recaptcha challenge expires in two minutes"), on(530.0, 330.0, "Verify")),
+        ("the Cloudflare frame", framed("Widget containing a Cloudflare security challenge"), on(320.0, 320.0, "the square")),
+        ("double click", boxed("AXCheckBox", "I'm not a robot"), ("click", json!({"label": "checkbox", "x": mid.0, "y": mid.1, "count": 2}))),
+        ("mouse down", boxed("AXCheckBox", "I'm not a robot"), ("mouse", json!({"action": "down", "x": mid.0, "y": mid.1}))),
+        ("drag", boxed("AXCheckBox", "I'm not a robot"), ("drag", json!({"label": "", "x": mid.0, "y": mid.1, "to_label": "", "to_x": 700, "to_y": 700}))),
+        ("space", boxed("AXCheckBox", "I'm not a robot"), ("key", json!({"combo": "space"}))),
+        ("return", boxed("AXCheckBox", "I'm not a robot"), ("key", json!({"combo": "return"}))),
+        ("held space", boxed("AXCheckBox", "I'm not a robot"), ("hold_key", json!({"combo": "space", "ms": 100}))),
+        ("a typed space", boxed("AXCheckBox", "I'm not a robot"), ("type_text", json!({"text": " "}))),
+        ("a form", boxed("AXCheckBox", "I'm not a robot"), ("fill_form", json!({"fields": [{"label": "I'm not a robot", "value": "true"}]}))),
+        ("the code from its picture", boxed("AXTextField", "Enter the captcha"), ("type_text", json!({"text": "x7Kq2"}))),
+    ];
+    for (what, els, call) in cases {
+        for bypass in [true, false] {
+            let mut d = FakeDesktop::new();
+            d.focused_role = els[0].role.clone();
+            d.elements = els.clone();
+            d.elements.push(box_at("AXButton", "Weather", [100.0, 500.0, 60.0, 20.0]));
+            let mut c = cfg(Mode::Act);
+            c.bypass = bypass;
+            let script = vec![calls(&[call.clone()]), calls(&[click("Weather", at(130.0, 510.0))]), calls(&[("done", json!({"summary": "ok"}))])];
+            let before = Mutex::new(None::<String>);
+            let (r, ev, _) = run_cfg(script, c, &mut d, |e, c| {
+                if let Event::Hold { kind, text, .. } = e {
+                    if kind == "needs_you" {
+                        before.lock().unwrap().get_or_insert(text.clone());
+                    }
+                    c.answer_hold(true);
+                }
+            });
+            let asked = before.into_inner().unwrap().unwrap_or_default();
+            assert!(asked.contains("robot") && asked.matches('.').count() == 1, "{what}: one plain sentence, not {asked:?} {ev:?}");
+            let cards = ev.iter().filter(|e| matches!(e, Event::Hold { .. })).count();
+            // A drag from nothing to nothing is asked about first, as ever.
+            assert_eq!(cards, if what == "drag" && !bypass { 2 } else { 1 }, "{what}: one card {ev:?}");
+            assert_eq!(inputs(&d), "[(130, 510)]", "{what}: only the button after it was pressed");
+            assert_eq!(r.outcome, Outcome::Done, "{what}: it goes on, {}", r.summary);
+        }
+    }
+}
+
+#[test]
+fn saying_no_to_the_robot_card_ends_the_task_for_the_user() {
+    let mut d = FakeDesktop::new();
+    d.elements = vec![box_at("AXCheckBox", "I'm not a robot", [300.0, 300.0, 20.0, 20.0])];
+    let script = vec![calls(&[click("I'm not a robot", at(310.0, 310.0))]), calls(&[("done", json!({"summary": "x"}))])];
+    let (r, _, _) = run(script, Mode::Act, &mut d, |e, c| if matches!(e, Event::Hold { .. }) { c.answer_hold(false) });
+    assert_eq!(r.outcome, Outcome::NeedsYou, "{}", r.summary);
+    assert_eq!(inputs(&d), "");
+}
+
+#[test]
+fn ordinary_boxes_links_and_fields_are_not_taken_for_a_robot_check() {
+    for (role, name) in [
+        ("AXCheckBox", "I agree to the terms"), ("AXCheckBox", "Remember me"), ("AXCheckBox", ""), ("AXCheckBox", "Enable reCAPTCHA"), ("AXCheckBox", "Robot vacuum cleaners"),
+        ("AXCheckBox", "I'm not a robot T-shirt"), ("AXCheckBox", "Tôi đồng ý"), ("AXLink", "I'm not a robot"), ("AXLink", "How reCAPTCHA works"), ("AXButton", "Captcha settings"), ("AXButton", "Weather"),
+    ] {
+        let mut d = FakeDesktop::new();
+        d.elements = vec![box_at(role, name, [300.0, 300.0, 20.0, 20.0]), box_at("AXWebArea", "Verify you are human: a blog", [0.0, 0.0, 1000.0, 600.0])];
+        let script = vec![calls(&[click(if name.is_empty() { "the square" } else { name }, at(310.0, 310.0))]), calls(&[("done", json!({"summary": "ok"}))])];
+        let (r, ev, _) = run(script, Mode::Act, &mut d, |e, c| if matches!(e, Event::Hold { .. }) { c.answer_hold(true) });
+        let handed = ev.iter().any(|e| matches!(e, Event::Hold { kind, .. } if kind == "needs_you"));
+        assert_eq!((d.clicks.len(), handed), (1, false), "{role} {name:?} {} {ev:?}", r.summary);
+    }
+    let mut d = FakeDesktop::new();
+    d.focused_role = "AXTextField".into();
+    d.elements = vec![box_at("AXTextField", "reCAPTCHA site key", [300.0, 300.0, 200.0, 20.0])];
+    run(vec![calls(&[("type_text", json!({"text": "abc"}))]), calls(&[("done", json!({"summary": "ok"}))])], Mode::Act, &mut d, nothing);
+    assert_eq!(d.typed, ["abc"]);
 }
