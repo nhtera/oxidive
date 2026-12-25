@@ -11,8 +11,8 @@ export const Route = createFileRoute("/api/search.json")({
   server: {
     handlers: {
       GET: async () => {
-        const { level, json } = await buildSearchIndex(source);
-        if (level !== "full") console.warn(`search index: ${level} level (${json.length} bytes raw); the full text would not fit the gzipped size budget`);
+        const { json, thinned } = await buildSearchIndex(source);
+        if (thinned.length) console.warn(`search index: body text thinned for ${thinned.join(", ")} (${json.length} bytes raw) to fit the gzipped size budget`);
         return new Response(json, { headers: { "content-type": "application/json" } });
       },
     },
