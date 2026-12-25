@@ -4596,6 +4596,10 @@ fn a_spoken_request_that_waits_is_told_the_same() {
 /// A page that can be read, with the user's row in it, and a planner that
 /// says `sum`, tries the button again when it is sent back, and insists.
 fn claimed(before: &str, after: &str, sum: &str) -> (Receipt, String, usize) {
+    claimed_with(before, after, json!({"summary": sum}))
+}
+
+fn claimed_with(before: &str, after: &str, claim: Value) -> (Receipt, String, usize) {
     let page = |state: &str| {
         let mut e = chrome_page("hidden");
         let text = |t: &str, x: f64, y: f64| Element { role: "AXStaticText".into(), name: t.into(), x, y, w: 160.0, h: 20.0, ..Default::default() };
@@ -4608,7 +4612,7 @@ fn claimed(before: &str, after: &str, sum: &str) -> (Receipt, String, usize) {
     let mut c = asking();
     (c.task, c.bypass) = ("Send the note to Ann".into(), true);
     let press = || calls(&[("click", json!({"label": "Send note", "commits": true}))]);
-    let done = || calls(&[("done", json!({"summary": sum}))]);
+    let done = || calls(&[("done", claim.clone())]);
     let (r, _, got) = run_cfg(vec![press(), done(), press(), done(), done()], c, &mut d, nothing);
     (r, got.iter().map(Value::to_string).filter(|t| t.contains("toolResponse")).collect(), d.clicks.len() + d.ax_presses.len())
 }
@@ -4624,6 +4628,15 @@ fn done_is_sent_back_once_when_the_users_row_says_otherwise() {
         assert_eq!((r.outcome, presses), (Outcome::Done, 1), "{after} {} {text}", r.summary);
         assert!(!text.contains("does not bear out"), "{after} {text}");
     }
+}
+
+/// A check that already read so before the press shows nothing new.
+#[test]
+fn a_check_that_read_so_before_the_press_does_not_end_the_task() {
+    let (r, text, _) = claimed_with("Draft", "Waiting for approval", json!({"summary": "The note was sent to Ann.", "check_label": "Ann", "expect": "Ann"}));
+    assert_eq!(r.outcome, Outcome::NeedsYou, "{} {text}", r.summary);
+    let (r, text, _) = claimed_with("Draft", "Sent 9:14", json!({"summary": "The note was sent to Ann.", "check_label": "Ann", "expect": "Ann"}));
+    assert_eq!(r.outcome, Outcome::Done, "{} {text}", r.summary);
 }
 
 /// The same button pressed again at once. The page changed after the first

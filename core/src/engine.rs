@@ -3454,6 +3454,12 @@ impl Run<'_> {
                         if weak {
                             entry["weak_evidence"] = json!(format!("{where_} is the control just clicked"));
                         }
+                        // What stood there before the press shows nothing new:
+                        // the page itself may still speak against it.
+                        let against = if !weak && seen && self.read_before(expect) { self.page_against(&summary) } else { None };
+                        if let Some(row) = against {
+                            return Ok(self.sent_back(row, summary, entry));
+                        }
                         if !weak && seen {
                             entry["checked"] = json!(format!("{where_} reads {expect}"));
                             self.let_go();
@@ -3483,11 +3489,7 @@ impl Run<'_> {
                 // Then the user is told what it shows.
                 if mode == Mode::Act && !drawn {
                     if let Some(row) = self.page_against(&summary) {
-                        entry["page_against"] = json!(row);
-                        if !std::mem::replace(&mut self.against_told, true) {
-                            return Ok(Next::Failed(json!({"ok": false, "error": format!("not confirmed: since that press the page shows “{row}”, which does not bear out your summary. Do not press the button again. Look at the row the user means. If it is still open or went wrong, call done and say exactly that; if the page needs a moment, wait once and look again.")})));
-                        }
-                        return Ok(Next::End(Outcome::NeedsYou, summary));
+                        return Ok(self.sent_back(row, summary, entry));
                     }
                 }
                 // Before a multi-step task ends, have the model check each

@@ -755,6 +755,22 @@ impl Run<'_> {
         row
     }
 
+    /// The page speaks against "done": another look, once. Then the user is
+    /// told what it shows.
+    pub(super) fn sent_back(&mut self, row: String, summary: String, entry: &mut Value) -> super::Next {
+        entry["page_against"] = json!(row);
+        if !std::mem::replace(&mut self.against_told, true) {
+            return super::Next::Failed(json!({"ok": false, "error": format!("not confirmed: since that press the page shows “{row}”, which does not bear out your summary. Do not press the button again. Look at the row the user means. If it is still open or went wrong, call done and say exactly that; if the page needs a moment, wait once and look again.")}));
+        }
+        super::Next::End(Outcome::NeedsYou, summary)
+    }
+
+    /// Whether the page read so before the last press already.
+    pub(super) fn read_before(&self, expect: &str) -> bool {
+        let expect = expect.trim().to_lowercase();
+        self.commit.as_ref().is_some_and(|c| c.before.lines.iter().any(|l| l.1.to_lowercase().contains(&expect)))
+    }
+
     /// After a reply was carried out: a marked press in it that was refused or
     /// left out. Not one the user stopped, nor one that would have been the
     /// second of its kind.
