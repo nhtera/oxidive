@@ -340,7 +340,7 @@ pub(super) fn language_name(code: &str) -> Option<&'static str> {
 /// Said when no word for waiting was found: without it a booking that someone
 /// else has to accept was watched without end, and the user not told. Such
 /// words are only known in part, so it is said as a condition.
-const PENDING: &str = "\nIf the request, in any language, asks you to wait or to find out someone's answer, do that and leave the rest of this line aside. Otherwise, when what you sent, asked for or booked now needs someone else's answer (it shows pending, requested, waiting for approval), \
+pub(super) const PENDING: &str = "\nIf the request, in any language, asks you to wait or to find out someone's answer, do that and leave the rest of this line aside. Otherwise, when what you sent, asked for or booked now needs someone else's answer (it shows pending, requested, waiting for approval), \
 watch it for a minute in all, no longer. If it is still open then, do not send, press or ask again: call done and say plainly that it was sent and is still pending, never that it is approved, confirmed or finished.";
 
 pub(super) fn opening(cfg: &TaskConfig) -> String {

@@ -527,6 +527,8 @@ struct Run<'a> {
     /// Countdowns on the screen, and whether a done was sent back for one.
     running: crate::running::Running,
     awaited: Option<crate::awaited::Awaited>,
+    /// The line on a pending answer went out for a spoken request.
+    pending_told: bool,
     running_told: bool,
     /// The last key was Return and nothing on screen changed: a page that
     /// searches only with its button. A done right after goes back once.
@@ -4414,6 +4416,18 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
                     crate::awaited::Told::Nothing => {}
                 }
             }
+            // A typed request has this in its opening. The words of a spoken
+            // one are only known later: said once, with the first look after
+            // something was done, before it can wait for an answer.
+            if self.cfg.spoken
+                && self.heard_all
+                && self.t.actions > 0
+                && !crate::awaited::stays(&self.heard)
+                && !crate::awaited::stays(&self.cfg.instructions)
+                && !std::mem::replace(&mut self.pending_told, true)
+            {
+                ctx["pending_answer_note"] = json!(PENDING.trim_start());
+            }
         }
         self.watch_on(texts);
         let between = self.ctl.take_between();
@@ -5008,6 +5022,8 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
         if cfg.spoken && !self.heard.trim().is_empty() {
             cfg.spoken = false;
             cfg.task = self.heard.clone();
+            // The opening below has the line on a pending answer.
+            self.pending_told = true;
         }
         let notebook = self.notebook.text();
         live.set_notebook(&notebook);
@@ -5732,7 +5748,7 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
                         if let Some(first) = results.first_mut() {
                             first.1["frontmost_app"] = ctx["frontmost_app"].clone();
                             first.1["visible_controls"] = ctx["visible_controls"].clone();
-                            for k in ["controls_new", "controls_gone", "between_looks", "between_looks_note", "first_look_at_this_page", "changed_since_first_seen", "changed_since_first_seen_note", "earlier_screens", "earlier_screens_note"] {
+                            for k in ["controls_new", "controls_gone", "between_looks", "between_looks_note", "first_look_at_this_page", "changed_since_first_seen", "changed_since_first_seen_note", "pending_answer_note", "earlier_screens", "earlier_screens_note"] {
                                 if let Some(v) = ctx.get(k) {
                                     first.1[k] = v.clone();
                                 }
@@ -6003,6 +6019,7 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         weak_done_asked: false,
         running: Default::default(),
         awaited: (cfg.spoken || crate::awaited::waits(&cfg.task)).then(Default::default),
+        pending_told: false,
         running_told: false,
         rows: Vec::new(),
         opening: false,

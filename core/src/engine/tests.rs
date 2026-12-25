@@ -4500,33 +4500,52 @@ fn a_request_that_waits_is_told_what_was_so_at_first_and_what_changed() {
     assert!(!t.contains("first look at this page") && !t.contains("changed_since_first_seen"), "{t}");
 }
 
+/// What the planner is sent after a spoken request, in the order it goes out.
+fn after_words(words: &[&str], instructions: &str) -> Vec<String> {
+    let mut d = FakeDesktop::new();
+    let mut after = d.elements.clone();
+    after.push(box_at("AXStaticText", "Lane 2 open", [600.0, 450.0, 100.0, 20.0]));
+    d.answer = Some((Duration::from_millis(300), Some(after)));
+    let mut c = cfg(Mode::Act);
+    (c.task, c.spoken, c.instructions) = ("(spoken task)".into(), true, instructions.into());
+    let done = || calls(&[("done", json!({"summary": "ok"}))]);
+    let mut script: Vec<Turn> = words.iter().map(|w| Turn::Heard(w.to_string())).collect();
+    script.extend([calls(&[click("Appearance", at(50.0, 110.0))]), calls(&[("wait", json!({"seconds": 1, "saw": "nothing new"}))]), done(), done()]);
+    let m = crate::live::mock_server_with(script, Duration::from_millis(1), "").unwrap();
+    let ctl = Control::new(Arc::new(Mutex::new(Vec::new())));
+    let pcm: Vec<u8> = (0..1600i16).flat_map(|i| (if i % 2 == 0 { 600i16 } else { -600 }).to_le_bytes()).collect();
+    for _ in 0..4 {
+        ctl.push_audio(base64::engine::general_purpose::STANDARD.encode(&pcm));
+    }
+    ctl.end_audio();
+    run_task(&c, &Planner { url: m.url.clone(), key: None }, &mut d, &ctl, fast(), &|_| {});
+    std::thread::sleep(Duration::from_millis(100));
+    let got = m.received.lock().unwrap().clone();
+    got.iter().map(Value::to_string).filter(|t| !t.contains("\"setup\"")).collect()
+}
+
 #[test]
 fn a_spoken_request_that_waits_is_told_the_same() {
-    let told = |words: &str| {
-        let mut d = FakeDesktop::new();
-        let mut after = d.elements.clone();
-        after.push(box_at("AXStaticText", "Lane 2 open", [600.0, 450.0, 100.0, 20.0]));
-        d.answer = Some((Duration::from_millis(300), Some(after)));
-        let mut c = cfg(Mode::Act);
-        (c.task, c.spoken) = ("(spoken task)".into(), true);
-        let done = || calls(&[("done", json!({"summary": "ok"}))]);
-        let script = vec![Turn::Heard(words.into()), calls(&[click("Appearance", at(50.0, 110.0))]), calls(&[("wait", json!({"seconds": 1, "saw": "nothing new"}))]), done(), done()];
-        let m = crate::live::mock_server_with(script, Duration::from_millis(1), "").unwrap();
-        let ctl = Control::new(Arc::new(Mutex::new(Vec::new())));
-        let pcm: Vec<u8> = (0..1600i16).flat_map(|i| (if i % 2 == 0 { 600i16 } else { -600 }).to_le_bytes()).collect();
-        for _ in 0..4 {
-            ctl.push_audio(base64::engine::general_purpose::STANDARD.encode(&pcm));
-        }
-        ctl.end_audio();
-        run_task(&c, &Planner { url: m.url.clone(), key: None }, &mut d, &ctl, fast(), &|_| {});
-        std::thread::sleep(Duration::from_millis(100));
-        let got = m.received.lock().unwrap().clone();
-        got.iter().map(Value::to_string).filter(|t| !t.contains("\"setup\"")).collect::<String>()
-    };
+    let told = |words: &str| after_words(&[words], "").concat();
     for words in ["Once a lane shows open, tell me", "Khi nào có làn mở thì báo tôi"] {
         let t = told(words);
         assert!(t.contains("Lane 2 open (not there at first)"), "{words}: {t}");
     }
     let t = told("Open Appearance");
     assert!(!t.contains("first look at this page") && !t.contains("changed_since_first_seen"), "{t}");
+}
+
+#[test]
+fn a_spoken_request_is_told_once_what_to_do_with_a_pending_answer() {
+    let told = |words: &[&str], instructions: &str| after_words(words, instructions).iter().filter(|t| t.contains("still pending")).count();
+    for words in ["Send my leave request to Ann", "Đặt lịch khám cho Lan lúc 9 giờ sáng mai"] {
+        let sent = after_words(&[words], "");
+        let at: Vec<_> = sent.iter().enumerate().filter(|(_, t)| t.contains("still pending")).map(|(i, _)| i).collect();
+        let first = sent.iter().position(|t| t.contains("clicked"));
+        assert!(at.len() == 1 && Some(at[0]) == first, "{words}: {at:?} {first:?} {sent:?}");
+    }
+    for words in [&["Send my leave request to Ann and wait for her answer"][..], &["Gửi đơn cho chị Lan, nếu chị từ chối thì gửi anh Bình"], &["Send my leave request to Ann", ", if she declines send it to Bo"]] {
+        assert_eq!(told(words, ""), 0, "{words:?}");
+    }
+    assert_eq!(told(&["Send my leave request to Ann"], "Always wait for the answer"), 0);
 }
