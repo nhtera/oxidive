@@ -4017,6 +4017,16 @@ fn a_picture_that_does_not_plainly_confirm_leaves_it_to_the_user() {
     left(r, text, presses, "another window");
     let (r, text, presses) = drawn("Schedule Pickup", &form, &shown, vec![], ok(), |d, _| d.over = None);
     left(r, text, presses, "a window that must not be read");
+    let (r, text, presses) = drawn("Schedule Pickup", &form, &shown, vec![], ok(), |d, _| d.private_over = vec![[280.0, 240.0, 500.0, 60.0]]);
+    left(r, text, presses, "a private window over the page");
+}
+
+/// A password app's icon sits in the menu bar all day. It hides nothing.
+#[test]
+fn a_private_apps_menu_bar_icon_does_not_stop_the_reading() {
+    let done = json!({"summary": "The pickup is scheduled for noon"});
+    let (r, text, presses) = drawn("Schedule Pickup", &["New pickup", "Schedule Pickup"], &["Pickup scheduled", "Confirmation 828806"], vec![], done, |d, _| d.private_over = vec![[700.0, 0.0, 38.0, 24.0]]);
+    assert_eq!((r.outcome, presses), (Outcome::Done, 1), "{} {text}", r.summary);
 }
 
 #[test]

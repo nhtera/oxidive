@@ -60,6 +60,8 @@ pub struct FakeDesktop {
     pub drawn: Option<(Vec<([f64; 4], String)>, Vec<([f64; 4], String)>)>,
     /// Other windows over the page (None: one that must not be read).
     pub over: Option<Vec<[f64; 4]>>,
+    /// Windows of apps that must not be read, wherever they are.
+    pub private_over: Vec<[f64; 4]>,
     /// Texts that show by themselves, from and until (ms from the start of
     /// the watching), for a desktop that can be watched.
     pub passing: Option<Vec<(u64, u64, String)>>,
@@ -294,6 +296,7 @@ impl FakeDesktop {
         Self {
             drawn: None,
             over: Some(Vec::new()),
+            private_over: Vec::new(),
             passing: None,
             countdown: None,
             form: None,
@@ -485,7 +488,10 @@ impl Desktop for FakeDesktop {
         let Some((before, after)) = &self.drawn else { return Vec::new() };
         if picture.data.first() == Some(&0) { before.clone() } else { after.clone() }
     }
-    fn lying_over(&mut self, _part: [f64; 4], _excluded: &[String]) -> Option<Vec<[f64; 4]>> {
+    fn lying_over(&mut self, part: [f64; 4], _excluded: &[String]) -> Option<Vec<[f64; 4]>> {
+        if self.private_over.iter().any(|w| w[0] < part[0] + part[2] && part[0] < w[0] + w[2] && w[1] < part[1] + part[3] && part[1] < w[1] + w[3]) {
+            return None;
+        }
         self.over.clone()
     }
     fn picture_texts(&mut self, _excluded: &[String]) -> Vec<String> {

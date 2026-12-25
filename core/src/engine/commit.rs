@@ -176,8 +176,11 @@ impl Run<'_> {
         let moving = vision::changed_tiles(&first, &before.frame);
         // A page that is about paying needs no words of its button.
         let weak = weak && !again::pay_page(&before.title);
+        // Only what lies over the page counts: a password app's icon in the
+        // menu bar is there all day.
         let all = self.d.points();
-        let hidden = self.d.lying_over([0.0, 0.0, all.0, all.1], &self.cfg.excluded_apps).is_none();
+        let page = crate::target::web_page(&self.d.elements()).map_or([0.0, 0.0, all.0, all.1], |p| [p.x, p.y, p.w, p.h]);
+        let hidden = self.d.lying_over(page, &self.cfg.excluded_apps).is_none();
         Some(Commit { what: what.into(), at, sure, weak, acted_since: false, before, hidden, moving, when: Instant::now(), answered: None, closed: false, by: None })
     }
 
