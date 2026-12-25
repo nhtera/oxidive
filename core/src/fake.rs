@@ -113,6 +113,8 @@ pub struct FakeDesktop {
     /// What the page shows once `hold_shown` is set (a total that changes
     /// while a card waits for the user).
     pub elements_after_hold: Option<Vec<Element>>,
+    /// What the screen shows from that moment on (a page still opening).
+    pub elements_at: Option<(std::time::Instant, Vec<Element>)>,
     pub hold_shown: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// How the page answers a click: after this long, with these controls
     /// (None: only the picture changes).
@@ -338,6 +340,7 @@ impl FakeDesktop {
             clicked_at: None,
             tab: None,
             hold_shown: Default::default(),
+            elements_at: None,
             front: "System Settings".into(),
             focused_role: "AXTextField".into(),
             default_button: None,
@@ -512,6 +515,9 @@ impl Desktop for FakeDesktop {
             return f.ghosts().into_iter().chain(f.shown()).collect();
         }
         self.answer_click();
+        if let Some((_, e)) = self.elements_at.take_if(|(t, _)| std::time::Instant::now() >= *t) {
+            self.elements = e;
+        }
         if self.hold_shown.load(std::sync::atomic::Ordering::SeqCst)
             && let Some(e) = self.elements_after_hold.take()
         {

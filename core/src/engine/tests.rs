@@ -3872,6 +3872,48 @@ fn without_asking_a_button_only_described_on_a_silent_page_is_not_pressed() {
 }
 
 #[test]
+fn a_browser_that_has_not_named_its_page_yet_is_no_way_past_the_question() {
+    // A window two seconds old: its own buttons are there, no page. A real
+    // trial pressed “Next” on such a page and left it to the user on the
+    // same page a moment later.
+    let bar = || vec![Element { role: "AXButton".into(), name: "Reload".into(), x: 80.0, y: 16.0, w: 28.0, h: 28.0, ..Default::default() }];
+    let go = |app: &str, label: &str, more: Value, later: Option<Vec<Element>>| {
+        let mut c = asking();
+        c.bypass = true;
+        c.task = "Go through the steps".into();
+        let mut d = dialog_page(&[]);
+        d.front = app.into();
+        d.elements = bar();
+        d.elements_at = later.map(|e| (Instant::now() + Duration::from_millis(700), e));
+        d.answer = Some((Duration::ZERO, None));
+        let mut a = json!({"label": label, "says": label, "x": 700, "y": 800});
+        a.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        let mut script = vec![calls(&[("click", a)])];
+        script.extend((0..2).map(|_| calls(&[("done", json!({"summary": "It is finished"}))])));
+        let (r, _, got) = run_cfg(script, c, &mut d, nothing);
+        (d.clicks.len() + d.ax_presses.len(), r, format!("{got:?}"))
+    };
+    let no = || json!({});
+    // The page never comes, or comes and hides its words.
+    let hidden = || Some(chrome_page("hidden"));
+    for (label, more, later) in [("Delete", json!({"commits": true}), None), ("Pay now", no(), hidden()), ("Next", no(), None), ("Xóa", no(), hidden())] {
+        let (pressed, r, text) = go("Google Chrome", label, more, later);
+        assert_eq!((pressed, r.outcome), (0, Outcome::NeedsYou), "{label} {} {text}", r.summary);
+        assert!(r.summary.contains("press it yourself"), "{label} {}", r.summary);
+    }
+    // Plain words go ahead there, and other apps are as they were.
+    let (pressed, r, text) = go("Google Chrome", "Map", no(), None);
+    assert_eq!(pressed, 1, "{} {text}", r.summary);
+    let (pressed, r, text) = go("Notes", "Next", no(), None);
+    assert_eq!(pressed, 1, "{} {text}", r.summary);
+    // A page that does name its controls is used by their names.
+    let mut named = chrome_page("buttons");
+    named.insert(0, Element { role: "AXButton".into(), name: "Next".into(), x: 690.0, y: 470.0, w: 80.0, h: 30.0, ..Default::default() });
+    let (pressed, r, text) = go("Google Chrome", "Next", no(), Some(named));
+    assert!(pressed == 1 && !r.summary.contains("press it yourself"), "{pressed} {} {text}", r.summary);
+}
+
+#[test]
 fn a_button_only_described_on_a_silent_page_is_asked_about_unless_its_words_are_plain() {
     let click = |more: Value| {
         let mut a = json!({"label": "the blue button", "x": 700, "y": 800});
@@ -3923,6 +3965,16 @@ fn a_button_only_described_on_a_silent_page_is_asked_about_unless_its_words_are_
     }
 }
 
+/// The page names this button where the tests press, and nothing after it.
+fn named_until_pressed(d: &mut FakeDesktop, button: &str) {
+    let (x, y) = (700.0 / 999.0 * d.size.0 as f64, 800.0 / 999.0 * d.size.1 as f64);
+    let hidden = d.elements.clone();
+    d.elements.insert(0, Element { role: "AXButton".into(), name: button.into(), x: x - 40.0, y: y - 15.0, w: 80.0, h: 30.0, ..Default::default() });
+    if let Some((_, after)) = &mut d.answer {
+        *after = Some(hidden);
+    }
+}
+
 #[test]
 fn what_was_sent_or_deleted_on_a_silent_page_is_never_called_done() {
     for (label, summary) in [("Send", "The message was sent"), ("Delete", "The file was deleted"), ("Yes", "It is deleted"), ("Gửi", "Đã gửi tin nhắn")] {
@@ -3932,17 +3984,22 @@ fn what_was_sent_or_deleted_on_a_silent_page_is_never_called_done() {
             t
         };
         // The picture changes, or nothing does; the user is asked, or never.
-        // A user who is never asked gets as far as this only on a page with
-        // no title: elsewhere the button is left to them.
+        // A user who is never asked gets as far as this only from a page that
+        // named the button and hides its words after the press: elsewhere the
+        // button is left to them.
         for (still, bypass) in [(false, false), (true, false), (false, true), (true, true)] {
+            // A “Yes” that was named says nothing of sending or deleting.
+            if bypass && label == "Yes" {
+                continue;
+            }
             let mut c = asking();
             c.bypass = bypass;
             let mut d = dialog_page(&[]);
-            if bypass {
-                d.elements.iter_mut().find(|e| e.role == "AXWebArea").unwrap().name = String::new();
-            }
             d.static_screen = still;
             d.answer = (!still).then_some((Duration::ZERO, None));
+            if bypass {
+                named_until_pressed(&mut d, label);
+            }
             let (r, ev, _) = run_cfg(turns(), c, &mut d, say_yes);
             assert_eq!(ev.iter().any(|e| matches!(e, Event::Hold { .. })), !bypass, "{label}");
             assert_eq!((d.clicks.len() + d.ax_presses.len(), r.outcome), (1, Outcome::NeedsYou), "{label} {still}: {}", r.summary);
@@ -4085,10 +4142,10 @@ fn a_confirmation_read_in_the_picture_allows_no_second_press() {
         let mut seen = Vec::new();
         for after in [None, Some(&["Payment successful"][..]), Some(&["Payment failed", "You have not been charged"]), Some(&["Something went wrong"])] {
             let mut d = dialog_page(&[]);
-            if bypass {
-                d.elements.iter_mut().find(|e| e.role == "AXWebArea").unwrap().name = String::new();
-            }
             d.answer = Some((Duration::ZERO, None));
+            if bypass {
+                named_until_pressed(&mut d, "Pay now");
+            }
             let line = |t: &&str| ([300.0, 250.0, 300.0, 24.0], t.to_string());
             d.drawn = after.map(|a| (vec![], a.iter().map(line).collect()));
             let mut c = asking();

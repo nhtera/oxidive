@@ -652,7 +652,7 @@ impl Run<'_> {
             return Some(no);
         }
         // A page about paying that gives no text to read.
-        if name.is_empty() && self.d.window_title().is_some_and(|t| again::pay_page(&t)) && crate::target::silent_page(&self.d.elements()) {
+        if name.is_empty() && self.d.window_title().is_some_and(|t| again::pay_page(&t)) && self.page_unread() {
             return Some(json!({"ok": false, "error": "not pressed: this page is about paying and gives no text to read, so a press there goes only through click. Use click"}));
         }
         let short = again::shown_name(&name);

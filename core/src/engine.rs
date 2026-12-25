@@ -454,6 +454,8 @@ struct Run<'a> {
     refusals: Vec<String>,
     /// The last click on a page without text was sent back for its words.
     asked_words: bool,
+    /// The browser in front was given time to name its page and did not.
+    no_page: bool,
     /// The frontmost app's controls from the last look, reused to resolve
     /// clicks when the control is still where it was.
     cached: Vec<crate::target::Element>,
@@ -1076,6 +1078,45 @@ impl Run<'_> {
             }
             "open_url" => Some("opening addresses would show another app".to_string()),
             _ => None,
+        }
+    }
+
+    /// Whether a browser is in front and says nothing of any page: a window
+    /// that has just opened, or one that does not answer Accessibility. The
+    /// background browser reads its page itself.
+    fn page_unnamed(&mut self) -> bool {
+        self.d.front_app().is_some_and(|a| is_browser(&a) && a != crate::browser_lane::APP_NAME) && crate::target::web_page(&self.d.elements()).is_none()
+    }
+
+    /// Whether the page in view tells nothing of what is on it.
+    fn page_unread(&mut self) -> bool {
+        crate::target::silent_page(&self.d.elements()) || self.page_unnamed()
+    }
+
+    /// `locate`, for a press. A browser that has not named its page yet gets
+    /// two seconds to do so. After that the picture is all there is, as on a
+    /// page that hides its words, and the same questions are asked.
+    fn locate_to_press(&mut self, label: &str, aim: (f64, f64), entry: &mut Value) -> (Resolved, Vec<Element>) {
+        let found = self.locate(label, aim, entry);
+        let by_aim = |r: &Resolved| matches!(r, Resolved::Click { verified: false, el: None, how, .. } if *how != crate::target::BY_PICTURE);
+        if aim == NO_AIM || !by_aim(&found.0) || crate::target::web_page(&found.1).is_some() || !self.page_unnamed() {
+            return found;
+        }
+        let t = Instant::now();
+        let mut named = false;
+        // Once is enough for a browser that never answers.
+        while !self.no_page && !named && t.elapsed() < Duration::from_secs(2) && !self.ctl.stopped() {
+            std::thread::sleep(Duration::from_millis(100));
+            named = !self.page_unnamed();
+        }
+        entry["waited_for_page_ms"] = json!(ms(t.elapsed()).round());
+        self.no_page = !named;
+        if named {
+            return self.locate(label, aim, entry);
+        }
+        match found {
+            (Resolved::Click { x, y, what, verified, el, .. }, all) => (Resolved::Click { x, y, what, how: crate::target::BY_PICTURE, verified, el }, all),
+            other => other,
         }
     }
 
@@ -2158,7 +2199,7 @@ impl Run<'_> {
                         entry["row"] = a["row"].clone();
                         (Resolved::Click { x, y, what: e.describe(), how: "row", verified: true, el: Some(e) }, Vec::new())
                     }
-                    None => match self.locate(&label, aim, entry) {
+                    None => match self.locate_to_press(&label, aim, entry) {
                         // Nothing by that name in view, but one in a list
                         // that has scrolled it off the screen.
                         (r, all) if mode == Mode::Act && self.off_view.len() == 1 && !matches!(r, Resolved::Click { verified: true, .. }) => {
@@ -2283,7 +2324,7 @@ impl Run<'_> {
                 let typing = for_typing && !matches!(role.as_str(), "AXButton" | "AXLink" | "AXMenuItem");
                 // On a page that hides its words a "Yes" may be the last word
                 // on deleting something: the question it answers is unread.
-                let last_word = !verified && el.is_none() && (safety::plain_commit(&label) || !label.chars().any(char::is_alphanumeric)) && crate::target::silent_page(&all);
+                let last_word = !verified && el.is_none() && (safety::plain_commit(&label) || !label.chars().any(char::is_alphanumeric)) && (how == crate::target::BY_PICTURE || crate::target::silent_page(&all));
                 let blind = !verified && !right && !typing && (a["commits"].as_bool() == Some(true) || crate::pay::orders(&self.cfg.task) || last_word);
                 if blind && verdict == Verdict::Free {
                     verdict = Verdict::Hold(self.tell(&format!("Bấm “{shown}”? Tôi không đọc được nút này, nó có thể gửi, xóa, đặt hàng hoặc trả tiền"), &format!("Click “{shown}”? I cannot read this button; it may send, delete, order or pay")));
@@ -2504,8 +2545,8 @@ impl Run<'_> {
                 let to_label = a["to_label"].as_str().unwrap_or("").to_string();
                 let (aim, to_aim) = (self.aim_of(a, "x", "y"), self.aim_of(a, "to_x", "to_y"));
                 let t = Instant::now();
-                let (from, all_from) = self.locate(&from_label, aim, entry);
-                let (to, all_to) = self.locate(&to_label, to_aim, entry);
+                let (from, all_from) = self.locate_to_press(&from_label, aim, entry);
+                let (to, all_to) = self.locate_to_press(&to_label, to_aim, entry);
                 let find = ms(t.elapsed());
                 self.t.find += find;
                 entry["find_ms"] = json!((find * 10.0).round() / 10.0);
@@ -4289,7 +4330,7 @@ impl Run<'_> {
     /// seconds: one that is still loading gets that time to show its text.
     fn page_stays_silent(&mut self) -> bool {
         let t = Instant::now();
-        while crate::target::silent_page(&self.d.elements()) {
+        while self.page_unread() {
             if t.elapsed() >= Duration::from_secs(2) || self.ctl.stopped() {
                 return true;
             }
@@ -6020,6 +6061,7 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         pointer: None,
         refusals: Vec::new(),
         asked_words: false,
+        no_page: false,
         cached: Vec::new(),
         off_view: Vec::new(),
         fresh: None,
