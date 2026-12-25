@@ -141,6 +141,38 @@ fn text_lane_system() -> String {
 #[cfg(test)]
 mod text_lane_tests {
     #[test]
+    fn only_a_request_that_waits_for_nothing_is_told_to_report_a_pending_answer() {
+        let told = |task: &str, spoken: bool| super::opening(&serde_json::from_value(serde_json::json!({"task": task, "spoken": spoken})).unwrap()).contains("still pending");
+        for t in ["Schedule a pickup at Oak Street for today at 12:00.", "Đặt lịch khám cho Lan lúc 9 giờ sáng mai.", "Send my leave request to Ann."] {
+            assert!(told(t, false), "{t}");
+        }
+        for t in [
+            "Send my leave request to Ann. If she declines, send it to Bo.",
+            "Send it to Ann and wait for her answer.",
+            "Send it to Ann and keep an eye on it.",
+            "Book the table and watch the page till it is confirmed.",
+            "Gửi đơn cho chị Lan rồi đợi chị duyệt.",
+            "Khi từng bạn đăng ký xong thì xếp vào nhóm A.",
+            "Gửi đơn rồi theo dõi giúp tôi.",
+            "Gửi đơn rồi canh tới khi có trả lời.",
+        ] {
+            assert!(!told(t, false), "{t}");
+        }
+        assert!(!told("Send my leave request to Ann.", true));
+    }
+
+    /// Words that ask for the answer are not all known here, nor in every
+    /// language: the line must leave that to the planner, never deny it.
+    #[test]
+    fn what_is_said_of_a_pending_answer_never_denies_what_was_asked() {
+        for t in ["Envoie ma demande à Anne et attends sa réponse.", "Send my leave request to Ann and tell me what she answers.", "Gửi đơn cho chị Lan rồi báo tôi biết chị trả lời sao."] {
+            let o = super::opening(&serde_json::from_value(serde_json::json!({"task": t})).unwrap());
+            assert!(!o.contains("does not ask you to wait"), "{o}");
+            assert!(!o.contains("still pending") || o.contains("If the request, in any language, asks you to wait"), "{o}");
+        }
+    }
+
+    #[test]
     fn the_text_lane_prompt_swaps_the_game_advice() {
         let s = super::text_lane_system();
         assert!(super::SYSTEM.contains(super::ONE_MOVE_ADVICE) && super::SYSTEM.contains(super::CORNER_ADVICE));
@@ -305,6 +337,12 @@ pub(super) fn language_name(code: &str) -> Option<&'static str> {
     })
 }
 
+/// Said when no word for waiting was found: without it a booking that someone
+/// else has to accept was watched without end, and the user not told. Such
+/// words are only known in part, so it is said as a condition.
+pub(super) const PENDING: &str = "\nIf the request, in any language, asks you to wait or to find out someone's answer, do that and leave the rest of this line aside. Otherwise, when what you sent, asked for or booked now needs someone else's answer (it shows pending, requested, waiting for approval), \
+watch it for a minute in all, no longer. If it is still open then, do not send, press or ask again: call done and say plainly that it was sent and is still pending, never that it is approved, confirmed or finished.";
+
 pub(super) fn opening(cfg: &TaskConfig) -> String {
     let mut s = if cfg.spoken {
         "The user is saying the task out loud right now. Listen, then do it without asking them to repeat it. \
@@ -335,6 +373,11 @@ pub(super) fn opening(cfg: &TaskConfig) -> String {
         ));
     }
     s.push_str("\nWrite answers and summaries as plain sentences, with no markdown (no **, # or backticks): they are shown and read aloud as written.");
+    // A request that speaks of waiting or of something still to come is told
+    // nothing new: there a pending answer is what it waits for.
+    if !cfg.spoken && !crate::awaited::stays(&cfg.task) && !crate::awaited::stays(&cfg.instructions) {
+        s.push_str(PENDING);
+    }
     if cfg.mode == Mode::DryRun {
         s.push_str("\nThis is a dry run: call, in one reply, every step you can already see is needed.");
     }

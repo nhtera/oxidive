@@ -145,6 +145,31 @@ impl Desktop for MacDesktop {
         front_pid().ok().and_then(|pid| self.picture.texts(pid, screen, excluded)).unwrap_or_default()
     }
 
+    fn picture_lines(&mut self, picture: &Frame, part: [f64; 4]) -> Vec<([f64; 4], String)> {
+        let s = picture.w as f64 / self.points().0.max(1.0);
+        let (x, y) = (part[0].max(0.0) * s, part[1].max(0.0) * s);
+        let (w, h) = ((part[2] * s).min(picture.w as f64 - x), (part[3] * s).min(picture.h as f64 - y));
+        if w < 20.0 || h < 20.0 {
+            return Vec::new();
+        }
+        let lines = read::lines(picture, (x as usize, y as usize, w as usize, h as usize)).unwrap_or_else(|e| {
+            eprintln!("{e:#}");
+            Vec::new()
+        });
+        lines.into_iter().map(|((x, y, w, h), t)| ([x, y, w, h].map(|v| v as f64 / s), t)).collect()
+    }
+
+    fn lying_over(&mut self, part: [f64; 4], excluded: &[String]) -> Option<Vec<[f64; 4]>> {
+        let pid = front_pid().ok()?;
+        let all = windows(pid);
+        let page = all.iter().position(|(_, w, _)| w.front && w.layer == 0 && w.rect[2] > 80.0 && w.rect[3] > 80.0)?;
+        let over: Vec<_> = all[..page].iter().filter(|(_, w, _)| !w.front && w.rect[0] < part[0] + part[2] && part[0] < w.rect[0] + w.rect[2] && w.rect[1] < part[1] + part[3] && part[1] < w.rect[1] + w.rect[3]).collect();
+        if over.iter().any(|(_, w, _)| crate::safety::is_excluded(&w.owner, excluded)) {
+            return None;
+        }
+        Some(over.into_iter().map(|(_, w, _)| w.rect).collect())
+    }
+
     fn watcher(&mut self, excluded: Vec<String>) -> Option<crate::watch::Reader> {
         let screen = self.points();
         let mut picture = read::Picture::default();

@@ -763,11 +763,33 @@ fn spoken_as(mut c: TaskConfig, d: &mut FakeDesktop, partial: &'static str, last
         ctl.set_partial(partial);
         ms_(60);
         ctl.end_audio();
+        let up = Instant::now();
         if let Some((w, after)) = last {
             ms_(after);
             ctl.set_final(w);
+            // How long Oxidive waits for them, from what it had heard so far.
+            let waits = if partial.is_empty() { 400 } else { 250 };
+            LATE.fetch_or(up.elapsed() >= Duration::from_millis(waits - 25), Ordering::SeqCst);
         }
     })
+}
+
+/// The last words of a spoken request came later than the test meant them to:
+/// a busy machine (CI) wakes a sleeping thread late.
+static LATE: AtomicBool = AtomicBool::new(false);
+
+/// A test about words that come in time needs them in time. When this machine
+/// was too slow for that the scene is set once more, from the start; what it
+/// must show stays the same.
+fn in_time<T>(mut scene: impl FnMut() -> T) -> T {
+    for _ in 0..20 {
+        LATE.store(false, Ordering::SeqCst);
+        let seen = scene();
+        if !LATE.load(Ordering::SeqCst) {
+            return seen;
+        }
+    }
+    panic!("the words came late 20 times in a row");
 }
 
 /// Whether the planner was told that the words are over, so that it may act.
@@ -778,9 +800,10 @@ fn planner_heard(got: &[Value]) -> bool {
 #[test]
 fn a_spoken_scroll_runs_here_and_only_once() {
     let _g = alone();
-    let mut d = FakeDesktop::new();
-    let p = page(&mut d, 5000.0);
-    let (r, _, got) = spoken(&mut d, "cuộn", Some(("Cuộn xuống.", 120)));
+    let (p, (r, _, got)) = in_time(|| {
+        let mut d = FakeDesktop::new();
+        (page(&mut d, 5000.0), spoken(&mut d, "cuộn", Some(("Cuộn xuống.", 120))))
+    });
     assert_eq!(p.lock().unwrap().pos, 480.0, "{}", r.summary);
     assert!(!planner_heard(&got), "the planner never hears the end, so it cannot act too");
     // The recognizer's last words never came: what it had is settled.
@@ -795,8 +818,11 @@ fn a_spoken_scroll_runs_here_and_only_once() {
 fn a_spoken_undo_is_pressed_here_and_only_once() {
     let _g = alone();
     for (partial, last) in [("hoàn", Some(("Hoàn tác.", 120))), ("undo", None), ("", Some(("undo please", 200)))] {
-        let mut d = FakeDesktop::new();
-        let (r, _, got) = spoken(&mut d, partial, last);
+        let (d, (r, _, got)) = in_time(|| {
+            let mut d = FakeDesktop::new();
+            let seen = spoken(&mut d, partial, last);
+            (d, seen)
+        });
         assert_eq!(d.keys, ["cmd+z"], "{partial}: {}", r.summary);
         assert!(!planner_heard(&got), "{partial}: the planner cannot undo again");
     }
@@ -813,18 +839,24 @@ fn a_spoken_undo_is_pressed_here_and_only_once() {
 #[test]
 fn a_spoken_hoan_tat_asks_whether_to_undo() {
     let _g = alone();
-    let mut d = FakeDesktop::new();
     for words in ["Hoàn tất.", "Hoàn tất bước trước"] {
-        let (r, ev, got) = spoken(&mut d, "hoàn", Some((words, 100)));
+        let (d, (r, ev, got)) = in_time(|| {
+            let mut d = FakeDesktop::new();
+            let seen = spoken(&mut d, "hoàn", Some((words, 100)));
+            (d, seen)
+        });
         assert!(d.keys.is_empty() && !planner_heard(&got), "{words}: {}", r.summary);
         assert!(ev.iter().any(|(_, e)| matches!(e, Event::MaybeUndo { .. })), "{words}");
     }
     for (hands_free, keys) in [(false, 1), (true, 0)] {
         for yes in ["Ừ.", "đúng rồi", "Yes"] {
-            let mut c = cfg("(spoken task)");
-            (c.undo_asked, c.hands_free) = (true, hands_free);
-            let mut d = FakeDesktop::new();
-            spoken_as(c, &mut d, "", Some((yes, 100)));
+            let d = in_time(|| {
+                let mut c = cfg("(spoken task)");
+                (c.undo_asked, c.hands_free) = (true, hands_free);
+                let mut d = FakeDesktop::new();
+                spoken_as(c, &mut d, "", Some((yes, 100)));
+                d
+            });
             assert_eq!(d.keys.len(), keys, "{yes}, hands-free {hands_free}");
         }
     }
@@ -849,9 +881,12 @@ fn undo_after_files_puts_the_files_back() {
         c
     };
     for (words, asked) in [("Hoàn tác.", false), ("quay lại bước trước", false), ("Undo", false), ("Ừ.", true)] {
-        let mut d = FakeDesktop::new();
-        d.home = Some(home.clone());
-        let (r, _, got) = spoken_as(after("(spoken task)", asked, false), &mut d, "", Some((words, 100)));
+        let (d, (r, _, got)) = in_time(|| {
+            let mut d = FakeDesktop::new();
+            d.home = Some(home.clone());
+            let seen = spoken_as(after("(spoken task)", asked, false), &mut d, "", Some((words, 100)));
+            (d, seen)
+        });
         assert!(was.exists() && !now.exists(), "{words}: {}", r.summary);
         assert!(d.keys.is_empty() && !planner_heard(&got) && r.outcome == Outcome::Done, "{words}");
     }
@@ -864,12 +899,15 @@ fn undo_after_files_puts_the_files_back() {
     // A while later it asks, said or typed, and hands-free too. A no presses
     // nothing and counts as no action, so that the undo is still there.
     for (spoken_, hands_free, yes) in [(false, false, true), (false, false, false), (true, false, true), (true, true, true), (true, true, false)] {
-        let mut c = after(if spoken_ { "(spoken task)" } else { "hoàn tác" }, false, hands_free);
-        c.last_files_old = true;
-        let mut d = FakeDesktop::new();
-        d.home = Some(home.clone());
         ANSWER.store(yes, Ordering::SeqCst);
-        let (r, ev, _) = if spoken_ { spoken_as(c, &mut d, "", Some(("Hoàn tác.", 100))) } else { go(c, &mut d, finished(), |_| {}) };
+        let (d, (r, ev, _)) = in_time(|| {
+            let mut c = after(if spoken_ { "(spoken task)" } else { "hoàn tác" }, false, hands_free);
+            c.last_files_old = true;
+            let mut d = FakeDesktop::new();
+            d.home = Some(home.clone());
+            let seen = if spoken_ { spoken_as(c, &mut d, "", Some(("Hoàn tác.", 100))) } else { go(c, &mut d, finished(), |_| {}) };
+            (d, seen)
+        });
         let what = format!("spoken {spoken_}, hands-free {hands_free}, {yes}: {}", r.summary);
         let cards: Vec<_> = ev.iter().filter_map(|(_, e)| if let Event::Hold { kind, text, .. } = e { Some((kind.as_str(), text)) } else { None }).collect();
         assert_eq!(cards.len(), 1, "{what}");

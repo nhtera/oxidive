@@ -454,6 +454,8 @@ struct Run<'a> {
     refusals: Vec<String>,
     /// The last click on a page without text was sent back for its words.
     asked_words: bool,
+    /// The browser in front was given time to name its page and did not.
+    no_page: bool,
     /// The frontmost app's controls from the last look, reused to resolve
     /// clicks when the control is still where it was.
     cached: Vec<crate::target::Element>,
@@ -526,6 +528,15 @@ struct Run<'a> {
     weak_done_asked: bool,
     /// Countdowns on the screen, and whether a done was sent back for one.
     running: crate::running::Running,
+    awaited: Option<crate::awaited::Awaited>,
+    /// The line on a pending answer went out for a spoken request.
+    pending_told: bool,
+    /// "Done" was sent back because the page showed otherwise.
+    against_told: bool,
+    /// The last marked press that was refused, and none made up for it.
+    missed: Option<commit::Missed>,
+    /// "Done" was sent back for it.
+    missed_told: bool,
     running_told: bool,
     /// The last key was Return and nothing on screen changed: a page that
     /// searches only with its button. A done right after goes back once.
@@ -1067,6 +1078,45 @@ impl Run<'_> {
             }
             "open_url" => Some("opening addresses would show another app".to_string()),
             _ => None,
+        }
+    }
+
+    /// Whether a browser is in front and says nothing of any page: a window
+    /// that has just opened, or one that does not answer Accessibility. The
+    /// background browser reads its page itself.
+    fn page_unnamed(&mut self) -> bool {
+        self.d.front_app().is_some_and(|a| is_browser(&a) && a != crate::browser_lane::APP_NAME) && crate::target::web_page(&self.d.elements()).is_none()
+    }
+
+    /// Whether the page in view tells nothing of what is on it.
+    fn page_unread(&mut self) -> bool {
+        crate::target::silent_page(&self.d.elements()) || self.page_unnamed()
+    }
+
+    /// `locate`, for a press. A browser that has not named its page yet gets
+    /// two seconds to do so. After that the picture is all there is, as on a
+    /// page that hides its words, and the same questions are asked.
+    fn locate_to_press(&mut self, label: &str, aim: (f64, f64), entry: &mut Value) -> (Resolved, Vec<Element>) {
+        let found = self.locate(label, aim, entry);
+        let by_aim = |r: &Resolved| matches!(r, Resolved::Click { verified: false, el: None, how, .. } if *how != crate::target::BY_PICTURE);
+        if aim == NO_AIM || !by_aim(&found.0) || crate::target::web_page(&found.1).is_some() || !self.page_unnamed() {
+            return found;
+        }
+        let t = Instant::now();
+        let mut named = false;
+        // Once is enough for a browser that never answers.
+        while !self.no_page && !named && t.elapsed() < Duration::from_secs(2) && !self.ctl.stopped() {
+            std::thread::sleep(Duration::from_millis(100));
+            named = !self.page_unnamed();
+        }
+        entry["waited_for_page_ms"] = json!(ms(t.elapsed()).round());
+        self.no_page = !named;
+        if named {
+            return self.locate(label, aim, entry);
+        }
+        match found {
+            (Resolved::Click { x, y, what, verified, el, .. }, all) => (Resolved::Click { x, y, what, how: crate::target::BY_PICTURE, verified, el }, all),
+            other => other,
         }
     }
 
@@ -2149,7 +2199,7 @@ impl Run<'_> {
                         entry["row"] = a["row"].clone();
                         (Resolved::Click { x, y, what: e.describe(), how: "row", verified: true, el: Some(e) }, Vec::new())
                     }
-                    None => match self.locate(&label, aim, entry) {
+                    None => match self.locate_to_press(&label, aim, entry) {
                         // Nothing by that name in view, but one in a list
                         // that has scrolled it off the screen.
                         (r, all) if mode == Mode::Act && self.off_view.len() == 1 && !matches!(r, Resolved::Click { verified: true, .. }) => {
@@ -2274,7 +2324,7 @@ impl Run<'_> {
                 let typing = for_typing && !matches!(role.as_str(), "AXButton" | "AXLink" | "AXMenuItem");
                 // On a page that hides its words a "Yes" may be the last word
                 // on deleting something: the question it answers is unread.
-                let last_word = !verified && el.is_none() && (safety::plain_commit(&label) || !label.chars().any(char::is_alphanumeric)) && crate::target::silent_page(&all);
+                let last_word = !verified && el.is_none() && (safety::plain_commit(&label) || !label.chars().any(char::is_alphanumeric)) && (how == crate::target::BY_PICTURE || crate::target::silent_page(&all));
                 let blind = !verified && !right && !typing && (a["commits"].as_bool() == Some(true) || crate::pay::orders(&self.cfg.task) || last_word);
                 if blind && verdict == Verdict::Free {
                     verdict = Verdict::Hold(self.tell(&format!("Bấm “{shown}”? Tôi không đọc được nút này, nó có thể gửi, xóa, đặt hàng hoặc trả tiền"), &format!("Click “{shown}”? I cannot read this button; it may send, delete, order or pay")));
@@ -2495,8 +2545,8 @@ impl Run<'_> {
                 let to_label = a["to_label"].as_str().unwrap_or("").to_string();
                 let (aim, to_aim) = (self.aim_of(a, "x", "y"), self.aim_of(a, "to_x", "to_y"));
                 let t = Instant::now();
-                let (from, all_from) = self.locate(&from_label, aim, entry);
-                let (to, all_to) = self.locate(&to_label, to_aim, entry);
+                let (from, all_from) = self.locate_to_press(&from_label, aim, entry);
+                let (to, all_to) = self.locate_to_press(&to_label, to_aim, entry);
                 let find = ms(t.elapsed());
                 self.t.find += find;
                 entry["find_ms"] = json!((find * 10.0).round() / 10.0);
@@ -3336,6 +3386,17 @@ impl Run<'_> {
                 if mode == Mode::Act && self.answered_late() {
                     return Ok(Next::Failed(json!({"ok": false, "error": "not yet: the screen has changed since you last looked. Look again, then call done and say what it shows now. Do not press the button again."})));
                 }
+                // The button for it was refused each time: nobody did it.
+                if mode == Mode::Act
+                    && let Some(what) = self.never_pressed(&summary, a["expect"].as_str().unwrap_or(""))
+                {
+                    entry["never_pressed"] = json!(what);
+                    if !std::mem::replace(&mut self.missed_told, true) {
+                        return Ok(Next::Failed(json!({"ok": false, "error": format!("not done: “{what}” was never pressed, that press was refused, and nothing new on the screen says that it was done another way. Look at the screen and press the right button by its own name. If it cannot be done, call done and say that it was not done.")})));
+                    }
+                    let text = self.tell(&format!("Tôi chưa bấm được nút “{what}”, và màn hình không cho thấy việc này đã xong. Bạn kiểm tra giúp nhé."), &format!("I never managed to press “{what}”, and the screen does not show that it was done. Please check it."));
+                    return Ok(Next::End(Outcome::NeedsYou, text));
+                }
                 // A countdown that the request speaks of still runs. Whether
                 // more can come before it ends is the planner's to say: it
                 // looks once more, and waits or ends as it sees fit.
@@ -3400,14 +3461,21 @@ impl Run<'_> {
                 // result, a number or a name. The planner looks at a new
                 // picture once; after that the task ends saying that it
                 // could not be confirmed, never as done.
+                let mut drawn = false;
                 if mode == Mode::Act && self.t.actions > 0 {
                     let named = a["check_label"].as_str().is_some_and(|l| !l.trim().is_empty()) && a["expect"].as_str().is_some_and(|e| !e.trim().is_empty());
-                    let unproven = named
-                        || self.unconfirmed
-                        || self.commit.is_some()
-                        || !quoted_names(&summary).is_empty()
-                        || !made_up_numbers(&summary, &format!("{} {} {}", self.cfg.task, self.cfg.recent, self.notebook.known()), &self.seen_text).is_empty();
-                    if unproven && self.page_stays_silent() {
+                    let mut facts = quoted_names(&summary);
+                    facts.extend(made_up_numbers(&summary, &format!("{} {} {}", self.cfg.task, self.cfg.recent, self.notebook.known()), &self.seen_text));
+                    let unproven = named || self.unconfirmed || self.commit.is_some() || !facts.is_empty();
+                    let silent = unproven && self.page_stays_silent();
+                    if silent {
+                        // Its picture may show a plain answer to the last press.
+                        facts.extend(named.then(|| a["expect"].as_str().unwrap_or("").to_string()));
+                        let t = Instant::now();
+                        drawn = self.picture_confirms(&facts);
+                        entry["read_in_picture"] = json!({"confirms": drawn, "ms": ms(t.elapsed()).round()});
+                    }
+                    if silent && !drawn {
                         entry["unconfirmed"] = json!(true);
                         if !std::mem::replace(&mut self.unconfirmed, true) {
                             return Ok(Next::Failed(json!({"ok": false, "error": "not confirmed: this page gives Oxidive no text to read, so it cannot check your summary. Look closely at the new picture. If it does not plainly show the result, do what is missing or bring up a place that shows it; if it does, call done again."})));
@@ -3421,14 +3489,21 @@ impl Run<'_> {
                 // A match ends the task at once, with no extra look; a
                 // mismatch goes back with what the screen really reads.
                 if let (Some(where_), Some(expect)) = (a["check_label"].as_str().filter(|l| !l.trim().is_empty()), a["expect"].as_str().filter(|e| !e.trim().is_empty())) {
-                    if mode == Mode::Act {
+                    if mode == Mode::Act && !drawn {
                         let (seen, shown, weak) = self.shows(where_, expect, &a["x"], &a["y"])?;
                         let norm = |t: &str| t.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect::<String>();
                         if weak {
                             entry["weak_evidence"] = json!(format!("{where_} is the control just clicked"));
                         }
+                        // What stood there before the press shows nothing new:
+                        // the page itself may still speak against it.
+                        let against = if !weak && seen && self.read_before(expect) { self.page_against(&summary) } else { None };
+                        if let Some(row) = against {
+                            return Ok(self.sent_back(row, summary, entry));
+                        }
                         if !weak && seen {
                             entry["checked"] = json!(format!("{where_} reads {expect}"));
+                            self.let_go();
                             // The checked text is the answer: make sure the user sees it.
                             if !norm(&summary).contains(&norm(expect)) && norm(expect) != norm(where_) {
                                 return Ok(Next::Done(format!("{} {}", summary.trim_end(), format!("It reads: \"{}\".", expect.trim()))));
@@ -3444,10 +3519,18 @@ impl Run<'_> {
                             entry["unconfirmed"] = json!(true);
                             return Ok(Next::Done(summary));
                         }
+                        self.hold_press();
                         return Ok(Next::Failed(json!({"ok": false, "error": format!(
                             "not done: you expected {where_:?} to read {expect:?}, but it reads: {}. Fix what is wrong, or report what the screen really shows.",
                             shown.chars().take(400).collect::<String>()
                         )})));
+                    }
+                }
+                // The page itself speaks against it: another look, once.
+                // Then the user is told what it shows.
+                if mode == Mode::Act && !drawn {
+                    if let Some(row) = self.page_against(&summary) {
+                        return Ok(self.sent_back(row, summary, entry));
                     }
                 }
                 // Before a multi-step task ends, have the model check each
@@ -3478,7 +3561,7 @@ impl Run<'_> {
                 // A number in the answer that the task did not give and no
                 // text read on screen showed was made up (a model once read
                 // "1×56 = 56" and reported "1234 × 56 = 69104"). Ask once.
-                if !self.numbers_checked && !self.seen_text.trim().is_empty() {
+                if !drawn && !self.numbers_checked && !self.seen_text.trim().is_empty() {
                     let unseen = made_up_numbers(&summary, &format!("{} {} {}", self.cfg.task, self.cfg.recent, self.notebook.known()), &self.seen_text);
                     if !unseen.is_empty() {
                         self.numbers_checked = true;
@@ -3493,7 +3576,7 @@ impl Run<'_> {
                 // shows was not really done: the model once typed "milk",
                 // clicked Add while the field was empty, read an empty list
                 // and still reported it added. Ask once, with what shows.
-                if mode == Mode::Act && self.t.actions > 0 && !self.quotes_checked {
+                if mode == Mode::Act && self.t.actions > 0 && !drawn && !self.quotes_checked {
                     let quoted = quoted_names(&summary);
                     if !quoted.is_empty() {
                         let shown: String = self.d.elements().iter().map(|e| e.name.as_str()).collect::<Vec<_>>().join(" ");
@@ -4247,7 +4330,7 @@ impl Run<'_> {
     /// seconds: one that is still loading gets that time to show its text.
     fn page_stays_silent(&mut self) -> bool {
         let t = Instant::now();
-        while crate::target::silent_page(&self.d.elements()) {
+        while self.page_unread() {
             if t.elapsed() >= Duration::from_secs(2) || self.ctl.stopped() {
                 return true;
             }
@@ -4394,6 +4477,30 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
         }
         if self.cfg.mode == Mode::Act && !self.game {
             self.running.look(Instant::now(), &self.cached);
+            // A spoken request is known by what was heard of it so far.
+            let tell = !self.cfg.spoken || crate::awaited::waits(&self.heard);
+            if let Some(w) = self.awaited.as_mut().filter(|_| private.is_none()) {
+                match w.look(&format!("{app}: {}", self.d.window_title().unwrap_or_default()), &self.cached, self.points, tell) {
+                    crate::awaited::Told::FirstSeen => ctx["first_look_at_this_page"] = json!(crate::awaited::FIRST),
+                    crate::awaited::Told::Changed(rows) => {
+                        ctx["changed_since_first_seen"] = json!(rows);
+                        ctx["changed_since_first_seen_note"] = json!(crate::awaited::SINCE);
+                    }
+                    crate::awaited::Told::Nothing => {}
+                }
+            }
+            // A typed request has this in its opening. The words of a spoken
+            // one are only known later: said once, with the first look after
+            // something was done, before it can wait for an answer.
+            if self.cfg.spoken
+                && self.heard_all
+                && self.t.actions > 0
+                && !crate::awaited::stays(&self.heard)
+                && !crate::awaited::stays(&self.cfg.instructions)
+                && !std::mem::replace(&mut self.pending_told, true)
+            {
+                ctx["pending_answer_note"] = json!(PENDING.trim_start());
+            }
         }
         self.watch_on(texts);
         let between = self.ctl.take_between();
@@ -4988,6 +5095,8 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
         if cfg.spoken && !self.heard.trim().is_empty() {
             cfg.spoken = false;
             cfg.task = self.heard.clone();
+            // The opening below has the line on a pending answer.
+            self.pending_told = true;
         }
         let notebook = self.notebook.text();
         live.set_notebook(&notebook);
@@ -5292,7 +5401,7 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
             ctx["visible_controls"].as_str().unwrap_or(""),
             ctx["notes_for_this_app"].as_str().map(|n| format!("\nThe user's notes for this app: {n}")).unwrap_or_default(),
             ctx["grid_text"].as_str().map(|g| format!("\nA grid of texts in the front window, read exactly (grid_text: rows top to bottom, cells left to right, '.' empty):\n{g}")).unwrap_or_default()
-        ) + &pointer;
+        ) + &pointer + &ctx["first_look_at_this_page"].as_str().map(|n| format!("\n{n}")).unwrap_or_default();
         // A spoken task: this is only what the planner should know. Sent as a
         // turn, it was answered at once, before a word was said, and that
         // answer waited to be carried out when the talk key came up.
@@ -5666,6 +5775,7 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
                         if self.text_lane {
                             turn_trace(&json!({"think_ms": think.round(), "look_ms": self.turn_look_ms.round(), "fast": self.turn_fast, "keys": keys_in_reply, "calls": calls.len(), "settle_ms": (self.t.settle - settle_before).round()}));
                         }
+                        self.note_missed(&results);
                         let app = self.d.front_app().unwrap_or_default();
                         for (c, r) in &results {
                             self.notebook.acted(c, r, &app);
@@ -5712,7 +5822,7 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
                         if let Some(first) = results.first_mut() {
                             first.1["frontmost_app"] = ctx["frontmost_app"].clone();
                             first.1["visible_controls"] = ctx["visible_controls"].clone();
-                            for k in ["controls_new", "controls_gone", "between_looks", "between_looks_note", "earlier_screens", "earlier_screens_note"] {
+                            for k in ["controls_new", "controls_gone", "between_looks", "between_looks_note", "first_look_at_this_page", "changed_since_first_seen", "changed_since_first_seen_note", "pending_answer_note", "earlier_screens", "earlier_screens_note"] {
                                 if let Some(v) = ctx.get(k) {
                                     first.1[k] = v.clone();
                                 }
@@ -5951,6 +6061,7 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         pointer: None,
         refusals: Vec::new(),
         asked_words: false,
+        no_page: false,
         cached: Vec::new(),
         off_view: Vec::new(),
         fresh: None,
@@ -5982,6 +6093,11 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         last_click: String::new(),
         weak_done_asked: false,
         running: Default::default(),
+        awaited: (cfg.spoken || crate::awaited::waits(&cfg.task)).then(Default::default),
+        pending_told: false,
+        against_told: false,
+        missed: None,
+        missed_told: false,
         running_told: false,
         rows: Vec::new(),
         opening: false,
