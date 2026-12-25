@@ -14,8 +14,11 @@ if [ ! -x "$VENV/bin/dmgbuild" ]; then
   python3 -m venv "$VENV"
   "$VENV/bin/pip" install --quiet --require-hashes --no-deps --only-binary :all: -r "$ROOT/assets/dmg/requirements.txt"
 fi
+# The version in the volume's name: macOS can refuse to write an app to
+# /Volumes/Oxidive/Oxidive.app, a path it has seen before.
+VERSION=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$APP/Contents/Info.plist")
 rm -f "$DMG"
-"$VENV/bin/dmgbuild" -s "$ROOT/assets/dmg/settings.py" -D app="$APP" -D here="$ROOT/assets/dmg" Oxidive "$DMG"
+"$VENV/bin/dmgbuild" -s "$ROOT/assets/dmg/settings.py" -D app="$APP" -D here="$ROOT/assets/dmg" "Oxidive $VERSION" "$DMG"
 # dmgbuild goes on when the app could not be copied: leave no such image behind.
 "$ROOT/scripts/check_dmg.sh" "$DMG" "$APP" || { rm -f "$DMG"; exit 1; }
 [ "${OXIDIVE_DMG_PREVIEW:-}" = 1 ] && { echo "preview: $DMG"; exit 0; }
