@@ -87,17 +87,20 @@ pub fn said_by<'a>(texts: impl Iterator<Item = &'a str>) -> Option<Said> {
     (all.all(|s| s == first) && first != Said::Busy).then_some(first)
 }
 
+/// A line read in a picture, and where it is, in points.
+pub type Line = ([f64; 4], String);
+
 /// Whether a page's picture shows that a press was carried out: `old` are its
 /// lines from before the press, `now` those after it, which have to hold all
 /// of `facts` as well.
-pub fn confirmed(what: &str, task: &str, old: &[String], now: &[String], facts: &[String]) -> bool {
+pub fn confirmed(what: &str, task: &str, old: &[Line], now: &[Line], facts: &[String]) -> bool {
     if !may_confirm(what, task, now, facts) {
         return false;
     }
-    let new: Vec<&str> = now.iter().map(String::as_str).filter(|l| !old.iter().any(|o| norm(o) == norm(l))).collect();
+    let new: Vec<&Line> = now.iter().filter(|l| !old.iter().any(|o| norm(&o.1) == norm(&l.1))).collect();
     // A line that is nearly an old one can be bad news, but no good news.
-    let good = new.iter().filter(|l| !old.iter().any(|o| same_line(o, l))).copied();
-    done_by(what, task, good) && !troubles(new.iter().copied())
+    let good = |l: &Line| !old.iter().any(|o| same_line(&o.1, &l.1)) && tells(what, task, &l.1, &words(&l.1)) && !of_another(what, task, l, old, now);
+    !troubles(new.iter().map(|l| l.1.as_str())) && new.iter().any(|l| good(l))
 }
 
 fn norm(t: &str) -> String {
@@ -105,16 +108,74 @@ fn norm(t: &str) -> String {
 }
 
 /// The same without knowing what stood there before the press: no is no.
-pub fn may_confirm(what: &str, task: &str, now: &[String], facts: &[String]) -> bool {
-    facts.iter().all(|f| now.iter().any(|l| norm(l).contains(&norm(f)))) && now.iter().any(|t| tells(what, task, t, &words(t)))
+pub fn may_confirm(what: &str, task: &str, now: &[Line], facts: &[String]) -> bool {
+    facts.iter().all(|f| now.iter().any(|l| norm(&l.1).contains(&norm(f)))) && now.iter().any(|l| tells(what, task, &l.1, &words(&l.1)))
 }
 
-/// Whether the lines that are new in a page's picture since a button was
-/// pressed tell plainly that what it does was done. `what`: the button's
+/// Numbers of three digits or more.
+fn numbers(t: &str) -> Vec<&str> {
+    t.split(|c: char| !c.is_ascii_digit()).filter(|n| n.len() >= 3).collect()
+}
+
+/// Whether a good sentence belongs to something else on the page: the state
+/// of an item in a list, or an advert. Told by what stands around it.
+fn of_another(what: &str, task: &str, line: &Line, old: &[Line], now: &[Line]) -> bool {
+    const ADVERTS: [&str; 7] = ["sponsored", "advertisement", "advert", "ad", "promoted", "quang cao", "tai tro"];
+    let (r, text) = line;
+    let asked = numbers(task);
+    // It names a number that was there before, or stands there several times.
+    if numbers(text).iter().any(|n| !asked.contains(n) && old.iter().any(|o| numbers(&o.1).contains(n))) || now.iter().filter(|l| same_line(&l.1, text)).count() > 1 {
+        return true;
+    }
+    now.iter().any(|(q, t)| {
+        let w = words(t);
+        if (q, t) == (r, text) || w.concat().chars().count() < 2 {
+            return false;
+        }
+        // How far apart they are, below 0 when one is beside or above the other.
+        let across = (q[0] - r[0] - r[2]).max(r[0] - q[0] - q[2]);
+        let (above, below) = (r[1] - q[1] - q[3], q[1] - r[1] - r[3]);
+        let (tight, strange) = (0.9 * r[3], !known(what, task, t));
+        if across < 0.0 && above.max(below) < 200.0 && any(&w, &ADVERTS) {
+            return true;
+        }
+        let row = above.max(below) < -0.5 * q[3].min(r[3]) && across < 160.0;
+        let number = numbers(t).iter().any(|n| !asked.contains(n)) && old.iter().any(|o| norm(&o.1) == norm(t));
+        // "Elm Street" under it is a name, "See you at 19:00" is not.
+        let name = w.len() <= 4 && t.split_whitespace().all(|x| x.chars().next().is_some_and(char::is_uppercase));
+        row && (strange || number) || across < 0.0 && ((-1.0..tight).contains(&above) && strange || (-1.0..tight).contains(&below) && strange && name)
+    })
+}
+
+/// Whether a text says nothing but what the user asked for, what the button
+/// says and what confirmations are made of. A name, a place or an offer that
+/// is none of these is about something else. Codes and times are let through.
+fn known(what: &str, task: &str, text: &str) -> bool {
+    const PLAIN: &[&str] = &[
+        "your", "the", "a", "an", "we", "you", "thank", "thanks", "for", "this", "and", "of", "on", "at", "with", "to", "from", "in", "as", "am", "pm", "noon", "confirmation", "confirmed", "confirm", "number", "reference", "ref", "id", "code", "received",
+        "complete", "completed", "successful", "success", "placed", "done", "ok", "close", "view", "details", "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec", "january", "february", "march", "april", "june", "july", "august",
+        "september", "october", "november", "december", "mon", "tue", "wed", "thu", "fri", "sat", "sun", "ban", "toi", "cua", "da", "duoc", "thanh", "cong", "cho", "luc", "gio", "ngay", "ma", "so", "don", "hang", "cam", "vao", "xong", "dong", "yeu", "cau",
+        "gui", "dat", "toan", "tin", "nhan", "giao", "dich", "phut",
+    ];
+    let shown = shown_name(what);
+    let mut sure: Vec<String> = words(shown).into_iter().chain(words(task)).collect();
+    sure.extend(sure.clone().iter().flat_map(|v| done_forms(v)));
+    let all = words(text);
+    // "Sent to An": a name, not an article.
+    !matches!(all.last().map(String::as_str), Some("a" | "an" | "the"))
+        && text.split_whitespace().filter(|x| !x.chars().any(|c| c.is_ascii_digit())).flat_map(words).all(|w| PLAIN.contains(&w.as_str()) || BETWEEN.contains(&w.as_str()) || THINGS.contains(&w.as_str()) || sure.contains(&w))
+}
+
+const BETWEEN: [&str; 10] = ["has", "have", "been", "was", "were", "is", "are", "now", "all", "successfully"];
+const THINGS: [&str; 16] = ["order", "payment", "message", "email", "mail", "request", "form", "booking", "reservation", "appointment", "file", "item", "purchase", "invitation", "post", "it"];
+
+/// Whether lines that are new in a page's picture since a button was pressed
+/// tell plainly that what it does was done. `what`: the button's
 /// words. A picture tells no title, tab or column from a message, so only a
 /// sentence about that very deed counts, and nothing new next to it may speak
 /// of trouble or of waiting. When in doubt: no, and the user is asked to look.
-pub fn done_by<'a>(what: &str, task: &str, new: impl Iterator<Item = &'a str> + Clone) -> bool {
+#[cfg(test)]
+fn done_by<'a>(what: &str, task: &str, new: impl Iterator<Item = &'a str> + Clone) -> bool {
     !troubles(new.clone()) && new.into_iter().any(|t| tells(what, task, t, &words(t)))
 }
 
@@ -130,11 +191,9 @@ pub fn troubles<'a>(mut lines: impl Iterator<Item = &'a str>) -> bool {
 
 /// Whether one line says that the deed of the button `what` was done.
 fn tells(what: &str, task: &str, line: &str, w: &[String]) -> bool {
-    const DOUBT: [&str; 26] = ["if", "whether", "when", "once", "until", "unless", "before", "after", "may", "might", "could", "would", "will", "be", "to", "yet", "no", "that", "how", "previously", "last", "neu", "khi", "se", "khong", "sap"];
-    const BETWEEN: [&str; 10] = ["has", "have", "been", "was", "were", "is", "are", "now", "all", "successfully"];
-    const THINGS: [&str; 16] = ["order", "payment", "message", "email", "mail", "request", "form", "booking", "reservation", "appointment", "file", "item", "purchase", "invitation", "post", "it"];
+    const DOUBT: [&str; 25] = ["if", "whether", "when", "once", "until", "unless", "before", "after", "may", "might", "could", "would", "will", "be", "yet", "no", "that", "how", "previously", "last", "neu", "khi", "se", "khong", "sap"];
     const COLUMNS: [&str; 6] = ["date", "time", "day", "by", "recently", "total"];
-    if line.contains('?') || w.len() < 2 || w.len() > 25 || any(w, &DOUBT) {
+    if line.contains('?') || w.len() < 2 || w.len() > 25 || any(w, &DOUBT) || !known(what, task, line) {
         return false;
     }
     let button = words(shown_name(what));
@@ -151,7 +210,7 @@ fn tells(what: &str, task: &str, line: &str, w: &[String]) -> bool {
     if !name.is_empty() {
         let from = usize::from(matches!(w[0].as_str(), "ban" | "toi"));
         let starts = |p: String| w[from..].len() > p.split(' ').count() && has(&w[from..from + p.split(' ').count()], &p);
-        if starts(format!("da {name}")) || starts(format!("da duoc {name}")) || has(w, &format!("{name} thanh cong")) {
+        if starts(format!("da {name}")) || starts(format!("da duoc {name}")) || w.windows(name.split(' ').count()).position(|x| x.join(" ") == name).is_some_and(|i| has(&w[i..], "thanh cong")) {
             return true;
         }
     }
@@ -160,7 +219,7 @@ fn tells(what: &str, task: &str, line: &str, w: &[String]) -> bool {
     let asked = words(task);
     let verbs: Vec<String> = button.iter().chain(asked.iter().filter(|_| plain)).flat_map(|v| done_forms(v)).collect();
     w.iter().enumerate().any(|(i, x)| {
-        let Some(j) = w[..i].iter().rposition(|p| !BETWEEN.contains(&p.as_str())) else { return i > 0 && w[..i].iter().any(|p| p == "successfully") && verbs.contains(x) };
+        let Some(j) = w[..i].iter().rposition(|p| !BETWEEN.contains(&p.as_str()) && !p.starts_with(|c: char| c.is_ascii_digit())) else { return i > 0 && w[..i].iter().any(|p| p == "successfully") && verbs.contains(x) };
         let thing = &w[j];
         verbs.contains(x) && !COLUMNS.contains(&thing.as_str()) && (THINGS.contains(&thing.as_str()) || button.contains(thing) || asked.contains(thing))
     })
@@ -389,5 +448,56 @@ mod tests {
             assert!(!told(what, task, &[line]), "{what}: {line}");
         }
         assert!(!told("Send", "Send the message", &[]));
+    }
+
+    #[test]
+    fn a_sentence_about_something_else_is_no_answer() {
+        for (what, task, line) in [
+            ("Send", "Send the message to Lan", "Message sent to Hoa"),
+            ("Send", "Send the message to Lan", "Hoa: message sent"),
+            ("Schedule Pickup", "Schedule a pickup at Oak Street", "Pickup scheduled at Elm Street"),
+            ("Schedule Pickup", "Schedule a pickup at Oak Street", "Elm Street pickup scheduled"),
+            ("Book", "Book a table for two", "3 people booked this table today"),
+            ("Book", "Book a table for two", "Table booked 12 times in 24 hours"),
+            ("Place order", "Order the lamp", "Order placed by Minh in Hanoi"),
+            ("Place order", "Order the lamp", "Order placed! Claim your free gift"),
+            ("Pay now", "Pay the bill", "Payment received: you won a voucher"),
+            ("Gửi đơn", "Gửi đơn xin nghỉ", "Hoa đã gửi đơn thành công"),
+            ("Đặt lịch", "Đặt lịch khám cho Lan", "Đặt lịch thành công cho Hoa"),
+            ("Đặt lịch", "Đặt lịch khám cho Lan", "Đã đặt lịch spa giảm giá"),
+        ] {
+            assert!(!done_by(what, task, [line].into_iter()), "{what}: {line}");
+        }
+        for (what, task, line) in [
+            ("Send", "Send the message to Lan", "Your message was sent to Lan"),
+            ("Schedule Pickup", "Schedule a pickup at Oak Street for noon", "Pickup scheduled at Oak Street, 12:00 PM. Confirmation A-4471"),
+            ("Đặt lịch", "Đặt lịch khám cho Lan", "Đặt lịch khám cho Lan thành công"),
+        ] {
+            assert!(done_by(what, task, [line].into_iter()), "{what}: {line}");
+        }
+    }
+
+    #[test]
+    fn what_stands_around_a_sentence_tells_whose_it_is() {
+        let at = |x: f64, y: f64, w: f64, t: &str| ([x, y, w, 18.0], t.to_string());
+        let ok = at(300.0, 300.0, 140.0, "Pickup scheduled");
+        let go = |old: &[Line], more: &[Line]| confirmed("Schedule Pickup", "Schedule a pickup at Oak Street", old, &[&[ok.clone()], more].concat(), &[]);
+        assert!(go(&[], &[]));
+        // Its own dialog, the menu at the side, the page under the dialog.
+        assert!(go(&[], &[at(300.0, 340.0, 60.0, "Done"), at(20.0, 300.0, 90.0, "Settings"), at(300.0, 322.0, 200.0, "Bring your parcels at 12:00"), at(300.0, 278.0, 120.0, "Oak Street"), at(300.0, 500.0, 120.0, "Elm Street")]));
+        for (why, old, more) in [
+            ("a row of a list", vec![], vec![at(180.0, 300.0, 90.0, "Elm Street")]),
+            ("a row, its number known before", vec![at(180.0, 300.0, 50.0, "4469")], vec![at(180.0, 300.0, 50.0, "4469")]),
+            ("a card", vec![], vec![at(300.0, 280.0, 90.0, "Elm Street")]),
+            ("a card, the name under it", vec![], vec![at(300.0, 320.0, 90.0, "Elm Street")]),
+            ("several of them", vec![], vec![at(300.0, 360.0, 140.0, "Pickup scheduled")]),
+            ("an advert", vec![], vec![at(300.0, 240.0, 80.0, "Sponsored")]),
+            ("an advert in Vietnamese", vec![], vec![at(300.0, 400.0, 80.0, "Quảng cáo")]),
+        ] {
+            assert!(!go(&old, &more), "{why}");
+        }
+        let old = [at(100.0, 500.0, 60.0, "Order 4470")];
+        let now = |t: &str| [at(300.0, 300.0, 200.0, t), old[0].clone()];
+        assert!(!confirmed("Place order", "Order the lamp", &old, &now("Order 4470 placed"), &[]) && confirmed("Place order", "Order the lamp", &old, &now("Order 4471 placed"), &[]));
     }
 }

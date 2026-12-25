@@ -545,18 +545,19 @@ impl Run<'_> {
         // Oxidive's own bar can show the planner's words over the page.
         over.extend(self.ctl.own_rects());
         let touches = |a: &[f64; 4]| over.iter().any(|b| a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3]);
-        let lines: Vec<String> = self.d.picture_lines(&now, page).into_iter().filter(|(at, _)| !touches(at)).map(|(_, t)| t).collect();
-        if lines.iter().any(|t| safety::injection_text(t)) {
+        let lines: Vec<again::Line> = self.d.picture_lines(&now, page).into_iter().filter(|(at, _)| !touches(at)).collect();
+        if lines.iter().any(|(_, t)| safety::injection_text(t)) {
             self.injected = true;
             return Some(false);
         }
         // The picture from before the press is read only if this one has
         // something to say.
-        if !again::may_confirm(&c.what, &self.cfg.task, &lines, facts) {
+        let task = if self.cfg.spoken { &self.heard } else { &self.cfg.task };
+        if !again::may_confirm(&c.what, task, &lines, facts) {
             return Some(false);
         }
-        let old: Vec<String> = self.d.picture_lines(&c.before.frame, page).into_iter().map(|(_, t)| t).collect();
-        Some(again::confirmed(&c.what, &self.cfg.task, &old, &lines, facts))
+        let old = self.d.picture_lines(&c.before.frame, page);
+        Some(again::confirmed(&c.what, task, &old, &lines, facts))
     }
 
     /// The end of the run, however it ended.
