@@ -4684,3 +4684,49 @@ fn a_spoken_request_is_told_once_what_to_do_with_a_pending_answer() {
     }
     assert_eq!(told(&["Send my leave request to Ann"], "Always wait for the answer"), 0);
 }
+
+#[test]
+fn a_button_never_pressed_is_not_called_done() {
+    let texts = |ts: &[&str]| {
+        let mut d = dialog_page(ts);
+        d.elements.push(Element { role: "AXButton".into(), name: "Hand in".into(), x: 300.0, y: 500.0, w: 120.0, h: 30.0, ..Default::default() });
+        d
+    };
+    let submit = ("click", json!({"label": "Submit form", "commits": true}));
+    let go = |steps: Vec<(&'static str, Value)>, done: Value, bypass: bool, yes: bool, d: &mut FakeDesktop| {
+        let mut c = asking();
+        c.bypass = bypass;
+        c.task = "Submit the consent form".into();
+        let mut script: Vec<Turn> = steps.iter().map(|s| calls(&[s.clone()])).collect();
+        script.extend((0..3).map(|_| calls(&[("done", done.clone())])));
+        let (r, _, got) = run_cfg(script, c, d, |e, c| {
+            if matches!(e, Event::Hold { .. }) {
+                c.answer_hold(yes);
+            }
+        });
+        (r, format!("{got:?}"))
+    };
+    let claim = json!({"summary": "The consent form was submitted."});
+    // Refused, and nothing else done: once more, then the user is told.
+    let (r, text) = go(vec![submit.clone()], claim.clone(), true, true, &mut texts(&["Sea museum"]));
+    assert_eq!(r.outcome, Outcome::NeedsYou, "{}", r.summary);
+    assert!(r.summary.contains("Submit form") && text.contains("was never pressed"), "{} {text}", r.summary);
+    // A check that matches what stood there all along bears out nothing.
+    let (r, _) = go(vec![submit.clone()], json!({"summary": "The consent form was submitted.", "check_label": "Sea museum", "expect": "Sea museum"}), true, true, &mut texts(&["Sea museum"]));
+    assert_eq!(r.outcome, Outcome::NeedsYou, "{}", r.summary);
+    // The planner says so itself.
+    for s in ["I could not submit the form: there is no such button.", "Tôi chưa nộp được đơn."] {
+        let (r, text) = go(vec![submit.clone()], json!({"summary": s}), true, true, &mut texts(&["Sea museum"]));
+        assert!(r.outcome == Outcome::Done && !text.contains("was never pressed"), "{s} {:?} {text}", r.outcome);
+    }
+    // Another button did it.
+    let mut d = texts(&["Sea museum"]);
+    d.answer = Some((Duration::ZERO, None));
+    let (r, text) = go(vec![submit.clone(), ("click", json!({"label": "Hand in", "commits": true}))], claim.clone(), true, true, &mut d);
+    assert!(!text.contains("was never pressed") && !r.summary.contains("Submit form"), "{} {text}", r.summary);
+    // The user said no.
+    let mut d = texts(&["Sea museum"]);
+    d.elements.push(Element { role: "AXButton".into(), name: "Submit form".into(), x: 300.0, y: 560.0, w: 120.0, h: 30.0, ..Default::default() });
+    let (_, text) = go(vec![submit], claim, false, false, &mut d);
+    assert!(text.contains("the user said no") && !text.contains("was never pressed"), "{text}");
+}

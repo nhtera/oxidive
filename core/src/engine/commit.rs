@@ -113,6 +113,13 @@ impl Open {
 }
 
 /// A text of the page as it is compared: a clock ticking changes nothing.
+/// A press that orders, sends, books or deletes, and that did not happen.
+pub(super) struct Missed {
+    what: String,
+    /// What the window showed then.
+    texts: Vec<String>,
+}
+
 fn plain(e: &Element) -> String {
     let still = |t: &str| t.chars().filter(|c| !c.is_ascii_digit()).collect::<String>();
     [&e.role, &still(&e.name), &still(&e.value)].map(|t| t.as_str()).join(SPLIT)
@@ -186,6 +193,12 @@ impl Run<'_> {
     /// Right after the press. The planner reads what is known so far.
     pub(super) fn after_commit(&mut self, c: Option<Commit>, result: &mut Value) {
         let Some(mut c) = c else { return };
+        // The one that was refused before is made up for, unless this button
+        // does something else.
+        let deed = |n: &str| safety::deed(again::shown_name(n));
+        if !c.weak && self.missed.as_ref().is_some_and(|m| deed(&m.what) == deed(&c.what) || deed(&m.what).is_empty() || deed(&c.what).is_empty()) {
+            self.missed = None;
+        }
         c.when = Instant::now();
         self.commit = Some(c);
         let seen = self.commit_shows();
@@ -664,6 +677,43 @@ impl Run<'_> {
         }
         self.name_unsure();
         row
+    }
+
+    /// After a reply was carried out: a marked press in it that was refused or
+    /// left out. Not one the user stopped, nor one that would have been the
+    /// second of its kind.
+    pub(super) fn note_missed(&mut self, results: &[(crate::live::FnCall, Value)]) {
+        let missed = results.iter().rev().find(|(c, _)| c.args["commits"].as_bool() == Some(true)).filter(|(_, r)| r["ok"] != true).and_then(|(c, r)| {
+            let why = r["error"].as_str().unwrap_or("");
+            let what = c.args["label"].as_str().map(str::trim).filter(|l| !l.is_empty())?;
+            (!why.contains("the user") && !why.contains("the same click ran") && !self.t.open.iter().any(|o| o.refused)).then(|| safety::short(what))
+        });
+        if let Some(what) = missed {
+            self.missed = Some(Missed { what, texts: self.d.window_texts().iter().map(exact).collect() });
+        }
+    }
+
+    /// "Done" although the button for it was never pressed, and nothing in
+    /// the window tells that it was done another way: that button. `expect`:
+    /// what the planner says shows now.
+    pub(super) fn never_pressed(&mut self, summary: &str, expect: &str) -> Option<String> {
+        let m = self.missed.as_ref().filter(|_| !again::says_not(summary))?;
+        let now = self.d.window_texts();
+        let fresh: Vec<&str> = now
+            .iter()
+            .filter(|e| !m.texts.contains(&exact(e)) && !matches!(e.role.as_str(), "AXLink" | "AXButton" | "AXMenuItem" | "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField" | "AXTab"))
+            .flat_map(|e| [e.name.as_str(), e.value.as_str()])
+            .filter(|t| !t.trim().is_empty())
+            .collect();
+        let task = if self.cfg.spoken { &self.heard } else { &self.cfg.task };
+        let expect = expect.trim().to_lowercase();
+        // What the user named is gone from the page: it was deleted.
+        let gone = || {
+            let shown: Vec<String> = now.iter().map(exact).collect();
+            safety::deed(again::shown_name(&m.what)) == "delete" && !now.is_empty() && m.texts.iter().filter(|t| !shown.contains(t)).any(|t| again::of_task(name_in(t), task))
+        };
+        let told = again::told_done(&m.what, task, fresh.iter().copied()) || !expect.is_empty() && fresh.iter().any(|t| t.to_lowercase().contains(&expect)) || gone();
+        (!told).then(|| m.what.clone())
     }
 
     /// The end of the run, however it ended.

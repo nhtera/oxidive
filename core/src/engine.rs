@@ -531,6 +531,10 @@ struct Run<'a> {
     pending_told: bool,
     /// "Done" was sent back because the page showed otherwise.
     against_told: bool,
+    /// The last marked press that was refused, and none made up for it.
+    missed: Option<commit::Missed>,
+    /// "Done" was sent back for it.
+    missed_told: bool,
     running_told: bool,
     /// The last key was Return and nothing on screen changed: a page that
     /// searches only with its button. A done right after goes back once.
@@ -3341,6 +3345,17 @@ impl Run<'_> {
                 if mode == Mode::Act && self.answered_late() {
                     return Ok(Next::Failed(json!({"ok": false, "error": "not yet: the screen has changed since you last looked. Look again, then call done and say what it shows now. Do not press the button again."})));
                 }
+                // The button for it was refused each time: nobody did it.
+                if mode == Mode::Act
+                    && let Some(what) = self.never_pressed(&summary, a["expect"].as_str().unwrap_or(""))
+                {
+                    entry["never_pressed"] = json!(what);
+                    if !std::mem::replace(&mut self.missed_told, true) {
+                        return Ok(Next::Failed(json!({"ok": false, "error": format!("not done: “{what}” was never pressed, that press was refused, and nothing new on the screen says that it was done another way. Look at the screen and press the right button by its own name. If it cannot be done, call done and say that it was not done.")})));
+                    }
+                    let text = self.tell(&format!("Tôi chưa bấm được nút “{what}”, và màn hình không cho thấy việc này đã xong. Bạn kiểm tra giúp nhé."), &format!("I never managed to press “{what}”, and the screen does not show that it was done. Please check it."));
+                    return Ok(Next::End(Outcome::NeedsYou, text));
+                }
                 // A countdown that the request speaks of still runs. Whether
                 // more can come before it ends is the planner's to say: it
                 // looks once more, and waits or ends as it sees fit.
@@ -5717,6 +5732,7 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
                         if self.text_lane {
                             turn_trace(&json!({"think_ms": think.round(), "look_ms": self.turn_look_ms.round(), "fast": self.turn_fast, "keys": keys_in_reply, "calls": calls.len(), "settle_ms": (self.t.settle - settle_before).round()}));
                         }
+                        self.note_missed(&results);
                         let app = self.d.front_app().unwrap_or_default();
                         for (c, r) in &results {
                             self.notebook.acted(c, r, &app);
@@ -6036,6 +6052,8 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         awaited: (cfg.spoken || crate::awaited::waits(&cfg.task)).then(Default::default),
         pending_told: false,
         against_told: false,
+        missed: None,
+        missed_told: false,
         running_told: false,
         rows: Vec::new(),
         opening: false,

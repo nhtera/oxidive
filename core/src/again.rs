@@ -184,9 +184,33 @@ const THINGS: [&str; 16] = ["order", "payment", "message", "email", "mail", "req
 /// words. A picture tells no title, tab or column from a message, so only a
 /// sentence about that very deed counts, and nothing new next to it may speak
 /// of trouble or of waiting. When in doubt: no, and the user is asked to look.
-#[cfg(test)]
 fn done_by<'a>(what: &str, task: &str, new: impl Iterator<Item = &'a str> + Clone) -> bool {
     !troubles(new.clone()) && new.into_iter().any(|t| tells(what, task, t, &words(t)))
+}
+
+/// Whether texts that are new on a page say that the deed of the button
+/// `what` was done, whoever pressed what.
+pub fn told_done<'a>(what: &str, task: &str, new: impl Iterator<Item = &'a str> + Clone) -> bool {
+    // "Cảm ơn bạn đã đặt lịch": thanks for the deed.
+    let thanks = |t: &str| {
+        let w = words(t);
+        let deed = format!("da {}", words(shown_name(what)).join(" "));
+        has(&w[..w.len().min(2)], "cam on") && !t.contains('?') && has(&w, &deed)
+    };
+    done_by(what, task, new.clone()) || !troubles(new.clone()) && (said_by(new.clone()) == Some(Said::Went) || new.into_iter().any(|t| has(&words(t), "all set") || thanks(t)))
+}
+
+/// Whether every word of a text on the page is one of the request.
+pub fn of_task(text: &str, task: &str) -> bool {
+    let (w, asked) = (words(text), words(task));
+    !w.is_empty() && w.iter().all(|x| asked.contains(x))
+}
+
+/// Whether a summary says itself that something was not done.
+pub fn says_not(summary: &str) -> bool {
+    // With its accents: "chùa" is no "chưa".
+    let low = summary.to_lowercase();
+    any(&words(summary), &["not", "cannot", "cant", "couldnt", "didnt", "wasnt", "wont", "unable", "failed"]) || low.split(|c: char| !c.is_alphanumeric()).any(|w| w == "chưa" || w == "không")
 }
 
 /// "Chờ quản lý duyệt": someone else still has to agree. Read with its
@@ -668,5 +692,27 @@ mod tests {
         let old = [at(100.0, 500.0, 60.0, "Order 4470")];
         let now = |t: &str| [at(300.0, 300.0, 200.0, t), old[0].clone()];
         assert!(!confirmed("Place order", "Order the lamp", &old, &now("Order 4470 placed"), &[]) && confirmed("Place order", "Order the lamp", &old, &now("Order 4471 placed"), &[]));
+    }
+
+    #[test]
+    fn a_page_tells_that_a_deed_was_done_whoever_pressed_what() {
+        let told = |what: &str, task: &str, new: &[&str]| told_done(what, task, new.iter().copied());
+        for (what, task, new) in [
+            ("Submit form", "Submit the consent form", vec!["Your form was submitted"]),
+            ("Đặt lịch", "Đặt lịch khám răng", vec!["Cảm ơn bạn đã đặt lịch", "Mã hẹn RK 20"]),
+            ("Reserve now", "Book the 7:40 ferry", vec!["You're all set", "Ferry 7:40, deck B"]),
+        ] {
+            assert!(told(what, task, &new), "{new:?}");
+        }
+        for (what, task, new) in [
+            ("Submit form", "Submit the member form", vec!["Thank you for visiting our club"]),
+            ("Đặt lịch", "Đặt lịch khám răng", vec!["Cảm ơn bạn đã ghé trang"]),
+            ("Đặt lịch", "Đặt lịch khám răng", vec!["Cảm ơn bạn đã đặt lịch", "Chờ phòng khám duyệt"]),
+            ("Send map", "Send the map to Rosa", vec!["Written on 3 May"]),
+            ("Send map", "Send the map to Rosa", vec![]),
+        ] {
+            assert!(!told(what, task, &new), "{new:?}");
+        }
+        assert!(says_not("Tôi chưa nộp được đơn") && says_not("I couldn't send it") && !says_not("Đã đặt vé đi chùa Hương") && !says_not("The form was submitted"));
     }
 }
