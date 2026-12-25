@@ -792,6 +792,22 @@ impl Desktop for MacDesktop {
         s.is_finite().then_some(s)
     }
 
+    fn user_press_idle(&mut self) -> Option<f64> {
+        unsafe extern "C" {
+            fn CGEventSourceSecondsSinceLastEventType(state: i32, event_type: u32) -> f64;
+        }
+        // Left, right and other button down and up, key down, scroll wheel.
+        let s = [1, 2, 3, 4, 25, 26, 10, 22].iter().map(|t| unsafe { CGEventSourceSecondsSinceLastEventType(1, *t) }).fold(f64::MAX, f64::min);
+        s.is_finite().then_some(s)
+    }
+
+    fn button_down(&mut self) -> bool {
+        unsafe extern "C" {
+            fn CGEventSourceButtonState(state: i32, button: u32) -> bool;
+        }
+        (0..3).any(|b| unsafe { CGEventSourceButtonState(1, b) })
+    }
+
     fn focus_page(&mut self) -> bool {
         if self.gate(To::Keys).is_err() {
             return false;

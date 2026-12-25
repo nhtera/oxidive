@@ -14,6 +14,8 @@ protocol PhoneDriver: AnyObject {
     var phoneCanUndo: Bool { get }
     var phoneTaskRuns: Bool { get }
     var phoneTaskPaused: Bool { get }
+    /// Not a pause that ends by itself once the user lets go of the mouse.
+    var phoneTaskPausedForGood: Bool { get }
     func phoneTask(_ text: String) -> String?
     func phoneSays(_ text: String) -> String?
     func phoneCorrected(_ text: String) -> String?
@@ -28,6 +30,10 @@ protocol PhoneDriver: AnyObject {
     /// can take at most. Nil when none are.
     var phoneHearing: Double? { get }
     func phoneNotice(_ text: String)
+}
+
+extension PhoneDriver {
+    var phoneTaskPausedForGood: Bool { phoneTaskPaused }
 }
 
 /// The iPhone app's way into Oxidive. Off until it is turned on in Settings;
@@ -588,7 +594,7 @@ final class PhoneLink: ObservableObject, GatewayHost {
             guard let d = driver else { return }
             if let phone {
                 // Oxidive and a person at the same mouse would fight over it.
-                if d.phoneTaskRuns && !d.phoneTaskPaused { pausedForHand = true; d.phonePause(true) }
+                if d.phoneTaskRuns && !d.phoneTaskPausedForGood { pausedForHand = true; d.phonePause(true) }
                 d.phoneNotice(String(format: L("%@ is using this Mac's mouse and keyboard."), phone.name))
             } else if finished, pausedForHand {
                 pausedForHand = false

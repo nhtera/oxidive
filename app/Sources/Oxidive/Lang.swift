@@ -164,6 +164,8 @@ enum Lang {
         "Waiting for the screen": "Đang chờ màn hình",
         "Reconnecting to the planner": "Đang kết nối lại với AI",
         "Paused": "Đã tạm dừng",
+        "Paused while you use the mouse": "Tạm dừng, bạn đang dùng chuột",
+        "Paused while you type": "Tạm dừng, bạn đang gõ",
         "Not heard": "Chưa nghe rõ",
         "Ended early": "Kết thúc sớm",
         "150 actions": "150 thao tác",

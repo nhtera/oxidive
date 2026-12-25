@@ -169,6 +169,14 @@ pub struct FakeDesktop {
     pub user_moves_on_look: Option<usize>,
     grabs: usize,
     user_moved_at: Option<std::time::Instant>,
+    /// What the user does with the mouse once they take it (see
+    /// `user_moves_after`): (ms after that, "move", "press", "down", "up",
+    /// "front <app>", or "password", the cursor in a password field).
+    pub hand: Vec<(u64, &'static str)>,
+    /// They take it again right after the next click.
+    pub hand_again: bool,
+    /// When each click was made.
+    pub clicked: Vec<std::time::Instant>,
     /// The screen changes by itself right after this look (1 = the first),
     /// while the planner is thinking about it.
     pub change_after_look: Option<usize>,
@@ -369,6 +377,9 @@ impl FakeDesktop {
             user_moves_on_look: None,
             grabs: 0,
             user_moved_at: None,
+            hand: Vec::new(),
+            hand_again: false,
+            clicked: Vec::new(),
             change_after_look: None,
             windows_opened: 0,
             cover: None,
@@ -425,6 +436,12 @@ impl FakeDesktop {
 }
 
 impl FakeDesktop {
+    /// Seconds since the user's hand last did one of these.
+    fn hand_did(&self, what: &[&str]) -> Option<f64> {
+        let now = self.user_moved_at?.elapsed().as_secs_f64();
+        self.hand.iter().filter(|(_, w)| what.contains(w)).map(|(ms, _)| now - *ms as f64 / 1000.0).filter(|s| *s >= 0.0).reduce(f64::min)
+    }
+
     fn answer_click(&mut self) {
         let due = matches!((&self.answer, self.clicked_at), (Some((after, _)), Some(at)) if at.elapsed() >= *after);
         if due && let Some((_, els)) = self.answer.take() {
@@ -573,6 +590,12 @@ impl Desktop for FakeDesktop {
         Ok(true)
     }
     fn focused(&mut self) -> Option<Element> {
+        if let Some(at) = self.user_moved_at
+            && let ms = at.elapsed().as_millis() as u64
+            && self.hand.iter().rfind(|(t, w)| *t <= ms && (*w == "password" || *w == "press")).is_some_and(|(_, w)| *w == "password")
+        {
+            return Some(Element { role: "AXSecureTextField".into(), name: "Password".into(), ..Default::default() });
+        }
         if let Some(f) = &self.form {
             let page = Element { role: "AXWebArea".into(), name: "Page".into(), ..Default::default() };
             return Some(f.focus.map_or(page, |i| Element { value: String::new(), ..f.els[i].clone() }));
@@ -584,6 +607,12 @@ impl Desktop for FakeDesktop {
         self.elements.iter().find(|e| e.role == role).cloned()
     }
     fn front_app(&mut self) -> Option<String> {
+        if let Some(at) = self.user_moved_at {
+            let ms = at.elapsed().as_millis() as u64;
+            if let Some(app) = self.hand.iter().filter(|(t, _)| *t <= ms).filter_map(|(_, w)| w.strip_prefix("front ")).next_back() {
+                return Some(app.into());
+            }
+        }
         if let Some((t, app)) = self.front_at.clone().filter(|(t, _)| std::time::Instant::now() >= *t) {
             let _ = t;
             self.front = app;
@@ -665,6 +694,10 @@ impl Desktop for FakeDesktop {
     fn click(&mut self, x: i32, y: i32) -> Result<()> {
         self.gate_press(x as f64, y as f64)?;
         self.clicks.push((x, y));
+        self.clicked.push(std::time::Instant::now());
+        if !self.hand.is_empty() && self.user_moves_after == Some(self.clicks.len()) {
+            self.user_moved_at = Some(std::time::Instant::now());
+        }
         self.clicked_at.get_or_insert_with(std::time::Instant::now);
         self.cursor = Some((x, y));
         self.deck_click(x as f64, y as f64);
@@ -866,8 +899,17 @@ impl Desktop for FakeDesktop {
         self.presses
     }
     fn mouse_idle(&mut self) -> Option<f64> {
-        self.user_moved_at.map(|t| t.elapsed().as_secs_f64())
+        self.hand_did(&["move"]).or(self.user_moved_at.map(|t| t.elapsed().as_secs_f64()))
 }
+    fn user_press_idle(&mut self) -> Option<f64> {
+        self.hand_did(&["press", "down", "up"])
+    }
+    fn button_down(&mut self) -> bool {
+        match (self.hand_did(&["down"]), self.hand_did(&["up"])) {
+            (Some(d), Some(u)) => d < u,
+            (d, _) => d.is_some(),
+        }
+    }
 
     fn top_window_at(&mut self, x: f64, y: f64) -> Option<crate::desktop::TopWindow> {
         if !self.windows.is_empty() {
@@ -888,7 +930,7 @@ impl Desktop for FakeDesktop {
         Some(now)
     }
     fn cursor(&mut self) -> Option<(i32, i32)> {
-        let moved = self.user_moves_after.is_some_and(|n| self.clicks.len() >= n);
+        let moved = self.user_moves_after.is_some_and(|n| if self.hand.is_empty() || self.hand_again { self.clicks.len() >= n } else { self.clicks.len() == n });
         self.cursor.map(|(x, y)| if moved { (x + 50, y + 50) } else { (x, y) })
     }
 }

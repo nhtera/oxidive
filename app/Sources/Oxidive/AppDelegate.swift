@@ -1612,7 +1612,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 return
             }
         }
-        if !overGlide && store.phase.working && store.phase != .paused && !voiceTesting {
+        if !overGlide && store.phase.working && !store.pausedForGood && !voiceTesting {
             core.send(["cmd": "pause"])
             pausedForTalk = true
         }
@@ -1911,7 +1911,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func startCorrecting() {
         guard store.canCorrect, !store.correcting else { return }
         pausedForEdit = false
-        if store.phase.working && store.phase != .paused && store.phase != .holding {
+        if store.phase.working && !store.pausedForGood && store.phase != .holding {
             core.send(["cmd": "pause"])
             pausedForEdit = true
         }
@@ -2165,6 +2165,7 @@ extension AppDelegate: PhoneDriver {
     var phoneCanUndo: Bool { !store.phase.working && (store.receipt?.undoSteps ?? 0) > 0 }
     var phoneTaskRuns: Bool { store.phase.working }
     var phoneTaskPaused: Bool { store.phase == .paused }
+    var phoneTaskPausedForGood: Bool { store.pausedForGood }
 
     /// Why a task cannot start now, in words for the phone. Nothing may open
     /// on the Mac and wait there for a person who is not at it.
@@ -2271,7 +2272,7 @@ extension AppDelegate: PhoneDriver {
             speaker.hush()
             macVoice.hush()
             geminiVoice.hush()
-            if store.phase.working && store.phase != .paused && store.phase != .holding {
+            if store.phase.working && !store.pausedForGood && store.phase != .holding {
                 core.send(["cmd": "pause"])
                 pausedForTalk = true
             }

@@ -82,6 +82,9 @@ final class Store: ObservableObject {
         }
     }
     @Published var status = "Ask Oxidive"
+    /// Paused until someone says so. While the user types or has the mouse the
+    /// run waits too, but goes on by itself: a talk key has to pause it.
+    var pausedForGood: Bool { phase == .paused && !status.hasPrefix("Paused while you") }
     @Published var draft = ""
     @Published var task = ""
     @Published var mode: Mode = .act

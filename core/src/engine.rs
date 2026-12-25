@@ -1,7 +1,7 @@
 //! One task, end to end: the model plans from a screenshot, the Mac finds
 //! and checks each named target, the safety gate decides, the action runs,
 //! the screen settles, and the model gets the result with a fresh look.
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -40,7 +40,11 @@ pub struct Control {
     stop: AtomicBool,
     /// It has told its result; only its thread is still ending.
     over: AtomicBool,
-    pause: AtomicBool,
+    /// RUNS, PAUSED or HAND.
+    pause: AtomicU8,
+    /// After the user let go of the mouse the run goes on by itself
+    /// (OXIDIVE_GOES_ON=1; off by default until it is tried on a Mac).
+    pub goes_on: AtomicBool,
     hold: Mutex<Option<bool>>,
     said: Mutex<Vec<String>>,
     /// A spoken task's audio, base64 chunks, and whether the talk key is up.
@@ -71,9 +75,23 @@ pub struct Control {
     pub own_rects: Arc<Mutex<Vec<[f64; 4]>>>,
 }
 
+const RUNS: u8 = 0;
+/// Until Resume.
+const PAUSED: u8 = 1;
+/// While the user has the mouse.
+const HAND: u8 = 2;
+
+/// The mouse is let go when it has been still for this long,
+const AFTER_MOVING: f64 = 2.0;
+/// or this long after a click, a scroll or a key: they may be reading.
+const AFTER_USING: f64 = 4.0;
+/// Taken again this soon after the run went on by itself: the user means it,
+/// so the run waits for Resume.
+const TAKEN_AGAIN: Duration = Duration::from_secs(10);
+
 impl Control {
     pub fn new(own_rects: Arc<Mutex<Vec<[f64; 4]>>>) -> Self {
-        Self { stop: AtomicBool::new(false), over: AtomicBool::new(false), pause: AtomicBool::new(false), hold: Mutex::new(None), said: Mutex::new(Vec::new()), audio: Mutex::new((Vec::new(), false)), partial: Mutex::new(String::new()), last_words: Mutex::new(None), also: Mutex::new(None), gliding: AtomicBool::new(false), talk: Mutex::new(nav::Talk::default()), talk_hold: AtomicBool::new(false), hands_free: AtomicBool::new(false), files_unasked: AtomicUsize::new(0), mac_heard: Mutex::new(None), between: Mutex::default(), own_rects }
+        Self { stop: AtomicBool::new(false), over: AtomicBool::new(false), pause: AtomicU8::new(RUNS), goes_on: AtomicBool::new(std::env::var("OXIDIVE_GOES_ON").is_ok_and(|v| v == "1")), hold: Mutex::new(None), said: Mutex::new(Vec::new()), audio: Mutex::new((Vec::new(), false)), partial: Mutex::new(String::new()), last_words: Mutex::new(None), also: Mutex::new(None), gliding: AtomicBool::new(false), talk: Mutex::new(nav::Talk::default()), talk_hold: AtomicBool::new(false), hands_free: AtomicBool::new(false), files_unasked: AtomicUsize::new(0), mac_heard: Mutex::new(None), between: Mutex::default(), own_rects }
     }
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
@@ -114,13 +132,25 @@ impl Control {
         self.stop.load(Ordering::SeqCst)
     }
     pub fn pause(&self) {
-        self.pause.store(true, Ordering::SeqCst);
+        self.pause.store(PAUSED, Ordering::SeqCst);
     }
     pub fn resume(&self) {
-        self.pause.store(false, Ordering::SeqCst);
+        self.pause.store(RUNS, Ordering::SeqCst);
     }
     fn paused(&self) -> bool {
-        self.pause.load(Ordering::SeqCst)
+        self.pause.load(Ordering::SeqCst) != RUNS
+    }
+    /// The user took the mouse: a pause that may end by itself.
+    fn pause_for_hand(&self) {
+        let _ = self.pause.compare_exchange(RUNS, HAND, Ordering::SeqCst, Ordering::SeqCst);
+    }
+    fn paused_for_hand(&self) -> bool {
+        self.pause.load(Ordering::SeqCst) == HAND
+    }
+    /// Ends only a pause for the hand, never one that somebody asked for
+    /// meanwhile (Pause, the talk key).
+    fn hand_is_off(&self) -> bool {
+        self.pause.compare_exchange(HAND, RUNS, Ordering::SeqCst, Ordering::SeqCst).is_ok()
     }
     pub fn answer_hold(&self, go: bool) {
         if let Ok(mut h) = self.hold.lock() {
@@ -478,6 +508,10 @@ struct Run<'a> {
     /// When the run resumed after a pause: mouse moves before it were the
     /// ones that paused it, and do not count again.
     resumed_at: Option<Instant>,
+    /// When the run last went on by itself after the user let go.
+    went_on_at: Option<Instant>,
+    /// The app in front after Oxidive's last action: the one it works in.
+    works_in: Option<String>,
     /// Rival idea 3: the frame and window list the planner's last look was
     /// made from, to tell whether the screen moved on while it thought.
     look_sig: Option<String>,
@@ -724,6 +758,53 @@ impl Run<'_> {
                 return true;
             }
             std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Wait while the user has the mouse, and go on once they let go of it.
+    /// True: it goes on. False: this has become a pause until Resume, or the
+    /// user stopped (`wait_paused` tells which).
+    fn wait_for_hand(&mut self) -> bool {
+        if self.went_on_at.is_some_and(|t| t.elapsed() < TAKEN_AGAIN) {
+            self.ctl.pause();
+            return false;
+        }
+        self.ctl.pause_for_hand();
+        self.watch_off();
+        self.state(State::Paused, "Paused while you use the mouse");
+        let app = self.works_in.clone().or_else(|| self.d.front_app());
+        // Oxidive sends nothing from here on, but its own last click still
+        // stands in macOS's timers: only a press after it is the user's.
+        // (The pointer is not where Oxidive left it, so the last move is.)
+        let own = self.own_input_at;
+        loop {
+            if self.ctl.stopped() || self.ctl.paused() && !self.ctl.paused_for_hand() {
+                return false;
+            }
+            // Resume, or words for the task.
+            let told = !self.ctl.paused() || self.ctl.has_said();
+            let has_it = self.d.button_down()
+                || self.d.mouse_idle().is_some_and(|s| s < AFTER_MOVING)
+                || self.d.user_press_idle().is_some_and(|s| s < AFTER_USING && own.is_none_or(|t| s + 0.05 < t.elapsed().as_secs_f64()));
+            // In another app (Oxidive's own bar too) they are busy with
+            // something else, and a password is theirs to finish.
+            if told || !has_it && self.d.front_app() == app && self.d.focused().is_none_or(|e| e.role != "AXSecureTextField") {
+                if !told && !self.ctl.hand_is_off() {
+                    continue;
+                }
+                self.ctl.hand_is_off();
+                if self.ctl.paused() {
+                    continue;
+                }
+                self.pointer = None;
+                self.resumed_at = Some(Instant::now());
+                if !told {
+                    self.went_on_at = self.resumed_at;
+                }
+                self.t.user_pauses += 1;
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
 
@@ -5605,7 +5686,7 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
                         let game_then = self.game;
                         let mut results: Vec<(FnCall, Value)> = Vec::new();
                         let mut finished = None;
-                        let mut paused = false;
+                        let (mut paused, mut by_hand) = (false, false);
                         // After cua-driver's run_plan: the window list at the
                         // start of the reply. If a window, sheet or dialog opens
                         // or closes between two of its actions, the rest do not
@@ -5649,8 +5730,12 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
                             // In background mode the pointer is the user's to use.
                             let took_over = !self.cfg.background && (self.user_took_over() || (handback_on() && self.user_moved_mouse()));
                             if self.cfg.mode != Mode::Guide && (self.ctl.paused() || took_over) {
-                                self.ctl.pause();
-                                if !self.wait_paused() {
+                                // Taken by hand, not paused by a word or a button.
+                                by_hand = !self.ctl.paused() && self.ctl.goes_on.load(Ordering::SeqCst) && self.wait_for_hand();
+                                if !by_hand {
+                                    self.ctl.pause();
+                                }
+                                if !by_hand && !self.wait_paused() {
                                     return Ok((Outcome::Stopped, "Stopped".into()));
                                 }
                                 paused = true;
@@ -5711,6 +5796,9 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
                                 Err(why) => Ok(Next::Failed(json!({"ok": false, "error": why}))),
                             };
                             self.batch_more = false;
+                            if self.ctl.goes_on.load(Ordering::SeqCst) {
+                                self.works_in = self.d.front_app();
+                            }
                             match next? {
                                 // An action that says what should show after it is
                                 // checked through Accessibility: the rest of the
@@ -5842,7 +5930,11 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
                                 first.1["notebook"] = json!(format!("The task is still: {}\n{}", task.trim(), self.notebook.text()));
                             }
                             if paused {
-                                first.1["note"] = json!("The user paused the run and may have changed the screen. Look again before acting.");
+                                first.1["note"] = json!(if by_hand {
+                                    "The user took the mouse for a moment and may have done something themselves. Go on with the task from the screen as it is now: leave what they did as it is, and do not do again what is already done."
+                                } else {
+                                    "The user paused the run and may have changed the screen. Look again before acting."
+                                });
                             }
                         }
                         if renew || self.game != game_then {
@@ -6070,6 +6162,8 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         batch_more: false,
         own_input_at: None,
         resumed_at: None,
+        went_on_at: None,
+        works_in: None,
         look_sig: None,
         pw_checked: None,
         pw_running: Vec::new(),
@@ -6443,6 +6537,8 @@ pub fn run_task(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &
     receipt
 }
 
+#[cfg(test)]
+mod goes_on;
 #[cfg(test)]
 mod tests;
 
