@@ -318,9 +318,19 @@ fn items<'a>(line: &'a Line, all: &'a [Line]) -> [Vec<&'a Line>; 2] {
 /// request. Several count only when they share a line, as a card's name does
 /// with the names beside it. How many words, all lines, and those shared.
 fn own_item<'a>(task: &str, all: &'a [Line]) -> Option<(usize, Vec<&'a Line>, Vec<&'a Line>)> {
-    let asked = words(task);
+    // Letters as they stand, where both sides write accents: "chỗ" is no
+    // "cho". Without them, or with loose ones, only the plain letters count.
+    let spelt = |t: &str| -> Option<Vec<String>> {
+        let low = t.to_lowercase();
+        (low.chars().any(|c| c.is_alphabetic() && !c.is_ascii()) && !low.chars().any(|c| ('\u{300}'..='\u{36f}').contains(&c))).then(|| low.replace(['’', '\''], "").split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_string).collect())
+    };
+    let (asked, asked_spelt) = (words(task), spelt(task));
+    let of_line = |l: &Line| match (&asked_spelt, spelt(&l.1)) {
+        (Some(a), Some(w)) => w.into_iter().filter(|w| a.contains(w)).flat_map(|w| words(&w)).collect::<Vec<_>>(),
+        _ => words(&l.1).into_iter().filter(|w| asked.contains(w)).collect(),
+    };
     let count = |item: &[&Line]| {
-        let mut w: Vec<String> = item.iter().flat_map(|l| words(&l.1)).filter(|w| (w.len() > 1 || w.chars().all(|c| c.is_ascii_digit())) && asked.contains(w)).collect();
+        let mut w: Vec<String> = item.iter().flat_map(|l| of_line(l)).filter(|w| w.len() > 1 || w.chars().all(|c| c.is_ascii_digit())).collect();
         w.sort();
         w.dedup();
         w.len()
@@ -779,5 +789,16 @@ mod tests {
         }
         assert!(counted_up(&["Cart: 1"], &["Cart: 2"]));
         assert!(!counted_up(&["Cart: 2"], &["Cart: 1"]) && !counted_up(&["9:41"], &["9:42"]) && !counted_up(&["Guest"], &["Guest, today"]));
+    }
+
+    #[test]
+    fn a_word_with_another_accent_is_another_word() {
+        let card = |x: f64, ls: [&str; 3]| ls.into_iter().enumerate().map(|(i, l)| ([x, 130.0 + 30.0 * i as f64, 200.0, 20.0], l.to_string())).collect::<Vec<Line>>();
+        let page = |s: &str| [card(40.0, ["Bé Na", "Lớp vẽ thứ bảy", s]), card(350.0, ["Bé Bin", "Lớp cờ", "Đang học"])].concat();
+        // "chỗ" is no "cho": the item is as much the user's own as before.
+        let see = |task: &str| against("Đăng ký", task, "Bé Na đã có chỗ ở lớp vẽ.", &page("Còn chỗ"), &page("Đợi cô giáo xác nhận"));
+        assert!(see("Đăng ký lớp vẽ cho bé Na.").is_some());
+        // Typed without accents, the words still count.
+        assert_eq!(own_item("dang ky lop ve be Na", &page("Còn chỗ")).map(|i| i.0), Some(4));
     }
 }
