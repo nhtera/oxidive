@@ -529,6 +529,8 @@ struct Run<'a> {
     awaited: Option<crate::awaited::Awaited>,
     /// The line on a pending answer went out for a spoken request.
     pending_told: bool,
+    /// "Done" was sent back because the page showed otherwise.
+    against_told: bool,
     running_told: bool,
     /// The last key was Return and nothing on screen changed: a page that
     /// searches only with its button. A done right after goes back once.
@@ -3460,6 +3462,17 @@ impl Run<'_> {
                         )})));
                     }
                 }
+                // The page itself speaks against it: another look, once.
+                // Then the user is told what it shows.
+                if mode == Mode::Act && !drawn {
+                    if let Some(row) = self.page_against(&summary) {
+                        entry["page_against"] = json!(row);
+                        if !std::mem::replace(&mut self.against_told, true) {
+                            return Ok(Next::Failed(json!({"ok": false, "error": format!("not confirmed: since that press the page shows “{row}”, which does not bear out your summary. Do not press the button again. Look at the row the user means. If it is still open or went wrong, call done and say exactly that; if the page needs a moment, wait once and look again.")})));
+                        }
+                        return Ok(Next::End(Outcome::NeedsYou, summary));
+                    }
+                }
                 // Before a multi-step task ends, have the model check each
                 // part of the request against the screen, once. Tasks that
                 // drop a step (a value left at its sample, a name not saved,
@@ -6020,6 +6033,7 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         running: Default::default(),
         awaited: (cfg.spoken || crate::awaited::waits(&cfg.task)).then(Default::default),
         pending_told: false,
+        against_told: false,
         running_told: false,
         rows: Vec::new(),
         opening: false,

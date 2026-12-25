@@ -225,6 +225,90 @@ fn tells(what: &str, task: &str, line: &str, w: &[String]) -> bool {
     })
 }
 
+/// Whether two lines stand side by side.
+fn beside(a: &Line, b: &Line) -> bool {
+    ((a.0[1] + a.0[3] / 2.0) - (b.0[1] + b.0[3] / 2.0)).abs() < 0.5 * a.0[3].min(b.0[3])
+}
+
+/// The row of a line, and the lines right under it, as on a card.
+fn items<'a>(line: &'a Line, all: &'a [Line]) -> [Vec<&'a Line>; 2] {
+    let mut under = vec![line];
+    while let Some(l) = all.iter().find(|l| {
+        let q = under[under.len() - 1].0;
+        (l.0[0] - q[0]).abs() < 12.0 && (0.0..=0.9 * q[3]).contains(&(l.0[1] - q[1] - q[3]))
+    }) {
+        under.push(l);
+    }
+    [all.iter().filter(|l| beside(l, line)).collect(), under]
+}
+
+/// The user's own item on a page: the row or card with the most words of the
+/// request. Several count only when they share a line, as a card's name does
+/// with the names beside it. How many words, all lines, and those shared.
+fn own_item<'a>(task: &str, all: &'a [Line]) -> Option<(usize, Vec<&'a Line>, Vec<&'a Line>)> {
+    let asked = words(task);
+    let count = |item: &[&Line]| {
+        let mut w: Vec<String> = item.iter().flat_map(|l| words(&l.1)).filter(|w| (w.len() > 1 || w.chars().all(|c| c.is_ascii_digit())) && asked.contains(w)).collect();
+        w.sort();
+        w.dedup();
+        w.len()
+    };
+    let all_items: Vec<(usize, Vec<&Line>)> = all.iter().flat_map(|l| items(l, all)).map(|i| (count(&i), i)).collect();
+    let most = all_items.iter().map(|i| i.0).max().filter(|n| *n > 0)?;
+    let best: Vec<Vec<&Line>> = all_items.into_iter().filter(|i| i.0 == most).map(|i| i.1).collect();
+    let shared: Vec<&Line> = best[0].iter().filter(|l| best.iter().all(|i| i.contains(l))).copied().collect();
+    if shared.is_empty() {
+        return None;
+    }
+    let mut lines: Vec<&Line> = Vec::new();
+    for l in best.into_iter().flatten() {
+        if !lines.contains(&l) {
+            lines.push(l);
+        }
+    }
+    Some((most, lines, shared))
+}
+
+/// What on a page that can be read speaks against "done" after a press:
+/// `old` are its texts from before the press, `now` those it shows. Only
+/// what is new since then, in the user's own row or card, alone on the page,
+/// or said of another row while the user's own did not change. When in doubt
+/// nothing: the planner's word stands.
+pub fn against(what: &str, task: &str, summary: &str, old: &[Line], now: &[Line]) -> Option<String> {
+    const NO: [&str; 14] = ["not", "failed", "cannot", "cant", "couldnt", "unable", "error", "declined", "rejected", "khong", "chua", "that bai", "loi", "tu choi"];
+    if troubles(std::iter::once(summary)) {
+        return None;
+    }
+    let button = words(shown_name(what));
+    let mut forms: Vec<String> = button.iter().chain(&words(task)).flat_map(|v| done_forms(v)).collect();
+    forms.extend(button.first().into_iter().flat_map(|v| [format!("da {v}"), format!("da duoc {v}")]));
+    let done = |w: &[String]| !any(w, &NO) && forms.iter().any(|f| has(w, f));
+    // "Submitted, awaiting approval" bears out "I submitted it".
+    let claimed = |w: &[String]| !any(w, &NO) && forms.iter().any(|f| has(w, f) && has(&words(summary), f));
+    let bad = |l: &Line| !safety::injection_text(&l.1) && troubles(std::iter::once(l.1.as_str())) && !claimed(&words(&l.1));
+    let times = |v: &[Line], t: &str| v.iter().filter(|l| norm(&l.1) == norm(t)).count();
+    let new = |l: &Line| times(now, &l.1) > times(old, &l.1);
+    let tell = |v: &[&Line]| v.iter().map(|l| l.1.as_str()).collect::<Vec<_>>().join(" | ").chars().take(160).collect::<String>();
+
+    let was = own_item(task, old);
+    // With fewer words of the request than before, the item itself is gone.
+    if let Some((n, lines, shared)) = own_item(task, now).filter(|i| was.as_ref().is_none_or(|w| i.0 >= w.0)) {
+        let before = |t: &str| was.as_ref().map_or(!old.is_empty() && times(old, t) > 0, |w| w.1.iter().any(|l| norm(&l.1) == norm(t)));
+        if lines.iter().any(|l| !before(&l.1) && bad(l)) {
+            return Some(tell(&lines));
+        }
+        let same = was.as_ref().is_some_and(|w| w.0 == n && w.1.len() == lines.len() && lines.iter().all(|l| before(&l.1)));
+        if same && now.iter().any(|l| new(l) && done(&words(&l.1)) && !items(l, now).iter().flatten().any(|i| shared.contains(i)) && now.iter().any(|o| o != l && items(o, now).iter().any(|i| i.contains(&l) && i.len() > 1))) {
+            return Some(tell(&lines));
+        }
+    }
+    let alone = |l: &Line| now.iter().all(|o| !items(o, now).iter().any(|i| i.len() > 1 && i.contains(&l)));
+    if now.iter().any(|l| new(l) && done(&words(&l.1))) {
+        return None;
+    }
+    now.iter().find(|l| new(l) && bad(l) && alone(l)).map(|l| tell(&[l]))
+}
+
 /// "schedule" as something done: "scheduled".
 fn done_forms(verb: &str) -> Vec<String> {
     let odd: &[&str] = match verb {
@@ -448,6 +532,49 @@ mod tests {
             assert!(!told(what, task, &[line]), "{what}: {line}");
         }
         assert!(!told("Send", "Send the message", &[]));
+    }
+
+    /// What the page shows against a claim: rows of a table, 40 apart, or cards.
+    fn page(rows: &[&[&str]], step: f64) -> Vec<Line> {
+        rows.iter().enumerate().flat_map(|(j, r)| r.iter().enumerate().map(move |(i, t)| ([40.0 + 260.0 * i as f64, 100.0 + step * j as f64, 9.0 * t.len() as f64, 20.0], t.to_string()))).collect()
+    }
+
+    #[test]
+    fn a_claim_that_the_users_own_row_denies_is_told() {
+        let task = "Book the table by the window for Ann";
+        let old = page(&[&["Guest", "State"], &["Ann, by the window", "Free"], &["Bob, by the door", "Free"]], 40.0);
+        let now = |ann: &str, bob: &str| page(&[&["Guest", "State"], &["Ann, by the window", ann], &["Bob, by the door", bob]], 40.0);
+        let no = |sum: &str, now: &[Line]| against("Book table", task, sum, &old, now);
+        for (ann, bob) in [("Request pending", "Free"), ("Could not be held", "Free"), ("Free", "Table booked")] {
+            let said = no("The table is booked.", &now(ann, bob));
+            assert!(said.as_ref().is_some_and(|s| s.contains(ann)), "{ann} {bob} {said:?}");
+        }
+        for (sum, ann, bob) in [
+            ("The table is booked.", "Booked", "Free"),
+            ("The table is booked.", "Booked", "Request pending"),
+            ("The table is booked.", "Booked, waiting for your deposit", "Free"),
+            ("The request is still pending.", "Request pending", "Free"),
+        ] {
+            assert_eq!(no(sum, &now(ann, bob)), None, "{sum} {ann} {bob}");
+        }
+        assert!(no("The table is booked.", &now("Not booked, waiting for a table", "Free")).is_some());
+        // A card: its state stands under its name, another card beside it.
+        let card = |a: &str, b: &str| page(&[&["Bản tin tháng 5", "Bản tin tháng 6"], &["Công khai", "Nháp"], &[a, b]], 30.0);
+        let (task, sum) = ("Đăng bản tin tháng 6", "Đã đăng bản tin tháng 6.");
+        assert!(against("Đăng bài", task, sum, &card("Xong", "Mới"), &card("Xong", "Đang chờ duyệt")).is_some());
+        assert_eq!(against("Đăng bài", task, sum, &card("Mới", "Mới"), &card("Đang chờ duyệt", "Đã đăng")), None);
+        // What was to go is gone; the row most like it is not its row.
+        let (old, now) = (page(&[&["Lan Anh", "Bạn"], &["Lan Chi", "Bạn"]], 40.0), page(&[&["Lan Chi", "Chưa đồng bộ"]], 40.0));
+        assert_eq!(against("Xoá", "Xoá liên hệ Lan Anh", "Đã xoá liên hệ Lan Anh.", &old, &now), None);
+    }
+
+    #[test]
+    fn a_line_alone_counts_only_when_nothing_tells_of_the_deed() {
+        let (task, sum) = ("Send the note to Ann", "The note was sent.");
+        let at = |ann: &str| { let mut v = page(&[&["Ann", ann]], 40.0); v.push(([300.0, 500.0, 200.0, 20.0], "Something went wrong, try again".into())); v };
+        let old = page(&[&["Ann", "Draft"]], 40.0);
+        assert!(against("Send note", task, sum, &old, &at("Draft")).is_some());
+        assert_eq!(against("Send note", task, sum, &old, &at("Sent 9:14")), None);
     }
 
     #[test]

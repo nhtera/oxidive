@@ -4535,6 +4535,39 @@ fn a_spoken_request_that_waits_is_told_the_same() {
     assert!(!t.contains("first look at this page") && !t.contains("changed_since_first_seen"), "{t}");
 }
 
+/// A page that can be read, with the user's row in it, and a planner that
+/// says `sum`, tries the button again when it is sent back, and insists.
+fn claimed(before: &str, after: &str, sum: &str) -> (Receipt, String, usize) {
+    let page = |state: &str| {
+        let mut e = chrome_page("hidden");
+        let text = |t: &str, x: f64, y: f64| Element { role: "AXStaticText".into(), name: t.into(), x, y, w: 160.0, h: 20.0, ..Default::default() };
+        e.splice(0..0, [text("Ann", 300.0, 250.0), text(state, 520.0, 250.0), text("Bob", 300.0, 290.0), text("Not sent", 520.0, 290.0), Element { role: "AXButton".into(), name: "Send note".into(), x: 300.0, y: 400.0, w: 160.0, h: 30.0, ..Default::default() }]);
+        e
+    };
+    let mut d = FakeDesktop::new();
+    (d.front, d.elements) = ("Chrome".into(), page(before));
+    d.answer = Some((Duration::ZERO, Some(page(after))));
+    let mut c = asking();
+    (c.task, c.bypass) = ("Send the note to Ann".into(), true);
+    let press = || calls(&[("click", json!({"label": "Send note", "commits": true}))]);
+    let done = || calls(&[("done", json!({"summary": sum}))]);
+    let (r, _, got) = run_cfg(vec![press(), done(), press(), done(), done()], c, &mut d, nothing);
+    (r, got.iter().map(Value::to_string).filter(|t| t.contains("toolResponse")).collect(), d.clicks.len() + d.ax_presses.len())
+}
+
+#[test]
+fn done_is_sent_back_once_when_the_users_row_says_otherwise() {
+    let (r, text, presses) = claimed("Draft", "Waiting for approval", "The note was sent to Ann.");
+    assert_eq!((r.outcome, presses), (Outcome::NeedsYou, 1), "{} {text}", r.summary);
+    assert_eq!(text.matches("does not bear out").count(), 1, "{text}");
+    assert!(text.contains("not pressed: “Send note”") && r.summary.contains("Waiting for approval"), "{} {text}", r.summary);
+    for (after, sum) in [("Sent 9:14", "The note was sent to Ann."), ("Waiting for approval", "The note is waiting for approval.")] {
+        let (r, text, presses) = claimed("Draft", after, sum);
+        assert_eq!((r.outcome, presses), (Outcome::Done, 1), "{after} {} {text}", r.summary);
+        assert!(!text.contains("does not bear out"), "{after} {text}");
+    }
+}
+
 #[test]
 fn a_spoken_request_is_told_once_what_to_do_with_a_pending_answer() {
     let told = |words: &[&str], instructions: &str| after_words(words, instructions).iter().filter(|t| t.contains("still pending")).count();

@@ -36,6 +36,8 @@ pub(super) struct Shown {
     /// The same with their digits, for a button nothing told the use of: a
     /// quantity that goes up answers its "+".
     exact: Vec<String>,
+    /// The texts of a web page and where they are.
+    lines: Vec<again::Line>,
     frame: vision::Frame,
 }
 
@@ -87,6 +89,8 @@ pub(super) struct Open {
     refused: bool,
     /// The user, told of the doubt, wants one more press.
     allowed: bool,
+    /// What the page showed against the planner's "done".
+    against: Option<String>,
 }
 
 /// Between the role, the name and the value of a text; no page writes it.
@@ -95,7 +99,7 @@ const SPLIT: &str = "\u{1f}";
 impl Open {
     /// Nobody can tell the user how it ended.
     fn doubtful(&self) -> bool {
-        !self.went && (!self.answered || self.refused || self.busy)
+        self.against.is_some() || !self.went && (!self.answered || self.refused || self.busy)
     }
 
     /// For a planner that takes over: what shows by now is not its answer.
@@ -116,6 +120,22 @@ fn exact(e: &Element) -> String {
 
 fn name_in(text: &str) -> &str {
     text.split(SPLIT).nth(1).unwrap_or("")
+}
+
+/// The texts on a web page, for `again::against`. Empty where there is none.
+fn page_lines(els: &[Element]) -> Vec<again::Line> {
+    let Some(page) = crate::target::web_page(els).map(|p| [p.x, p.y, p.w, p.h]) else { return Vec::new() };
+    let inside = |e: &Element| e.x >= page[0] && e.y >= page[1] && e.x + e.w <= page[0] + page[2] && e.y + e.h <= page[1] + page[3];
+    let mut out: Vec<again::Line> = Vec::new();
+    for e in els.iter().filter(|e| matches!(e.role.as_str(), "AXStaticText" | "AXHeading" | "AXCell") && e.h <= 80.0 && inside(e)) {
+        let text = if e.name.trim().is_empty() { &e.value } else { &e.name };
+        // A cell or a heading and the text in it are one line.
+        let twice = out.iter().any(|(r, t)| t == text && (r[0] - e.x).abs() < 40.0 && (r[1] - e.y).abs() < 20.0);
+        if !text.trim().is_empty() && !twice {
+            out.push(([e.x, e.y, e.w, e.h], text.clone()));
+        }
+    }
+    out
 }
 
 /// Tools that change nothing on the screen: what shows after them is still
@@ -140,8 +160,9 @@ impl Run<'_> {
         let front = self.d.front_app().unwrap_or_default();
         let els = if front == app { self.d.window_texts() } else { Vec::new() };
         let (mut texts, exact) = (els.iter().map(plain).collect::<Vec<_>>(), els.iter().map(exact).collect());
+        let lines = page_lines(&els);
         texts.sort();
-        Some(Shown { title: self.d.window_title().unwrap_or_default(), windows: self.d.app_windows(app), texts, exact, frame: self.d.grab().ok()?, app: front })
+        Some(Shown { title: self.d.window_title().unwrap_or_default(), windows: self.d.app_windows(app), texts, exact, lines, frame: self.d.grab().ok()?, app: front })
     }
 
     /// Right before the press, once every card is gone.
@@ -265,6 +286,7 @@ impl Run<'_> {
                     busy: false,
                     refused: false,
                     allowed: false,
+                    against: None,
                 });
                 opened = true;
             }
@@ -347,7 +369,8 @@ impl Run<'_> {
         let shown: Vec<String> = now.iter().map(plain).collect();
         let picture = if self.t.open.iter().any(|o| o.weak.is_some()) { self.d.grab().ok() } else { None };
         self.t.open.retain_mut(|o| {
-            if o.app != app {
+            // Only another look at the user's own row ends this one.
+            if o.app != app || o.against.is_some() {
                 return true;
             }
             if let (Some((before, texts)), Some(p)) = (&o.weak, &picture) {
@@ -470,6 +493,9 @@ impl Run<'_> {
     fn doubt(&self) -> Option<String> {
         let o = self.t.open.iter().find(|o| o.doubtful())?;
         let what = &o.what;
+        if let Some(row) = &o.against {
+            return Some(self.tell(&format!("Tôi đã bấm “{what}” một lần, nhưng trang vẫn hiện “{row}”, bạn kiểm tra giúp. Tôi không bấm lại."), &format!("I pressed “{what}” once, but the page still shows “{row}”. Please check it; I did not press again.")));
+        }
         Some(if o.answered {
             self.tell(&format!("Tôi đã bấm “{what}” một lần nhưng trang không cho biết đã thành công hay chưa, bạn kiểm tra giúp. Tôi không bấm lại."), &format!("I pressed “{what}” once, but the page did not say whether it went through. Please check it; I did not press again."))
         } else {
@@ -558,6 +584,30 @@ impl Run<'_> {
         }
         let old = self.d.picture_lines(&c.before.frame, page);
         Some(again::confirmed(&c.what, task, &old, &lines, facts))
+    }
+
+    /// "Done" after a press, on a web page that can be read: what the page
+    /// shows against it. From then on that press is not made again, unless
+    /// the user says so.
+    pub(super) fn page_against(&mut self, summary: &str) -> Option<String> {
+        let (app, title) = (self.d.front_app().unwrap_or_default(), self.d.window_title().unwrap_or_default());
+        let denied = self.t.open.iter().any(|o| o.against.is_some());
+        let c = self.commit.as_ref().filter(|c| !c.weak && !c.before.lines.is_empty() && c.before.app == app && (denied || !c.acted_since))?;
+        if denied && c.before.title != title || self.private().is_some() {
+            return None;
+        }
+        let now = page_lines(&self.d.window_texts());
+        let task = if self.cfg.spoken { &self.heard } else { &self.cfg.task };
+        let c = self.commit.as_ref()?;
+        let row = again::against(&c.what, task, summary, &c.before.lines, &now);
+        let (what, at, texts) = (c.what.clone(), c.at, c.before.texts.clone());
+        self.t.open.retain(|o| o.against.is_none());
+        if row.is_some() {
+            let deed = safety::deed(again::shown_name(&what));
+            self.t.open.push(Open { what, deed, at, app, pages: vec![title], texts, weak: None, acted: true, answered: true, went: false, says: false, busy: false, refused: false, allowed: false, against: row.clone() });
+        }
+        self.name_unsure();
+        row
     }
 
     /// The end of the run, however it ended.
