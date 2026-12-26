@@ -56,6 +56,8 @@ enum Prefs {
             "confirmAll": false,
             // A few seconds into a task the bar becomes the corner pill.
             "autoShrink": true,
+            // The bar around the camera, on a screen that has one there.
+            NotchPlace.key: false,
             "voice": true,
             "speak": true,
             "background": true,

@@ -1,0 +1,65 @@
+import AppKit
+import XCTest
+@testable import Oxidive
+
+/// The bar around the camera: which one, and where.
+@MainActor
+final class NotchPlaceTests: XCTestCase {
+    private let screen = NSRect(x: 0, y: 0, width: 1512, height: 982)
+    private let notch = CGSize(width: 185, height: 32)
+
+    func testTheCameraIsFoundByItself() {
+        XCTAssertEqual(NotchPlace.notch(width: 1512, inset: 32, left: 663, right: 664), notch)
+        XCTAssertNil(NotchPlace.notch(width: 1920, inset: 0, left: nil, right: nil), "another screen")
+        XCTAssertNil(NotchPlace.notch(width: 1512, inset: 32, left: nil, right: nil), "macOS does not say where")
+        XCTAssertNil(NotchPlace.notch(width: 1512, inset: 32, left: 756, right: 756), "nothing between")
+    }
+
+    func testItHangsFromTheEdge() {
+        let f = NotchPlace.frame(NSSize(width: 508, height: 100), screen: screen)
+        XCTAssertEqual(f.maxY, screen.maxY)
+        XCTAssertEqual(f.midX, screen.midX)
+        XCTAssertEqual(NotchPlace.frame(NSSize(width: 508, height: 100), screen: NSRect(x: -1512, y: 200, width: 1512, height: 982)).midX, -756, "a screen to the left")
+    }
+
+    func testThePillKnowsWhatItCovers() {
+        let pill = NotchPlace.pill(screen: screen, notch: notch)
+        XCTAssertTrue(pill.intersects(NSRect(x: 620, y: 960, width: 20, height: 16)), "a menu beside the camera")
+        XCTAssertFalse(pill.intersects(NSRect(x: 40, y: 960, width: 20, height: 16)))
+        XCTAssertFalse(pill.intersects(NSRect(x: 740, y: 900, width: 20, height: 16)), "a tab under it")
+    }
+
+    func testTheMovingShapeHidesItsUpperCorners() {
+        let r = NSRect(x: 600, y: 900, width: 300, height: 82)
+        XCTAssertEqual(BarMorph.outline(r, hung: false).rect, r)
+        let hung = BarMorph.outline(r, hung: true)
+        XCTAssertEqual(hung.rect.minY, r.minY)
+        XCTAssertGreaterThanOrEqual(hung.rect.maxY - r.maxY, hung.radius)
+        XCTAssertEqual(BarMorph.outline(NSRect(x: 0, y: 0, width: 38, height: 38), hung: false).radius, 19)
+    }
+
+    /// The core must know the whole black body, or it clicks through it.
+    func testTheHangingBarIsReportedUpToTheEdge() {
+        for (set, width, height) in [
+            ({ (s: Store) in s.resting = true }, 185 + 2 * NotchPlace.restSide, CGFloat(32)),
+            ({ (s: Store) in s.beginTask("x"); s.compact = true }, 185 + 2 * NotchPlace.pillSide, CGFloat(32)),
+            ({ (s: Store) in s.beginTask("x"); s.phase = .holding; s.holdKind = "confirm"; s.hold = "Send?" }, CommandBarView.widest + 16, CGFloat(0)),
+        ] {
+            let store = Store()
+            store.notch = notch
+            set(store)
+            var got: [CGRect] = []
+            let p = Windows.commandBar(CommandBarView(store: store, submit: { _ in }, stop: {}, pauseOrResume: {}, answer: { _ in }, drawn: { got = $0 }))
+            let size = (p.contentViewController as? BarHostingController)?.sizeThatFits(in: NSSize(width: 508, height: 2000)) ?? .zero
+            p.setFrame(NSRect(origin: NSPoint(x: -9000, y: -9000), size: size), display: true)
+            p.orderFrontRegardless()
+            defer { p.orderOut(nil) }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+            let body = got.reduce(CGRect.null) { $0.union($1) }
+            XCTAssertEqual(body.minY, 0, accuracy: 0.5, "no gap at the edge")
+            XCTAssertEqual(body.width, width, accuracy: 1)
+            XCTAssertEqual(body.midX, size.width / 2, accuracy: 1)
+            if height > 0 { XCTAssertEqual(body.height, height, accuracy: 0.5) } else { XCTAssertGreaterThan(body.height, 80) }
+        }
+    }
+}

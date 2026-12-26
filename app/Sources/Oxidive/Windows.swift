@@ -7,6 +7,9 @@ final class BarPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 
+    /// Around the camera it covers a part of the menu bar.
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
+
     /// Return on a question while the text box does not have the keyboard.
     var yes: () -> Void = {}
 

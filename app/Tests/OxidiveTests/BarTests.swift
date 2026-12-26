@@ -177,7 +177,13 @@ final class BarShots: XCTestCase {
             ("18-no-sound", { $0.showVoice(.listening) }),
             ("13-pill-listening", { $0.beginTask(said); $0.compact = true; $0.showVoice(.listening) }),
         ]
-        for (name, set) in states {
+        // The same states around a camera.
+        let shown = ["1-idle", "4-listening-words", "7-working", "10-hold", "11-done", "12-pill", "38-resting", "43-done-asking", "20-needs-you", "15-long-working"]
+        var all = states
+        for (name, set) in states where shown.contains(name) {
+            all.append(("notch-" + name, { $0.notch = CGSize(width: 185, height: 32); set($0) }))
+        }
+        for (name, set) in all {
             let store = Store()
             set(store)
             let now = Date().timeIntervalSinceReferenceDate

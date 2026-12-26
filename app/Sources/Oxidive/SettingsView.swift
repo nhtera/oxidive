@@ -46,6 +46,8 @@ struct SettingsView: View {
     @ObservedObject private var sound = MacSound.shared
     @AppStorage("overlay") private var overlay = true
     @AppStorage("autoShrink") private var autoShrink = true
+    @AppStorage(NotchPlace.key) private var barAtNotch = false
+    @State private var notchOffered = NotchPlace.offered
     @AppStorage("model") private var model = "gemini-3.8-live"
     @State private var key = ""
     @State private var keySaved = Keychain.read(UserDefaults.standard.string(forKey: "provider") ?? "gemini") != nil
@@ -259,6 +261,13 @@ struct SettingsView: View {
                     Toggle(L("Work in the background: act through Accessibility, your pointer stays free"), isOn: $background)
                     Toggle(L("Show the watch overlay"), isOn: $overlay)
                     Toggle(L("Keep the bar small when it isn't needed"), isOn: $autoShrink)
+                        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)) { _ in notchOffered = NotchPlace.offered }
+                    if notchOffered {
+                        Toggle(L("Show the bar at the notch"), isOn: $barAtNotch)
+                            .onChange(of: barAtNotch) { _, _ in NotificationCenter.default.post(name: NotchPlace.changed, object: nil) }
+                        Text(L("It sits around the camera and opens downwards. On a screen without a notch the bar keeps its usual place."))
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                     Picker(L("Game mode: react to real-time games on the Mac itself (holds keys, presses as things arrive)"), selection: Binding(get: { gameChoice }, set: { GameChoice(rawValue: $0).map(GameChoice.set) })) {
                         Text(L("Auto: when a task plays a real-time game")).tag("auto")
                         Text(L("On for every request to play")).tag("on")

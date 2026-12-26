@@ -154,6 +154,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             relayout: { [weak self] in self?.resizeBar() },
             drawn: { [weak self] in
                 self?.pieces = $0
+                self?.measured += 1
                 self?.sendOwnRects()
             },
             talk: { [weak self] in self?.voice.button() },
@@ -438,9 +439,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let self else { return }
             self.sendOwnRects()
             // Remember where the full bar was dragged to (not the corner pill).
-            if !self.store.compact && !self.needsPlace {
+            // Nor its place at the camera, which is no one's choice of spot.
+            if !self.store.compact && !self.needsPlace && self.store.notch == nil {
                 Prefs.save(Double(self.bar.frame.midX), "barMidX")
                 Prefs.save(Double(self.bar.frame.minY), "barMinY")
+            }
+        }
+        // The setting, or another screen with or without a camera housing.
+        for name in [NotchPlace.changed, NSApplication.didChangeScreenParametersNotification] {
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                guard let self, name == NotchPlace.changed || NotchPlace.on else { return }
+                // The pill finds its own corner.
+                self.needsPlace = !(self.store.compact && self.store.phase.working)
+                self.resizeBar()
             }
         }
         // A question always opens the whole bar; so does the end of a task.
@@ -752,7 +763,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Where the bar goes: where it was last dragged to (its centre and
     /// bottom edge), if that is still on a screen; else bottom centre.
     private func placeBar() {
+        if tellPlace() {
+            // It has another shape there: measured again once it is laid out.
+            DispatchQueue.main.async { [weak self] in self?.resizeBar() }
+        }
         let size = barSize()
+        if let at = atCamera() {
+            bar.setFrame(NotchPlace.frame(size, screen: at.screen.frame), display: true)
+            return
+        }
         let d = UserDefaults.standard
         if d.object(forKey: "barMidX") != nil {
             let mid = d.double(forKey: "barMidX"), y = d.double(forKey: "barMinY")
@@ -767,9 +786,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         bar.setFrame(NSRect(x: x, y: screen.visibleFrame.minY + 30, width: size.width, height: size.height), display: true)
     }
 
+    /// The screen the bar is on, or will be on once it is shown.
+    private func barScreen() -> NSScreen? {
+        if bar.isVisible, let s = bar.screen { return s }
+        let d = UserDefaults.standard
+        if d.object(forKey: "barMidX") != nil {
+            let p = NSPoint(x: d.double(forKey: "barMidX"), y: d.double(forKey: "barMinY") + 20)
+            if let s = NSScreen.screens.first(where: { $0.visibleFrame.contains(p) }) { return s }
+        }
+        return NSScreen.main
+    }
+
+    /// The screen and the camera housing the bar hangs from. Nil in its usual
+    /// place, and while the pill has to leave the camera for something the
+    /// task clicks beside it.
+    private func atCamera() -> (screen: NSScreen, notch: CGSize)? {
+        guard NotchPlace.on, let screen = barScreen(), let notch = NotchPlace.notch(screen) else { return nil }
+        if store.compact && store.phase.working, let room, NotchPlace.pill(screen: screen.frame, notch: notch).intersects(room) { return nil }
+        return (screen, notch)
+    }
+
+    /// Tell the view where it is. True when that changed its shape.
+    private func tellPlace() -> Bool {
+        let notch = atCamera()?.notch
+        // Over the menu bar only around the camera.
+        bar.level = notch == nil ? .floating : .statusBar
+        bar.isMovableByWindowBackground = notch == nil
+        guard store.notch != notch else { return false }
+        store.notch = notch
+        return true
+    }
+
     private func barSize() -> NSSize {
         let host = bar.contentViewController as? NSHostingController<AnyView>
         let s = host?.sizeThatFits(in: NSSize(width: CommandBarView.widest + 2 * CommandBarView.margin, height: 2000)) ?? .zero
+        // It hangs from the edge: room above it would show as a gap.
+        if store.notch != nil { return s }
         if store.compact && store.phase.working { return NSSize(width: s.width, height: max(s.height, 58)) }
         return NSSize(width: max(s.width, CommandBarView.widest + 2 * CommandBarView.margin), height: max(s.height, CommandBarView.height + 2 * CommandBarView.margin))
     }
@@ -792,13 +844,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// its bottom edge where it is.
     private func resizeBar() {
         guard bar.isVisible else { return }
+        if tellPlace() {
+            DispatchQueue.main.async { [weak self] in self?.resizeBar() }
+            return
+        }
         if needsPlace {
             // Just opened from the pill: back to its own place, not wider
             // around the corner.
             needsPlace = false
             placeBar()
         } else if store.compact && store.phase.working && store.hold == nil {
-            bar.setFrame(cornerFrame(), display: true)
+            if let at = atCamera() {
+                bar.setFrame(NotchPlace.frame(barSize(), screen: at.screen.frame), display: true)
+            } else {
+                bar.setFrame(cornerFrame(), display: true)
+            }
+        } else if store.notch != nil {
+            placeBar()
         } else {
             let size = barSize()
             let f = bar.frame
@@ -844,6 +906,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         store.historyIndex = -1
         store.showReceipt = false
         store.asking = false
+        morph.cancel()
         bar.orderOut(nil)
         sendOwnRects()
     }
@@ -853,20 +916,68 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let on = on && store.phase.working
         guard on != store.compact else { return }
         needsPlace = !on
-        let shown = bar.isVisible && bar.alphaValue > 0
-        // Unseen while its size and its place change, then faded in.
-        if shown { bar.alphaValue = 0 }
-        store.compact = on
+        reshape { store.compact = on }
+    }
+
+    // MARK: from one shape to the next
+
+    private let morph = BarMorph()
+    private var shapes = 0
+    /// Counts what the view reported as drawn.
+    private var measured = 0
+
+    /// Change the bar's size and place in one movement: a dark shape goes from
+    /// the old one to the new one, and the bar comes up over it. With Reduce
+    /// Motion on the bar only fades in.
+    private func reshape(_ change: () -> Void) {
+        let shown = bar.isVisible && (bar.alphaValue > 0 || morph.running)
+        guard shown else {
+            change()
+            DispatchQueue.main.async { [weak self] in self?.resizeBar() }
+            return
+        }
+        if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion, let screen = bar.screen, let from = drawnFrame() {
+            morph.hold(at: from, hung: store.notch != nil, under: bar, on: screen)
+        }
+        bar.alphaValue = 0
+        shapes += 1
+        let turn = shapes, before = measured
+        change()
         DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.resizeBar()
-            if shown {
-                NSAnimationContext.runAnimationGroup { c in
-                    c.duration = 0.18
-                    self.bar.animator().alphaValue = 1
-                }
+            self?.resizeBar()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) { self?.land(turn, before, tries: 4) }
+        }
+    }
+
+    /// Once the view has said where it is drawn now. The last change wins, and
+    /// always brings the bar back into sight.
+    private func land(_ turn: Int, _ before: Int, tries: Int) {
+        guard turn == shapes else { return }
+        if morph.running && measured == before && tries > 0 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.016) { [weak self] in self?.land(turn, before, tries: tries - 1) }
+            return
+        }
+        var wait: TimeInterval = 0
+        if morph.running, measured != before, let to = drawnFrame() {
+            morph.run(to: to, hung: store.notch != nil)
+            wait = 0.1
+        } else {
+            morph.cancel()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
+            guard let self, turn == self.shapes else { return }
+            NSAnimationContext.runAnimationGroup { c in
+                c.duration = 0.18
+                self.bar.animator().alphaValue = 1
             }
         }
+    }
+
+    /// All that is drawn of the bar as one rectangle, counted from the bottom.
+    private func drawnFrame() -> NSRect? {
+        guard !pieces.isEmpty, let height = NSScreen.screens.first?.frame.height else { return nil }
+        let all = drawnBar().map { $0.insetBy(dx: 4, dy: 4) }.reduce(CGRect.null) { $0.union($1) }
+        return all.isNull ? nil : NSRect(x: all.minX, y: height - all.maxY, width: all.width, height: all.height)
     }
 
     // MARK: at rest
@@ -914,21 +1025,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func setResting(_ on: Bool) {
         guard on != store.resting else { return }
-        let shown = bar.isVisible && bar.alphaValue > 0
-        if shown { bar.alphaValue = 0 }
-        store.resting = on
-        // Text selected back then is not what the next task is about.
-        if on {
-            store.selection = nil
-            store.asking = false
-        }
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.resizeBar()
-            guard shown else { return }
-            NSAnimationContext.runAnimationGroup { c in
-                c.duration = 0.16
-                self.bar.animator().alphaValue = 1
+        reshape {
+            store.resting = on
+            // Text selected back then is not what the next task is about.
+            if on {
+                store.selection = nil
+                store.asking = false
             }
         }
     }
@@ -1197,8 +1299,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         if !p.working && store.compact {
             needsPlace = true
-            store.compact = false
-            DispatchQueue.main.async { [weak self] in self?.resizeBar() }
+            reshape { store.compact = false }
         }
         if p == .done {
             // The pill returns to idle; the receipt card stays until dismissed
@@ -2064,6 +2165,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .hide:
             selfHidden = true
             store.showReceipt = false
+            morph.cancel()
             bar.orderOut(nil)
             overlay.orderOut(nil)
             sendOwnRects()

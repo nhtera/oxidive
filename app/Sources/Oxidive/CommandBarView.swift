@@ -111,63 +111,44 @@ struct CommandBarView: View {
 
     /// The bar at rest: its mark, in the bar's own place.
     private var rest: some View {
-        Button(action: wake) {
-            BarMark(phase: .idle, voice: .off, ok: true)
-                .frame(width: Self.height, height: Self.height)
-                .contentShape(Circle())
+        Group {
+            if let notch = store.notch {
+                Button(action: wake) {
+                    BarMark(phase: .idle, voice: .off, ok: true)
+                        .padding(.trailing, 6)
+                        .frame(width: notch.width + 2 * NotchPlace.restSide, height: notch.height, alignment: .trailing)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .hangs(radius: 11)
+            } else {
+                Button(action: wake) {
+                    BarMark(phase: .idle, voice: .off, ok: true)
+                        .frame(width: Self.height, height: Self.height)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .barGlass(radius: Self.height / 2)
+            }
         }
-        .buttonStyle(.plain)
-        .barGlass(radius: Self.height / 2)
         .help(L("Ask Oxidive") + (voiceOn ? "\n" + L(VoiceMode.hint(handsFree ? "hands" : "push", tap: VoiceMode.tapKey, off: VoiceMode.offKey)) : ""))
         .accessibilityLabel(L("Ask Oxidive"))
         .frame(width: Self.widest)
-        .padding(Self.margin)
+        .padding(edges, Self.margin)
     }
+
+    /// Clear room on all sides, but not between the hanging bar and the edge.
+    private var edges: Edge.Set { store.notch == nil ? .all : [.horizontal, .bottom] }
 
     @State private var pillHover = false
 
     /// The small pill: state, step and Stop. Click it to bring the bar back.
     /// Hovering shows the last steps under it.
     private var mini: some View {
-        VStack(alignment: .trailing, spacing: 4) {
-            if pillHover && !(store.recorder.isEmpty && store.plan.isEmpty && store.heardText.isEmpty) {
-                VStack(alignment: .leading, spacing: 3) {
-                    if !store.heardText.isEmpty && !hearing {
-                        Text("“\(store.heardText)”").font(.system(size: 11, weight: .medium)).foregroundStyle(.white.opacity(0.9)).lineLimit(3)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .padding(.bottom, store.plan.isEmpty && store.recorder.isEmpty ? 0 : 3)
-                            .accessibilityLabel(L("Heard") + ": " + store.heardText)
-                    }
-                    if !store.plan.isEmpty {
-                        Text(L("Plan")).font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.dim)
-                        ForEach(Array(store.plan.prefix(8).enumerated()), id: \.offset) { _, step in
-                            Text(step).font(.system(size: 11)).foregroundStyle(.white.opacity(0.7)).lineLimit(1)
-                        }
-                        if !store.recorder.isEmpty {
-                            Text(L("Done so far")).font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.dim).padding(.top, 3)
-                        }
-                    }
-                    // Its sentence is above; the pill lists what was done.
-                    ForEach(store.recorder.filter { !["listen", "heard", "local_words"].contains($0.action) }.suffix(5)) { st in
-                        HStack(spacing: 6) {
-                            Image(systemName: st.ok ? "checkmark" : "xmark").font(.system(size: 8, weight: .bold))
-                                .foregroundStyle(st.ok ? Theme.teal : Theme.amber).frame(width: 10)
-                            Text(st.plain)
-                                .font(.system(size: 11)).foregroundStyle(.white.opacity(0.85)).lineLimit(1)
-                        }
-                    }
-                }
-                .padding(.horizontal, 12).padding(.vertical, 8)
-                // The panel is measured with no width proposed: without an
-                // ideal one a sentence that wraps came out a line too short
-                // and pushed the pill out of the panel.
-                .frame(idealWidth: 300, maxWidth: 300, alignment: .leading)
-                .barGlass(radius: 12)
-                .contentShape(Rectangle())
-                .onTapGesture { setCompact(false) }
-                .padding(.horizontal, 12)
-            }
-            miniPill
+        VStack(alignment: store.notch == nil ? .trailing : .center, spacing: 4) {
+            if store.notch == nil { pillSteps }
+            if let notch = store.notch { hangingPill(notch) } else { miniPill }
+            if store.notch != nil { pillSteps }
         }
         .onHover { h in
             pillHover = h
@@ -176,6 +157,73 @@ struct CommandBarView: View {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { relayout() }
         }
         .fixedSize()
+    }
+
+    /// The last steps, while the pointer is on the pill.
+    @ViewBuilder private var pillSteps: some View {
+        if pillHover && !(store.recorder.isEmpty && store.plan.isEmpty && store.heardText.isEmpty) {
+            VStack(alignment: .leading, spacing: 3) {
+                if !store.heardText.isEmpty && !hearing {
+                    Text("“\(store.heardText)”").font(.system(size: 11, weight: .medium)).foregroundStyle(.white.opacity(0.9)).lineLimit(3)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.bottom, store.plan.isEmpty && store.recorder.isEmpty ? 0 : 3)
+                        .accessibilityLabel(L("Heard") + ": " + store.heardText)
+                }
+                if !store.plan.isEmpty {
+                    Text(L("Plan")).font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.dim)
+                    ForEach(Array(store.plan.prefix(8).enumerated()), id: \.offset) { _, step in
+                        Text(step).font(.system(size: 11)).foregroundStyle(.white.opacity(0.7)).lineLimit(1)
+                    }
+                    if !store.recorder.isEmpty {
+                        Text(L("Done so far")).font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.dim).padding(.top, 3)
+                    }
+                }
+                // Its sentence is above; the pill lists what was done.
+                ForEach(store.recorder.filter { !["listen", "heard", "local_words"].contains($0.action) }.suffix(5)) { st in
+                    HStack(spacing: 6) {
+                        Image(systemName: st.ok ? "checkmark" : "xmark").font(.system(size: 8, weight: .bold))
+                            .foregroundStyle(st.ok ? Theme.teal : Theme.amber).frame(width: 10)
+                        Text(st.plain)
+                            .font(.system(size: 11)).foregroundStyle(.white.opacity(0.85)).lineLimit(1)
+                    }
+                }
+            }
+            .padding(.horizontal, 12).padding(.vertical, 8)
+            // The panel is measured with no width proposed: without an
+            // ideal one a sentence that wraps came out a line too short
+            // and pushed the pill out of the panel.
+            .frame(idealWidth: 300, maxWidth: 300, alignment: .leading)
+            .barGlass(radius: 12)
+            .contentShape(Rectangle())
+            .onTapGesture { setCompact(false) }
+            .padding(.horizontal, 12)
+            .padding(.bottom, store.notch == nil ? 0 : 12)
+        }
+    }
+
+    /// The pill round the camera: the mark on its left, the step and Stop on
+    /// its right.
+    private func hangingPill(_ notch: CGSize) -> some View {
+        HStack(spacing: 8) {
+            Button { setCompact(false) } label: {
+                HStack(spacing: 8) {
+                    BarMark(phase: store.phase, voice: store.voice, ok: true, scale: 0.85)
+                    if store.gameActive { gameMark }
+                    Spacer(minLength: 0)
+                    if store.step > 0 { Text("\(store.step)").font(.system(size: 11).monospacedDigit()).foregroundStyle(Theme.dim) }
+                }
+                .frame(maxHeight: .infinity)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(L(store.voice == .notHeard ? "Didn't catch that" : store.status) + "\n" + L("Show the whole bar (Option+Space)"))
+            .accessibilityLabel(L("Show the whole bar"))
+            stopButton(size: 20)
+        }
+        .padding(.leading, 8).padding(.trailing, 8)
+        .frame(width: notch.width + 2 * NotchPlace.pillSide, height: notch.height)
+        .hangs(radius: 11)
+        .padding(.horizontal, 12).padding(.bottom, 12)
     }
 
     private var miniPill: some View {
@@ -210,34 +258,25 @@ struct CommandBarView: View {
     }
 
     private var full: some View {
-        VStack(spacing: 8) {
-            if let note = store.notice, !store.phase.working {
-                HStack(spacing: 8) {
-                    Image(systemName: "info.circle.fill").foregroundStyle(Theme.amber)
-                    Text(note).font(.system(size: 12)).foregroundStyle(.white).lineLimit(3)
-                    Spacer(minLength: 0)
-                    Button { store.notice = nil } label: { Image(systemName: "xmark").font(.system(size: 9, weight: .bold)) }
-                        .buttonStyle(.plain).foregroundStyle(Theme.dim).accessibilityLabel(L("Dismiss note"))
+        Group {
+            if let notch = store.notch {
+                VStack(spacing: 6) { downwards }
+                    .environment(\.inHangingBar, true)
+                    .padding(.top, notch.height + 2).padding([.horizontal, .bottom], 8)
+                    .frame(minWidth: notch.width + 2 * NotchPlace.restSide)
+                    .hangs(radius: 18)
+                    .frame(width: Self.widest)
+            } else {
+                VStack(spacing: 8) {
+                    noticePiece
+                    cardPiece
+                    saidPiece
+                    if Self.showsBar(store) { pill }
                 }
-                .padding(.horizontal, 14).padding(.vertical, 9)
-                .barGlass(radius: 14, edge: Theme.amber.opacity(0.5))
+                .frame(width: Self.widest)
             }
-            if let hold = store.hold {
-                HoldCard(text: L(hold), about: store.holdAbout, request: store.heardText.isEmpty ? store.task : store.heardText, needsYou: store.holdKind == "needs_you", pay: store.holdPay, countdown: HoldCard.seconds(store.holdKind), answer: answer)
-            } else if let r = store.receipt, Self.showsReceipt(store) {
-                ReceiptCard(receipt: r, heard: store.correcting ? "" : store.heardText, undo: undo, details: details, saveRecipe: saveRecipe, correct: store.canCorrect && !store.correcting ? correct : nil, width: Self.cardWidth(store), ask: Self.showsBar(store) ? nil : wake, dismiss: { store.showReceipt = false })
-            }
-            if store.correcting {
-                HeardEditor(heard: store.heardText, adds: store.heardAdds && store.phase.working, relayout: relayout, finish: corrected)
-            } else if let words = store.undoAsk {
-                UndoLine(text: words, width: Self.width(store), undo: undoHeard)
-            } else if showsHeard {
-                HeardLine(text: store.heardText, command: store.heardCommand, leftBehind: store.leftBehind, width: Self.width(store), correct: store.canCorrect ? correct : nil)
-            }
-            if Self.showsBar(store) { pill }
         }
-        .frame(width: Self.widest)
-        .padding(Self.margin)
+        .padding(edges, Self.margin)
         .onAppear { focused = true }
         // The bar under a card comes and goes with the words in it.
         .onChange(of: Self.showsBar(store)) { _, _ in DispatchQueue.main.async { relayout() } }
@@ -253,6 +292,46 @@ struct CommandBarView: View {
                 let quiet = VoiceMeter.shared.lastSpeech < opened && Date().timeIntervalSinceReferenceDate - opened > 2
                 if quiet != noSound { noSound = quiet }
             }
+        }
+    }
+
+    /// Under the camera the bar stands still and the rest opens under it.
+    @ViewBuilder private var downwards: some View {
+        if Self.showsBar(store) { pill }
+        saidPiece
+        cardPiece
+        noticePiece
+    }
+
+    @ViewBuilder private var noticePiece: some View {
+        if let note = store.notice, !store.phase.working {
+            HStack(spacing: 8) {
+                Image(systemName: "info.circle.fill").foregroundStyle(Theme.amber)
+                Text(note).font(.system(size: 12)).foregroundStyle(.white).lineLimit(3)
+                Spacer(minLength: 0)
+                Button { store.notice = nil } label: { Image(systemName: "xmark").font(.system(size: 9, weight: .bold)) }
+                    .buttonStyle(.plain).foregroundStyle(Theme.dim).accessibilityLabel(L("Dismiss note"))
+            }
+            .padding(.horizontal, 14).padding(.vertical, 9)
+            .barGlass(radius: 14, edge: Theme.amber.opacity(0.5))
+        }
+    }
+
+    @ViewBuilder private var cardPiece: some View {
+        if let hold = store.hold {
+            HoldCard(text: L(hold), about: store.holdAbout, request: store.heardText.isEmpty ? store.task : store.heardText, needsYou: store.holdKind == "needs_you", pay: store.holdPay, countdown: HoldCard.seconds(store.holdKind), answer: answer)
+        } else if let r = store.receipt, Self.showsReceipt(store) {
+            ReceiptCard(receipt: r, heard: store.correcting ? "" : store.heardText, undo: undo, details: details, saveRecipe: saveRecipe, correct: store.canCorrect && !store.correcting ? correct : nil, width: Self.cardWidth(store), ask: Self.showsBar(store) ? nil : wake, dismiss: { store.showReceipt = false })
+        }
+    }
+
+    @ViewBuilder private var saidPiece: some View {
+        if store.correcting {
+            HeardEditor(heard: store.heardText, adds: store.heardAdds && store.phase.working, relayout: relayout, finish: corrected)
+        } else if let words = store.undoAsk {
+            UndoLine(text: words, width: Self.width(store), undo: undoHeard)
+        } else if showsHeard {
+            HeardLine(text: store.heardText, command: store.heardCommand, leftBehind: store.leftBehind, width: Self.width(store), correct: store.canCorrect ? correct : nil)
         }
     }
 
@@ -422,7 +501,7 @@ struct CommandBarView: View {
             // A question is up: there is nothing to pause, and the bar stays.
             if store.hold == nil {
                 BarButton(icon: store.phase == .paused ? "play.fill" : "pause.fill", label: L(store.phase == .paused ? "Resume" : "Pause"), action: pauseOrResume)
-                BarButton(icon: "arrow.down.right.and.arrow.up.left", label: L("Shrink to a small pill in the corner"), action: { setCompact(true) })
+                BarButton(icon: "arrow.down.right.and.arrow.up.left", label: L(store.notch == nil ? "Shrink to a small pill in the corner" : "Shrink to a small pill"), action: { setCompact(true) })
             }
         }
         stopButton(size: 26)

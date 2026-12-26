@@ -88,6 +88,9 @@ final class Store: ObservableObject {
     @Published var step = 0
     /// Nothing asks for the user: only the bar's mark is on screen.
     @Published var resting = false
+    /// The bar hangs from a camera housing of this size: what belongs to it
+    /// opens under it. Nil in its usual place.
+    @Published var notch: CGSize?
     /// The user opened the bar to ask: its field shows under a result or a question too.
     @Published var asking = false
     /// The user opened the bar during this task: all its controls show.

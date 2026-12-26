@@ -41,20 +41,75 @@ extension View {
     /// neutral outline where a state has a colour. The tint keeps white text
     /// readable over a white page.
     func barGlass(radius: CGFloat, edge: Color? = nil) -> some View {
+        modifier(BarGlass(radius: radius, edge: edge))
+    }
+
+    /// The black body that hangs from the camera housing.
+    func hangs(radius: CGFloat) -> some View {
+        background { HangShape(radius: radius).fill(.black).shadow(color: .black.opacity(0.35), radius: 8, y: 3) }
+            .background(GeometryReader { g in Color.clear.preference(key: DrawnPieces.self, value: [g.frame(in: .global)]) })
+    }
+}
+
+private struct InHangingBar: EnvironmentKey { static let defaultValue = false }
+
+extension EnvironmentValues {
+    /// Inside the black body: pieces are plain there, not glass of their own,
+    /// whose blur would show the desktop through the black.
+    var inHangingBar: Bool {
+        get { self[InHangingBar.self] }
+        set { self[InHangingBar.self] = newValue }
+    }
+}
+
+private struct BarGlass: ViewModifier {
+    var radius: CGFloat
+    var edge: Color?
+    @Environment(\.inHangingBar) private var hanging
+
+    func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: radius, style: .circular)
         let neutral = LinearGradient(colors: [.white.opacity(0.24), .white.opacity(0.07)], startPoint: .top, endPoint: .bottom)
-        return background {
-            ZStack {
-                shape.fill(Color.black.opacity(0.35)).shadow(color: .black.opacity(0.35), radius: 9, y: 4)
-                Blur(radius: radius)
-                shape.fill(Color(white: 0.07).opacity(0.62))
+        content.background {
+            if hanging {
+                shape.fill(Color.white.opacity(0.09))
+            } else {
+                ZStack {
+                    shape.fill(Color.black.opacity(0.35)).shadow(color: .black.opacity(0.35), radius: 9, y: 4)
+                    Blur(radius: radius)
+                    shape.fill(Color(white: 0.07).opacity(0.62))
+                }
             }
         }
         .overlay {
-            shape.strokeBorder(edge.map { AnyShapeStyle($0.opacity(0.7)) } ?? AnyShapeStyle(neutral), lineWidth: edge == nil ? 0.75 : 1)
-                .allowsHitTesting(false)
+            if !hanging || edge != nil {
+                shape.strokeBorder(edge.map { AnyShapeStyle($0.opacity(0.7)) } ?? AnyShapeStyle(neutral), lineWidth: edge == nil ? 0.75 : 1)
+                    .allowsHitTesting(false)
+            }
         }
         .background(GeometryReader { g in Color.clear.preference(key: DrawnPieces.self, value: [g.frame(in: .global)]) })
+    }
+}
+
+/// Flat at the edge of the screen, into which it curves on both sides, and
+/// round below.
+struct HangShape: Shape {
+    var radius: CGFloat
+    static let ear: CGFloat = 7
+
+    func path(in r: CGRect) -> Path {
+        let e = Self.ear, c = min(radius, r.height / 2)
+        var p = Path()
+        p.move(to: CGPoint(x: r.minX - e, y: r.minY))
+        p.addQuadCurve(to: CGPoint(x: r.minX, y: r.minY + e), control: CGPoint(x: r.minX, y: r.minY))
+        p.addLine(to: CGPoint(x: r.minX, y: r.maxY - c))
+        p.addArc(tangent1End: CGPoint(x: r.minX, y: r.maxY), tangent2End: CGPoint(x: r.minX + c, y: r.maxY), radius: c)
+        p.addLine(to: CGPoint(x: r.maxX - c, y: r.maxY))
+        p.addArc(tangent1End: CGPoint(x: r.maxX, y: r.maxY), tangent2End: CGPoint(x: r.maxX, y: r.maxY - c), radius: c)
+        p.addLine(to: CGPoint(x: r.maxX, y: r.minY + e))
+        p.addQuadCurve(to: CGPoint(x: r.maxX + e, y: r.minY), control: CGPoint(x: r.maxX, y: r.minY))
+        p.closeSubpath()
+        return p
     }
 }
 

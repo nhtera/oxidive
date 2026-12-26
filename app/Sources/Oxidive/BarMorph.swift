@@ -1,0 +1,120 @@
+import AppKit
+import QuartzCore
+
+/// The dark shape that carries the bar from one size and place to the next.
+/// The bar's own window cannot be resized for every picture without laying
+/// out its content each time, so it stands at its new place at once, unseen,
+/// while this shape moves there, and then comes up over it.
+final class BarMorph {
+    /// Until the shape has arrived and the bar has come up over it.
+    static let time: TimeInterval = 0.42
+
+    private var panel: NSPanel?
+    private let shape = CALayer()
+    private var turn = 0
+    private(set) var running = false
+
+    /// A hanging bar goes on above the edge of the screen: its upper corners
+    /// are never seen.
+    static func outline(_ r: NSRect, hung: Bool) -> (rect: NSRect, radius: CGFloat) {
+        guard hung else { return (r, r.height <= 40 ? r.height / 2 : 16) }
+        return (NSRect(x: r.minX, y: r.minY, width: r.width, height: r.height + 24), r.height <= 40 ? 11 : 18)
+    }
+
+    /// Where the shape is seen now, on the screen, while it moves.
+    var at: NSRect? {
+        guard running, let panel else { return nil }
+        let l = shape.presentation() ?? shape
+        return l.frame.offsetBy(dx: panel.frame.minX, dy: panel.frame.minY)
+    }
+
+    /// Put the shape where the bar is drawn, under the bar. While one is still
+    /// moving it stays where it is.
+    func hold(at r: NSRect, hung: Bool, under bar: NSWindow, on screen: NSScreen) {
+        turn += 1
+        let p = panel ?? make()
+        panel = p
+        if !running {
+            p.setFrame(screen.frame, display: false)
+            let o = Self.outline(r, hung: hung)
+            still {
+                shape.removeAllAnimations()
+                shape.frame = o.rect.offsetBy(dx: -screen.frame.minX, dy: -screen.frame.minY)
+                shape.cornerRadius = o.radius
+                shape.backgroundColor = Self.colour(hung)
+            }
+        }
+        running = true
+        p.level = bar.level
+        p.order(.below, relativeTo: bar.windowNumber)
+    }
+
+    /// Move on to where the bar is drawn now, then go.
+    func run(to r: NSRect, hung: Bool) {
+        guard running, let panel else { return }
+        let o = Self.outline(r, hung: hung)
+        let rect = o.rect.offsetBy(dx: -panel.frame.minX, dy: -panel.frame.minY)
+        let now = shape.presentation() ?? shape
+        let from = (position: now.position, bounds: now.bounds, radius: now.cornerRadius)
+        still {
+            shape.frame = rect
+            shape.cornerRadius = o.radius
+            shape.backgroundColor = Self.colour(hung)
+        }
+        spring("position", from: NSValue(point: from.position))
+        spring("bounds", from: NSValue(rect: from.bounds))
+        spring("cornerRadius", from: from.radius)
+        turn += 1
+        let mine = turn
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.time) { [weak self] in
+            guard let self, self.turn == mine else { return }
+            self.cancel()
+        }
+    }
+
+    func cancel() {
+        turn += 1
+        running = false
+        panel?.orderOut(nil)
+    }
+
+    private func spring(_ key: String, from: Any) {
+        let a = CASpringAnimation(perceptualDuration: 0.34, bounce: 0.12)
+        a.keyPath = key
+        a.fromValue = from
+        a.duration = a.settlingDuration
+        shape.add(a, forKey: key)
+    }
+
+    private func still(_ change: () -> Void) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        change()
+        CATransaction.commit()
+    }
+
+    /// Black, to be one with the camera, or the tint of the bar's glass.
+    private static func colour(_ hung: Bool) -> CGColor {
+        hung ? CGColor(gray: 0, alpha: 1) : CGColor(gray: 0.09, alpha: 0.9)
+    }
+
+    private func make() -> NSPanel {
+        let p = BarPanel(contentRect: .zero, styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
+        p.isFloatingPanel = true
+        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        p.isOpaque = false
+        p.backgroundColor = .clear
+        p.hasShadow = false
+        p.hidesOnDeactivate = false
+        p.isReleasedWhenClosed = false
+        // Never in the way of a click, and never in a picture for the model.
+        p.ignoresMouseEvents = true
+        PhoneHand.Own.passesThrough(p)
+        p.sharingType = Windows.sharing
+        let v = NSView()
+        v.wantsLayer = true
+        p.contentView = v
+        v.layer?.addSublayer(shape)
+        return p
+    }
+}
