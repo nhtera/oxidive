@@ -95,6 +95,17 @@ final class NotchPlaceTests: XCTestCase {
         XCTAssertEqual(BarMorph.outline(NSRect(x: 0, y: 0, width: 38, height: 38), hung: false).radius, 19)
     }
 
+    /// A bar that comes up before the shape reaches all of it has a grey rim.
+    func testTheBarWaitsForAllOfTheShape() {
+        let bar = NSRect(x: 100, y: 100, width: 388, height: 81)
+        XCTAssertTrue(BarMorph.covers(bar.insetBy(dx: -3, dy: -3), bar))
+        XCTAssertTrue(BarMorph.covers(bar.insetBy(dx: 0.5, dy: 0.5), bar))
+        XCTAssertFalse(BarMorph.covers(bar.insetBy(dx: 2, dy: 0), bar))
+        XCTAssertFalse(BarMorph.covers(bar.insetBy(dx: 0, dy: 2), bar))
+        XCTAssertFalse(BarMorph.covers(NSRect(x: 158, y: 119, width: 272, height: 63), bar))
+        XCTAssertTrue(BarMorph().covers(bar), "nothing moves: nothing to wait for")
+    }
+
     /// The content changes a moment before the window does.
     func testTheHangingBarStaysAtTheEdgeInAWindowOfAnotherSize() {
         for height: CGFloat in [30, 100, 300] {

@@ -18,7 +18,7 @@ final class ShapePanel: NSPanel {
 /// while this shape moves there, and then comes up over it.
 final class BarMorph {
     /// Until the shape has arrived and the bar has come up over it.
-    static let time: TimeInterval = 0.42
+    static let time: TimeInterval = 0.52
 
     private var panel: NSPanel?
     private let shape = CALayer()
@@ -61,9 +61,22 @@ final class BarMorph {
         p.order(.below, relativeTo: bar.windowNumber)
     }
 
-    /// Move on to where the bar is drawn now, then go.
+    /// The shape reaches all of the bar: one that comes up now has no rim
+    /// around it.
+    func covers(_ bar: NSRect) -> Bool {
+        at.map { Self.covers($0, bar) } ?? true
+    }
+
+    /// Less than a point is not seen.
+    static func covers(_ shape: NSRect, _ bar: NSRect) -> Bool {
+        shape.insetBy(dx: -0.75, dy: -0.75).contains(bar)
+    }
+
+    /// Move on to where the bar is drawn now, then go. Growing on the spot is
+    /// quicker than going somewhere else: the bar waits for it.
     func run(to r: NSRect, hung: Bool) {
         guard running, let panel else { return }
+        let grows = at.map { $0.intersects(r) && !Self.covers($0, r) } ?? false
         let o = Self.outline(r, hung: hung)
         let rect = o.rect.offsetBy(dx: -panel.frame.minX, dy: -panel.frame.minY)
         let now = shape.presentation() ?? shape
@@ -74,9 +87,9 @@ final class BarMorph {
             shape.frame = rect
             shape.cornerRadius = o.radius
             shape.backgroundColor = Self.colour(hung)
-            spring("position", from: NSValue(point: from.position))
-            spring("bounds", from: NSValue(rect: from.bounds))
-            spring("cornerRadius", from: from.radius)
+            spring("position", from: NSValue(point: from.position), time: grows ? 0.26 : 0.34)
+            spring("bounds", from: NSValue(rect: from.bounds), time: grows ? 0.26 : 0.34)
+            spring("cornerRadius", from: from.radius, time: grows ? 0.26 : 0.34)
         }
         turn += 1
         let mine = turn
@@ -99,8 +112,8 @@ final class BarMorph {
         }
     }
 
-    private func spring(_ key: String, from: Any) {
-        let a = CASpringAnimation(perceptualDuration: 0.34, bounce: 0.12)
+    private func spring(_ key: String, from: Any, time: TimeInterval) {
+        let a = CASpringAnimation(perceptualDuration: time, bounce: 0.12)
         a.keyPath = key
         a.fromValue = from
         a.duration = a.settlingDuration

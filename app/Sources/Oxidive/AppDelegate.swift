@@ -1077,21 +1077,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.016) { [weak self] in self?.land(turn, before, tries: tries - 1) }
             return
         }
-        var wait: TimeInterval = 0
         if morph.running, measured != before, let to = drawnFrame() {
-            // While the shape still grows, a bar half in sight is a grey rim
-            // around it.
-            let grows = morph.at.map { !$0.insetBy(dx: -8, dy: -8).contains(to) } ?? false
             morph.run(to: to, hung: store.notch != nil)
-            wait = grows ? 0.18 : 0.1
+            rise(turn, over: to, after: 0.1, latest: ProcessInfo.processInfo.systemUptime + 0.32)
         } else {
             morph.cancel()
+            rise(turn, over: nil, after: 0, latest: 0)
         }
+    }
+
+    /// Bring the bar back into sight over the shape. While the shape still
+    /// grows, a bar half in sight is a grey rim around it: it waits until the
+    /// shape has reached all of it, but never past `latest`.
+    private func rise(_ turn: Int, over to: NSRect?, after wait: TimeInterval, latest: TimeInterval) {
         DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
             guard let self, turn == self.shapes else { return }
+            if let to, !self.morph.covers(to), ProcessInfo.processInfo.systemUptime < latest {
+                return self.rise(turn, over: to, after: 0.008, latest: latest)
+            }
             if QuestionGuard.shared.isUp { QuestionGuard.shared.show(at: ProcessInfo.processInfo.systemUptime) }
             NSAnimationContext.runAnimationGroup { c in
-                c.duration = 0.18
+                c.duration = 0.15
                 self.bar.animator().alphaValue = 1
             }
         }
@@ -1490,6 +1496,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 store.compact = false
                 store.widened = false
             }
+        } else if !p.working && store.phase.working && store.notch != nil {
+            // An open bar grows to its result in the same movement. This runs
+            // just before the phase changes.
+            reshape {}
         }
         if p == .done {
             // The pill returns to idle; the receipt card stays until dismissed
