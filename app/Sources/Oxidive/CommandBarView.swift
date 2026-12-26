@@ -14,7 +14,11 @@ struct CommandBarView: View {
 
     /// How wide the bar is drawn. Fixed steps, so it stands still while words
     /// arrive. The panel keeps the widest size, so nothing jumps.
-    static func width(_ s: Store) -> CGFloat { atCamera(s, asked(s)) }
+    static func width(_ s: Store) -> CGFloat {
+        let w = atCamera(s, asked(s))
+        // One block with the heard sentence under it.
+        return s.notch != nil && showsHeard(s) && s.heardText.count + (s.heardCommand?.count ?? 0) > 28 ? max(w, 320) : w
+    }
 
     /// Under the camera the bar lies over the app's own title and tabs, where
     /// the usual place has only the page: every step is smaller there.
@@ -25,13 +29,18 @@ struct CommandBarView: View {
 
     private static func asked(_ s: Store) -> CGFloat {
         if s.resting { return height }
+        if s.notch != nil && showsNotice(s) { return widest }
         if hearing(s) { return s.heard.isEmpty && s.heardText.isEmpty ? (s.buttonTalk ? 360 : short) : widest }
         // One block with the result over it.
         if showsReceipt(s) { return cardStep(s) }
         if s.voice == .notHeard { return short }
         if s.phase.working { return expanded(s) ? widest : short }
-        return asksWide(s) ? widest : short
+        return asksWide(s) ? widest : hung(s)
     }
+
+    /// The hint of the empty box, or a short result with its buttons, is cut in
+    /// the shortest step under the camera.
+    private static func hung(_ s: Store) -> CGFloat { s.notch == nil ? short : 360 }
 
     /// The result card, and the bar under it: short while both its lines are.
     static func cardWidth(_ s: Store) -> CGFloat { atCamera(s, cardStep(s)) }
@@ -39,7 +48,7 @@ struct CommandBarView: View {
     private static func cardStep(_ s: Store) -> CGFloat {
         // The heard sentence open for typing has the whole width.
         if s.correcting || asksWide(s) { return widest }
-        return (s.receipt?.summary.count ?? 0) <= 24 && s.heardText.count <= 26 ? short : widest
+        return (s.receipt?.summary.count ?? 0) <= 24 && s.heardText.count <= 26 ? hung(s) : widest
     }
 
     /// The request needs the room: a long draft, or something beside it.
@@ -367,7 +376,7 @@ struct CommandBarView: View {
     }
 
     @ViewBuilder private var noticePiece: some View {
-        if let note = store.notice, !store.phase.working {
+        if let note = store.notice, Self.showsNotice(store) {
             HStack(spacing: 8) {
                 Image(systemName: "info.circle.fill").foregroundStyle(Theme.amber)
                 Text(note).font(.system(size: 12)).foregroundStyle(.white).lineLimit(3)
@@ -376,6 +385,7 @@ struct CommandBarView: View {
                     .buttonStyle(.plain).foregroundStyle(Theme.dim).accessibilityLabel(L("Dismiss note"))
             }
             .padding(.horizontal, 14).padding(.vertical, 9)
+            .frame(width: store.notch == nil ? nil : Self.width(store))
             .barGlass(radius: 14, edge: Theme.amber.opacity(0.5))
         }
     }
@@ -391,19 +401,22 @@ struct CommandBarView: View {
     @ViewBuilder private var saidPiece: some View {
         if store.correcting {
             HeardEditor(heard: store.heardText, adds: store.heardAdds && store.phase.working, relayout: relayout, finish: corrected)
+                .frame(width: store.notch == nil ? nil : Self.width(store))
         } else if let words = store.undoAsk {
             UndoLine(text: words, width: Self.width(store), undo: undoHeard)
-        } else if showsHeard {
+        } else if Self.showsHeard(store) {
             HeardLine(text: store.heardText, command: store.heardCommand, leftBehind: store.leftBehind, width: Self.width(store), correct: store.canCorrect ? correct : nil)
         }
     }
 
     /// What was heard stays over the bar while the task runs. The receipt
     /// carries it afterwards.
-    private var showsHeard: Bool {
-        guard !store.heardText.isEmpty, !hearing, store.hold == nil else { return false }
-        return store.phase.working || (store.phase == .done && !(store.showReceipt && store.receipt != nil))
+    private static func showsHeard(_ s: Store) -> Bool {
+        guard !s.heardText.isEmpty, !hearing(s), s.hold == nil else { return false }
+        return s.phase.working || (s.phase == .done && !(s.showReceipt && s.receipt != nil))
     }
+
+    private static func showsNotice(_ s: Store) -> Bool { s.notice != nil && !s.phase.working }
 
     private func cycleMode() {
         let all = Store.Mode.allCases
@@ -450,7 +463,8 @@ struct CommandBarView: View {
         .padding(.leading, 11).padding(.trailing, 9)
         .frame(width: Self.width(store), height: store.notch == nil ? Self.height : 32)
         .barGlass(radius: Self.height / 2, edge: edge)
-        .overlay { if hearing && store.voice != .recognising { VoiceEdge().transition(.opacity) } }
+        // Under the camera it would touch the camera; the mark and the wave say it.
+        .overlay { if hearing && store.voice != .recognising && store.notch == nil { VoiceEdge().transition(.opacity) } }
         .animation(.easeOut(duration: 0.16), value: store.voice)
         .animation(.easeOut(duration: 0.16), value: store.phase)
         .animation(.easeOut(duration: 0.16), value: Self.width(store))
@@ -550,7 +564,7 @@ struct CommandBarView: View {
                 .animation(.easeOut(duration: 0.15), value: store.status)
             // Words typed here reach the model with the next look;
             // stop, pause, resume, go and cancel act at once.
-            TextField("", text: $store.draft, prompt: hint(store.heardText.isEmpty && store.hold == nil ? store.task : L("Add to the task")))
+            TextField("", text: $store.draft, prompt: hint(store.heardText.isEmpty && store.hold == nil && store.notch == nil ? store.task : L("Add to the task")))
                 .textFieldStyle(.plain)
                 .font(.system(size: 11))
                 .foregroundStyle(.white.opacity(0.85))
@@ -596,7 +610,7 @@ struct CommandBarView: View {
         }
         TextField("", text: $store.draft)
             .textFieldStyle(.plain)
-            .font(.system(size: 14))
+            .font(.system(size: store.notch == nil ? 14 : 13))
             .foregroundStyle(.white)
             .focused($focused)
             .onAppear { if store.asking { focused = true } }
@@ -611,7 +625,7 @@ struct CommandBarView: View {
             // the field, AppKit draws the prompt in its dark grey.
             .background(alignment: .leading) {
                 if store.draft.isEmpty {
-                    Text(askHint).font(.system(size: 14)).foregroundStyle(.white.opacity(0.6)).lineLimit(1)
+                    Text(askHint).font(.system(size: store.notch == nil ? 14 : 13)).foregroundStyle(.white.opacity(0.6)).lineLimit(1)
                         .allowsHitTesting(false).accessibilityHidden(true)
                 }
             }
@@ -685,6 +699,7 @@ struct HeardLine: View {
     /// Nil when there is nothing left to correct.
     var correct: (() -> Void)?
     @State private var hover = false
+    @Environment(\.inHangingBar) private var hanging
 
     var body: some View {
         Button { correct?() } label: {
@@ -704,6 +719,8 @@ struct HeardLine: View {
             }
             .font(.system(size: 12))
             .padding(.horizontal, 12).padding(.vertical, 5)
+            // Under the camera it wraps: the row over it is just as wide.
+            .frame(width: hanging ? width : nil, alignment: .leading)
             .frame(minWidth: width, alignment: .leading)
             .barGlass(radius: 13)
             .contentShape(Rectangle())
@@ -779,6 +796,7 @@ struct HeardEditor: View {
     var finish: (String?) -> Void
     @State private var text: String
     @FocusState private var focused: Bool
+    @Environment(\.inHangingBar) private var hanging
 
     init(heard: String, adds: Bool = false, relayout: @escaping () -> Void = {}, finish: @escaping (String?) -> Void) {
         self.heard = heard
@@ -795,7 +813,7 @@ struct HeardEditor: View {
             HStack(alignment: .center, spacing: 8) {
                 Image(systemName: "pencil").font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.teal)
                 TextField("", text: $text, axis: .vertical)
-                    .textFieldStyle(.plain).font(.system(size: 14)).foregroundStyle(.white)
+                    .textFieldStyle(.plain).font(.system(size: hanging ? 13 : 14)).foregroundStyle(.white)
                     .lineLimit(1...4)
                     .focused($focused)
                     .onSubmit { if !empty { finish(text) } }
@@ -974,6 +992,7 @@ struct ReceiptCard: View {
     /// Bring the bar back under the result. Nil while it is there.
     var ask: (() -> Void)?
     var dismiss: () -> Void
+    @Environment(\.inHangingBar) private var hanging
     var body: some View {
         HStack(spacing: 10) {
             Image(systemName: receipt.outcome == "done" ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
@@ -987,7 +1006,7 @@ struct ReceiptCard: View {
                 if !heard.isEmpty {
                     Button { correct?() } label: {
                         HStack(spacing: 5) {
-                            Text("“\(heard)”").foregroundStyle(.white.opacity(0.75)).lineLimit(2).multilineTextAlignment(.leading)
+                            Text("“\(heard)”").foregroundStyle(.white.opacity(0.75)).lineLimit(hanging ? 1 : 2).multilineTextAlignment(.leading)
                             if correct != nil { Image(systemName: "pencil").fontWeight(.semibold).foregroundStyle(.white.opacity(0.6)) }
                         }
                         .font(.system(size: 11)).contentShape(Rectangle())
