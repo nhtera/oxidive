@@ -540,9 +540,11 @@ struct CommandBarView: View {
                 .foregroundStyle(.white.opacity(0.85))
                 .onSubmit(send)
                 .focused($focused)
-                .onChange(of: store.hold) { _, h in if h != nil { focused = true } }
+                // Only for a question that waits for words: the box takes the
+                // keyboard with it, and the user may be typing somewhere else.
+                .onChange(of: store.hold) { _, h in if h != nil && store.holdKind == "needs_you" { focused = true } }
                 // The short bar has no box: a question brings a new one.
-                .onAppear { if store.hold != nil { focused = true } }
+                .onAppear { if store.hold != nil && store.holdKind == "needs_you" { focused = true } }
                 .accessibilityLabel(L("Add to the task"))
         }
         Spacer(minLength: 4)

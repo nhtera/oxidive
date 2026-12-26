@@ -93,6 +93,9 @@ final class BarMorph {
         a.keyPath = key
         a.fromValue = from
         a.duration = a.settlingDuration
+        // A picture drawn before the movement has begun shows its start, not
+        // the end place the layer already has.
+        a.fillMode = .backwards
         shape.add(a, forKey: key)
     }
 

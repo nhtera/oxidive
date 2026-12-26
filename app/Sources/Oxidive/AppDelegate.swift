@@ -477,13 +477,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
         // A question always opens the whole bar; so does the end of a task.
-        store.$hold.removeDuplicates().sink { [weak self] h in if h != nil { self?.setCompact(false) } }.store(in: &subs)
-        // At the camera a question also goes in one movement: its window gets
-        // small a frame after its content does, and the bar would drop for
-        // that frame. This runs just before the question is taken away.
+        // This runs just before the question comes or goes. At the camera both
+        // go in one movement too: the window gets its size a frame after the
+        // content does, and the bar would drop or jump for that frame.
         store.$hold.removeDuplicates().sink { [weak self] h in
-            guard let self, h == nil, self.store.hold != nil, self.store.notch != nil else { return }
-            self.reshape {}
+            guard let self else { return }
+            if h != nil && self.store.compact {
+                self.setCompact(false)
+            } else if (h == nil) != (self.store.hold == nil), self.store.notch != nil {
+                self.reshape {}
+            }
         }.store(in: &subs)
         NotificationCenter.default.addObserver(forName: NSWindow.didResizeNotification, object: bar, queue: .main) { [weak self] _ in self?.sendOwnRects() }
 
