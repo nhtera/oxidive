@@ -284,6 +284,83 @@ private final class VoiceRingView: VoiceDrawn {
     }
 }
 
+/// The line under the camera while there is no room for the mark: grey at
+/// rest, in the colour of the state during a task, and moving while it works.
+struct NotchLine: View {
+    var color: Color
+    var moving: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        Group {
+            if moving && !reduceMotion {
+                RunningLine(color: color)
+            } else {
+                Capsule().fill(color)
+            }
+        }
+        .frame(width: 54, height: 2.5)
+    }
+}
+
+private struct RunningLine: NSViewRepresentable {
+    var color: Color
+    func makeNSView(context: Context) -> RunningLineView { RunningLineView() }
+    func updateNSView(_ v: RunningLineView, context: Context) { v.tint(NSColor(color)) }
+}
+
+/// Moved by the window server too.
+private final class RunningLineView: NSView {
+    private let run = CALayer()
+
+    init() {
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.masksToBounds = true
+        layer?.addSublayer(run)
+    }
+
+    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    func tint(_ c: NSColor) {
+        layer?.backgroundColor = c.withAlphaComponent(0.3).cgColor
+        run.backgroundColor = c.cgColor
+    }
+
+    override func layout() {
+        super.layout()
+        layer?.cornerRadius = bounds.height / 2
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        run.cornerRadius = bounds.height / 2
+        run.bounds = CGRect(x: 0, y: 0, width: bounds.width * 0.4, height: bounds.height)
+        run.position = CGPoint(x: bounds.midX, y: bounds.midY)
+        CATransaction.commit()
+        go()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        go()
+    }
+
+    private func go() {
+        run.removeAnimation(forKey: "run")
+        guard window != nil, bounds.width > 0 else { return }
+        let a = CABasicAnimation(keyPath: "position.x")
+        a.fromValue = bounds.width * 0.2
+        a.toValue = bounds.width * 0.8
+        a.duration = 0.8
+        a.autoreverses = true
+        a.repeatCount = .infinity
+        a.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        a.isRemovedOnCompletion = false
+        run.add(a, forKey: "run")
+    }
+}
+
 /// Turned by the window server: the app does nothing while it runs.
 private final class TurnRingView: NSView {
     private let holder = CALayer()

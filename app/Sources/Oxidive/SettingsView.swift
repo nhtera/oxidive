@@ -265,7 +265,7 @@ struct SettingsView: View {
                     if notchOffered {
                         Toggle(L("Show the bar at the notch"), isOn: $barAtNotch)
                             .onChange(of: barAtNotch) { _, _ in NotificationCenter.default.post(name: NotchPlace.changed, object: nil) }
-                        Text(L("It sits around the camera and opens downwards. On a screen without a notch the bar keeps its usual place."))
+                        Text(L("It sits around the camera and opens downwards. Where menus or icons are close, it is only as wide as the camera. On a screen without a notch the bar keeps its usual place."))
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     Picker(L("Game mode: react to real-time games on the Mac itself (holds keys, presses as things arrive)"), selection: Binding(get: { gameChoice }, set: { GameChoice(rawValue: $0).map(GameChoice.set) })) {

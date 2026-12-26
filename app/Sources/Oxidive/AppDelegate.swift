@@ -152,6 +152,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             setCompact: { [weak self] in self?.userSetCompact($0) },
             wake: { [weak self] in self?.showBar(focus: true) },
             peek: { [weak self] in self?.peek($0) },
+            widen: { [weak self] in self?.widen($0) },
             relayout: { [weak self] in self?.resizeBar() },
             drawn: { [weak self] in
                 self?.pieces = $0
@@ -468,7 +469,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         for name in [NSWorkspace.activeSpaceDidChangeNotification, NSWorkspace.didActivateApplicationNotification] {
             NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 self?.tuck()
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { self?.tuck() }
+                self?.lookBeside()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+                    self?.tuck()
+                    self?.lookBeside()
+                }
             }
         }
         // A question always opens the whole bar; so does the end of a task.
@@ -819,7 +824,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// task clicks beside it.
     private func atCamera() -> (screen: NSScreen, notch: CGSize)? {
         guard NotchPlace.on, let screen = barScreen(), let notch = NotchPlace.notch(screen) else { return nil }
-        if store.compact && store.phase.working, let room, NotchPlace.pill(screen: screen.frame, notch: notch).intersects(room) { return nil }
+        if store.compact && store.phase.working, let room {
+            let narrow = !store.widened && NotchPlace.tight(store.beside, NotchPlace.pillSide)
+            if NotchPlace.pill(screen: screen.frame, notch: notch, narrow: narrow).intersects(room) { return nil }
+        }
         return (screen, notch)
     }
 
@@ -831,6 +839,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         bar.isMovableByWindowBackground = notch == nil
         guard store.notch != notch else { return false }
         store.notch = notch
+        besideTimer?.invalidate()
+        besideTimer = nil
+        if notch != nil {
+            // Icons come and go without a word from macOS.
+            let t = Timer(timeInterval: 5, repeats: true) { [weak self] _ in self?.lookBeside() }
+            t.tolerance = 2
+            RunLoop.main.add(t, forMode: .common)
+            besideTimer = t
+            DispatchQueue.main.async { [weak self] in self?.lookBeside() }
+        }
         return true
     }
 
@@ -934,7 +952,55 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let on = on && store.phase.working
         guard on != store.compact else { return }
         needsPlace = !on
-        reshape { store.compact = on }
+        widenWork?.cancel()
+        reshape {
+            store.compact = on
+            store.widened = false
+        }
+    }
+
+    // MARK: menus and icons beside the camera
+
+    private var besideTimer: Timer?
+    private var besideBusy = false
+    private let besideQueue = DispatchQueue(label: "oxidive.beside", qos: .utility)
+
+    /// How much room the menu bar leaves beside the camera now.
+    private func lookBeside() {
+        guard !besideBusy, bar.isVisible, store.notch != nil, let at = atCamera(), let top = NSScreen.screens.first?.frame.height else { return }
+        besideBusy = true
+        let f = at.screen.frame, front = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let screen = CGRect(x: f.minX, y: top - f.maxY, width: f.width, height: f.height)
+        besideQueue.async { [weak self] in
+            let room = NotchPlace.beside(screen: screen, notch: at.notch, items: NotchPlace.items(front: front))
+            DispatchQueue.main.async {
+                self?.besideBusy = false
+                self?.setBeside(room)
+            }
+        }
+    }
+
+    private func setBeside(_ room: CGFloat) {
+        guard store.beside != room else { return }
+        let was = store.beside
+        let flips = [(store.resting, NotchPlace.restSide), (store.compact && store.phase.working && !store.widened, NotchPlace.pillSide)]
+            .contains { $0.0 && NotchPlace.tight(was, $0.1) != NotchPlace.tight(room, $0.1) }
+        if flips { reshape { store.beside = room } } else { store.beside = room }
+    }
+
+    private var widenWork: DispatchWorkItem?
+
+    /// The narrow pill shows Stop while the pointer is on it.
+    private func widen(_ on: Bool) {
+        widenWork?.cancel()
+        widenWork = nil
+        guard on ? store.narrow : store.widened else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.store.compact, self.store.phase.working, self.store.widened != on else { return }
+            self.reshape { self.store.widened = on }
+        }
+        widenWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + NotchPlace.dwell, execute: work)
     }
 
     // MARK: from one shape to the next
@@ -1367,7 +1433,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         if !p.working && store.compact {
             needsPlace = true
-            reshape { store.compact = false }
+            reshape {
+                store.compact = false
+                store.widened = false
+            }
         }
         if p == .done {
             // The pill returns to idle; the receipt card stays until dismissed

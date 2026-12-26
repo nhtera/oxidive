@@ -91,6 +91,18 @@ final class Store: ObservableObject {
     /// The bar hangs from a camera housing of this size: what belongs to it
     /// opens under it. Nil in its usual place.
     @Published var notch: CGSize?
+    /// Room between the camera and the nearest menu or status icon.
+    @Published var beside: CGFloat = .infinity
+    /// The pointer rests on the narrow pill: it shows Stop, over the icons.
+    @Published var widened = false
+
+    /// The mark or the pill would cover a menu or an icon: it is only as wide
+    /// as the camera, with a line under it.
+    var narrow: Bool {
+        guard notch != nil else { return false }
+        if compact && phase.working { return hold == nil && !widened && NotchPlace.tight(beside, NotchPlace.pillSide) }
+        return resting && NotchPlace.tight(beside, NotchPlace.restSide)
+    }
     /// The user opened the bar to ask: its field shows under a result or a question too.
     @Published var asking = false
     /// The user opened the bar during this task: all its controls show.

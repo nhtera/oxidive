@@ -74,6 +74,8 @@ struct CommandBarView: View {
     var wake: () -> Void = {}
     /// The pointer came to the mark at the camera, or left it.
     var peek: (Bool) -> Void = { _ in }
+    /// The pointer came to the narrow pill at the camera, or left it.
+    var widen: (Bool) -> Void = { _ in }
     var relayout: () -> Void = {}
     /// Where its pieces are now: the core must not click there.
     var drawn: ([CGRect]) -> Void = { _ in }
@@ -119,16 +121,20 @@ struct CommandBarView: View {
         Group {
             if let notch = store.notch {
                 Button(action: wake) {
-                    BarMark(phase: .idle, voice: .off, ok: true)
-                        .padding(.trailing, 6)
-                        .frame(width: notch.width + 2 * NotchPlace.restSide, height: notch.height, alignment: .trailing)
-                        .contentShape(Rectangle())
+                    if store.narrow {
+                        line(notch, Color(white: 0.6), moving: false)
+                    } else {
+                        BarMark(phase: .idle, voice: .off, ok: true)
+                            .padding(.trailing, 6)
+                            .frame(width: notch.width + 2 * NotchPlace.restSide, height: notch.height, alignment: .trailing)
+                            .contentShape(Rectangle())
+                    }
                 }
                 .buttonStyle(.plain)
                 .padding(.bottom, swollen ? 4 : 0)
                 .hangs(radius: 11)
                 // It grows into its own margin: the panel keeps its size.
-                .padding(.bottom, swollen ? -4 : 0)
+                .padding(.bottom, (swollen ? -4 : 0) - (store.narrow ? NotchPlace.lip : 0))
                 .animation(NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? nil : .spring(duration: 0.2, bounce: 0.2), value: swollen)
                 .onHover { swollen = $0; peek($0) }
                 .onDisappear { swollen = false }
@@ -148,6 +154,14 @@ struct CommandBarView: View {
         .padding(edges, Self.margin)
     }
 
+    /// The shape with no room beside the camera.
+    private func line(_ notch: CGSize, _ color: Color, moving: Bool) -> some View {
+        NotchLine(color: color, moving: moving)
+            .padding(.bottom, 2)
+            .frame(width: notch.width, height: notch.height + NotchPlace.lip, alignment: .bottom)
+            .contentShape(Rectangle())
+    }
+
     /// Clear room on all sides, but not between the hanging bar and the edge.
     private var edges: Edge.Set { store.notch == nil ? .all : [.horizontal, .bottom] }
 
@@ -158,14 +172,28 @@ struct CommandBarView: View {
     private var mini: some View {
         VStack(alignment: store.notch == nil ? .trailing : .center, spacing: 4) {
             if store.notch == nil { pillSteps }
-            if let notch = store.notch { hangingPill(notch) } else { miniPill }
+            if let notch = store.notch {
+                if store.narrow { narrowPill(notch) } else { hangingPill(notch) }
+            } else {
+                miniPill
+            }
             if store.notch != nil { pillSteps }
         }
         .onHover { h in
-            pillHover = h
+            widen(h)
+            // First the pill itself: the steps come once it is wide.
+            pillHover = h && !store.narrow
             // Once SwiftUI has laid the list out, fit the panel to it.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { relayout() }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { relayout() }
+        }
+        .onChange(of: store.widened) { _, wide in
+            guard wide else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                guard store.widened else { return }
+                pillHover = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { relayout() }
+            }
         }
         .fixedSize()
     }
@@ -210,6 +238,20 @@ struct CommandBarView: View {
             .padding(.horizontal, 12)
             .padding(.bottom, store.notch == nil ? 0 : 12)
         }
+    }
+
+    /// The pill where icons are close to the camera. The pointer on it brings
+    /// Stop; a click opens the bar, which has Stop too.
+    private func narrowPill(_ notch: CGSize) -> some View {
+        Button { setCompact(false) } label: {
+            line(notch, store.voice == .notHeard ? Theme.amber : Theme.color(store.phase), moving: store.phase != .paused)
+        }
+        .buttonStyle(.plain)
+        .help(L(store.voice == .notHeard ? "Didn't catch that" : store.status) + "\n" + L("Show the whole bar (Option+Space)"))
+        .accessibilityLabel(L("Show the whole bar"))
+        .accessibilityAction(named: Text(L("Stop")), stop)
+        .hangs(radius: 11)
+        .padding(.horizontal, 12).padding(.bottom, 12)
     }
 
     /// The pill round the camera: the mark on its left, the step and Stop on

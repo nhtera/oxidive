@@ -13,6 +13,11 @@ enum NotchPlace {
     /// the mark and Stop while a task runs.
     static let restSide: CGFloat = 34
     static let pillSide: CGFloat = 66
+    /// Under the camera, for the line of the narrow shape.
+    static let lip: CGFloat = 6
+
+    /// Too little room beside the camera for a shape this much wider.
+    static func tight(_ beside: CGFloat, _ side: CGFloat) -> Bool { beside < side + HangShape.ear }
 
     /// A screen of this Mac has one, so the setting is worth showing.
     static var offered: Bool { NSScreen.screens.contains { notch($0) != nil } }
@@ -68,7 +73,55 @@ enum NotchPlace {
     }
 
     /// Where the small pill is drawn, for the question whether it is in the way.
-    static func pill(screen: NSRect, notch: CGSize) -> NSRect {
-        frame(NSSize(width: notch.width + 2 * pillSide, height: notch.height), screen: screen)
+    static func pill(screen: NSRect, notch: CGSize, narrow: Bool = false) -> NSRect {
+        frame(narrow ? NSSize(width: notch.width, height: notch.height + lip) : NSSize(width: notch.width + 2 * pillSide, height: notch.height), screen: screen)
+    }
+
+    // MARK: what sits beside the camera
+
+    /// Room between the camera and the nearest of these, on the tighter side:
+    /// the bar has its middle at the camera. Frames count from the top left.
+    /// What lies across the camera is no menu: the bar itself, or an icon for
+    /// which macOS has no room.
+    static func beside(screen: CGRect, notch: CGSize, items: [CGRect]) -> CGFloat {
+        let camera = CGRect(x: screen.midX - notch.width / 2, y: screen.minY, width: notch.width, height: notch.height)
+        return items.filter {
+            $0.width > 0 && $0.height > 0 && $0.height <= notch.height + 8 && $0.minX >= screen.minX && $0.maxX <= screen.maxX
+                && $0.intersects(CGRect(x: screen.minX, y: screen.minY, width: screen.width, height: notch.height))
+                && !$0.intersects(camera.insetBy(dx: 2, dy: 0))
+        }
+        .map { max(0, $0.midX > camera.midX ? $0.minX - camera.maxX : camera.minX - $0.maxX) }
+        .min() ?? .infinity
+    }
+
+    /// The status icons of every app, and the menus of the app in front. Asks
+    /// that app, which may be slow to answer: not on the main thread.
+    static func items(front: pid_t?) -> [CGRect] {
+        let status = Int(CGWindowLevelForKey(.statusWindow))
+        let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+        var found = list.compactMap { w -> CGRect? in
+            guard w[kCGWindowLayer as String] as? Int == status, let b = w[kCGWindowBounds as String] as? NSDictionary else { return nil }
+            return CGRect(dictionaryRepresentation: b as CFDictionary)
+        }
+        guard let front, front != getpid() else { return found }
+        let app = AXUIElementCreateApplication(front)
+        AXUIElementSetMessagingTimeout(app, 0.25)
+        var bar: AnyObject?, menus: AnyObject?
+        guard AXUIElementCopyAttributeValue(app, kAXMenuBarAttribute as CFString, &bar) == .success, let bar, CFGetTypeID(bar) == AXUIElementGetTypeID() else { return found }
+        AXUIElementSetMessagingTimeout(bar as! AXUIElement, 0.25)
+        guard AXUIElementCopyAttributeValue(bar as! AXUIElement, kAXChildrenAttribute as CFString, &menus) == .success, let menus = menus as? [AXUIElement] else { return found }
+        for m in menus {
+            AXUIElementSetMessagingTimeout(m, 0.25)
+            var p: AnyObject?, s: AnyObject?
+            // It stopped answering: what is known so far has to do.
+            guard AXUIElementCopyAttributeValue(m, kAXPositionAttribute as CFString, &p) == .success,
+                  AXUIElementCopyAttributeValue(m, kAXSizeAttribute as CFString, &s) == .success,
+                  let p, let s, CFGetTypeID(p) == AXValueGetTypeID(), CFGetTypeID(s) == AXValueGetTypeID() else { break }
+            var r = CGRect.zero
+            AXValueGetValue(p as! AXValue, .cgPoint, &r.origin)
+            AXValueGetValue(s as! AXValue, .cgSize, &r.size)
+            found.append(r)
+        }
+        return found
     }
 }

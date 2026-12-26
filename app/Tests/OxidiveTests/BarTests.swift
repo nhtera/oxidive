@@ -183,6 +183,10 @@ final class BarShots: XCTestCase {
         for (name, set) in states where shown.contains(name) {
             all.append(("notch-" + name, { $0.notch = CGSize(width: 185, height: 32); set($0) }))
         }
+        // And with icons close to it.
+        for (name, set) in states where ["12-pill", "38-resting"].contains(name) {
+            all.append(("notch-narrow-" + name, { $0.notch = CGSize(width: 185, height: 32); $0.beside = 0; set($0) }))
+        }
         for (name, set) in all {
             let store = Store()
             set(store)

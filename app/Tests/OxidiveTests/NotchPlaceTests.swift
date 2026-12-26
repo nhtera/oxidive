@@ -29,6 +29,46 @@ final class NotchPlaceTests: XCTestCase {
         XCTAssertFalse(pill.intersects(NSRect(x: 740, y: 900, width: 20, height: 16)), "a tab under it")
     }
 
+    func testTheRoomBesideTheCameraIsMeasured() {
+        let s = CGRect(x: 0, y: 0, width: 1512, height: 982)
+        let room = { (items: [CGRect]) in NotchPlace.beside(screen: s, notch: self.notch, items: items) }
+        // The camera goes from 663.5 to 848.5.
+        XCTAssertEqual(room([]), .infinity)
+        XCTAssertEqual(room([CGRect(x: 868.5, y: 0, width: 30, height: 32), CGRect(x: 1000, y: 0, width: 30, height: 32)]), 20, "the nearest icon")
+        XCTAssertEqual(room([CGRect(x: 590, y: 0, width: 60, height: 32), CGRect(x: 1000, y: 0, width: 30, height: 32)]), 13.5, "a menu on the left")
+        XCTAssertEqual(room([CGRect(x: 847.5, y: 0, width: 30, height: 32)]), 0, "right beside it, give or take a point")
+        XCTAssertEqual(room([CGRect(x: 502, y: 0, width: 508, height: 38)]), .infinity, "the bar itself")
+        XCTAssertEqual(room([CGRect(x: 740, y: 0, width: 30, height: 32)]), .infinity, "an icon behind the camera")
+        XCTAssertEqual(room([CGRect(x: 860, y: 0, width: 300, height: 400)]), .infinity, "an open panel, no icon")
+        XCTAssertEqual(room([CGRect(x: 860, y: 100, width: 30, height: 24)]), .infinity, "not in the menu bar")
+        XCTAssertEqual(room([CGRect(x: 2380, y: 0, width: 30, height: 32)]), .infinity, "another screen")
+    }
+
+    func testTheShapeIsNarrowOnlyWhereItWouldCoverSomething() {
+        let s = Store()
+        s.beside = 0
+        s.resting = true
+        XCTAssertFalse(s.narrow, "no camera")
+        s.notch = notch
+        XCTAssertTrue(s.narrow)
+        s.beside = 60
+        XCTAssertFalse(s.narrow, "the mark fits")
+        s.resting = false
+        XCTAssertFalse(s.narrow, "the open bar")
+        s.beginTask("x")
+        s.compact = true
+        XCTAssertTrue(s.narrow, "the pill does not")
+        s.widened = true
+        XCTAssertFalse(s.narrow, "the pointer is on it")
+        s.widened = false
+        s.phase = .holding
+        s.hold = "Send?"
+        XCTAssertFalse(s.narrow, "a question is never hidden")
+        let beside = NSRect(x: 850, y: 960, width: 20, height: 16)
+        XCTAssertTrue(NotchPlace.pill(screen: screen, notch: notch).intersects(beside))
+        XCTAssertFalse(NotchPlace.pill(screen: screen, notch: notch, narrow: true).intersects(beside), "the task can click there")
+    }
+
     func testAnAppThatFillsTheScreenIsTold() {
         let s = CGRect(x: 0, y: 0, width: 1512, height: 982), menu = Int(CGWindowLevelForKey(.mainMenuWindow))
         let full = (layer: 0, frame: CGRect(x: 0, y: 32, width: 1512, height: 950))
@@ -55,6 +95,8 @@ final class NotchPlaceTests: XCTestCase {
         for (set, width, height) in [
             ({ (s: Store) in s.resting = true }, 185 + 2 * NotchPlace.restSide, CGFloat(32)),
             ({ (s: Store) in s.beginTask("x"); s.compact = true }, 185 + 2 * NotchPlace.pillSide, CGFloat(32)),
+            ({ (s: Store) in s.resting = true; s.beside = 10 }, 185, 32 + NotchPlace.lip),
+            ({ (s: Store) in s.beginTask("x"); s.compact = true; s.beside = 10 }, 185, 32 + NotchPlace.lip),
             ({ (s: Store) in s.beginTask("x"); s.phase = .holding; s.holdKind = "confirm"; s.hold = "Send?" }, CommandBarView.widest + 16, CGFloat(0)),
         ] {
             let store = Store()
