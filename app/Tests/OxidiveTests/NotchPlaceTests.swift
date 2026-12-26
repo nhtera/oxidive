@@ -29,6 +29,18 @@ final class NotchPlaceTests: XCTestCase {
         XCTAssertFalse(pill.intersects(NSRect(x: 740, y: 900, width: 20, height: 16)), "a tab under it")
     }
 
+    func testAnAppThatFillsTheScreenIsTold() {
+        let s = CGRect(x: 0, y: 0, width: 1512, height: 982), menu = Int(CGWindowLevelForKey(.mainMenuWindow))
+        let full = (layer: 0, frame: CGRect(x: 0, y: 32, width: 1512, height: 950))
+        XCTAssertTrue(NotchPlace.filled(screen: s, inset: 32, windows: [full]))
+        XCTAssertTrue(NotchPlace.filled(screen: s, inset: 32, windows: [(layer: 0, frame: s)]), "it also uses the room beside the camera")
+        XCTAssertFalse(NotchPlace.filled(screen: s, inset: 32, windows: [(layer: menu, frame: CGRect(x: 0, y: 0, width: 1512, height: 33)), full]), "the menu bar is there")
+        XCTAssertFalse(NotchPlace.filled(screen: s, inset: 32, windows: [(layer: 0, frame: CGRect(x: 0, y: 32, width: 1512, height: 870))]), "above the Dock")
+        XCTAssertFalse(NotchPlace.filled(screen: s, inset: 32, windows: [(layer: 25, frame: s)]), "an overlay, no app")
+        XCTAssertFalse(NotchPlace.filled(screen: s, inset: 32, windows: []))
+        XCTAssertFalse(NotchPlace.filled(screen: s.offsetBy(dx: 1512, dy: 0), inset: 32, windows: [full]), "another screen")
+    }
+
     func testTheMovingShapeHidesItsUpperCorners() {
         let r = NSRect(x: 600, y: 900, width: 300, height: 82)
         XCTAssertEqual(BarMorph.outline(r, hung: false).rect, r)

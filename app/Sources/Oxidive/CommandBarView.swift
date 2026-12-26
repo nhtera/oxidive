@@ -72,6 +72,8 @@ struct CommandBarView: View {
     var setCompact: (Bool) -> Void = { _ in }
     /// Open the bar to ask: the resting mark, or the button on a result.
     var wake: () -> Void = {}
+    /// The pointer came to the mark at the camera, or left it.
+    var peek: (Bool) -> Void = { _ in }
     var relayout: () -> Void = {}
     /// Where its pieces are now: the core must not click there.
     var drawn: ([CGRect]) -> Void = { _ in }
@@ -121,6 +123,7 @@ struct CommandBarView: View {
                 }
                 .buttonStyle(.plain)
                 .hangs(radius: 11)
+                .onHover { peek($0) }
             } else {
                 Button(action: wake) {
                     BarMark(phase: .idle, voice: .off, ok: true)

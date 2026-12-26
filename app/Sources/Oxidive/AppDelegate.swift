@@ -151,6 +151,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             hide: { [weak self] in self?.hideBar() },
             setCompact: { [weak self] in self?.userSetCompact($0) },
             wake: { [weak self] in self?.showBar(focus: true) },
+            peek: { [weak self] in self?.peek($0) },
             relayout: { [weak self] in self?.resizeBar() },
             drawn: { [weak self] in
                 self?.pieces = $0
@@ -449,9 +450,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         for name in [NotchPlace.changed, NSApplication.didChangeScreenParametersNotification] {
             NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 guard let self, name == NotchPlace.changed || NotchPlace.on else { return }
+                self.tuck()
                 // The pill finds its own corner.
                 self.needsPlace = !(self.store.compact && self.store.phase.working)
                 self.resizeBar()
+            }
+        }
+        // Another desktop, or an app that fills the screen. macOS tells as the
+        // move starts: asked again once it is over.
+        for name in [NSWorkspace.activeSpaceDidChangeNotification, NSWorkspace.didActivateApplicationNotification] {
+            NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                self?.tuck()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { self?.tuck() }
             }
         }
         // A question always opens the whole bar; so does the end of a task.
@@ -906,6 +916,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         store.historyIndex = -1
         store.showReceipt = false
         store.asking = false
+        tucked = false
         morph.cancel()
         bar.orderOut(nil)
         sendOwnRects()
@@ -1004,19 +1015,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func planRest() {
         restWork?.cancel()
         restWork = nil
-        guard UserDefaults.standard.bool(forKey: "autoShrink"), AppDelegate.mayRest(store) else { return setResting(false) }
+        guard UserDefaults.standard.bool(forKey: "autoShrink"), AppDelegate.mayRest(store) else {
+            // In use now: from here on it folds as slowly as any other time.
+            peeked = false
+            return setResting(false)
+        }
         // The open bar says how to speak: it stays until the first request.
         guard UserDefaults.standard.bool(forKey: "hasAsked") else { return }
         // While it has the keyboard the user is in it.
         guard !store.resting, !bar.isKeyWindow else { return }
-        restIn(AppDelegate.restDelay(store))
+        restIn(peeked ? NotchPlace.linger : AppDelegate.restDelay(store))
     }
 
     private func restIn(_ delay: TimeInterval) {
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.bar.isVisible, !self.bar.isKeyWindow, AppDelegate.mayRest(self.store) else { return }
             let mouse = NSEvent.mouseLocation, top = NSScreen.screens.first?.frame.height ?? 0
-            if self.drawnBar().contains(where: { $0.contains(CGPoint(x: mouse.x, y: top - mouse.y)) }) { return self.restIn(1.5) }
+            if self.drawnBar().contains(where: { $0.contains(CGPoint(x: mouse.x, y: top - mouse.y)) }) { return self.restIn(self.peeked ? NotchPlace.linger : 1.5) }
             self.setResting(true)
         }
         restWork = work
@@ -1025,6 +1040,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func setResting(_ on: Bool) {
         guard on != store.resting else { return }
+        if on { peeked = false }
+        defer {
+            if on {
+                // Once the movement is over.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in self?.tuck() }
+            } else if tucked {
+                tucked = false
+                bar.orderFrontRegardless()
+            }
+        }
         reshape {
             store.resting = on
             // Text selected back then is not what the next task is about.
@@ -1033,6 +1058,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 store.asking = false
             }
         }
+    }
+
+    /// Opened by the pointer alone: folds soon after it leaves.
+    private var peeked = false
+    private var peekWork: DispatchWorkItem?
+
+    /// The pointer rests on the mark at the camera: the bar opens without
+    /// taking the keyboard.
+    private func peek(_ inside: Bool) {
+        peekWork?.cancel()
+        peekWork = nil
+        guard inside, store.resting, store.notch != nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            // With a button down something is being dragged past.
+            guard let self, self.store.resting, self.store.notch != nil, NSEvent.pressedMouseButtons == 0 else { return }
+            NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .default)
+            self.peeked = true
+            self.showBar(focus: false)
+        }
+        peekWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + NotchPlace.dwell, execute: work)
+    }
+
+    /// The mark at the camera is off the screen while an app fills it. The
+    /// shortcut, the voice, a task or a question still bring the bar.
+    private var tucked = false
+
+    private func tuck() {
+        guard tucked || (bar.isVisible && store.resting && store.notch != nil) else { return }
+        let screen = NSScreen.screens.first { $0.frame.intersects(bar.frame) }
+        let away = NotchPlace.on && store.resting && screen.map { NotchPlace.notch($0) != nil && NotchPlace.filled($0) } == true
+        guard away != tucked else { return }
+        tucked = away
+        if away { bar.orderOut(nil) } else { bar.orderFrontRegardless() }
+        sendOwnRects()
     }
 
     /// The glass pieces of the bar, as the view last measured them.
@@ -1216,6 +1276,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // brings the bar back (focus = the user asked for it).
         if selfHidden && !focus { return }
         selfHidden = false
+        if focus { peeked = false }
         setResting(false)
         // Under a question too: its answer can be typed.
         if focus && (!store.phase.working || store.hold != nil) { store.asking = true }
@@ -2164,6 +2225,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         switch cmd {
         case .hide:
             selfHidden = true
+            tucked = false
             store.showReceipt = false
             morph.cancel()
             bar.orderOut(nil)

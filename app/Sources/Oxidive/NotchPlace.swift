@@ -36,6 +36,37 @@ enum NotchPlace {
         NSRect(x: screen.midX - size.width / 2, y: screen.maxY - size.height, width: size.width, height: size.height)
     }
 
+    /// The pointer rests this long on the camera before the bar opens (on its
+    /// way to a menu it only passes), and the bar folds this long after it left.
+    static let dwell: TimeInterval = 0.2
+    static let linger: TimeInterval = 1
+
+    /// An app fills this screen: its window is as wide as the screen and goes
+    /// from the camera down to the edge, and there is no menu bar. Frames count
+    /// from the top left. Both are needed: a large window under the menu bar is
+    /// only a point or so shorter, and the menu bar may hide on the desktop too.
+    static func filled(screen: CGRect, inset: CGFloat, windows: [(layer: Int, frame: CGRect)]) -> Bool {
+        let menu = Int(CGWindowLevelForKey(.mainMenuWindow))
+        if windows.contains(where: { $0.layer == menu && $0.frame.height < 80 && $0.frame.width >= screen.width - 1 && $0.frame.intersects(screen) }) { return false }
+        return windows.contains {
+            $0.layer == 0 && abs($0.frame.minX - screen.minX) <= 1 && $0.frame.width >= screen.width - 1
+                && $0.frame.minY <= screen.minY + inset + 1 && $0.frame.maxY >= screen.maxY - 1
+        }
+    }
+
+    static func filled(_ screen: NSScreen) -> Bool {
+        guard let top = NSScreen.screens.first?.frame.height,
+              let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return false }
+        let own = Int(getpid())
+        let windows = list.compactMap { w -> (layer: Int, frame: CGRect)? in
+            guard w[kCGWindowOwnerPID as String] as? Int != own, let layer = w[kCGWindowLayer as String] as? Int,
+                  let b = w[kCGWindowBounds as String] as? NSDictionary, let r = CGRect(dictionaryRepresentation: b as CFDictionary) else { return nil }
+            return (layer, r)
+        }
+        let f = screen.frame
+        return filled(screen: CGRect(x: f.minX, y: top - f.maxY, width: f.width, height: f.height), inset: screen.safeAreaInsets.top, windows: windows)
+    }
+
     /// Where the small pill is drawn, for the question whether it is in the way.
     static func pill(screen: NSRect, notch: CGSize) -> NSRect {
         frame(NSSize(width: notch.width + 2 * pillSide, height: notch.height), screen: screen)
