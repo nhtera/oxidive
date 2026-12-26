@@ -2394,9 +2394,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func answerHold(_ go: Bool) {
         guard store.hold != nil else { return }
-        core.send(["cmd": "hold", "go": go])
         store.hold = nil
         releaseFocus()
+        // Told last: at the camera the lines above take about 60 ms, and the
+        // core presses an approved key at once, into whatever has the keyboard.
+        core.send(["cmd": "hold", "go": go])
     }
 
     private func undo() {
