@@ -527,6 +527,13 @@ struct CommandBarView: View {
         stopButton(size: 26)
     }
 
+    /// Only for a question that waits for words, or when the shortcut asked
+    /// for the box: it takes the keyboard with it, and the user may be typing
+    /// somewhere else.
+    private func takeAnswer() {
+        if store.hold != nil && (store.holdKind == "needs_you" || store.asking) { focused = true }
+    }
+
     @ViewBuilder private var controlRow: some View {
         VStack(alignment: .leading, spacing: 0) {
             Text(L(store.status)).font(.system(size: 12, weight: .medium)).foregroundStyle(.white).lineLimit(1)
@@ -540,11 +547,10 @@ struct CommandBarView: View {
                 .foregroundStyle(.white.opacity(0.85))
                 .onSubmit(send)
                 .focused($focused)
-                // Only for a question that waits for words: the box takes the
-                // keyboard with it, and the user may be typing somewhere else.
-                .onChange(of: store.hold) { _, h in if h != nil && store.holdKind == "needs_you" { focused = true } }
+                .onChange(of: store.hold) { _, h in if h != nil { takeAnswer() } }
+                .onChange(of: store.asking) { _, on in if on { takeAnswer() } }
                 // The short bar has no box: a question brings a new one.
-                .onAppear { if store.hold != nil && store.holdKind == "needs_you" { focused = true } }
+                .onAppear { takeAnswer() }
                 .accessibilityLabel(L("Add to the task"))
         }
         Spacer(minLength: 4)
