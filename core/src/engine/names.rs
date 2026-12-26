@@ -33,7 +33,7 @@ pub(super) fn visible_rows(all: &[crate::target::Element], screen: (f64, f64), n
         if on && !name.is_empty() && name.chars().count() <= 40 && !rows.iter().any(|r| r.name == e.name && r.x == e.x && r.y == e.y) {
             let v = e.value.trim();
             let n = rows.len() + 1;
-            text.push(if v.is_empty() || v.len() > 30 { format!("[{n}] {name}") } else { format!("[{n}] {name} = {v}") });
+            text.push(if crate::target::area_text(e) { format!("[{n}] {name} (area, not a control)") } else if v.is_empty() || v.len() > 30 { format!("[{n}] {name}") } else { format!("[{n}] {name} = {v}") });
             rows.push(e.clone());
         }
         if rows.len() >= n {
@@ -45,7 +45,7 @@ pub(super) fn visible_rows(all: &[crate::target::Element], screen: (f64, f64), n
 
 /// The names of the controls closest to a point, nearest first, without repeats.
 pub(super) fn nearby_names(all: &[crate::target::Element], aim: (f64, f64), n: usize) -> String {
-    let mut v: Vec<&crate::target::Element> = all.iter().filter(|e| !e.name.trim().is_empty()).collect();
+    let mut v: Vec<&crate::target::Element> = all.iter().filter(|e| !e.name.trim().is_empty() && !crate::target::area_text(e)).collect();
     let d = |e: &crate::target::Element| {
         let (cx, cy) = e.center();
         (cx - aim.0).powi(2) + (cy - aim.1).powi(2)

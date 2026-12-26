@@ -146,17 +146,24 @@ impl Desktop for MacDesktop {
     }
 
     fn picture_lines(&mut self, picture: &Frame, part: [f64; 4]) -> Vec<([f64; 4], String)> {
-        let s = picture.w as f64 / self.points().0.max(1.0);
-        let (x, y) = (part[0].max(0.0) * s, part[1].max(0.0) * s);
-        let (w, h) = ((part[2] * s).min(picture.w as f64 - x), (part[3] * s).min(picture.h as f64 - y));
-        if w < 20.0 || h < 20.0 {
-            return Vec::new();
-        }
-        let lines = read::lines(picture, (x as usize, y as usize, w as usize, h as usize)).unwrap_or_else(|e| {
-            eprintln!("{e:#}");
-            Vec::new()
-        });
-        lines.into_iter().map(|((x, y, w, h), t)| ([x, y, w, h].map(|v| v as f64 / s), t)).collect()
+        self.line_reader().map(|read| read(picture, part)).unwrap_or_default()
+    }
+
+    fn line_reader(&mut self) -> Option<crate::desktop::LineReader> {
+        let wide = self.points().0.max(1.0);
+        Some(Box::new(move |picture, part| {
+            let s = picture.w as f64 / wide;
+            let (x, y) = (part[0].max(0.0) * s, part[1].max(0.0) * s);
+            let (w, h) = ((part[2] * s).min(picture.w as f64 - x), (part[3] * s).min(picture.h as f64 - y));
+            if w < 20.0 || h < 20.0 {
+                return Vec::new();
+            }
+            let lines = read::lines(picture, (x as usize, y as usize, w as usize, h as usize)).unwrap_or_else(|e| {
+                eprintln!("{e:#}");
+                Vec::new()
+            });
+            lines.into_iter().map(|((x, y, w, h), t)| ([x, y, w, h].map(|v| v as f64 / s), t)).collect()
+        }))
     }
 
     fn lying_over(&mut self, part: [f64; 4], excluded: &[String]) -> Option<Vec<[f64; 4]>> {
@@ -910,6 +917,26 @@ impl Desktop for MacDesktop {
                 el = parent;
             }
             Ok(false)
+        }
+    }
+
+    fn scrolls_at(&mut self, x: f64, y: f64) -> bool {
+        unsafe {
+            let sys = CFType::wrap_under_create_rule(AXUIElementCreateSystemWide() as CFTypeRef);
+            let mut hit: AXUIElementRef = std::ptr::null_mut();
+            if AXUIElementCopyElementAtPosition(sys.as_CFTypeRef() as AXUIElementRef, x as f32, y as f32, &mut hit) != kAXErrorSuccess || hit.is_null() {
+                return false;
+            }
+            let mut el = CFType::wrap_under_create_rule(hit as CFTypeRef);
+            for _ in 0..24 {
+                let e = el.as_CFTypeRef() as AXUIElementRef;
+                if matches!(string_attr(e, "AXRole").as_str(), "AXScrollArea" | "AXWebArea" | "AXTable" | "AXOutline" | "AXList" | "AXBrowser" | "AXTextArea") {
+                    return true;
+                }
+                let Some(parent) = copy_attr(e, "AXParent") else { return false };
+                el = parent;
+            }
+            false
         }
     }
 

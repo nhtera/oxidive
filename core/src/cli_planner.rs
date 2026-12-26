@@ -143,8 +143,21 @@ fn parse_reply(text: &str, turn: usize) -> (Vec<FnCall>, String, bool) {
             }
         }
         if !calls.is_empty() {
-            let said = t[..t.find("<invoke").unwrap_or(0)].trim().to_string();
-            return (calls, said, true);
+            let before = t[..t.find("<invoke").unwrap_or(0)].trim();
+            if !before.contains("\"calls\"") {
+                return (calls, before.to_string(), true);
+            }
+            // The first steps came as JSON and the rest as markup: all of them
+            // count, in order. Steps that cannot be read end it there: a "done"
+            // after them would tell of work that never happened.
+            let (mut first, said, whole) = parse_reply(before, turn);
+            if whole {
+                first.extend(calls);
+                for (i, c) in first.iter_mut().enumerate() {
+                    c.id = format!("t{turn}c{i}");
+                }
+            }
+            return (first, said, whole);
         }
     }
     // One object, or several in a row (some models send one per step):
@@ -180,6 +193,10 @@ fn parse_reply(text: &str, turn: usize) -> (Vec<FnCall>, String, bool) {
         return (Vec::new(), t.to_string(), !starts && !broken_action(t));
     }
     let rest = &t[a + objects.byte_offset().min(t.len() - a)..];
+    // The calls came as markup among the words.
+    if calls.is_empty() && said.contains("<invoke name=\"") && !broken_action(rest) {
+        return parse_reply(&said, turn);
+    }
     (calls, said, !broken_action(rest))
 }
 
@@ -893,6 +910,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn steps_in_two_forms_in_one_reply_all_count() {
+        let names = |t: &str| {
+            let (calls, said) = parse_answer(t, 3);
+            (calls.iter().map(|c| format!("{} {}", c.id, c.name)).collect::<Vec<_>>(), said)
+        };
+        let done = "<invoke name=\"done\">\n<parameter name=\"summary\">Typed 1040.</parameter>\n</invoke>";
+        let json = "{\"say\":\"Typing.\",\"calls\":[{\"name\":\"type_text\",\"args\":{\"label\":\"Temperature\",\"text\":\"1040\"}}]}";
+        assert_eq!(names(&format!("{json}\n\n{done}")), (vec!["t3c0 type_text".into(), "t3c1 done".into()], "Typing.".into()));
+        // The first step cannot be read: nothing after it, least of all done.
+        assert_eq!(names(&format!("{}\n{done}", &json[..json.len() - 12])).0, Vec::<String>::new());
+        // Plain words before the markup are words, as before.
+        assert_eq!(names(&format!("Ok.\n{done}")), (vec!["t3c0 done".into()], "Ok.".into()));
+    }
+
+    #[test]
     fn addresses_name_the_cli_and_model() {
         assert_eq!(parse("cli:claude"), Some((Kind::Claude, None)));
         assert_eq!(parse("cli:codex:gpt-6.1-sol"), Some((Kind::Codex, Some("gpt-6.1-sol".into()))));
@@ -935,6 +967,9 @@ mod tests {
         assert_eq!(said, "Opening it");
         assert_eq!(calls.len(), 2);
         assert_eq!((calls[0].name.as_str(), calls[0].args["name"].as_str(), calls[1].id.as_str()), ("open_app", Some("Calculator"), "t3c1"));
+        // The markup inside the words of a JSON reply that has no calls.
+        let (calls, said, whole) = parse_reply("{\"say\":\"Undo it.\\n<invoke name=\\\"click\\\">\\n<parameter name=\\\"label\\\">7</parameter>\\n</invoke>\",\"calls\":[]}", 2);
+        assert!(whole && calls.len() == 1 && calls[0].args["label"] == "7" && said == "Undo it.", "{calls:?} {said}");
         let (calls, _) = parse_answer("Ok.\n<invoke name=\"click\">\n<parameter name=\"label\">7</parameter>\n<parameter name=\"x\">120</parameter>\n</invoke>", 2);
         assert_eq!((calls[0].name.as_str(), calls[0].args["label"].as_str(), calls[0].args["x"].as_i64()), ("click", Some("7"), Some(120)));
         // An empty call before the real one, as Claude Code sends it at times.
