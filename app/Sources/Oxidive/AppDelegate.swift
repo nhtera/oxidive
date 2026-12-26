@@ -1038,6 +1038,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if !moving { AppDelegate.letDraw(frames: 2) }
         }
         unseen()
+        // Nothing answers a question that cannot be seen: its time starts in `land`.
+        if QuestionGuard.shared.isUp { QuestionGuard.shared.show(at: .infinity) }
         // And the bar is gone before it gets its new content.
         AppDelegate.letDraw(frames: 1)
         shapes += 1
@@ -1084,6 +1086,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
             guard let self, turn == self.shapes else { return }
+            if QuestionGuard.shared.isUp { QuestionGuard.shared.show(at: ProcessInfo.processInfo.systemUptime) }
             NSAnimationContext.runAnimationGroup { c in
                 c.duration = 0.18
                 self.bar.animator().alphaValue = 1
