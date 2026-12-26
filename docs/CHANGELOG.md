@@ -5,13 +5,13 @@
 - New option for a Mac with a camera notch: Settings, "Show the bar at the notch". Off by default. The bar then hangs under the camera instead of standing at the bottom of the screen. On other Macs and other displays it stays where it was, and the option is not shown there.
 - At the notch, rest the pointer on Oxidive's mark for a moment and the bar opens, without taking the keyboard from the app you are in. It folds again about a second after the pointer leaves.
 - At the notch, the bar gets narrow while a task runs when menus or icons are close to the camera. Rest the pointer on it to see Stop. Oxidive's mark goes away while an app fills the screen.
-- The bar now changes its size and place in one movement, on every Mac, instead of vanishing and coming back. With Reduce Motion on it only fades.
+- The bar now folds and opens in one movement, on every Mac, instead of vanishing and coming back. With Reduce Motion on it only fades.
 - A question with Go and Cancel no longer takes the keyboard by itself while you type in another app.
 - A question can be answered only once it can be seen: clicks and keys count from the moment it shows after a movement.
 - When you say yes to a key press, the app in front has the keyboard back before Oxidive presses it.
 - Known limit: at the notch, the open or widened bar can cover a menu or an icon beside the camera until the pointer leaves it.
-- At the notch the bar is small: while a task runs only the ring and Stop stand beside the camera, and a question takes about half the room it takes elsewhere.
-- TESTED
+- At the notch the bar is small: while a task runs only the ring and Stop stand beside the camera, and a question takes less room than elsewhere.
+- Tried on the screen of a MacBook Pro with a notch, with a stand-in for the model: 46 questions and 20 results opened without a jump or an empty frame, and the 40 questions with Go and Cancel left the keyboard with the app in front. Not tried on a screen: real speech, Reduce Motion, and two displays.
 
 ## 0.12.39, 2026-12-27
 
