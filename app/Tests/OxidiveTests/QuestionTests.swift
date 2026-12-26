@@ -60,6 +60,13 @@ final class QuestionTests: XCTestCase {
         XCTAssertTrue(g.came(before: 200.1)); XCTAssertTrue(g.accepts(at: 201.1, isRepeat: false))
     }
 
+    /// The bar gives the keyboard back by going out for a moment; the shape
+    /// under it must not get it then.
+    func testTheMovingShapeNeverTakesTheKeyboard() {
+        let p = BarMorph().make()
+        XCTAssertFalse(p.canBecomeKey); XCTAssertFalse(p.canBecomeMain)
+    }
+
     func testAFreshReturnAfterASecondSaysYesAndEscSaysNoAtOnce() {
         var got: [Bool] = []
         let (p, store) = bar { got.append($0) }

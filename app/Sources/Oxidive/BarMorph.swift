@@ -1,6 +1,17 @@
 import AppKit
 import QuartzCore
 
+/// Never takes the keyboard: when the bar goes out to give it back, macOS
+/// looks for another panel of ours that can have it, and an approved key would
+/// land there.
+final class ShapePanel: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+
+    /// The shape moves over the menu bar too.
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
+}
+
 /// The dark shape that carries the bar from one size and place to the next.
 /// The bar's own window cannot be resized for every picture without laying
 /// out its content each time, so it stands at its new place at once, unseen,
@@ -111,8 +122,8 @@ final class BarMorph {
         hung ? CGColor(gray: 0, alpha: 1) : CGColor(gray: 0.09, alpha: 0.9)
     }
 
-    private func make() -> NSPanel {
-        let p = BarPanel(contentRect: .zero, styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
+    func make() -> NSPanel {
+        let p = ShapePanel(contentRect: .zero, styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
         p.isFloatingPanel = true
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         p.isOpaque = false
