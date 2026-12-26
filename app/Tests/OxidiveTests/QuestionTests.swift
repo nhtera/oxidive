@@ -46,6 +46,27 @@ final class QuestionTests: XCTestCase {
         }
     }
 
+    /// While the bar moves to its new shape the question is out of sight.
+    func testNothingAnswersAQuestionBeforeItIsSeen() {
+        let g = QuestionGuard()
+        g.show(at: .infinity)
+        g.pressed(at: 105); g.typed(at: 105)
+        XCTAssertTrue(g.isUp)
+        XCTAssertFalse(g.clickCounts(at: 106, byMouse: true)); XCTAssertFalse(g.clickCounts(at: 106, byMouse: false))
+        XCTAssertFalse(g.accepts(at: 110, isRepeat: false)); XCTAssertFalse(g.came(before: 110))
+        g.show(at: 200)
+        g.pressed(at: 200.3); XCTAssertFalse(g.clickCounts(at: 200.6, byMouse: true))
+        g.pressed(at: 200.5); XCTAssertTrue(g.clickCounts(at: 200.6, byMouse: true))
+        XCTAssertTrue(g.came(before: 200.1)); XCTAssertTrue(g.accepts(at: 201.1, isRepeat: false))
+    }
+
+    /// The bar gives the keyboard back by going out for a moment; the shape
+    /// under it must not get it then.
+    func testTheMovingShapeNeverTakesTheKeyboard() {
+        let p = BarMorph().make()
+        XCTAssertFalse(p.canBecomeKey); XCTAssertFalse(p.canBecomeMain)
+    }
+
     func testAFreshReturnAfterASecondSaysYesAndEscSaysNoAtOnce() {
         var got: [Bool] = []
         let (p, store) = bar { got.append($0) }

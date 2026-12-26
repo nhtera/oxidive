@@ -11,7 +11,8 @@ struct OverlayView: View {
     var body: some View {
         GeometryReader { _ in
             ZStack(alignment: .topLeading) {
-                if store.phase == .holding {
+                // At the camera the open bar says it, and the glow would lie over it.
+                if store.phase == .holding && store.notch == nil {
                     Rectangle()
                         .strokeBorder(Theme.color(store.phase).opacity(0.55), lineWidth: 3)
                         .blur(radius: 3)
