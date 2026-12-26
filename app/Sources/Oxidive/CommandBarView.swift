@@ -98,7 +98,7 @@ struct CommandBarView: View {
     private var hearing: Bool { Self.hearing(store) }
 
     var body: some View {
-        Group {
+        BarPin(hung: store.notch != nil) {
             if store.compact && store.phase.working && store.hold == nil {
                 mini
             } else if store.resting {

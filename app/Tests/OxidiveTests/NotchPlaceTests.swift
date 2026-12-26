@@ -74,7 +74,12 @@ final class NotchPlaceTests: XCTestCase {
         let full = (layer: 0, frame: CGRect(x: 0, y: 32, width: 1512, height: 950))
         XCTAssertTrue(NotchPlace.filled(screen: s, inset: 32, windows: [full]))
         XCTAssertTrue(NotchPlace.filled(screen: s, inset: 32, windows: [(layer: 0, frame: s)]), "it also uses the room beside the camera")
-        XCTAssertFalse(NotchPlace.filled(screen: s, inset: 32, windows: [(layer: menu, frame: CGRect(x: 0, y: 0, width: 1512, height: 33)), full]), "the menu bar is there")
+        // As macOS 15 lists them on a 14-inch MacBook Pro.
+        let bar = (layer: menu, frame: CGRect(x: 0, y: 0, width: 1512, height: 37)), icon = (layer: 25, frame: CGRect(x: 932, y: 0, width: 38, height: 37))
+        let under = (layer: 0, frame: CGRect(x: 0, y: 37, width: 1512, height: 945))
+        XCTAssertTrue(NotchPlace.filled(screen: s, inset: 32, windows: [bar, under]), "the menu bar's window stays in the list")
+        XCTAssertFalse(NotchPlace.filled(screen: s, inset: 32, windows: [bar, icon, under]), "the icons are there: a desktop")
+        XCTAssertTrue(NotchPlace.filled(screen: s, inset: 32, windows: [bar, (layer: 25, frame: CGRect(x: 507, y: 862, width: 499, height: 40)), under]), "a panel lower down is no icon")
         XCTAssertFalse(NotchPlace.filled(screen: s, inset: 32, windows: [(layer: 0, frame: CGRect(x: 0, y: 32, width: 1512, height: 870))]), "above the Dock")
         XCTAssertFalse(NotchPlace.filled(screen: s, inset: 32, windows: [(layer: 25, frame: s)]), "an overlay, no app")
         XCTAssertFalse(NotchPlace.filled(screen: s, inset: 32, windows: []))
@@ -88,6 +93,25 @@ final class NotchPlaceTests: XCTestCase {
         XCTAssertEqual(hung.rect.minY, r.minY)
         XCTAssertGreaterThanOrEqual(hung.rect.maxY - r.maxY, hung.radius)
         XCTAssertEqual(BarMorph.outline(NSRect(x: 0, y: 0, width: 38, height: 38), hung: false).radius, 19)
+    }
+
+    /// The content changes a moment before the window does.
+    func testTheHangingBarStaysAtTheEdgeInAWindowOfAnotherSize() {
+        for height: CGFloat in [30, 100, 300] {
+            let store = Store()
+            store.notch = notch
+            store.resting = true
+            var got: [CGRect] = []
+            let p = Windows.commandBar(CommandBarView(store: store, submit: { _ in }, stop: {}, pauseOrResume: {}, answer: { _ in }, drawn: { got = $0 }))
+            p.setFrame(NSRect(x: -9000, y: -9000, width: 508, height: height), display: true)
+            p.orderFrontRegardless()
+            defer { p.orderOut(nil) }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+            let body = got.reduce(CGRect.null) { $0.union($1) }
+            XCTAssertEqual(body.minY, 0, accuracy: 0.5, "window \(height) high")
+            XCTAssertEqual(body.midX, 254, accuracy: 1)
+            XCTAssertEqual(body.height, 32, accuracy: 0.5)
+        }
     }
 
     /// The core must know the whole black body, or it clicks through it.

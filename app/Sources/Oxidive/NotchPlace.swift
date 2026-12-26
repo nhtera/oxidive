@@ -45,17 +45,21 @@ enum NotchPlace {
     /// way to a menu it only passes), and the bar folds this long after it left.
     static let dwell: TimeInterval = 0.3
     static let linger: TimeInterval = 1
+    /// How often it looks whether the pointer is still there.
+    static let look: TimeInterval = 0.1
 
     /// An app fills this screen: its window is as wide as the screen and goes
-    /// from the camera down to the edge, and there is no menu bar. Frames count
-    /// from the top left. Both are needed: a large window under the menu bar is
-    /// only a point or so shorter, and the menu bar may hide on the desktop too.
+    /// from the menu bar's height or higher down to the edge, and no app's icon
+    /// is up there. Frames count from the top left. Both are needed: a large
+    /// window under the menu bar is only a point shorter, and the menu bar may
+    /// hide on the desktop too. The menu bar's own window says nothing: macOS
+    /// lists it as shown over a full screen app as well.
     static func filled(screen: CGRect, inset: CGFloat, windows: [(layer: Int, frame: CGRect)]) -> Bool {
-        let menu = Int(CGWindowLevelForKey(.mainMenuWindow))
-        if windows.contains(where: { $0.layer == menu && $0.frame.height < 80 && $0.frame.width >= screen.width - 1 && $0.frame.intersects(screen) }) { return false }
+        let status = Int(CGWindowLevelForKey(.statusWindow))
+        if windows.contains(where: { $0.layer == status && $0.frame.height < 80 && $0.frame.width < 300 && abs($0.frame.minY - screen.minY) <= 1 && $0.frame.intersects(screen) }) { return false }
         return windows.contains {
             $0.layer == 0 && abs($0.frame.minX - screen.minX) <= 1 && $0.frame.width >= screen.width - 1
-                && $0.frame.minY <= screen.minY + inset + 1 && $0.frame.maxY >= screen.maxY - 1
+                && $0.frame.minY <= screen.minY + inset + 8 && $0.frame.maxY >= screen.maxY - 1
         }
     }
 

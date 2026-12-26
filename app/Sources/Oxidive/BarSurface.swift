@@ -113,6 +113,30 @@ struct HangShape: Shape {
     }
 }
 
+/// Keeps the hanging bar at the upper edge of its window. The content changes
+/// a moment before the window takes its new size; in the middle of the old one
+/// it would hang below the edge of the screen for that moment.
+struct BarPin: Layout {
+    var hung: Bool
+    /// The height the window is measured with: it gets the content's own.
+    static let measuring: CGFloat = 2000
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let bar = subviews.first else { return .zero }
+        let size = bar.sizeThatFits(offer(proposal))
+        guard hung, let height = proposal.height, height > 0, height < Self.measuring else { return size }
+        return CGSize(width: size.width, height: height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews.first?.place(at: CGPoint(x: bounds.midX, y: hung ? bounds.minY : bounds.midY), anchor: hung ? .top : .center, proposal: offer(proposal))
+    }
+
+    private func offer(_ p: ProposedViewSize) -> ProposedViewSize {
+        hung ? ProposedViewSize(width: p.width, height: Self.measuring) : p
+    }
+}
+
 /// Every piece of glass as it is drawn, in its window, from the top left. The
 /// room between and beside them belongs to the apps below.
 struct DrawnPieces: PreferenceKey {

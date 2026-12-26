@@ -854,7 +854,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func barSize() -> NSSize {
         let host = bar.contentViewController as? NSHostingController<AnyView>
-        let s = host?.sizeThatFits(in: NSSize(width: CommandBarView.widest + 2 * CommandBarView.margin, height: 2000)) ?? .zero
+        let s = host?.sizeThatFits(in: NSSize(width: CommandBarView.widest + 2 * CommandBarView.margin, height: BarPin.measuring)) ?? .zero
         // It hangs from the edge: room above it would show as a gap.
         if store.notch != nil { return s }
         if store.compact && store.phase.working { return NSSize(width: s.width, height: max(s.height, 58)) }
@@ -1023,7 +1023,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion, let screen = bar.screen, let from = drawnFrame() {
             morph.hold(at: from, hung: store.notch != nil, under: bar, on: screen)
         }
-        bar.alphaValue = 0
+        unseen()
         shapes += 1
         let turn = shapes, before = measured
         change()
@@ -1031,6 +1031,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.resizeBar()
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) { self?.land(turn, before, tries: 4) }
         }
+    }
+
+    /// Out of sight before its content changes: a fade still running would
+    /// bring it back, and the window server may take the new content first.
+    private func unseen() {
+        NSAnimationContext.runAnimationGroup { c in
+            c.duration = 0
+            bar.animator().alphaValue = 0
+        }
+        bar.alphaValue = 0
+        CATransaction.flush()
     }
 
     /// Once the view has said where it is drawn now. The last change wins, and
@@ -1097,14 +1108,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard UserDefaults.standard.bool(forKey: "hasAsked") else { return }
         // While it has the keyboard the user is in it.
         guard !store.resting, !bar.isKeyWindow else { return }
-        restIn(peeked ? NotchPlace.linger : AppDelegate.restDelay(store))
+        restIn(peeked ? NotchPlace.look : AppDelegate.restDelay(store))
     }
 
     private func restIn(_ delay: TimeInterval) {
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.bar.isVisible, !self.bar.isKeyWindow, AppDelegate.mayRest(self.store) else { return }
             let mouse = NSEvent.mouseLocation, top = NSScreen.screens.first?.frame.height ?? 0
-            if self.drawnBar().contains(where: { $0.contains(CGPoint(x: mouse.x, y: top - mouse.y)) }) { return self.restIn(self.peeked ? NotchPlace.linger : 1.5) }
+            if self.drawnBar().contains(where: { $0.contains(CGPoint(x: mouse.x, y: top - mouse.y)) }) {
+                self.pointerSeen = Date()
+                return self.restIn(self.peeked ? NotchPlace.look : 1.5)
+            }
+            // Counted from when the pointer left, not from the last look.
+            if self.peeked {
+                let left = NotchPlace.linger - Date().timeIntervalSince(self.pointerSeen)
+                if left > 0 { return self.restIn(min(left, NotchPlace.look)) }
+            }
             self.setResting(true)
         }
         restWork = work
@@ -1135,6 +1154,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// Opened by the pointer alone: folds soon after it leaves.
     private var peeked = false
+    /// When the pointer was last on the bar it opened.
+    private var pointerSeen = Date.distantPast
     private var peekWork: DispatchWorkItem?
 
     /// The pointer rests on the mark at the camera: the bar opens without
@@ -1148,6 +1169,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let self, self.store.resting, self.store.notch != nil, NSEvent.pressedMouseButtons == 0 else { return }
             NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .default)
             self.peeked = true
+            self.pointerSeen = Date()
             self.showBar(focus: false)
         }
         peekWork = work
