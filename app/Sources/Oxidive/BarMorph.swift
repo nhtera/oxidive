@@ -42,6 +42,7 @@ final class BarMorph {
                 shape.frame = o.rect.offsetBy(dx: -screen.frame.minX, dy: -screen.frame.minY)
                 shape.cornerRadius = o.radius
                 shape.backgroundColor = Self.colour(hung)
+                shape.isHidden = false
             }
         }
         running = true
@@ -56,14 +57,16 @@ final class BarMorph {
         let rect = o.rect.offsetBy(dx: -panel.frame.minX, dy: -panel.frame.minY)
         let now = shape.presentation() ?? shape
         let from = (position: now.position, bounds: now.bounds, radius: now.cornerRadius)
+        // In one step: the new place without its movement would be drawn for a
+        // frame, far from where the shape is.
         still {
             shape.frame = rect
             shape.cornerRadius = o.radius
             shape.backgroundColor = Self.colour(hung)
+            spring("position", from: NSValue(point: from.position))
+            spring("bounds", from: NSValue(rect: from.bounds))
+            spring("cornerRadius", from: from.radius)
         }
-        spring("position", from: NSValue(point: from.position))
-        spring("bounds", from: NSValue(rect: from.bounds))
-        spring("cornerRadius", from: from.radius)
         turn += 1
         let mine = turn
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.time) { [weak self] in
@@ -75,7 +78,14 @@ final class BarMorph {
     func cancel() {
         turn += 1
         running = false
-        panel?.orderOut(nil)
+        // Emptied first, and gone once that is drawn: a window comes back with
+        // the last picture it had, for a frame, at the shape's old place.
+        still { shape.isHidden = true }
+        let mine = turn
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+            guard let self, self.turn == mine else { return }
+            self.panel?.orderOut(nil)
+        }
     }
 
     private func spring(_ key: String, from: Any) {

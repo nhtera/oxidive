@@ -478,6 +478,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         // A question always opens the whole bar; so does the end of a task.
         store.$hold.removeDuplicates().sink { [weak self] h in if h != nil { self?.setCompact(false) } }.store(in: &subs)
+        // At the camera a question also goes in one movement: its window gets
+        // small a frame after its content does, and the bar would drop for
+        // that frame. This runs just before the question is taken away.
+        store.$hold.removeDuplicates().sink { [weak self] h in
+            guard let self, h == nil, self.store.hold != nil, self.store.notch != nil else { return }
+            self.reshape {}
+        }.store(in: &subs)
         NotificationCenter.default.addObserver(forName: NSWindow.didResizeNotification, object: bar, queue: .main) { [weak self] _ in self?.sendOwnRects() }
 
         // Updates from GitHub Releases: installed between tasks.
@@ -1021,9 +1028,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion, let screen = bar.screen, let from = drawnFrame() {
+            let moving = morph.running
             morph.hold(at: from, hung: store.notch != nil, under: bar, on: screen)
+            // Its window reaches the screen a frame or two after it is asked
+            // for: the bar stays over it until then, or nothing is there.
+            if !moving { AppDelegate.letDraw(frames: 2) }
         }
         unseen()
+        // And the bar is gone before it gets its new content.
+        AppDelegate.letDraw(frames: 1)
         shapes += 1
         let turn = shapes, before = measured
         change()
@@ -1031,6 +1044,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.resizeBar()
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) { self?.land(turn, before, tries: 4) }
         }
+    }
+
+    /// Hand what was changed so far to the window server and give it time to
+    /// draw it. Waits on purpose: nothing else may change in between.
+    private static func letDraw(frames: Int) {
+        CATransaction.flush()
+        usleep(UInt32(frames) * 17_000)
     }
 
     /// Out of sight before its content changes: a fade still running would
