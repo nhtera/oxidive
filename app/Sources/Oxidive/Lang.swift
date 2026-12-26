@@ -109,6 +109,7 @@ enum Lang {
         "This could happen twice: a button like this was pressed already.": "Việc này có thể xảy ra hai lần: một nút như vậy đã được bấm rồi.",
         "The payment method changed.": "Cách trả tiền đã đổi.",
         "Answer in the box below, or do it yourself on screen, then press Continue.": "Trả lời ở ô bên dưới, hoặc tự làm trên màn hình rồi bấm Tiếp tục.",
+        "Answer in the box above, or do it yourself on screen, then press Continue.": "Trả lời ở ô bên trên, hoặc tự làm trên màn hình rồi bấm Tiếp tục.",
         "Going ahead in %d s. Press Cancel to stop it.": "Sẽ làm sau %d giây. Bấm Huỷ để dừng.",
         "Oxidive waits for you. It never goes ahead on its own.": "Oxidive đang chờ bạn và sẽ không tự làm tiếp.",
         "You asked": "Bạn yêu cầu",

@@ -268,7 +268,8 @@ struct CommandBarView: View {
                     .padding(.top, notch.height + 2).padding([.horizontal, .bottom], 8)
                     .frame(minWidth: notch.width + 2 * NotchPlace.restSide)
                     .hangs(radius: 18)
-                    .frame(width: Self.widest)
+                    // The widest pieces keep the black on both sides of them.
+                    .frame(width: Self.widest + 16)
             } else {
                 VStack(spacing: 8) {
                     noticePiece
@@ -819,6 +820,8 @@ struct HoldCard: View {
     static func seconds(_ kind: String, _ d: UserDefaults = .standard) -> Int { kind == "confirm" ? max(0, d.object(forKey: "holdCountdown") as? Int ?? -1) : 0 }
     @State private var left = 0
     @State private var timer: Timer?
+    /// Under the camera the box is over the card.
+    @Environment(\.inHangingBar) private var hanging
     var body: some View {
         HStack(spacing: 12) {
             Image(systemName: needsYou ? "person.fill.questionmark" : "hand.raised.fill").foregroundStyle(Theme.amber)
@@ -837,7 +840,7 @@ struct HoldCard: View {
                     Text("“\(request)”").font(.system(size: 12)).foregroundStyle(.white.opacity(0.85)).lineLimit(2)
                         .accessibilityLabel(L("You asked") + ": " + request)
                 }
-                Text(needsYou ? L("Answer in the box below, or do it yourself on screen, then press Continue.")
+                Text(needsYou ? L(hanging ? "Answer in the box above, or do it yourself on screen, then press Continue." : "Answer in the box below, or do it yourself on screen, then press Continue.")
                               : left > 0 ? String(format: L("Going ahead in %d s. Press Cancel to stop it."), left)
                               : L("Oxidive waits for you. It never goes ahead on its own."))
                     .font(.system(size: 11)).foregroundStyle(.white.opacity(0.6))
