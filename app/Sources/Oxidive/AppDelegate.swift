@@ -1081,7 +1081,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if morph.running, measured != before, let to = drawnFrame() {
             // While the shape still grows, a bar half in sight is a grey rim
             // around it.
-            let grows = morph.at.map { to.width > $0.width + 8 || to.height > $0.height + 8 } ?? false
+            let grows = morph.at.map { !$0.insetBy(dx: -8, dy: -8).contains(to) } ?? false
             morph.run(to: to, hung: store.notch != nil)
             wait = grows ? 0.18 : 0.1
         } else {
