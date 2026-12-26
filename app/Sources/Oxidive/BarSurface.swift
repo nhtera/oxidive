@@ -71,9 +71,8 @@ private struct BarGlass: ViewModifier {
         let shape = RoundedRectangle(cornerRadius: radius, style: .circular)
         let neutral = LinearGradient(colors: [.white.opacity(0.24), .white.opacity(0.07)], startPoint: .top, endPoint: .bottom)
         content.background {
-            if hanging {
-                shape.fill(Color.white.opacity(0.09))
-            } else {
+            // The black body is the bar: a second shape in it only takes room.
+            if !hanging {
                 ZStack {
                     shape.fill(Color.black.opacity(0.35)).shadow(color: .black.opacity(0.35), radius: 9, y: 4)
                     Blur(radius: radius)
@@ -82,7 +81,7 @@ private struct BarGlass: ViewModifier {
             }
         }
         .overlay {
-            if !hanging || edge != nil {
+            if !hanging {
                 shape.strokeBorder(edge.map { AnyShapeStyle($0.opacity(0.7)) } ?? AnyShapeStyle(neutral), lineWidth: edge == nil ? 0.75 : 1)
                     .allowsHitTesting(false)
             }

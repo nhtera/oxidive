@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.12.40, 2026-12-27
+
+- New option for a Mac with a camera notch: Settings, "Show the bar at the notch". Off by default. The bar then hangs under the camera instead of standing at the bottom of the screen. On other Macs and other displays it stays where it was, and the option is not shown there.
+- At the notch, rest the pointer on Oxidive's mark for a moment and the bar opens, without taking the keyboard from the app you are in. It folds again about a second after the pointer leaves.
+- At the notch, the bar gets narrow while a task runs when menus or icons are close to the camera. Rest the pointer on it to see Stop. Oxidive's mark goes away while an app fills the screen.
+- The bar now changes its size and place in one movement, on every Mac, instead of vanishing and coming back. With Reduce Motion on it only fades.
+- A question with Go and Cancel no longer takes the keyboard by itself while you type in another app.
+- A question can be answered only once it can be seen: clicks and keys count from the moment it shows after a movement.
+- When you say yes to a key press, the app in front has the keyboard back before Oxidive presses it.
+- Known limit: at the notch, the open or widened bar can cover a menu or an icon beside the camera until the pointer leaves it.
+- At the notch the bar is small: while a task runs only the ring and Stop stand beside the camera, and a question takes about half the room it takes elsewhere.
+- TESTED
+
 ## 0.12.39, 2026-12-27
 
 - Buttons without a name: when an app draws a button but does not tell macOS what it is called, Oxidive finds its words in the picture of the screen, on your Mac, and presses there.

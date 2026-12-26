@@ -51,7 +51,7 @@ final class NotchPlaceTests: XCTestCase {
         XCTAssertFalse(s.narrow, "no camera")
         s.notch = notch
         XCTAssertTrue(s.narrow)
-        s.beside = 60
+        s.beside = 44
         XCTAssertFalse(s.narrow, "the mark fits")
         s.resting = false
         XCTAssertFalse(s.narrow, "the open bar")
@@ -121,7 +121,7 @@ final class NotchPlaceTests: XCTestCase {
             ({ (s: Store) in s.beginTask("x"); s.compact = true }, 185 + 2 * NotchPlace.pillSide, CGFloat(32)),
             ({ (s: Store) in s.resting = true; s.beside = 10 }, 185, 32 + NotchPlace.lip),
             ({ (s: Store) in s.beginTask("x"); s.compact = true; s.beside = 10 }, 185, 32 + NotchPlace.lip),
-            ({ (s: Store) in s.beginTask("x"); s.phase = .holding; s.holdKind = "confirm"; s.hold = "Send?" }, CommandBarView.widest + 16, CGFloat(0)),
+            ({ (s: Store) in s.beginTask("x"); s.phase = .holding; s.holdKind = "confirm"; s.hold = "Send?" }, 388, CGFloat(0)),
         ] {
             let store = Store()
             store.notch = notch
@@ -137,7 +137,7 @@ final class NotchPlaceTests: XCTestCase {
             XCTAssertEqual(body.minY, 0, accuracy: 0.5, "no gap at the edge")
             XCTAssertEqual(body.width, width, accuracy: 1)
             XCTAssertEqual(body.midX, size.width / 2, accuracy: 1)
-            if height > 0 { XCTAssertEqual(body.height, height, accuracy: 0.5) } else { XCTAssertGreaterThan(body.height, 80) }
+            if height > 0 { XCTAssertEqual(body.height, height, accuracy: 0.5) } else { XCTAssertGreaterThan(body.height, 60); XCTAssertLessThan(body.height, 90, "small: it lies over the app") }
         }
     }
 }

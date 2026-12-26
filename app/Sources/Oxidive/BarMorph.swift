@@ -18,7 +18,7 @@ final class BarMorph {
     /// are never seen.
     static func outline(_ r: NSRect, hung: Bool) -> (rect: NSRect, radius: CGFloat) {
         guard hung else { return (r, r.height <= 40 ? r.height / 2 : 16) }
-        return (NSRect(x: r.minX, y: r.minY, width: r.width, height: r.height + 24), r.height <= 40 ? 11 : 18)
+        return (NSRect(x: r.minX, y: r.minY, width: r.width, height: r.height + 24), r.height <= 40 ? 11 : 16)
     }
 
     /// Where the shape is seen now, on the screen, while it moves.

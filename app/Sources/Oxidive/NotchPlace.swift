@@ -12,7 +12,7 @@ enum NotchPlace {
     /// Room beside the camera, on both sides: for the mark at rest, and for
     /// the mark and Stop while a task runs.
     static let restSide: CGFloat = 34
-    static let pillSide: CGFloat = 66
+    static let pillSide: CGFloat = 40
     /// Under the camera, for the line of the narrow shape.
     static let lip: CGFloat = 6
 

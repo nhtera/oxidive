@@ -14,18 +14,29 @@ struct CommandBarView: View {
 
     /// How wide the bar is drawn. Fixed steps, so it stands still while words
     /// arrive. The panel keeps the widest size, so nothing jumps.
-    static func width(_ s: Store) -> CGFloat {
+    static func width(_ s: Store) -> CGFloat { atCamera(s, asked(s)) }
+
+    /// Under the camera the bar lies over the app's own title and tabs, where
+    /// the usual place has only the page: every step is smaller there.
+    static func atCamera(_ s: Store, _ w: CGFloat) -> CGFloat {
+        guard s.notch != nil else { return w }
+        return w > 360 ? 380 : w > short ? 300 : min(w, 264)
+    }
+
+    private static func asked(_ s: Store) -> CGFloat {
         if s.resting { return height }
         if hearing(s) { return s.heard.isEmpty && s.heardText.isEmpty ? (s.buttonTalk ? 360 : short) : widest }
         // One block with the result over it.
-        if showsReceipt(s) { return cardWidth(s) }
+        if showsReceipt(s) { return cardStep(s) }
         if s.voice == .notHeard { return short }
         if s.phase.working { return expanded(s) ? widest : short }
         return asksWide(s) ? widest : short
     }
 
     /// The result card, and the bar under it: short while both its lines are.
-    static func cardWidth(_ s: Store) -> CGFloat {
+    static func cardWidth(_ s: Store) -> CGFloat { atCamera(s, cardStep(s)) }
+
+    private static func cardStep(_ s: Store) -> CGFloat {
         // The heard sentence open for typing has the whole width.
         if s.correcting || asksWide(s) { return widest }
         return (s.receipt?.summary.count ?? 0) <= 24 && s.heardText.count <= 26 ? short : widest
@@ -254,16 +265,14 @@ struct CommandBarView: View {
         .padding(.horizontal, 12).padding(.bottom, 12)
     }
 
-    /// The pill round the camera: the mark on its left, the step and Stop on
-    /// its right.
+    /// The pill round the camera: the mark on its left, Stop on its right,
+    /// nothing under it. The steps come under the pointer.
     private func hangingPill(_ notch: CGSize) -> some View {
         HStack(spacing: 8) {
             Button { setCompact(false) } label: {
                 HStack(spacing: 8) {
                     BarMark(phase: store.phase, voice: store.voice, ok: true, scale: 0.85)
-                    if store.gameActive { gameMark }
                     Spacer(minLength: 0)
-                    if store.step > 0 { Text("\(store.step)").font(.system(size: 11).monospacedDigit()).foregroundStyle(Theme.dim) }
                 }
                 .frame(maxHeight: .infinity)
                 .contentShape(Rectangle())
@@ -273,7 +282,7 @@ struct CommandBarView: View {
             .accessibilityLabel(L("Show the whole bar"))
             stopButton(size: 20)
         }
-        .padding(.leading, 8).padding(.trailing, 8)
+        .padding(.horizontal, 10)
         .frame(width: notch.width + 2 * NotchPlace.pillSide, height: notch.height)
         .hangs(radius: 11)
         .padding(.horizontal, 12).padding(.bottom, 12)
@@ -313,13 +322,13 @@ struct CommandBarView: View {
     private var full: some View {
         Group {
             if let notch = store.notch {
-                VStack(spacing: 6) { downwards }
+                VStack(spacing: 2) { downwards }
                     .environment(\.inHangingBar, true)
-                    .padding(.top, notch.height + 2).padding([.horizontal, .bottom], 8)
+                    .padding(.top, notch.height).padding([.horizontal, .bottom], 4)
                     .frame(minWidth: notch.width + 2 * NotchPlace.restSide)
-                    .hangs(radius: 18)
+                    .hangs(radius: 16)
                     // The widest pieces keep the black on both sides of them.
-                    .frame(width: Self.widest + 16)
+                    .frame(width: Self.atCamera(store, Self.widest) + 16)
             } else {
                 VStack(spacing: 8) {
                     noticePiece
@@ -373,7 +382,7 @@ struct CommandBarView: View {
 
     @ViewBuilder private var cardPiece: some View {
         if let hold = store.hold {
-            HoldCard(text: L(hold), about: store.holdAbout, request: store.heardText.isEmpty ? store.task : store.heardText, needsYou: store.holdKind == "needs_you", pay: store.holdPay, countdown: HoldCard.seconds(store.holdKind), answer: answer)
+            HoldCard(width: store.notch == nil ? nil : Self.atCamera(store, Self.widest), text: L(hold), about: store.holdAbout, request: store.heardText.isEmpty ? store.task : store.heardText, needsYou: store.holdKind == "needs_you", pay: store.holdPay, countdown: HoldCard.seconds(store.holdKind), answer: answer)
         } else if let r = store.receipt, Self.showsReceipt(store) {
             ReceiptCard(receipt: r, heard: store.correcting ? "" : store.heardText, undo: undo, details: details, saveRecipe: saveRecipe, correct: store.canCorrect && !store.correcting ? correct : nil, width: Self.cardWidth(store), ask: Self.showsBar(store) ? nil : wake, dismiss: { store.showReceipt = false })
         }
@@ -439,7 +448,7 @@ struct CommandBarView: View {
             }
         }
         .padding(.leading, 11).padding(.trailing, 9)
-        .frame(width: Self.width(store), height: Self.height)
+        .frame(width: Self.width(store), height: store.notch == nil ? Self.height : 32)
         .barGlass(radius: Self.height / 2, edge: edge)
         .overlay { if hearing && store.voice != .recognising { VoiceEdge().transition(.opacity) } }
         .animation(.easeOut(duration: 0.16), value: store.voice)
@@ -861,6 +870,8 @@ struct Pay: Equatable {
 /// Waits on the user: a confirmation (Go or Cancel), or a hand-over for
 /// something only they can do, such as a sign-in (Continue or Stop).
 struct HoldCard: View {
+    /// Nil: as wide as there is room.
+    var width: CGFloat?
     var text: String
     /// The names of what it would change.
     var about = ""
@@ -895,13 +906,14 @@ struct HoldCard: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 if !request.isEmpty {
-                    Text("“\(request)”").font(.system(size: 12)).foregroundStyle(.white.opacity(0.85)).lineLimit(2)
+                    Text("“\(request)”").font(.system(size: 12)).foregroundStyle(.white.opacity(0.85)).lineLimit(hanging ? 1 : 2)
                         .accessibilityLabel(L("You asked") + ": " + request)
                 }
-                Text(needsYou ? L(hanging ? "Answer in the box above, or do it yourself on screen, then press Continue." : "Answer in the box below, or do it yourself on screen, then press Continue.")
+                // That it waits is said by the buttons; a clock that runs is not.
+                if !hanging || needsYou || left > 0 { Text(needsYou ? L(hanging ? "Answer in the box above, or do it yourself on screen, then press Continue." : "Answer in the box below, or do it yourself on screen, then press Continue.")
                               : left > 0 ? String(format: L("Going ahead in %d s. Press Cancel to stop it."), left)
                               : L("Oxidive waits for you. It never goes ahead on its own."))
-                    .font(.system(size: 11)).foregroundStyle(.white.opacity(0.6))
+                    .font(.system(size: 11)).foregroundStyle(.white.opacity(0.6)) }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             HStack(spacing: 8) {
@@ -921,7 +933,8 @@ struct HoldCard: View {
             }
             .fixedSize()
         }
-        .padding(14)
+        .padding(.horizontal, hanging ? 12 : 14).padding(.vertical, hanging ? 8 : 14)
+        .frame(width: width)
         .barGlass(radius: 16, edge: Theme.amber)
         .onAppear { startCountdown() }
         .onChange(of: text) { _, _ in startCountdown() }

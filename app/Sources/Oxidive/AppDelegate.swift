@@ -1280,7 +1280,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// How long the bar stays once there is nothing left to do in it: two
     /// seconds, and more for a sentence that takes longer to read.
-    static func shrinkDelay(heard: String, note: Bool) -> TimeInterval {
+    /// At the camera a typed task leaves nothing to read: it folds at once.
+    static func shrinkDelay(heard: String, note: Bool, hung: Bool = false) -> TimeInterval {
+        if hung && heard.isEmpty && !note { return 0.3 }
         let words = heard.split(whereSeparator: \.isWhitespace).count
         return min(5, max(2, Double(words) * 0.2)) + (note ? 1.5 : 0)
     }
@@ -1303,7 +1305,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         shrinkFor = key
         shrinkWork?.cancel()
         shrinkWork = nil
-        if wanted { countDown(AppDelegate.shrinkDelay(heard: store.heardText, note: store.leftBehind > 0)) }
+        if wanted { countDown(AppDelegate.shrinkDelay(heard: store.heardText, note: store.leftBehind > 0, hung: store.notch != nil)) }
     }
 
     private func countDown(_ delay: TimeInterval) {

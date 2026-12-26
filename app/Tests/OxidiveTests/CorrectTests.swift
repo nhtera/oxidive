@@ -208,6 +208,8 @@ final class CorrectTests: XCTestCase {
 
     func testLongSentencesStayLonger() {
         XCTAssertEqual(AppDelegate.shrinkDelay(heard: "open Mail", note: false), 2)
+        XCTAssertEqual(AppDelegate.shrinkDelay(heard: "open Mail", note: false, hung: true), 2)
+        XCTAssertEqual(AppDelegate.shrinkDelay(heard: "", note: false, hung: true), 0.3)
         XCTAssertEqual(AppDelegate.shrinkDelay(heard: Array(repeating: "a", count: 15).joined(separator: " "), note: false), 3, accuracy: 0.001)
         XCTAssertEqual(AppDelegate.shrinkDelay(heard: Array(repeating: "a", count: 80).joined(separator: " "), note: true), 6.5, accuracy: 0.001)
     }
