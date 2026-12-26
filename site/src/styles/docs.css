@@ -149,8 +149,18 @@
   }
   @media (max-width: 720px) {
     .article .quick-steps { grid-template-columns: minmax(0, 1fr); }
-    .article table { font-size: 14px; }
-    .article th, .article td { padding: 8px 10px; overflow-wrap: break-word; hyphens: auto; }
+    /* a table reads as a list of rows: columns this narrow would hold a word a line */
+    .article table, .article tbody, .article tr, .article td { display: block; }
+    .article thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+    .article tr { padding: 12px 14px; border-bottom: 1px solid var(--line); }
+    .article tr:last-child { border-bottom: 0; }
+    .article td { padding: 0; border: 0; overflow-wrap: anywhere; color: var(--muted); }
+    .article td:first-child { font-weight: 600; color: var(--ink); }
+    .article td + td { margin-top: 4px; }
+    .article .has-labels td + td { margin-top: 8px; }
+    .article .has-labels td + td::before { display: block; font-size: 12.5px; font-weight: 600; color: var(--faint); }
+    .article .has-labels td:nth-child(2)::before { content: var(--col-2); }
+    .article .has-labels td:nth-child(3)::before { content: var(--col-3); }
     .pager { grid-template-columns: minmax(0, 1fr); }
     .pager .next { grid-column: 1; }
   }

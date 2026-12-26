@@ -228,10 +228,10 @@
   .band-get .wrap { position: relative; padding-block: clamp(40px, 5vw, 64px); border: 1px solid var(--line2); border-radius: 28px; background: color-mix(in srgb, var(--surface) 70%, transparent); }
   .get-glow { position: absolute; inset: 10% 0 0; z-index: -1; pointer-events: none; background: radial-gradient(40rem 22rem at 50% 30%, var(--glow-teal), transparent 70%), radial-gradient(26rem 16rem at 70% 80%, var(--glow-amber), transparent 70%); }
   .get-logo { width: 72px; height: 72px; filter: drop-shadow(0 10px 30px var(--glow-teal)); }
-  .band-get .get { max-width: 1040px; margin-inline: auto; grid-template-columns: minmax(0, 0.85fr) minmax(0, 1.25fr); }
+  .band-get .get { max-width: 1040px; margin-inline: auto; }
   .band-get .code pre { font-size: 12.5px; }
   /* platforms + source */
-  .get { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr); gap: clamp(28px, 4vw, 56px); align-items: start; }
+  .get { display: grid; grid-template-columns: minmax(0, 0.85fr) minmax(0, 1.25fr); gap: clamp(28px, 4vw, 56px); align-items: start; }
   .platforms { display: grid; border-top: 1px solid var(--line2); }
   .platform { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 16px; align-items: center; padding-block: 16px; border-bottom: 1px solid var(--line); }
   .platform small { grid-column: 1; color: var(--muted); font-size: 14px; }

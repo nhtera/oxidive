@@ -64,4 +64,7 @@
   --spin: 0deg;
   --mx: 50%;
   --my: 50%;
+  /* names of a docs table's columns, set per table (mdx.tsx) */
+  --col-2: "";
+  --col-3: "";
 }
