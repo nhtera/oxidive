@@ -107,6 +107,9 @@ pub fn mark(items: impl Iterator<Item = String>) -> u64 {
     })
 }
 
+/// The lines of text in a part of a picture, and where they are, in points.
+pub type LineReader = Box<dyn FnOnce(&crate::vision::Frame, [f64; 4]) -> Vec<([f64; 4], String)> + Send>;
+
 pub trait Desktop {
     /// The last look before input is sent. None for a desktop that is only a
     /// page of its own (no system input).
@@ -288,6 +291,11 @@ pub trait Desktop {
     fn picture_lines(&mut self, _picture: &crate::vision::Frame, _part: [f64; 4]) -> Vec<([f64; 4], String)> {
         Vec::new()
     }
+    /// What reads such lines on another thread, while this one waits for the
+    /// screen to answer an action. None: not read here.
+    fn line_reader(&mut self) -> Option<LineReader> {
+        None
+    }
     /// Other apps' windows that lie over a part of the front window. None: one
     /// of them must not be read, so neither may the picture.
     fn lying_over(&mut self, _part: [f64; 4], _excluded: &[String]) -> Option<Vec<[f64; 4]>> {
@@ -454,6 +462,11 @@ pub trait Desktop {
     }
     fn ax_press(&mut self, _x: f64, _y: f64) -> Result<bool> {
         Ok(false)
+    }
+    /// Whether something at the point can be scrolled, as far as
+    /// Accessibility tells.
+    fn scrolls_at(&mut self, _x: f64, _y: f64) -> bool {
+        true
     }
     /// The field or list at a point, with the text or the choice it holds
     /// now in `value`. None for a password, for anything else, and when

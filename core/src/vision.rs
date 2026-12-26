@@ -5,6 +5,7 @@ use fast_image_resize as fir;
 use image::codecs::jpeg::JpegEncoder;
 
 /// One screen picture, 4 bytes per pixel.
+#[derive(Clone)]
 pub struct Frame {
     pub w: usize,
     pub h: usize,
@@ -174,6 +175,43 @@ pub fn changed_in(a: &Frame, b: &Frame, r: (usize, usize, usize, usize)) -> f64 
         }
     }
     if n == 0 { 0.0 } else { diff as f64 / n as f64 }
+}
+
+/// Which cells of `cell` by `cell` pixels inside `r` have a pixel that
+/// differs, row by row, and how many there are in a row.
+pub fn changed_cells(a: &Frame, b: &Frame, r: (usize, usize, usize, usize), cell: usize) -> (Vec<bool>, usize) {
+    let (x0, y0) = (r.0.min(a.w), r.1.min(a.h));
+    let (x1, y1) = ((r.0 + r.2).min(a.w), (r.1 + r.3).min(a.h));
+    let across = (x1 - x0).div_ceil(cell);
+    let mut cells = vec![a.w != b.w || a.h != b.h; across * (y1 - y0).div_ceil(cell)];
+    if a.w != b.w || a.h != b.h {
+        return (cells, across);
+    }
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let i = (y * a.w + x) * 4;
+            if (0..3).map(|k| (a.data[i + k] as i32 - b.data[i + k] as i32).abs()).sum::<i32>() > 24 {
+                cells[(y - y0) / cell * across + (x - x0) / cell] = true;
+            }
+        }
+    }
+    (cells, across)
+}
+
+/// Every 4th pixel each way inside `r`, three bytes each: a copy small enough
+/// to keep, for `samples_differ`.
+pub fn sampled(f: &Frame, r: (usize, usize, usize, usize)) -> Vec<u8> {
+    let (x1, y1) = ((r.0 + r.2).min(f.w), (r.1 + r.3).min(f.h));
+    (r.1..y1).step_by(4).flat_map(|y| (r.0..x1).step_by(4).map(move |x| (y * f.w + x) * 4)).flat_map(|i| [f.data[i], f.data[i + 1], f.data[i + 2]]).collect()
+}
+
+/// Fraction (0 to 1) of the pixels that differ between two such copies.
+pub fn samples_differ(a: &[u8], b: &[u8]) -> f64 {
+    if a.len() != b.len() {
+        return 1.0;
+    }
+    let diff = a.chunks_exact(3).zip(b.chunks_exact(3)).filter(|(p, q)| p.iter().zip(*q).map(|(m, n)| (*m as i32 - *n as i32).abs()).sum::<i32>() > 24).count();
+    diff as f64 / (a.len() / 3).max(1) as f64
 }
 
 /// `changed_in`, without the parts in `skip` (pixels) and the tiles in

@@ -106,6 +106,11 @@ pub struct FakeDesktop {
     pub find_count: Option<(u32, u32)>,
     /// The app that owns every point (a privacy prompt's helper), if set.
     pub owner: Option<String>,
+    /// Small spots of the picture that change: where, and after every action
+    /// (None) or by themselves, every so many ms (a clock, a spinner).
+    pub dabs: Vec<([f64; 4], Option<u64>)>,
+    acts: usize,
+    born: std::time::Instant,
     pub size: (usize, usize),
     /// Pixels per point of the pretend screen's pictures (2: Retina).
     pub pixels: usize,
@@ -137,6 +142,10 @@ pub struct FakeDesktop {
     pub quit: Vec<String>,
     /// Actions change nothing on screen (to test the stuck detector).
     pub static_screen: bool,
+    /// Every look finds another picture.
+    pub moves_between_looks: bool,
+    /// How long the words of a picture take to read.
+    pub reading_takes: std::time::Duration,
     /// Every action is answered, and a moment later the screen is the one
     /// from before again (a next question that looks like the last one).
     pub same_again: bool,
@@ -154,6 +163,10 @@ pub struct FakeDesktop {
     pub scrolls: Vec<(i32, i32, i32)>,
     /// Presses and inserts done through Accessibility (background mode).
     pub ax_presses: Vec<(i32, i32)>,
+    /// An Accessibility press is taken and does nothing.
+    pub ax_idle: bool,
+    /// Where something scrolls; `None`: everywhere.
+    pub scrollable: Option<[f64; 4]>,
     pub ax_inserted: Vec<String>,
     pub opened: Vec<String>,
     /// The text of the field in use; typing goes to its end.
@@ -327,6 +340,9 @@ impl FakeDesktop {
             find_role: None,
             find_count: None,
             owner: None,
+            dabs: Vec::new(),
+            acts: 0,
+            born: std::time::Instant::now(),
             size: (1000, 600),
             elements: vec![
                 el("AXRow", "Appearance", 40.0, 100.0),
@@ -351,6 +367,8 @@ impl FakeDesktop {
             quit_after_types: None,
             quit: Vec::new(),
             static_screen: false,
+            moves_between_looks: false,
+            reading_takes: std::time::Duration::ZERO,
             same_again: false,
             pages: Vec::new(),
             page_at: 0,
@@ -361,6 +379,8 @@ impl FakeDesktop {
             keys: Vec::new(),
             scrolls: Vec::new(),
             ax_presses: Vec::new(),
+            ax_idle: false,
+            scrollable: None,
             ax_inserted: Vec::new(),
             opened: Vec::new(),
             document: None,
@@ -412,6 +432,7 @@ impl FakeDesktop {
     }
 
     fn changed(&mut self) {
+        self.acts += 1;
         if !self.pages.is_empty() {
             self.elements = self.pages[self.page_at % self.pages.len()].clone();
             self.page_at += 1;
@@ -465,6 +486,9 @@ impl Desktop for FakeDesktop {
     fn grab(&mut self) -> Result<Frame> {
         self.answer_click();
         self.grabs += 1;
+        if self.moves_between_looks {
+            self.version = self.version.wrapping_add(40);
+        }
         if self.same_again && self.grabs > self.back_at {
             self.version = 0;
         }
@@ -478,7 +502,14 @@ impl Desktop for FakeDesktop {
         }
         let (w, h) = (self.size.0 * self.pixels, self.size.1 * self.pixels);
         let at = self.page.as_ref().and_then(|p| p.lock().ok().map(|p| (p.pos as i64 % 251) as u8)).unwrap_or(0);
-        let f = Frame { w, h, data: vec![self.version.wrapping_add(at); w * h * 4], bgra: false };
+        let mut f = Frame { w, h, data: vec![self.version.wrapping_add(at); w * h * 4], bgra: false };
+        for (r, every) in &self.dabs {
+            let n = every.map_or(self.acts, |ms| (self.born.elapsed().as_millis() as u64 / ms) as usize);
+            let [x, y, dw, dh] = r.map(|v| v as usize * self.pixels);
+            for row in y..(y + dh).min(h) {
+                f.data[(row * w + x) * 4..(row * w + (x + dw).min(w)) * 4].fill((40 + n % 5 * 40) as u8);
+            }
+        }
         Ok(f)
     }
     fn points(&self) -> (f64, f64) {
@@ -497,6 +528,13 @@ impl Desktop for FakeDesktop {
         self.parts_read.push(part);
         let Some((before, after)) = &self.drawn else { return Vec::new() };
         if picture.data.first() == Some(&0) { before.clone() } else { after.clone() }
+    }
+    fn line_reader(&mut self) -> Option<crate::desktop::LineReader> {
+        let (drawn, takes) = (self.drawn.clone()?, self.reading_takes);
+        Some(Box::new(move |picture, _| {
+            std::thread::sleep(takes);
+            if picture.data.first() == Some(&0) { drawn.0 } else { drawn.1 }
+        }))
     }
     fn lying_over(&mut self, part: [f64; 4], _excluded: &[String]) -> Option<Vec<[f64; 4]>> {
         if self.private_over.iter().any(|w| w[0] < part[0] + part[2] && part[0] < w[0] + w[2] && w[1] < part[1] + part[3] && part[1] < w[1] + w[3]) {
@@ -807,6 +845,10 @@ impl Desktop for FakeDesktop {
             return Ok(false);
         }
         self.ax_presses.push((x as i32, y as i32));
+        if self.ax_idle {
+            self.clicked_at.get_or_insert_with(std::time::Instant::now);
+            return Ok(true);
+        }
         self.deck_click(x, y);
         if let Some(f) = &mut self.form {
             f.press(x, y);
@@ -836,9 +878,18 @@ impl Desktop for FakeDesktop {
         self.changed();
         Ok(true)
     }
+    fn scrolls_at(&mut self, x: f64, y: f64) -> bool {
+        self.scrollable.is_none_or(|r| x >= r[0] && y >= r[1] && x <= r[0] + r[2] && y <= r[1] + r[3])
+    }
     fn scroll(&mut self, x: i32, y: i32, dy: i32) -> Result<()> {
         self.gate(crate::guard::To::Point(x as f64, y as f64))?;
         self.scrolls.push((x, y, dy));
+        if !self.scrolls_at(x as f64, y as f64) {
+            return Ok(());
+        }
+        if let Some(mut p) = self.page.as_ref().and_then(|p| p.lock().ok()) {
+            p.pos = (p.pos + dy as f64).clamp(0.0, p.max());
+        }
         self.changed();
         Ok(())
     }

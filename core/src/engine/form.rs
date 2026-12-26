@@ -44,6 +44,29 @@ fn letters(t: &str) -> String {
     t.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect()
 }
 
+/// A plain number without what does not count: "20.00" and "20" are both
+/// "20", "0,50" is "0.5". None for anything else, and where a mark may stand
+/// for thousands ("1.000").
+fn plain_number(t: &str) -> Option<String> {
+    let t = t.trim().replace('−', "-");
+    let (sign, t) = t.strip_prefix('-').map_or(("", t.as_str()), |t| ("-", t));
+    let (whole, part) = t.split_once(['.', ',']).unwrap_or((t, ""));
+    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    if whole.is_empty() || !digits(whole) || !digits(part) || whole.len() > 1 && whole.starts_with('0') || part.len() == 3 && whole != "0" {
+        return None;
+    }
+    let part = part.trim_end_matches('0');
+    Some(if part.is_empty() { format!("{sign}{whole}") } else { format!("{sign}{whole}.{part}") })
+}
+
+/// Whether a field that reads `now` holds what was put into it.
+fn holds(now: &str, put: &str) -> bool {
+    match (plain_number(now), plain_number(put)) {
+        (Some(a), Some(b)) => a == b,
+        _ => letters(now) == letters(put),
+    }
+}
+
 /// The items a value may mean: those of that name, else those that have it
 /// as whole words ("4" for "4 guests").
 fn meant(items: &[Element], v: &str) -> Vec<Element> {
@@ -254,7 +277,7 @@ impl Run<'_> {
                 _ => f.el.center(),
             };
             let Some(now) = self.d.field_at(place.0, place.1).filter(|e| e.role == f.el.role && e.name == f.el.name) else { return true };
-            if letters(&now.value) == letters(&f.reads) {
+            if holds(&now.value, &f.reads) {
                 return true;
             }
             // A page empties its fields once it took them.
@@ -276,5 +299,18 @@ impl Run<'_> {
             f.pressed = wrong.is_empty();
         }
         (!wrong.is_empty()).then(|| Next::Failed(json!({"ok": false, "error": format!("not pressed yet: {}. Put it right first. If it is as it should be, press again", wrong.join("; "))})))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_number_that_reads_back_equal_is_right() {
+        for (now, put) in [("20.00", "20"), ("20,0", "20"), ("0.50", "0,5"), ("-3.10", "−3.1"), ("1,000", "1000"), ("1.000", "1000"), ("090 123 4567", "0901234567"), ("Ann ", "ann")] {
+            assert!(super::holds(now, put), "{now} {put}");
+        }
+        for (now, put) in [("2.0", "20"), ("20.01", "20"), ("200", "20"), ("-20", "20"), ("1.000", "1"), ("901234567", "0901234567"), ("", "20"), ("Bob", "Ann")] {
+            assert!(!super::holds(now, put), "{now} {put}");
+        }
     }
 }

@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.12.39, 2026-12-27
+
+- Buttons without a name: when an app draws a button but does not tell macOS what it is called, Oxidive finds its words in the picture of the screen, on your Mac, and presses there.
+- Such a button is read before it is pressed. When its words speak of buying or a price, Oxidive asks first. With "never ask" on, it leaves the button to you, unless you asked it to buy. 0.12.38 could press it without noticing.
+- New behaviour: a press that changes nothing on the screen is no longer taken as done. Oxidive presses once more with the mouse. If that changes nothing either, it says so.
+- A button that may order, pay, send or delete is not pressed a second time for that reason. Oxidive says that the press is unclear and leaves the check to you.
+- When the picture shows the same words in two places, Oxidive looks again at which of them you mean before it presses. A click is not drawn away by a text elsewhere that shares a word with the button.
+- Number boxes that an app only draws can be found and filled in, and Oxidive no longer clicks the panel behind them.
+- Scrolling goes to the list at the spot that was aimed at, and Oxidive notices when nothing moved.
+- Long tasks are cut short less often: ten failures end a task only when they fall within its last 30 actions, a small change beside the last step counts as progress, and reading a long page is less often taken for going round in circles.
+- Known limit: in a video editor such as CapCut, a setting can end up other than you asked, and Oxidive can report it wrongly. In the tests a logo came out fainter than Oxidive said, and once far too large. Check sizes and sliders before you use the result.
+- Known limit: on a page that hides its words, a task may stop at a plain "Next", because Oxidive cannot read what that button leads to. It says which button is left to you.
+- Known limit: an app that takes longer than 2.5 seconds to react to a press can be pressed a second time. Buttons that may order, pay, send or delete are not.
+- Known limit: a list that moves at first and then sticks before its end can be taken for read to the end.
+- Known limit: when things change every second or so, as on a page with live orders, Oxidive misses many of them.
+- Known limit: when a line is added to a text that already ends with a line break, an empty line may stay above it. Oxidive usually takes it out again.
+- Known limit: with websites opened in the background browser, a request that the page still calls pending can be reported as done.
+- Tested on a real screen with this version's code: 3 of 3 payment checks with a scripted planner. With Claude: 4 of 4 presses in a window that swallows them, 10 of 10 drawn buttons, 4 of 4 buttons with buying words or a harmless twin, all four dates in a list of 250 lines, and 5 of 7 everyday tasks; the other two stopped at "Next" as described. No wrong press. CapCut: 0 of 2 came out as asked; both videos were exported with the right length, captions and music, but with the logo faults above. Not yet tested on a real screen in this version: your typing or speaking while Oxidive works, spoken requests, a real iPhone, a second display, and planners other than Claude.
+
 ## 0.12.38, 2026-12-26
 
 - New behaviour: when the page already shows that the same person has answered this very request, Oxidive tells you that answer and sends nothing. An answer about something else, for another day or from another person does not count. Say "ask again" or "remind them" and it is sent.

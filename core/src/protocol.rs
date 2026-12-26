@@ -525,6 +525,9 @@ pub enum Event {
     Planner { model: String, name: String, via: String },
     /// One action and its timings, for the flight recorder.
     Step { entry: serde_json::Value },
+    /// Steps of a reply that were not carried out, by name, with the reason
+    /// the planner was given. For the log: none of them reached the screen.
+    Dropped { steps: Vec<String>, why: String },
     Refused { text: String },
     /// Screen frames are (or are no longer) being sent to the planner.
     Sharing { on: bool },

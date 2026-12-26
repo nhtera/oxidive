@@ -53,6 +53,33 @@ pub fn orders(task: &str) -> bool {
     pays(task) || ["order", "book", "subscribe", "donate", "đặt mua", "đặt món", "đặt vé", "đặt phòng", "đặt xe", "đặt bàn", "đặt đơn", "thanh toan", "dat hang"].iter().any(|p| has(&w, p))
 }
 
+/// Words on a button that lead to a purchase: buying, a plan, an upgrade, a
+/// trial. Not a lone "Pro" or "plan", which may only be a mark or a drawing.
+fn sells(w: &[String]) -> bool {
+    const SELLS: [&str; 42] = [
+        "subscribe", "subscription", "upgrade", "trial", "see plans", "view plans", "compare plans", "our plans", "choose plan", "choose a plan", "select plan", "select a plan", "change plan", "your plan", "monthly plan", "yearly plan", "annual plan", "pro plan", "premium plan",
+        "go pro", "get pro", "try pro", "go premium", "get premium", "try premium", "nâng cấp", "dùng thử", "trả phí", "tính phí", "có phí", "mất phí", "gói tháng", "gói năm", "gói cước",
+        "gói dịch vụ", "gói pro", "gói premium", "chọn gói", "các gói", "đăng ký gói", "nghìn đồng", "triệu đồng",
+    ];
+    SELLS.iter().any(|p| has(w, p))
+}
+
+/// Whether the words on a button speak of money: buying, paying, a price, a
+/// plan, an upgrade or a trial.
+pub fn costs(shown: &str) -> bool {
+    let w = words(shown);
+    let spelled = w.windows(2).any(|p| p[0].chars().all(|c| c.is_ascii_digit()) && ["dollar", "dollars", "euro", "euros", "pounds", "cents"].contains(&p[1].as_str()));
+    // "4K" is a picture size, "99k" a price.
+    let price = amounts(shown, false).iter().any(|a| !matches!(a.to_lowercase().as_str(), "2k" | "4k" | "5k" | "6k" | "8k"));
+    orders(shown) && !(w.len() > 1 && has(&w, "order") && !pays(shown)) || sells(&w) || spelled || price
+}
+
+/// Whether the request itself is to buy, subscribe, upgrade or start a trial.
+pub fn asks_to_buy(task: &str) -> bool {
+    let w = words(task);
+    orders(task) || ["upgrade", "trial", "nâng cấp", "dùng thử", "đăng ký gói", "mua gói"].iter().any(|p| has(&w, p))
+}
+
 const SYMBOLS: [&str; 9] = ["$", "€", "£", "¥", "₫", "₩", "₹", "₱", "฿"];
 const CODES: [&str; 16] = ["usd", "eur", "gbp", "jpy", "vnd", "vnđ", "đ", "aud", "cad", "sgd", "krw", "inr", "thb", "idr", "cny", "đồng"];
 /// Upper-case words after a number that are measures, not money.
