@@ -1,4 +1,5 @@
 import AppKit
+import QuartzCore
 import XCTest
 @testable import Oxidive
 
@@ -104,6 +105,28 @@ final class NotchPlaceTests: XCTestCase {
         XCTAssertFalse(BarMorph.covers(bar.insetBy(dx: 0, dy: 2), bar))
         XCTAssertFalse(BarMorph.covers(NSRect(x: 158, y: 119, width: 272, height: 63), bar))
         XCTAssertTrue(BarMorph().covers(bar), "nothing moves: nothing to wait for")
+    }
+
+    /// The shape has reached all of the bar before the bar comes up anyway.
+    func testTheShapeIsThereInTime() {
+        for (time, away) in [(0.26, 58.0), (0.26, 101), (0.34, 58), (0.34, 101)] {
+            let a = CASpringAnimation(perceptualDuration: time, bounce: 0.12)
+            let w = sqrt(a.stiffness / a.mass), z = a.damping / (2 * sqrt(a.stiffness * a.mass)), d = w * sqrt(1 - z * z)
+            for t in stride(from: 0.3, to: 0.6, by: 0.005) {
+                XCTAssertLessThan(away * exp(-z * w * t) * (cos(d * t) + z * w / d * sin(d * t)), 0.75, "\(time) s, \(t) s in")
+            }
+        }
+    }
+
+    /// A result moves in; a correction that starts the task again does not blink.
+    func testOnlyAResultMovesTheOpenBar() {
+        for was: Store.Phase in [.thinking, .acting, .settling, .holding, .paused] {
+            XCTAssertTrue(AppDelegate.showsItsEnd(from: was, to: .done, again: false))
+            XCTAssertFalse(AppDelegate.showsItsEnd(from: was, to: .done, again: true))
+            XCTAssertFalse(AppDelegate.showsItsEnd(from: was, to: .thinking, again: false))
+        }
+        XCTAssertFalse(AppDelegate.showsItsEnd(from: .idle, to: .done, again: false))
+        XCTAssertFalse(AppDelegate.showsItsEnd(from: .done, to: .idle, again: false))
     }
 
     /// The content changes a moment before the window does.

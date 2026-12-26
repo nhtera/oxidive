@@ -1465,6 +1465,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         PhoneHand.Own.bar(bar, drawn)
     }
 
+    /// The task is over and the bar changes to what came of it. One that starts
+    /// again with corrected words goes on as it is: no blink in between.
+    static func showsItsEnd(from was: Store.Phase, to now: Store.Phase, again: Bool) -> Bool {
+        was.working && now == .done && !again
+    }
+
     private func phaseChanged(_ p: Store.Phase) {
         if p.working && !UserDefaults.standard.bool(forKey: "hasAsked") { Prefs.save(true, "hasAsked") }
         if !p.working {
@@ -1496,7 +1502,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 store.compact = false
                 store.widened = false
             }
-        } else if !p.working && store.phase.working && store.notch != nil {
+        } else if store.notch != nil && AppDelegate.showsItsEnd(from: store.phase, to: p, again: dropDone && rerun != nil) {
             // An open bar grows to its result in the same movement. This runs
             // just before the phase changes.
             reshape {}
