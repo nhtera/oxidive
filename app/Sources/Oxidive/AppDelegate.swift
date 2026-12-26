@@ -456,6 +456,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.resizeBar()
             }
         }
+        // After sleep a window may be off the camera by the height of the menu bar.
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+                guard let self, self.store.notch != nil else { return }
+                self.resizeBar()
+            }
+        }
         // Another desktop, or an app that fills the screen. macOS tells as the
         // move starts: asked again once it is over.
         for name in [NSWorkspace.activeSpaceDidChangeNotification, NSWorkspace.didActivateApplicationNotification] {

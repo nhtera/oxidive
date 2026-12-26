@@ -111,6 +111,9 @@ struct CommandBarView: View {
         .onPreferenceChange(DrawnPieces.self) { drawn($0) }
     }
 
+    /// The mark at the camera answers the pointer at once, before it opens.
+    @State private var swollen = false
+
     /// The bar at rest: its mark, in the bar's own place.
     private var rest: some View {
         Group {
@@ -122,8 +125,13 @@ struct CommandBarView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .padding(.bottom, swollen ? 4 : 0)
                 .hangs(radius: 11)
-                .onHover { peek($0) }
+                // It grows into its own margin: the panel keeps its size.
+                .padding(.bottom, swollen ? -4 : 0)
+                .animation(NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? nil : .spring(duration: 0.2, bounce: 0.2), value: swollen)
+                .onHover { swollen = $0; peek($0) }
+                .onDisappear { swollen = false }
             } else {
                 Button(action: wake) {
                     BarMark(phase: .idle, voice: .off, ok: true)

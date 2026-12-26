@@ -38,7 +38,7 @@ enum NotchPlace {
 
     /// The pointer rests this long on the camera before the bar opens (on its
     /// way to a menu it only passes), and the bar folds this long after it left.
-    static let dwell: TimeInterval = 0.2
+    static let dwell: TimeInterval = 0.3
     static let linger: TimeInterval = 1
 
     /// An app fills this screen: its window is as wide as the screen and goes
