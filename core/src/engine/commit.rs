@@ -237,6 +237,20 @@ impl Run<'_> {
         names.iter().any(|n| again::commits(n)) || self.task_commits() && names.iter().any(|n| safety::plain_commit(n) && !again::puts_away(n))
     }
 
+    /// A button that books, pressed again in one reply, before anybody saw what
+    /// the first press did, and with nothing else picked or typed in between.
+    /// The planner need not have marked either of them.
+    pub(super) fn books_again(&self, call: &crate::live::FnCall, ran: &[(crate::live::FnCall, Value)]) -> bool {
+        let label = call.args["label"].as_str().unwrap_or("");
+        if call.name != "click" || !self.task_commits() || !crate::pay::books(again::shown_name(label)) {
+            return false;
+        }
+        let same = |a: &Value, b: &Value| ["label", "row", "x", "y"].iter().all(|k| a[k] == b[k]);
+        let clicked = |c: &crate::live::FnCall, r: &Value| c.name == "click" && r["ok"] == true;
+        let Some(i) = ran.iter().rposition(|(c, r)| clicked(c, r) && same(&c.args, &call.args)) else { return false };
+        ran[i + 1..].iter().all(|(c, r)| r["ok"] != true || only_looks(&c.name) || clicked(c, r) && ran[..i].iter().any(|(b, q)| clicked(b, q) && same(&b.args, &c.args)))
+    }
+
     /// Whether the task itself orders, pays, sends or deletes.
     pub(super) fn task_commits(&self) -> bool {
         safety::commits(&self.cfg.task) || crate::pay::orders(&self.cfg.task)
@@ -254,6 +268,7 @@ impl Run<'_> {
     /// Right before the press, once every card is gone.
     pub(super) fn before_commit(&mut self, what: &str, at: Option<(f64, f64)>, sure: bool, weak: bool) -> Option<Commit> {
         let app = self.d.front_app().unwrap_or_default();
+        self.hand_in(what);
         let first = self.d.grab().ok()?;
         let before = self.shown_now(&app)?;
         let moving = vision::changed_tiles(&first, &before.frame);
@@ -290,6 +305,8 @@ impl Run<'_> {
     fn commit_shows(&mut self) -> bool {
         let Some(c) = self.commit.take() else { return true };
         let by = if c.answered.is_some() { c.by.clone() } else { self.shown_now(&c.before.app).and_then(|now| self.answers(&c, &now)) };
+        // A longer text than those that are listed answers it, too.
+        let by = by.or_else(|| (c.answered.is_none() && c.sure && self.page_answered()).then(|| "the page's words".into()));
         let yes = c.answered.unwrap_or(by.is_some());
         self.commit = Some(Commit { answered: c.answered.or(yes.then_some(true)), by, ..c });
         yes
@@ -969,7 +986,7 @@ impl Run<'_> {
 
     /// The part of the screen with the front window there, and what lies over
     /// it: words there are not the window's. None when it must not be read.
-    fn window_to_read(&mut self, at: Option<(f64, f64)>) -> Option<([f64; 4], Vec<[f64; 4]>)> {
+    pub(super) fn window_to_read(&mut self, at: Option<(f64, f64)>) -> Option<([f64; 4], Vec<[f64; 4]>)> {
         let app = self.d.front_app().unwrap_or_default();
         let (sw, sh) = self.points;
         let w = self.d.app_windows(&app).into_iter().find(|w| at.is_none_or(|(x, y)| x >= w[0] && x <= w[0] + w[2] && y >= w[1] && y <= w[1] + w[3]))?;
@@ -1141,7 +1158,7 @@ impl Run<'_> {
             return Some(no);
         }
         // A page about paying that gives no text to read.
-        if name.is_empty() && self.d.window_title().is_some_and(|t| again::pay_page(&t)) && self.page_unread() {
+        if name.is_empty() && self.d.window_title().is_some_and(|t| again::pay_page(&t)) && (self.page_unread() || self.d.page_unread()) {
             return Some(json!({"ok": false, "error": "not pressed: this page is about paying and gives no text to read, so a press there goes only through click. Use click"}));
         }
         let short = again::shown_name(&name);

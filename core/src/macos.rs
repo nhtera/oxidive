@@ -128,6 +128,13 @@ impl Desktop for MacDesktop {
         (s.elements, s.window, s.truncated)
     }
 
+    fn answer_texts(&mut self) -> Vec<Element> {
+        LONGEST.set(crate::desktop::LONG);
+        let all = self.window_texts();
+        LONGEST.set(80);
+        all
+    }
+
     fn elements(&mut self) -> Vec<Element> {
         let mut out = Vec::new();
         unsafe {
@@ -1971,6 +1978,12 @@ fn pid_of(app: &str) -> Option<i32> {
     String::from_utf8_lossy(&out.stdout).rsplit('=').next().and_then(|v| v.trim().parse().ok())
 }
 
+thread_local! {
+    /// How long a name may be to be listed: longer ones are texts to read,
+    /// no controls. More only while a page's answer to a press is read.
+    static LONGEST: std::cell::Cell<usize> = const { std::cell::Cell::new(80) };
+}
+
 unsafe fn collect(el: AXUIElementRef, out: &mut Vec<Element>, budget: &mut usize, deadline: std::time::Instant) {
     unsafe {
         if *budget == 0 || std::time::Instant::now() > deadline {
@@ -1983,7 +1996,7 @@ unsafe fn collect(el: AXUIElementRef, out: &mut Vec<Element>, budget: &mut usize
         if e.name.is_empty() && e.w >= 80.0 && e.h >= 40.0 && matches!(e.role.as_str(), "AXImage" | "AXCanvas") {
             e.name = format!("unnamed {} area", if e.role == "AXImage" { "picture" } else { "canvas" });
         }
-        if !e.name.is_empty() && e.w > 0.0 && e.h > 0.0 && e.name.chars().count() <= 80 {
+        if !e.name.is_empty() && e.w > 0.0 && e.h > 0.0 && e.name.chars().count() <= LONGEST.get() {
             out.push(e);
         }
         let Some(children) = copy_attr(el, "AXChildren") else { return };
@@ -2157,7 +2170,7 @@ unsafe fn collect_multi_v(root: AXUIElementRef, out: &mut Vec<Element>, budget: 
                 e.name = format!("unnamed {} area", if e.role == "AXImage" { "picture" } else { "canvas" });
             }
             let e_role = e.role.clone();
-            if !e.name.is_empty() && e.w > 0.0 && e.h > 0.0 && e.name.chars().count() <= 80 {
+            if !e.name.is_empty() && e.w > 0.0 && e.h > 0.0 && e.name.chars().count() <= LONGEST.get() {
                 out.push(e);
             }
             let Some(children) = children.filter(|c| c.instance_of::<CFArray>()) else { continue };

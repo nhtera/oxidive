@@ -53,6 +53,14 @@ pub fn orders(task: &str) -> bool {
     pays(task) || ["order", "book", "subscribe", "donate", "đặt mua", "đặt món", "đặt vé", "đặt phòng", "đặt xe", "đặt bàn", "đặt đơn", "thanh toan", "dat hang"].iter().any(|p| has(&w, p))
 }
 
+/// A button that books something ("Đặt phòng", "Book room", "Reserve"), in a
+/// task that asks for it: elsewhere the same words can open a form.
+pub fn books(name: &str) -> bool {
+    let w = words(name);
+    // "Lịch đặt phòng", "Booking details": a place in an app, no action.
+    (1..=5).contains(&w.len()) && (matches!(w[0].as_str(), "book" | "reserve") || ["đặt phòng", "đặt vé", "đặt bàn", "đặt xe", "đặt chỗ", "đặt lịch"].iter().any(|p| w.join(" ").starts_with(p)))
+}
+
 /// Words on a button that lead to a purchase: buying, a plan, an upgrade, a
 /// trial. Not a lone "Pro" or "plan", which may only be a mark or a drawing.
 fn sells(w: &[String]) -> bool {

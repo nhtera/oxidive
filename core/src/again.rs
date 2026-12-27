@@ -247,9 +247,34 @@ pub fn says_not(summary: &str) -> bool {
     any(&words(summary), &["not", "cannot", "cant", "couldnt", "didnt", "wasnt", "wont", "unable", "failed"]) || low.split(|c: char| !c.is_alphanumeric()).any(|w| w == "chưa" || w == "không")
 }
 
+/// The sentences of a text.
+pub fn sentences(text: &str) -> Vec<&str> {
+    text.split_inclusive(['.', '!', '?', '…', '\n']).fold(Vec::<(usize, usize)>::new(), |mut v, s| {
+        let from = s.as_ptr() as usize - text.as_ptr() as usize;
+        // "9.30" and "a.m." end no sentence: a space has to follow.
+        match v.last_mut().filter(|l| !text[l.1..].starts_with(char::is_whitespace)) {
+            Some(l) => l.1 = from + s.len(),
+            None => v.push((from, from + s.len())),
+        }
+        v
+    }).into_iter().map(|(a, b)| text[a..b].trim()).filter(|s| !s.is_empty()).collect()
+}
+
+/// Whether a sentence of a longer text says that this press did not work: a
+/// description or a help text speaks of what is not possible as well.
+pub fn undone(what: &str, sentence: &str) -> bool {
+    const GENERAL: [&str; 9] = ["if", "when", "unless", "cannot", "cant", "can", "neu", "khi", "khong the"];
+    said(sentence) == Some(Said::Failed) || try_again(sentence) || says_not(sentence) && speaks_of(what, sentence) && !sentence.contains('?') && !any(&words(sentence), &GENERAL)
+}
+
+/// "The page refused it, saying that ...": told, without a "not" in it.
+pub fn tells_refusal(summary: &str) -> bool {
+    any(&words(summary), &["refused", "refuses", "declined", "rejected", "denied", "turned down", "tu choi"])
+}
+
 /// "Chờ quản lý duyệt": someone else still has to agree. Read with its
 /// accents, for "cho quản lý duyệt" only says who it went to.
-fn waits_for_someone(text: &str) -> bool {
+pub(crate) fn waits_for_someone(text: &str) -> bool {
     let low = text.to_lowercase();
     let w: Vec<&str> = low.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
     w.iter().enumerate().any(|(i, x)| {
@@ -384,7 +409,10 @@ pub fn against(what: &str, task: &str, summary: &str, old: &[Line], now: &[Line]
     // With fewer words of the request than before, the item itself is gone.
     if let Some((n, lines, shared)) = own_item(task, now).filter(|i| was.as_ref().is_none_or(|w| i.0 >= w.0)) {
         let before = |t: &str| was.as_ref().map_or(!old.is_empty() && times(old, t) > 0, |w| w.1.iter().any(|l| norm(&l.1) == norm(t)));
-        if lines.iter().any(|l| !before(&l.1) && bad(l)) {
+        // "The van is reserved", and under it that the roads are not dry: a
+        // remark. Not where it says that something failed.
+        let told = lines.iter().any(|l| new(l) && done(&words(&l.1)));
+        if lines.iter().any(|l| !before(&l.1) && bad(l) && (!told || said(&l.1) == Some(Said::Failed) || waits_for_someone(&l.1))) {
             return Some(tell(&lines));
         }
         let same = was.as_ref().is_some_and(|w| w.0 == n && w.1.len() == lines.len() && lines.iter().all(|l| before(&l.1)));

@@ -58,6 +58,12 @@ pub struct Deck {
 pub struct FakeDesktop {
     /// The lines in the picture, until the screen first changes and after it.
     pub drawn: Option<(Vec<([f64; 4], String)>, Vec<([f64; 4], String)>)>,
+    /// The lines after the second change.
+    pub drawn_then: Option<Vec<([f64; 4], String)>>,
+    /// The lines before the first change, after it, after the second, and on.
+    pub drawn_steps: Vec<Vec<([f64; 4], String)>>,
+    /// What the page shows from so long after the first click on.
+    pub stages: Vec<(std::time::Duration, Vec<Element>)>,
     /// Other windows over the page (None: one that must not be read).
     pub over: Option<Vec<[f64; 4]>>,
     /// Windows of apps that must not be read, wherever they are.
@@ -109,6 +115,8 @@ pub struct FakeDesktop {
     /// Small spots of the picture that change: where, and after every action
     /// (None) or by themselves, every so many ms (a clock, a spinner).
     pub dabs: Vec<([f64; 4], Option<u64>)>,
+    /// Colours the page draws: where, which, and from the first press on only.
+    pub tints: Vec<([f64; 4], [u8; 3], bool)>,
     acts: usize,
     born: std::time::Instant,
     pub size: (usize, usize),
@@ -128,6 +136,10 @@ pub struct FakeDesktop {
     /// Another tab: its title and controls. Ctrl+Tab changes to it and back.
     pub tab: Option<(String, Vec<Element>)>,
     pub front: String,
+    /// The background browser: a page that gives no text, and one that only
+    /// draws what is on it but tells the rest.
+    pub page_unread: bool,
+    pub only_drawn: bool,
     pub focused_role: String,
     /// The front window's default button.
     pub default_button: Option<Element>,
@@ -314,6 +326,9 @@ impl FakeDesktop {
         let el = |role: &str, name: &str, x: f64, y: f64| Element { role: role.into(), name: name.into(), x, y, w: 120.0, h: 30.0, ..Default::default() };
         Self {
             drawn: None,
+            drawn_then: None,
+            drawn_steps: Vec::new(),
+            stages: Vec::new(),
             over: Some(Vec::new()),
             private_over: Vec::new(),
             parts_read: Vec::new(),
@@ -341,6 +356,7 @@ impl FakeDesktop {
             find_count: None,
             owner: None,
             dabs: Vec::new(),
+            tints: Vec::new(),
             acts: 0,
             born: std::time::Instant::now(),
             size: (1000, 600),
@@ -358,6 +374,8 @@ impl FakeDesktop {
             hold_shown: Default::default(),
             elements_at: None,
             front: "System Settings".into(),
+            page_unread: false,
+            only_drawn: false,
             focused_role: "AXTextField".into(),
             default_button: None,
             clicks: Vec::new(),
@@ -447,6 +465,11 @@ impl FakeDesktop {
 
 impl FakeDesktop {
     fn answer_click(&mut self) {
+        while let (Some(at), Some((after, _))) = (self.clicked_at, self.stages.first())
+            && at.elapsed() >= *after
+        {
+            self.elements = self.stages.remove(0).1;
+        }
         let due = matches!((&self.answer, self.clicked_at), (Some((after, _)), Some(at)) if at.elapsed() >= *after);
         if due && let Some((_, els)) = self.answer.take() {
             self.version = self.version.wrapping_add(60);
@@ -510,6 +533,17 @@ impl Desktop for FakeDesktop {
                 f.data[(row * w + x) * 4..(row * w + (x + dw).min(w)) * 4].fill((40 + n % 5 * 40) as u8);
             }
         }
+        for (r, colour, after) in &self.tints {
+            if *after && self.clicked_at.is_none() {
+                continue;
+            }
+            let [x, y, dw, dh] = r.map(|v| v as usize * self.pixels);
+            for row in y..(y + dh).min(h) {
+                for px in f.data[(row * w + x) * 4..(row * w + (x + dw).min(w)) * 4].chunks_exact_mut(4) {
+                    px[..3].copy_from_slice(colour);
+                }
+            }
+        }
         Ok(f)
     }
     fn points(&self) -> (f64, f64) {
@@ -526,8 +560,16 @@ impl Desktop for FakeDesktop {
     }
     fn picture_lines(&mut self, picture: &Frame, part: [f64; 4]) -> Vec<([f64; 4], String)> {
         self.parts_read.push(part);
+        if !self.drawn_steps.is_empty() {
+            let i = picture.data.first().map_or(0, |v| *v as usize).min(self.drawn_steps.len() - 1);
+            return self.drawn_steps[i].clone();
+        }
         let Some((before, after)) = &self.drawn else { return Vec::new() };
-        if picture.data.first() == Some(&0) { before.clone() } else { after.clone() }
+        match (picture.data.first(), &self.drawn_then) {
+            (Some(0), _) => before.clone(),
+            (Some(2..), Some(then)) => then.clone(),
+            _ => after.clone(),
+        }
     }
     fn line_reader(&mut self) -> Option<crate::desktop::LineReader> {
         let (drawn, takes) = (self.drawn.clone()?, self.reading_takes);
@@ -545,6 +587,22 @@ impl Desktop for FakeDesktop {
     fn picture_texts(&mut self, _excluded: &[String]) -> Vec<String> {
         self.deck.as_ref().and_then(|d| d.screens[d.at]["ocr"].as_array().cloned()).into_iter().flatten().filter_map(|t| t.as_str().map(str::to_string)).collect()
     }
+    fn page_unread(&mut self) -> bool {
+        self.page_unread
+    }
+
+    fn drawn_at(&mut self, _x: f64, _y: f64) -> bool {
+        self.only_drawn
+    }
+
+    fn window_texts(&mut self) -> Vec<Element> {
+        self.elements().into_iter().filter(|e| e.name.chars().count() <= 80).collect()
+    }
+
+    fn answer_texts(&mut self) -> Vec<Element> {
+        self.elements().into_iter().filter(|e| e.name.chars().count() <= crate::desktop::LONG).collect()
+    }
+
     fn elements(&mut self) -> Vec<Element> {
         if let Some(f) = &mut self.form {
             if !f.history.is_empty() && let Some((i, t)) = f.rewrites.take() {

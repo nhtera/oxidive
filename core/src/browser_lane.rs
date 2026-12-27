@@ -101,6 +101,18 @@ const TEXTS_JS: &str = r#"(() => {
   return out;
 })()"#;
 
+/// Whether the innermost thing at a point is a picture, or a page within the
+/// page, that no named control holds: what it shows is in no list above. A
+/// small picture is an icon, known by what stands around it.
+const DRAWN_JS: &str = r#"(() => {
+  const el = document.elementFromPoint(AT);
+  if (!el) return false;
+  const tag = el.tagName.toLowerCase(), r = el.getBoundingClientRect();
+  if (!['canvas','iframe','embed','object','video','img'].includes(tag) || tag === 'img' && (el.alt.trim() || r.width <= 64 && r.height <= 64)) return false;
+  const c = tag !== 'iframe' && el.closest('a,button,label,summary,[role=button],[role=link],[role=tab],[role=menuitem],[role=option]');
+  return !(c && (c.getAttribute('aria-label') || c.innerText || c.title || '').trim());
+})()"#;
+
 /// Run in every page of the background window, before the page's own
 /// scripts: a link, form or window.open that would open a new tab or window
 /// opens in this one, so Chrome never comes to the front.
@@ -351,8 +363,27 @@ impl Desktop for BrowserDesktop {
         self.read_rows(ELEMENTS_JS)
     }
 
+    fn page_unread(&mut self) -> bool {
+        let (w, h) = (self.w, self.h);
+        let told = |e: &Element| {
+            let (x, y) = e.center();
+            !(e.name.trim().is_empty() && e.value.trim().is_empty()) && x > 0.0 && x < w && y > 0.0 && y < h
+        };
+        !self.elements().iter().any(told) && !self.read_rows(TEXTS_JS).iter().any(told)
+    }
+
+    fn drawn_at(&mut self, x: f64, y: f64) -> bool {
+        self.eval(&DRAWN_JS.replace("AT", &format!("{x}, {y}"))).is_ok_and(|v| v.as_bool() == Some(true))
+    }
+
     fn window_texts(&mut self) -> Vec<Element> {
         let mut all = self.read_rows(TEXTS_JS);
+        all.extend(self.read_rows(ELEMENTS_JS));
+        all
+    }
+
+    fn answer_texts(&mut self) -> Vec<Element> {
+        let mut all = self.read_rows(&TEXTS_JS.replace("t.length > 80", &format!("t.length > {}", crate::desktop::LONG)));
         all.extend(self.read_rows(ELEMENTS_JS));
         all
     }
@@ -439,12 +470,20 @@ impl Desktop for BrowserDesktop {
             "(() => {{ const e = document.activeElement; if (!e || e.tagName !== 'SELECT') return null; const t = {}.toLowerCase(); \
              const o = [...e.options].find(o => o.text.toLowerCase() === t) || [...e.options].find(o => o.text.toLowerCase().startsWith(t)); \
              if (!o) return false; e.value = o.value; e.dispatchEvent(new Event('input', {{bubbles: true}})); e.dispatchEvent(new Event('change', {{bubbles: true}})); return true; }})()",
-            json!(text)
+            json!(text.trim_end_matches('\n'))
         ))?;
         if picked.is_boolean() {
             return Ok(());
         }
-        self.call("Input.insertText", json!({"text": text}))?;
+        // A line end put in as text is dropped by a one-line field: those at
+        // the very end are pressed, as on the Mac.
+        let (text, returns) = returns_at_end(text);
+        if !text.is_empty() {
+            self.call("Input.insertText", json!({"text": text}))?;
+        }
+        for _ in 0..returns {
+            self.key("return")?;
+        }
         Ok(())
     }
 
@@ -555,9 +594,22 @@ pub fn first_url(task: &str) -> Option<String> {
         })
 }
 
+/// A text without the line ends at its very end, and how many those were.
+fn returns_at_end(text: &str) -> (&str, usize) {
+    let words = text.trim_end_matches('\n');
+    (words, text.len() - words.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn line_ends_at_the_very_end_are_pressed() {
+        assert_eq!(returns_at_end("12.36\n"), ("12.36", 1));
+        assert_eq!(returns_at_end("one\ntwo"), ("one\ntwo", 0));
+        assert_eq!(returns_at_end("\n"), ("", 1));
+    }
 
     #[test]
     fn web_tasks_are_told_apart() {

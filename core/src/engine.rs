@@ -20,6 +20,7 @@ use crate::settle::{Policy, ms, wait_settled_masked};
 use crate::target::{Element, Resolved, match_score, resolve};
 use crate::vision;
 
+mod answer;
 mod commit;
 pub mod early;
 mod form;
@@ -28,7 +29,9 @@ mod grid;
 mod names;
 pub mod nav;
 mod prompt;
+mod values;
 mod web;
+mod work;
 pub use game::{Hands, Watch};
 use names::*;
 use prompt::*;
@@ -210,6 +213,13 @@ fn words_shown(els: &[Element]) -> Vec<String> {
     let mut words: Vec<String> = els.iter().flat_map(|e| [plain(&e.name), plain(&e.value)]).filter(|t| !t.is_empty()).collect();
     words.sort_unstable();
     words
+}
+
+/// Whether a text on the screen has these words in it, in small letters or
+/// large. Two letters are found in anything.
+fn holds(text: &str, want: &str) -> bool {
+    let want = want.trim();
+    text.contains(want) || want.chars().count() >= 4 && text.to_lowercase().contains(&want.to_lowercase())
 }
 
 /// The call with every number its tool asks for that came as text ("385")
@@ -529,6 +539,8 @@ struct Run<'a> {
     /// Every text read_text returned this task: the evidence a result in
     /// "done" can be checked against.
     seen_text: String,
+    /// What pages answered to presses, also where it is gone again.
+    answers: String,
     /// What must outlive the planner's conversation.
     notebook: Notebook,
     /// Every text the screen has shown.
@@ -552,6 +564,22 @@ struct Run<'a> {
     last_field: Option<String>,
     /// What was clicked last, and what was filled in so far.
     aimed: Option<form::Aimed>,
+    /// What the settings changed so far last read.
+    settings: Vec<values::Setting>,
+    /// A number typed and not confirmed, and whether that was said.
+    typed: Option<values::Typed>,
+    typed_told: bool,
+    /// Where the bare mouse button went down, and the picture before.
+    pressed_at: Option<((f64, f64), Option<vision::Frame>)>,
+    /// An answer was sent back for a value that was not so.
+    values_told: bool,
+    look_told: bool,
+    /// How often an answer was sent back.
+    dones_back: usize,
+    /// The numbers read back after steps, and what showed at the last press.
+    read_numbers: String,
+    at_press: Option<Vec<String>>,
+    work_told: bool,
     filled: Vec<form::Filled>,
     /// The label of the last click (idea H: it is no evidence of done).
     last_click: String,
@@ -562,8 +590,15 @@ struct Run<'a> {
     /// The line on a pending answer went out for a spoken request.
     pending_told: bool,
     answered_told: bool,
+    /// Waits that other words than the awaited ones ended: for which words,
+    /// and whether those stood in a line about the request.
+    early_ends: Vec<(String, bool)>,
     /// "Done" was sent back because the page showed otherwise.
     against_told: bool,
+    /// The last press that hands something in, and one the page refused.
+    press: Option<answer::Press>,
+    refusal: Option<answer::Refusal>,
+    refusal_told: bool,
     /// The last marked press that was refused, and none made up for it.
     missed: Option<commit::Missed>,
     /// "Done" was sent back for it.
@@ -1150,7 +1185,7 @@ impl Run<'_> {
     /// gives no text to read, for a user who chose never to be asked: it is
     /// theirs to press, and the task ends saying which one is left.
     fn left_to_user(&mut self, shown: &str) -> Next {
-        if !self.page_stays_silent() {
+        if !self.stays(|e| e.page_unread() || e.d.page_unread()) {
             return Next::Failed(json!({"ok": false, "error": "not pressed: the page had no text to read a moment ago and shows its controls now. Look again and use the control's own name."}));
         }
         self.t.refused += 1;
@@ -1243,6 +1278,13 @@ impl Run<'_> {
     fn locate_to_press(&mut self, label: &str, aim: (f64, f64), entry: &mut Value) -> (Resolved, Vec<Element>) {
         let found = self.locate(label, aim, entry);
         let by_aim = |r: &Resolved| matches!(r, Resolved::Click { verified: false, el: None, how, .. } if *how != crate::target::BY_PICTURE);
+        let pictured = |found: (Resolved, Vec<Element>)| match found {
+            (Resolved::Click { x, y, what, verified, el, .. }, all) => (Resolved::Click { x, y, what, how: crate::target::BY_PICTURE, verified, el }, all),
+            other => other,
+        };
+        if aim != NO_AIM && by_aim(&found.0) && self.d.page_unread() {
+            return pictured(found);
+        }
         if aim == NO_AIM || !by_aim(&found.0) || crate::target::web_page(&found.1).is_some() || !self.page_unnamed() {
             return found;
         }
@@ -1258,10 +1300,7 @@ impl Run<'_> {
         if named {
             return self.locate(label, aim, entry);
         }
-        match found {
-            (Resolved::Click { x, y, what, verified, el, .. }, all) => (Resolved::Click { x, y, what, how: crate::target::BY_PICTURE, verified, el }, all),
-            other => other,
-        }
+        pictured(found)
     }
 
     /// Find the control named `label` near `aim`: the names seen at the last
@@ -1801,6 +1840,7 @@ impl Run<'_> {
         let fixed = numbers_as_numbers(call);
         let call = fixed.as_ref().unwrap_or(call);
         self.before_tool(&call.name);
+        self.press_over(&call.name);
         let barred = self.d.guard().is_some_and(|g| g.refused.is_some());
         let r = if barred { Ok(Next::Failed(json!({"ok": false}))) } else { self.execute_call(call, think_ms) };
         self.after_tool(call, if let Ok(Next::Ok(v)) = &r { Some(v) } else { None });
@@ -2190,7 +2230,19 @@ impl Run<'_> {
             next = Next::End(Outcome::NeedsYou, self.tell("Mô hình AI gửi năm thao tác trống liền nhau nên tôi dừng ở đây, việc chưa xong. Bạn thử lại nhé.", "The AI model sent five empty actions in a row, so I stopped here and the task is not finished. Please try again."));
         }
         let missed = if let Next::Failed(v) = &next { Some(["error", "not_done"].iter().find_map(|k| v[*k].as_str()).unwrap_or_default().to_string()) } else { None };
-        if let Some(cause) = missed.filter(|_| !empty && self.cfg.mode == Mode::Act) {
+        // An answer sent back and the look before the end are this Mac's own
+        // checks, no steps that failed. An answer goes back three times at
+        // most; a game's goal has a count of its own.
+        let own = call.name == "done" || entry["look_first"] == true;
+        if call.name == "done" && missed.is_some() && !empty && self.cfg.mode == Mode::Act && entry["goal_not_shown"] != true {
+            self.dones_back += 1;
+            if self.dones_back > 3 {
+                entry["last_miss"] = json!(missed);
+                let said = a["summary"].as_str().unwrap_or("").trim().to_string();
+                next = Next::End(Outcome::NeedsYou, self.tell(&format!("{said} Tôi đã kiểm tra lại ba lần mà màn hình vẫn chưa khớp hết với câu trả lời này. Bạn xem lại giúp tôi nhé, còn thiếu gì không?"), &format!("{said} I checked this three times and the screen still doesn't bear all of it out. Can you take a look and tell me what is missing?")));
+            }
+        }
+        if let Some(cause) = missed.filter(|_| !empty && !own && self.cfg.mode == Mode::Act) {
             let failed = self.tried(true);
             self.failed_ever += 1;
             if failed >= 10 || self.failed_ever >= 20 {
@@ -2236,6 +2288,11 @@ impl Run<'_> {
                 self.work_app = Some(now);
             }
         }
+        if let Next::Ok(v) = &mut next
+            && self.cfg.mode == Mode::Act
+        {
+            self.read_back(call, a, v, &mut entry);
+        }
         // What is in front now, read from the system in a few ms: a closed
         // window or dialog shows here without another look at the screen.
         if let Next::Ok(v) = &mut next {
@@ -2261,6 +2318,9 @@ impl Run<'_> {
                     self.last_front = Some(now);
                 }
             }
+        }
+        if let Next::Ok(v) | Next::Failed(v) = &mut next && call.name != "done" {
+            self.page_answer(call, v);
         }
         let result = match &next {
             Next::Ok(v) | Next::Failed(v) => v.clone(),
@@ -2308,6 +2368,7 @@ impl Run<'_> {
             return Ok(Next::Failed(json!({"ok": false, "error": why})));
         }
         let mode = self.cfg.mode;
+        self.note_press(call, a);
         // What was clicked counts for the typing right after it.
         if !matches!(call.name.as_str(), "click" | "type_text" | "wait" | "read_text" | "zoom") {
             self.aimed = None;
@@ -2353,6 +2414,13 @@ impl Run<'_> {
         }
         match call.name.as_str() {
             "click" => {
+                // The model says itself that this ends a piece of work whose
+                // look the task describes: one look at it before the press.
+                if mode == Mode::Act && a["finishes"] == json!(true) && !self.look_told {
+                    self.look_told = true;
+                    entry["look_first"] = json!(true);
+                    return Ok(Next::Failed(json!({"ok": false, "error": "not pressed yet: look at the finished picture first, in the new screenshot. For each size, place or look that the request names, say to yourself what the picture shows: how wide the thing is against the whole picture, which edges it touches, what it covers. Put right what differs, then press this again. If all is as asked, press it again now."})));
+                }
                 let label = a["label"].as_str().unwrap_or("").to_string();
                 let aim = self.aim_of(a, "x", "y");
                 let button = match a["button"].as_str() {
@@ -2609,6 +2677,21 @@ impl Run<'_> {
                         }
                     }
                 }
+                // Drawn by a page that tells the rest of what is on it: only the
+                // planner's words say what a press there may do.
+                let words = a["says"].as_str().unwrap_or_default();
+                if mode == Mode::Act && !verified && !right && !typing && !agreed && el.is_none() && how != crate::target::BY_PICTURE && !matches!(verdict, Verdict::Refuse(_))
+                    && (a["commits"].as_bool() == Some(true) || [label.as_str(), words].iter().any(|w| may_harm(w) || crate::pay::books(w) || safety::plain_commit(w) && !w.trim().to_lowercase().starts_with("next")))
+                    && self.d.drawn_at(x, y)
+                {
+                    if self.bypass() {
+                        return Ok(self.left_unsure(&label));
+                    }
+                    blind = true;
+                    if verdict == Verdict::Free {
+                        verdict = Verdict::Hold(self.tell(&format!("Bấm “{shown}”? Tôi không đọc được nút này, nó có thể gửi, xóa, đặt hàng hoặc trả tiền"), &format!("Click “{shown}”? I cannot read this button; it may send, delete, order or pay")));
+                    }
+                }
                 // Not a field, a tick box or a row that only bears such a name.
                 let holds_state = matches!(role.as_str(), "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField" | "AXCheckBox" | "AXRadioButton" | "AXSwitch" | "AXPopUpButton" | "AXRow" | "AXHeading" | "AXTab");
                 // Placed by the picture alone, only the planner can read this
@@ -2616,7 +2699,7 @@ impl Run<'_> {
                 // blue button".
                 let pictured = mode == Mode::Act && how == crate::target::BY_PICTURE && !right && !typing;
                 let says = a["says"].as_str().map(str::trim).filter(|_| pictured);
-                let says_commit = says.is_some_and(|s| safety::risky(s) || safety::plain_commit(s) || self.commits(&[s]));
+                let says_commit = says.is_some_and(|s| safety::risky(s) || safety::plain_commit(s) || self.commits(&[s])) || pictured && (crate::pay::books(&label) || says.is_some_and(crate::pay::books));
                 let wordless = pictured && !says.is_some_and(|s| s.chars().any(char::is_alphanumeric));
                 let commits = !right && !typing && !holds_state && (a["commits"].as_bool() == Some(true) || self.commits(&[&label, &name]) || says_commit);
                 // One press orders once, whatever the planner asked for.
@@ -2775,6 +2858,9 @@ impl Run<'_> {
                         let background = self.cfg.background && !needs_real_input(&app) && !page_field;
                         let mut by_ax = false;
                         let pressing = if commits || blind { self.before_commit(&shown, Some((x, y)), verified, !commits) } else { None };
+                        if !right && !typing && !commits && self.hands_in(&name, &role) {
+                            self.hand_in(&shown);
+                        }
                         let fancy = button == "middle" || !mods.is_empty();
                         let plain = !right && count == 1 && !fancy;
                         let had_keys = if plain { self.d.focused() } else { None };
@@ -2869,6 +2955,7 @@ impl Run<'_> {
                         entry["settle_ms"] = json!(settle.round());
                         entry["reaction_ms"] = json!(self.last_reaction.map(|r| r.round()));
                         let mut result = json!({"ok": true, "clicked": what, "how": how, "verified": verified, "screen_changed_percent": round1(changed)});
+                        self.await_answer();
                         self.after_commit(pressing, &mut result);
                         if let Some(e) = &el {
                             self.same_words_elsewhere(e, over, entry, &mut result);
@@ -3050,7 +3137,11 @@ impl Run<'_> {
                     Resolved::Click { x, y, el, verified: true, .. } => (x, y, el),
                     _ => {
                         let hint = nearby_names(&all, aim, 15);
-                        return Ok(self.refuse(&label, format!("I can't find the {label} slider"), format!("not set: no slider named {label:?} was found. Named controls nearby: {hint}.")));
+                        // Nothing was touched, and there are other ways: trying
+                        // it twice is no reason to end the task.
+                        self.t.refused += 1;
+                        (self.emit)(Event::Refused { text: format!("I can't find the {label} slider") });
+                        return Ok(Next::Failed(json!({"ok": false, "error": format!("not set: no slider named {label:?} was found. If the picture shows one that is only drawn there, hold its knob where it stands and let go at the wanted place, with drag or with mouse down and up, and give value. Do not call set_value for it again. Named controls nearby: {hint}.")})));
                     }
                 };
                 let name = el.as_ref().map(|e| e.name.clone()).unwrap_or_default();
@@ -3332,6 +3423,7 @@ impl Run<'_> {
                             entry["pressed_return"] = json!(true);
                         }
                         let mut result = json!({"ok": true, "screen_changed_percent": round1(changed)});
+                        self.await_answer();
                         self.after_commit(pressing, &mut result);
                         // Typing that went nowhere: nothing that takes text had
                         // the focus and the screen barely moved (a new document
@@ -3583,14 +3675,28 @@ impl Run<'_> {
                 let want = a_label(a).or(a["text"].as_str()).unwrap_or("").to_string();
                 let limit = Duration::from_secs(a["seconds"].as_u64().unwrap_or(30).clamp(1, 120));
                 self.state(State::Settling, format!("Waiting for {}", safety::short(&want)));
+                // Words that stood there before the press are not its result.
+                if self.stood_before(&want) {
+                    let Some((news, s)) = self.wait_for_result(limit) else { return Ok(Next::End(Outcome::Stopped, "Stopped".into())) };
+                    entry["stood_before"] = json!(true);
+                    let still = self.work_runs(&self.cached);
+                    return Ok(Next::Ok(if let Some(w) = still {
+                        json!({"ok": false, "waited_seconds": round1(s), "note": format!("what the last press started still runs (it reads: {w}); {want:?} was on the screen before the press too and says nothing of it. Wait again for what only its result shows")})
+                    } else if news.is_empty() {
+                        json!({"ok": false, "waited_seconds": round1(s), "note": format!("{want:?} was on the screen before the press too, so it says nothing of what the press did, and nothing new has settled since. Look at the screen: if it still works on it, wait again; if not, the press may not have started anything")})
+                    } else {
+                        json!({"ok": true, "waited_seconds": round1(s), "new_since_the_press": news, "note": format!("{want:?} was on the screen before the press too: what is new since is the result")})
+                    }));
+                }
                 let t = Instant::now();
                 let mut first = true;
+                let mut others: Option<work::Others> = None;
                 while t.elapsed() < limit {
                     if self.ctl.stopped() {
                         return Ok(Next::End(Outcome::Stopped, "Stopped".into()));
                     }
                     let els = self.d.elements();
-                    if els.iter().any(|e| match_score(&want, &e.name) > 0 || e.value.contains(&want)) {
+                    if els.iter().any(|e| match_score(&want, &e.name) > 0 || holds(&e.name, &want) || holds(&e.value, &want)) {
                         self.cached = els;
                         let mut r = json!({"ok": true, "appeared": want, "after_seconds": round1(t.elapsed().as_secs_f64())});
                         if first {
@@ -3599,6 +3705,11 @@ impl Run<'_> {
                         return Ok(Next::Ok(r));
                     }
                     first = false;
+                    // The page may answer in other words than those guessed.
+                    if let Some(new) = self.other_words(&mut others, &want, &els) {
+                        self.cached = els;
+                        return Ok(Next::Ok(json!({"ok": true, "appeared": false, "changed": true, "waited_seconds": round1(t.elapsed().as_secs_f64()), "other_words_appeared": new, "note": format!("other words appeared: “{}”. {want:?} did not appear, and these words alone do not say that what you wait for has happened. Look at the screen: if they are the answer, go by what they say; if not, wait again", new.join("”, “"))})));
+                    }
                     std::thread::sleep(Duration::from_millis(500));
                 }
                 Ok(Next::Ok(json!({"ok": false, "appeared": false, "note": format!("{want:?} did not appear in {} s", limit.as_secs())})))
@@ -3700,6 +3811,16 @@ impl Run<'_> {
                 if self.game || limit.is_zero() {
                     return Ok(Next::Ok(json!({"ok": true, "screen_changed_percent": round1(changed)})));
                 }
+                // Work that the last press started: until it has ended.
+                let els = self.d.elements();
+                if self.work_runs(&els).is_some() {
+                    let Some((news, s)) = self.wait_for_result(limit) else { return Ok(Next::End(Outcome::Stopped, "Stopped".into())) };
+                    let els = self.d.elements();
+                    return Ok(Next::Ok(match self.work_runs(&els) {
+                        Some(w) => json!({"ok": true, "changed": false, "waited_seconds": round1(s), "note": format!("it still runs (it reads: {w}): wait again")}),
+                        None => json!({"ok": true, "changed": true, "waited_seconds": round1(s), "new_since_the_press": news}),
+                    }));
+                }
                 // With seconds given it lasts that long, or until a text in
                 // the app or a good part of its window is another one.
                 let start = self.last_before.take();
@@ -3736,7 +3857,7 @@ impl Run<'_> {
                 }
                 let mut r = json!({"ok": true, "changed": seen, "waited_seconds": round1(t.elapsed().as_secs_f64()), "screen_changed_percent": round1(changed)});
                 if !seen {
-                    r["note"] = json!("nothing new showed in that time; if the request depends on something still to come, wait again");
+                    r["note"] = json!("nothing new showed in that time; if the request depends on something still to come, wait again. If the request says what to do after a no or no answer and you have not looked up what that needs, look it up first, without sending or booking anything");
                 }
                 Ok(Next::Ok(r))
             }
@@ -3777,6 +3898,16 @@ impl Run<'_> {
                     self.running_told = true;
                     entry["still_running"] = json!({"text": what, "seconds_left": left});
                     return Ok(Next::Failed(json!({"ok": false, "error": format!("not finished yet: a countdown that seems to belong to this request still runs, with about {left} seconds left (it read: {what}). What the user asked about may still change before it ends. If so, go to where those changes show, call wait with seconds (it ends sooner when something shows or changes), deal with what came, and go on until the countdown is over. If nothing more can come, call done again and say plainly in the summary that it is still running.")})));
+                }
+                if mode == Mode::Act
+                    && let Some(why) = self.not_ended(entry)
+                {
+                    return Ok(Next::Failed(json!({"ok": false, "error": why})));
+                }
+                if mode == Mode::Act
+                    && let Some(why) = self.not_confirmed(&summary, entry)
+                {
+                    return Ok(Next::Failed(json!({"ok": false, "error": why})));
                 }
                 // NOCA's evidence-gated completion: one {label, expect} per
                 // part of the request, each read back by Oxidive. All of
@@ -3824,7 +3955,7 @@ impl Run<'_> {
                 if mode == Mode::Act && self.t.actions > 0 {
                     let named = a["check_label"].as_str().is_some_and(|l| !l.trim().is_empty()) && a["expect"].as_str().is_some_and(|e| !e.trim().is_empty());
                     let mut facts = quoted_names(&summary);
-                    facts.extend(made_up_numbers(&summary, &format!("{} {} {}", self.cfg.task, self.cfg.recent, self.notebook.known()), &self.seen_text));
+                    facts.extend(made_up_numbers(&summary, &format!("{} {} {}", self.cfg.task, self.cfg.recent, self.notebook.known()), &format!("{} {}", self.seen_text, self.read_numbers)));
                     let unproven = named || self.unconfirmed || self.commit.is_some() || !facts.is_empty();
                     let silent = unproven && self.page_stays_silent();
                     if silent {
@@ -3845,6 +3976,11 @@ impl Run<'_> {
                 }
                 // The part-by-part check below, at once and with what is known
                 // to speak against it: a press or every scroll did nothing.
+                if mode == Mode::Act
+                    && let Some(back) = self.refused_at_last(&summary, entry)
+                {
+                    return Ok(back);
+                }
                 if mode == Mode::Act && !self.requirements_checked
                     && let Some(known) = self.did_nothing()
                 {
@@ -3911,6 +4047,11 @@ impl Run<'_> {
                     self.nothing_done_checked = true;
                     return Ok(Next::Failed(json!({"ok": false, "error": "not done: you have not acted yet, and the task asks you to do something. Look at the screen: if it is truly already done, say how you can see that; otherwise do it now, then call done."})));
                 }
+                if mode == Mode::Act
+                    && let Some(why) = self.not_as_read(&summary, entry)
+                {
+                    return Ok(Next::Failed(json!({"ok": false, "error": why})));
+                }
                 // Skipped when the model already read the result back after
                 // its last change: the check would only repeat that (and on a
                 // rename once argued for a minute over a name it had read).
@@ -3924,13 +4065,13 @@ impl Run<'_> {
                     } else {
                         "If the screen already shows everything, call done again at once."
                     };
-                    return Ok(Next::Failed(json!({"ok": false, "error": format!("not finished yet: first check the task part by part. For each thing the user asked for (every value, name, setting, file and answer), confirm it on the current screen or with read_text. {how} Otherwise do whatever is missing, then call done again, giving the answer the user asked for in the summary.")})));
+                    return Ok(Next::Failed(json!({"ok": false, "error": format!("not finished yet: first check the task part by part. For each thing the user asked for (every value, name, setting, file and answer), confirm it on the current screen or with read_text. {how} Otherwise do whatever is missing, then call done again, giving the answer the user asked for in the summary.{}", self.last_read().map(|l| format!(" Settings as last read: {l}.")).unwrap_or_default())})));
                 }
                 // A number in the answer that the task did not give and no
                 // text read on screen showed was made up (a model once read
                 // "1×56 = 56" and reported "1234 × 56 = 69104"). Ask once.
                 if !drawn && !self.numbers_checked && !self.seen_text.trim().is_empty() {
-                    let unseen = made_up_numbers(&summary, &format!("{} {} {}", self.cfg.task, self.cfg.recent, self.notebook.known()), &self.seen_text);
+                    let unseen = made_up_numbers(&summary, &format!("{} {} {}", self.cfg.task, self.cfg.recent, self.notebook.known()), &format!("{} {}", self.seen_text, self.read_numbers));
                     if !unseen.is_empty() {
                         self.numbers_checked = true;
                         let recent: String = self.seen_text.split_whitespace().rev().take(25).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join(" ");
@@ -3949,7 +4090,7 @@ impl Run<'_> {
                     if !quoted.is_empty() {
                         let shown: String = self.d.elements().iter().map(|e| e.name.as_str()).collect::<Vec<_>>().join(" ");
                         let norm = |t: &str| t.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect::<String>();
-                        let hay = norm(&format!("{shown} {}", self.seen_text));
+                        let hay = norm(&format!("{shown} {} {}", self.seen_text, self.answers));
                         let missing: Vec<&String> = quoted.iter().filter(|q| !hay.contains(&norm(q))).collect();
                         if !missing.is_empty() {
                             self.quotes_checked = true;
@@ -3973,6 +4114,7 @@ impl Run<'_> {
                         let shown = in_grid || self.goal_count(&n) > self.goal_base.unwrap_or(0);
                         if !shown {
                             self.goal_checks += 1;
+                            entry["goal_not_shown"] = json!(true);
                             return Ok(Next::Failed(json!({"ok": false, "error": format!("not done: the task is to reach {n}, and {n} does not show on the screen yet. Keep going (several moves per reply) until it shows; call done early only if it truly cannot be reached (the game is over), and say so.")})));
                         }
                     }
@@ -4141,6 +4283,7 @@ impl Run<'_> {
                     Ok(()) => {
                         self.t.undo_partial = true;
                         let mut result = json!({"ok": true, "chosen": path.join(" > "), "screen_changed_percent": round1(changed)});
+                        self.await_answer();
                         self.after_commit(pressing, &mut result);
                         Ok(Next::Ok(result))
                     }
@@ -4658,7 +4801,7 @@ impl Run<'_> {
         let pressable = |e: &Element| matches!(e.role.as_str(), "AXButton" | "AXLink" | "AXMenuItem" | "AXMenuButton" | "AXPopUpButton" | "AXCheckBox" | "AXRadioButton" | "AXSwitch");
         let mut hits: Vec<Element> = focused.filter(|e| pressable(e)).cloned().into_iter().collect();
         // A page that hides its words: Return could press any button of it.
-        if ret && !self.game && focused.is_none_or(|e| e.role == "AXWebArea") && is_browser(&self.d.front_app().unwrap_or_default()) && crate::target::silent_page(&self.d.elements()) {
+        if ret && !self.game && focused.is_none_or(|e| e.role == "AXWebArea") && is_browser(&self.d.front_app().unwrap_or_default()) && (crate::target::silent_page(&self.d.elements()) || self.d.page_unread()) {
             return Some(Element { role: UNSEEN.into(), name: keys.into(), x: -1.0, y: -1.0, ..Default::default() });
         }
         if ret && !self.game {
@@ -4757,8 +4900,12 @@ impl Run<'_> {
     /// Whether the page names nothing that is on it, now and for the next two
     /// seconds: one that is still loading gets that time to show its text.
     fn page_stays_silent(&mut self) -> bool {
+        self.stays(Self::page_unread)
+    }
+
+    fn stays(&mut self, unread: impl Fn(&mut Self) -> bool) -> bool {
         let t = Instant::now();
-        while self.page_unread() {
+        while unread(self) {
             if t.elapsed() >= Duration::from_secs(2) || self.ctl.stopped() {
                 return true;
             }
@@ -4932,6 +5079,9 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
             // Before anything is sent: with the first look at all.
             if self.cfg.spoken && self.heard_all && !std::mem::replace(&mut self.answered_told, true) {
                 ctx["answered_before_note"] = json!(ANSWERED.trim_start());
+                if crate::awaited::waits(&self.heard) {
+                    ctx["look_ahead_note"] = json!(LOOK_AHEAD.trim_start());
+                }
             }
         }
         self.watch_on(texts);
@@ -6154,6 +6304,10 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
                                 results.push((call.clone(), skipped("the same click ran just before and the screen changed: look at the new screen")));
                                 continue;
                             }
+                            if self.books_again(call, &results) {
+                                results.push((call.clone(), skipped("the same click ran a moment ago in this reply, and it may book twice: look at the new screen, and press again only if it says that nothing was booked")));
+                                continue;
+                            }
                             // The click just before, written again: to the same
                             // place, or once by place and once by row, where the
                             // second went to another control of that name. Meant
@@ -6371,7 +6525,7 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
                         if let Some(first) = results.first_mut() {
                             first.1["frontmost_app"] = ctx["frontmost_app"].clone();
                             first.1["visible_controls"] = ctx["visible_controls"].clone();
-                            for k in ["controls_new", "controls_gone", "between_looks", "between_looks_note", "first_look_at_this_page", "changed_since_first_seen", "changed_since_first_seen_note", "pending_answer_note", "answered_before_note", "earlier_screens", "earlier_screens_note"] {
+                            for k in ["controls_new", "controls_gone", "between_looks", "between_looks_note", "first_look_at_this_page", "changed_since_first_seen", "changed_since_first_seen_note", "pending_answer_note", "answered_before_note", "look_ahead_note", "earlier_screens", "earlier_screens_note"] {
                                 if let Some(v) = ctx.get(k) {
                                     first.1[k] = v.clone();
                                 }
@@ -6634,6 +6788,7 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         scrolls_idle: None,
         read_since_change: false,
         seen_text: String::new(),
+        answers: String::new(),
         notebook: cfg.notebook.clone(),
         record: Default::default(),
         earlier: Vec::new(),
@@ -6644,6 +6799,16 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         commit: None,
         last_field: None,
         aimed: None,
+        settings: Vec::new(),
+        pressed_at: None,
+        values_told: false,
+        typed: None,
+        typed_told: false,
+        look_told: false,
+        dones_back: 0,
+        read_numbers: String::new(),
+        at_press: None,
+        work_told: false,
         filled: Vec::new(),
         last_click: String::new(),
         weak_done_asked: false,
@@ -6651,7 +6816,11 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         awaited: (cfg.spoken || crate::awaited::waits(&cfg.task)).then(Default::default),
         pending_told: false,
         answered_told: false,
+        early_ends: Vec::new(),
         against_told: false,
+        press: None,
+        refusal: None,
+        refusal_told: false,
         missed: None,
         missed_told: false,
         running_told: false,

@@ -110,6 +110,9 @@ pub fn mark(items: impl Iterator<Item = String>) -> u64 {
 /// The lines of text in a part of a picture, and where they are, in points.
 pub type LineReader = Box<dyn FnOnce(&crate::vision::Frame, [f64; 4]) -> Vec<([f64; 4], String)> + Send>;
 
+/// The longest text read as a page's answer to a press.
+pub const LONG: usize = 300;
+
 pub trait Desktop {
     /// The last look before input is sent. None for a desktop that is only a
     /// page of its own (no system input).
@@ -314,10 +317,25 @@ pub trait Desktop {
     fn window_elements(&mut self) -> Vec<Element> {
         self.elements()
     }
+    /// Whether the page in view tells nothing of what is on it, where
+    /// elements() has no page of its own to tell it by.
+    fn page_unread(&mut self) -> bool {
+        false
+    }
+    /// Whether a point lies on something the page draws and says nothing
+    /// about, though it may tell what is elsewhere on it.
+    fn drawn_at(&mut self, _x: f64, _y: f64) -> bool {
+        false
+    }
     /// Every short text and control the window shows, with its place, for
     /// reading what a payment page says. Defaults to elements().
     fn window_texts(&mut self) -> Vec<Element> {
         self.elements()
+    }
+    /// The same with texts of up to LONG characters: a page may take a whole
+    /// paragraph to say no.
+    fn answer_texts(&mut self) -> Vec<Element> {
+        self.window_texts()
     }
     /// The app (process) that owns the element at a point: a privacy prompt
     /// belongs to a system helper, not to the app in front.

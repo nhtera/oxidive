@@ -155,6 +155,19 @@ mod text_lane_tests {
     }
 
     #[test]
+    fn a_request_with_a_condition_is_told_to_look_ahead_while_it_waits() {
+        let told = |task: &str, spoken: bool| super::opening(&serde_json::from_value(serde_json::json!({"task": task, "spoken": spoken})).unwrap()).contains("Before you wait for somebody's answer");
+        for t in ["Ask Ann. If she declines, ask the next one on the list.", "Hỏi chị Lan, nếu chị bận thì nhờ người gần nhất."] {
+            assert!(told(t, false), "{t}");
+        }
+        for t in ["Send my leave request to Ann.", "Đặt lịch khám cho Lan lúc 9 giờ sáng mai."] {
+            assert!(!told(t, false), "{t}");
+        }
+        assert!(!told("Ask Ann. If she declines, ask Bo.", true), "a spoken one is told with a look");
+        assert!(super::LOOK_AHEAD.contains("send, book and change nothing until the answer is known"));
+    }
+
+    #[test]
     fn only_a_request_that_waits_for_nothing_is_told_to_report_a_pending_answer() {
         let told = |task: &str, spoken: bool| super::opening(&serde_json::from_value(serde_json::json!({"task": task, "spoken": spoken})).unwrap()).contains("still pending");
         for t in ["Schedule a pickup at Oak Street for today at 12:00.", "Đặt lịch khám cho Lan lúc 9 giờ sáng mai.", "Send my leave request to Ann."] {
@@ -238,8 +251,8 @@ pub(super) fn base_declarations() -> Value {
     };
     let (i, s) = (json!({"type": "INTEGER"}), json!({"type": "STRING"}));
     json!([
-        f("click", "Click a control. count 2 double-clicks (open a file or folder in Finder, select a word); button right opens its context menu, middle opens a link in a new tab. modifiers holds keys during the click: cmd adds a file to a selection or opens a link in a background tab, shift selects a range, option and ctrl as apps define. Set commits true when the picture shows that this click places an order, pays, sends or deletes.",
-          json!({"row": i, "label": s, "x": i, "y": i, "commits": {"type": "BOOLEAN"}, "says": {"type": "STRING", "description": "only when Oxidive asks for it: the exact words written on the button"}, "count": i, "button": {"type": "STRING", "enum": ["left", "right", "middle"]}, "modifiers": {"type": "ARRAY", "items": {"type": "STRING", "enum": ["cmd", "shift", "option", "ctrl"]}}}), &["label"]),
+        f("click", "Click a control. count 2 double-clicks (open a file or folder in Finder, select a word); button right opens its context menu, middle opens a link in a new tab. modifiers holds keys during the click: cmd adds a file to a selection or opens a link in a background tab, shift selects a range, option and ctrl as apps define. Set commits true when the picture shows that this click places an order, pays, sends or deletes. Set finishes true when this click starts to export, save as a file or send something made here, and the task names a size, a place or a look for a part of it: Oxidive then gives you one more look at the finished picture before it presses.",
+          json!({"row": i, "label": s, "x": i, "y": i, "commits": {"type": "BOOLEAN"}, "finishes": {"type": "BOOLEAN"}, "says": {"type": "STRING", "description": "only when Oxidive asks for it: the exact words written on the button"}, "count": i, "button": {"type": "STRING", "enum": ["left", "right", "middle"]}, "modifiers": {"type": "ARRAY", "items": {"type": "STRING", "enum": ["cmd", "shift", "option", "ctrl"]}}}), &["label"]),
         f("hover", "Move the pointer over a control without clicking, for menus that open on hover, tooltips or controls that appear on hover, then look again.",
           json!({"label": s, "x": i, "y": i}), &["label", "x", "y"]),
         f("choose_file", "When an Open, Upload or Attach file dialog is showing, pick a file by its full path in one step (it goes to the path and opens it): path such as ~/Desktop/clip.mp4.", json!({"path": s}), &["path"]),
@@ -247,13 +260,13 @@ pub(super) fn base_declarations() -> Value {
         f("menu", "Choose an item from the front app's menu bar by its path, in one step: path such as 'File > New', 'View > Scientific', 'Format > Font > Bold'. Faster and surer than clicking menus open. If a name is wrong you get the names at that level.", json!({"path": s, "expect": s}), &["path"]),
         f("stroke", "Draw with the mouse button held, in one step: a straight line (from_x, from_y to to_x, to_y) or a freehand curve through points (a list of [x, y], up to 200: swirls, circles, letters, outlines). All on the 0-999 screen grid like other tools. label may name the canvas to keep the stroke inside it (an unnamed canvas is 'unnamed picture area'). Pick the drawing tool and colour first. Draw many strokes per turn when painting a picture; better than mouse down/up.",
             json!({"label": s, "points": {"type": "ARRAY", "items": {"type": "ARRAY", "items": i}}, "from_x": i, "from_y": i, "to_x": i, "to_y": i}), &[]),
-        f("mouse", "Press (down) or release (up) the left mouse button at a point, for free-form dragging or drawing a stroke: down at the start, then up at the end (the pointer moves there pressed). x, y on the 0-999 grid.",
-          json!({"action": {"type": "STRING", "enum": ["down", "up"]}, "x": i, "y": i}), &["action", "x", "y"]),
+        f("mouse", "Press (down) or release (up) the left mouse button at a point, for free-form dragging or drawing a stroke: down at the start, then up at the end (the pointer moves there pressed). x, y on the 0-999 grid. When this moves a slider, give value with the up: what the control should then read ('85%').",
+          json!({"action": {"type": "STRING", "enum": ["down", "up"]}, "x": i, "y": i, "value": s}), &["action", "x", "y"]),
         f("hold_key", "Hold a key down for ms milliseconds (up to 5000): an arrow to seek in a video or move in a game, a key that repeats while held.", json!({"combo": s, "ms": i}), &["combo", "ms"]),
         f("zoom", "Look closer: the next picture you get is this region (x, y, w, h on the 0-999 grid) at full resolution, to read small text or tell small icons apart. Use read_text first when the text is a control's.",
           json!({"x": i, "y": i, "w": i, "h": i}), &["x", "y", "w", "h"]),
-        f("drag", "Drag from one control to another: move a file into a folder or the Trash, a window by its title bar, a slider's knob, or select text from its first word (label) to its last (to_label).",
-          json!({"label": s, "x": i, "y": i, "to_label": s, "to_x": i, "to_y": i}), &["label", "x", "y", "to_label", "to_x", "to_y"]),
+        f("drag", "Drag from one control to another: move a file into a folder or the Trash, a window by its title bar, a slider's knob, or select text from its first word (label) to its last (to_label). For a slider give value too: what the control should then read ('85%').",
+          json!({"label": s, "x": i, "y": i, "to_label": s, "to_x": i, "to_y": i, "value": s}), &["label", "x", "y", "to_label", "to_x", "to_y"]),
         f("set_value", "Set a slider to a number directly, without dragging: a video or audio timeline (seconds), a scroll position, a volume. label is the slider's name as listed in the visible controls (sliders are listed with = their current value). Changing a setting's slider asks the user first. To find a moment in a video, keep it paused (do not press play), jump through it no more than 1 second at a time, finer (0.25 s) once close, and report only what a screenshot actually showed.",
           json!({"label": s, "x": i, "y": i, "value": {"type": "NUMBER"}}), &["label", "x", "y", "value"]),
         f("read_text", "Read the exact text of a control or result on screen (a result window, a title, a number, a display, a message) instead of reading it off the screenshot. label names it; x, y aim at it. It also returns texts_nearby: the short texts around that spot, nearest first (a display's number, a result line). Trust these over the picture.",
@@ -269,7 +282,7 @@ pub(super) fn base_declarations() -> Value {
         f("draw", "Draw on the screen to show the user something, without acting: circle, arrow (pointing at it) or highlight the control named label, with a short note. Use it in Guide mode and whenever the user asks where something is. clear removes earlier drawings first.",
           json!({"shape": {"type": "STRING", "enum": ["circle", "arrow", "highlight"]}, "label": s, "x": i, "y": i, "note": s, "clear": {"type": "BOOLEAN"}}), &["shape", "label"]),
         f("ask_user", "Hand over to the user for something only they can do, such as signing in, entering a code, or answering a question or choice. The run waits until they press Continue; any words they typed come back as user_says.", json!({"question": s}), &["question"]),
-        f("wait", "Wait until something in the app changes, or until seconds are over: it comes back at the first change and says whether there was one. Give label (a control's name) or text to wait until it appears instead, up to seconds (default 30, at most 120): a download finishing, a page loading, a result showing.", json!({"why": s, "label": s, "text": s, "seconds": i}), &[]),
+        f("wait", "Wait until something in the app changes, or until seconds are over: it comes back at the first change and says whether there was one. Give label (a control's name) or text to wait until it appears instead, up to seconds (default 30, at most 120): a download finishing, a page loading, a result showing. After a button that starts longer work, name words that only its result shows, not a heading that is there already.", json!({"why": s, "label": s, "text": s, "seconds": i}), &[]),
         if super::evidence_on() {
             f("done", "The request is complete, or cannot be completed. Back it with evidence: one {label, expect} per part the user asked for (each value, name, setting, file and answer), label being the control or area where that part shows now (as in visible_controls) and expect the text it reads there, such as 69104 or Dark. Cite the result itself, not the button you pressed to get it. Oxidive reads each part back: if all match, the task ends at once with no extra check; if one does not, you get what it really reads. x, y aim at each place.",
               json!({"summary": s, "nothing_asked": {"type": "BOOLEAN"}, "evidence": {"type": "ARRAY", "items": {"type": "OBJECT", "properties": {"label": s, "expect": s, "x": i, "y": i}, "required": ["label", "expect"]}}}), &["summary"])
@@ -365,6 +378,10 @@ pub(super) fn language_name(code: &str) -> Option<&'static str> {
 pub(super) const PENDING: &str = "\nIf the request, in any language, asks you to wait or to find out someone's answer, do that and leave the rest of this line aside. Otherwise, when something you booked, ordered or handed in is only complete once someone approves or accepts it (it shows pending, requested, waiting for approval; a message to a person is not such a thing, it is complete once sent), \
 watch it for a minute in all, no longer. If it is still open then, do not send, press or ask again: call done and say plainly that it was sent and is still pending, never that it is approved, confirmed or finished.";
 
+/// While somebody's answer is open there is time; once it is a no, there often
+/// is none left to look for another way.
+pub(super) const LOOK_AHEAD: &str = "\nBefore you wait for somebody's answer, use that time: if the request says what to do when it is no or does not come, first look up all that this needs (which other one fits, where its button is) and stay there, but send, book and change nothing until the answer is known. If there is nothing to look up, just wait.";
+
 /// The page may hold the answer the user is after: asking once more is a bother to somebody.
 pub(super) const ANSWERED: &str = "\nIf the request, in any language, says to ask, tell or invite someone again, once more or as a reminder, send it whatever they answered before, and leave the rest of this line aside. \
 Otherwise, before you send a person a request, an invitation or a question, read what the page already shows for that person. \
@@ -408,6 +425,9 @@ pub(super) fn opening(cfg: &TaskConfig) -> String {
         s.push_str(PENDING);
     }
     if !cfg.spoken {
+        if crate::awaited::waits(&cfg.task) {
+            s.push_str(LOOK_AHEAD);
+        }
         s.push_str(ANSWERED);
     }
     if cfg.mode == Mode::DryRun {

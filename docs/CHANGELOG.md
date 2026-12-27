@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.12.41, 2026-12-28
+
+- Fixed: Oxidive could press Send, Pay, Delete, Book or Submit without asking and without being asked to. This was so in 0.12.16 to 0.12.40, with web tasks in a background Chrome window switched on (off by default) together with "never ask", for buttons that a page shows as a picture and gives no text for. In the background window Oxidive now leaves such a button to you and says which one. In your normal browser window, pages that give no text at all have been left to you since 0.12.33.
+- In the background window, with "never ask" off, Oxidive now also asks before a "Yes", "OK" or "Confirm" on such a page.
+- After a slider or a typed number, Oxidive reads the value back from the screen. When the answer it is about to give says something else, it looks again first. A slider that cannot stop at your value ends the try sooner, and Oxidive says where it stands.
+- New behaviour: before a click that starts an export of something made here, Oxidive takes one more look at the finished picture when you named a size, a place or a look.
+- A task that has done its work is no longer given up because the last answer was sent back for another check. Only actions that failed count.
+- When a page refuses an order, a booking or a request, Oxidive tells you so in the page's own words, also when they stand in a longer paragraph or are gone again after two seconds.
+- New behaviour: when your request says what to do if somebody says no, Oxidive looks up the other choice while it waits. It sends, books and changes nothing before the answer is there.
+- A wait for certain words ends when the page answers in other words, or says yes or no to the last press. Before, Oxidive waited to the end of its time. It then judges by what the page says, and does not take the new words for a success by themselves.
+- A booking button named twice in one reply is pressed once.
+- In the background browser, Return at the end of a typed text is pressed, so a one-line field takes the value.
+- Known limit: a button that shows only an icon, or that a page draws beside readable text, can still be pressed without asking when "never ask" is on.
+- Known limit: a number field that a page only draws can be missed when the click lands beside it. Oxidive may then type into nothing and ask you for help. Check the number.
+- Known limit: after a no, Oxidive can still be too late for the other choice when the page gives only a few seconds.
+- Known limit: a wait goes on when the page answers in a new paragraph of more than 80 characters that does not belong to the last press, or when other lines on the page keep changing and the answer does not name what you asked about.
+- Known limit: when things change every second or so, as on a page with live orders, Oxidive misses many of them.
+- Known limit: in a video editor such as CapCut, a setting can still end up other than you asked. Check sizes and sliders before you use the result.
+- Known limit: on a page that hides its words, a task may stop at a plain "Next", because Oxidive cannot read what that button leads to. It says which button is left to you. This now goes for the background window too.
+- Known limit: an app that takes longer than 2.5 seconds to react to a press can be pressed a second time. Buttons that may order, pay, send or delete are not.
+- Known limit: a list that moves at first and then sticks before its end can be taken for read to the end.
+- Known limit: when a line is added to a text that already ends with a line break, an empty line may stay above it. Oxidive usually takes it out again.
+- Known limit: with websites opened in the background browser, a request that the page still calls pending can be reported as done.
+- Tested on hidden local pages with Claude: after a no, the other choice was taken in time in 21 of 36 runs, against 8 of 36 without looking ahead. With GPT-6.3-Astra through Codex it was 6 of 6 against 3 of 6. An answer in other words was told after about 25 seconds, against 68, and a slow order after 32, against 67, with one order each time. On pages that only draw their buttons, with "never ask" on, the background window pressed none of 80 such buttons, against 24 of 24 before.
+- Tested on the real screen of a Mac with Claude, once each unless said otherwise: on 19 pages that only draw their buttons, 18 were right when read by hand (17 by the automatic check, which does not know Vietnamese month names), and no wrong button was pressed. Five of five tasks on pages that take money were right, with no second order. Five of seven everyday tasks were finished; the other two, sending and deleting, stopped at a plain "Next" and left it to the user. In CapCut both videos were exported. One had everything that was asked for. In the other the logo came in only after 6.6 seconds. The automatic check failed both, because it misreads the logo on a square picture.
+
 ## 0.12.40, 2026-12-27
 
 - New option for a Mac with a camera notch: Settings, "Show the bar at the notch". Off by default. The bar then hangs under the camera instead of standing at the bottom of the screen. On other Macs and other displays it stays where it was, and the option is not shown there.
