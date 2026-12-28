@@ -86,8 +86,16 @@ impl Run<'_> {
     /// Before typing: the answer instead of it, when what was clicked takes
     /// no text or did not get the keyboard. None: type.
     pub(super) fn not_there(&mut self, v: &str, entry: &mut Value) -> Result<Option<Next>> {
-        let Some(aim) = self.aimed.take() else { return Ok(None) };
         let nothing = |why: String| Ok(Some(Next::Failed(json!({"ok": false, "error": format!("nothing was typed: {why}")}))));
+        // The field was never clicked: the text would go wherever the
+        // keyboard is, or nowhere. Told once, in case it is there already.
+        if let Some(before) = self.field_missed.take() {
+            let moved = self.d.focused().is_some_and(|n| editable(&n) && !before.is_some_and(|b| same(&n, &b)));
+            if !moved {
+                return nothing("the click on the field before this was not made, so the keyboard may be somewhere else. Look at the picture: click the field once more, right on the text or number in it, then type. When the picture shows the cursor in that field already, send the text again".into());
+            }
+        }
+        let Some(aim) = self.aimed.take() else { return Ok(None) };
         let name = safety::short(if aim.label.trim().is_empty() { aim.el.as_ref().map_or("", |e| &e.name) } else { &aim.label }).to_string();
         let mut target = aim.el.clone();
         // The label next to a control: the control is what is meant.

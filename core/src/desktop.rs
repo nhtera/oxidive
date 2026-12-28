@@ -392,6 +392,10 @@ pub trait Desktop {
     fn scroll_x(&mut self, _x: i32, _y: i32, _dx: i32) -> Result<()> {
         Ok(())
     }
+    /// Whether the left button is down, by the system; `None`: not known.
+    fn button_down(&mut self) -> Option<bool> {
+        None
+    }
     /// Press (down) or release (up) the left button at a point, for a free-form drag or drawing.
     fn mouse_button(&mut self, x: i32, y: i32, down: bool) -> Result<()> {
         if down { Ok(()) } else { self.click(x, y) }

@@ -82,6 +82,16 @@ pub(super) struct Setting {
     tries: Vec<(f64, f64)>,
     /// Whether its row still stands where it was read.
     here: bool,
+    /// What was pressed elsewhere when the number at its place changed, and
+    /// what it had read until then: a panel shows the values of the thing
+    /// that is selected, so this may be another thing's.
+    since: Option<(String, String)>,
+}
+
+/// A press that is meant to change values that were set.
+fn sets_back(label: &str) -> bool {
+    let l = format!(" {} ", label.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" "));
+    ["reset", "undo", "redo", "default", "defaults", "revert", "restore", "clear", "đặt lại", "mặc định", "hoàn tác", "làm lại", "khôi phục", "xoá", "xóa"].iter().any(|w| l.contains(&format!(" {w} ")))
 }
 
 /// The parts of an answer that speak of one thing each.
@@ -144,7 +154,11 @@ impl Setting {
             }
             None => None,
         }?;
-        Some(format!("“{}”: your answer says {}{}, but it last read {seen}", self.name, wrong.v, if wrong.percent { "%" } else { "" }))
+        let mark = if wrong.percent { "%" } else { "" };
+        Some(match &self.since {
+            Some((by, was)) => format!("“{}”: your answer says {}{mark}. It read {was}, but since the press on “{by}” its place reads {seen}. A panel shows the values of the selected thing only, so that may be another thing's: select the thing you set and look which number stands there. If it is as asked, nothing is wrong: change nothing", self.name, wrong.v),
+            None => format!("“{}”: your answer says {}{mark}, but it last read {seen}", self.name, wrong.v),
+        })
     }
 }
 
@@ -272,9 +286,10 @@ impl Run<'_> {
     /// After a step: what the setting it moved reads now, and what became of
     /// those set before.
     pub(super) fn read_back(&mut self, call: &FnCall, a: &Value, result: &mut Value, entry: &mut Value) {
+        let waited = self.typed.is_some();
         self.confirmed_by(call, a, entry);
         self.rows_gone(&call.name);
-        self.set_back(call, a, result, entry);
+        self.set_back(call, a, waited, result, entry);
         // What was read here is known, as a text read on screen is.
         for k in ["reads_now", "changed_to", "value_now"] {
             match &result[k] {
@@ -297,7 +312,7 @@ impl Run<'_> {
         }
     }
 
-    fn set_back(&mut self, call: &FnCall, a: &Value, result: &mut Value, entry: &mut Value) {
+    fn set_back(&mut self, call: &FnCall, a: &Value, waited: bool, result: &mut Value, entry: &mut Value) {
         if self.game || !matches!(call.name.as_str(), "click" | "drag" | "mouse" | "type_text" | "key" | "set_value" | "scroll" | "stroke") {
             return;
         }
@@ -310,7 +325,7 @@ impl Run<'_> {
             "set_value" => {
                 if let (Some(now), Some(v)) = (result["value_now"].as_str().map(str::to_string).or_else(|| result["value_now"].as_f64().map(|v| v.to_string())), &wanted) {
                     let name = a["label"].as_str().unwrap_or("").to_string();
-                    self.keep(Setting { name: name.clone(), asked: Some(v.clone()), seen: Some(now), name_at: [0.0; 4], at: [0.0; 4], tries: Vec::new(), here: true });
+                    self.keep(Setting { name: name.clone(), asked: Some(v.clone()), seen: Some(now), name_at: [0.0; 4], at: [0.0; 4], tries: Vec::new(), here: true, since: None });
                     fresh = Some(name);
                 }
             }
@@ -380,7 +395,11 @@ impl Run<'_> {
             }
             _ => {}
         }
-        read |= self.read_again(fresh.as_deref(), (call.name == "click").then(|| (a["x"].as_f64().unwrap_or(-1.0), a["y"].as_f64().unwrap_or(-1.0))), result);
+        // A number still waiting in its field is taken, or cut to what the
+        // field allows, by a press elsewhere: that is its own.
+        let label = a["label"].as_str().unwrap_or("").trim();
+        let other = (call.name == "click" && !label.is_empty() && !waited && !sets_back(label)).then(|| label.chars().take(60).collect::<String>());
+        read |= self.read_again(fresh.as_deref(), other, (call.name == "click").then(|| (a["x"].as_f64().unwrap_or(-1.0), a["y"].as_f64().unwrap_or(-1.0))), result);
         if read {
             entry["read_back_ms"] = json!(ms(t.elapsed()).round());
         }
@@ -485,6 +504,7 @@ impl Run<'_> {
     /// Notes where a setting was let go and what it read there, and says
     /// where to let go next, or that it does not stop at the value.
     fn next_try(&mut self, name: &str, x: Option<f64>, read: Num, result: &mut Value) {
+        let across = self.grid_scale().0;
         let Some(s) = self.settings.iter_mut().find(|s| s.name == name) else { return };
         let (Some(asked), Some(x)) = (s.asked.clone(), x) else { return };
         let Some(a) = numbers(&asked).first().copied() else { return };
@@ -498,9 +518,9 @@ impl Run<'_> {
         let mark = if read.percent { "%" } else { "" };
         match next_aim(&s.tries, a.v) {
             Aim::Unknown => {}
-            Aim::At(x) => result["not_as_asked"] = json!(format!("it reads {now}, not {asked}: by the tries so far, let go at x {x:.0} next (typing the number into its field is more exact, if it has one)")),
+            Aim::At(x) => result["not_as_asked"] = json!(format!("it reads {now}, not {asked}: by the tries so far, let go at x {:.0} next (typing the number into its field is more exact, if it has one)", x / across)),
             Aim::Never((x, v)) => {
-                let back = if (v - read.v).abs() > 1e-9 { format!("Let go at x {x:.0} once more, where it read {v}{mark}, then stop") } else { "Leave it so".to_string() };
+                let back = if (v - read.v).abs() > 1e-9 { format!("Let go at x {:.0} once more, where it read {v}{mark}, then stop", x / across) } else { "Leave it so".to_string() };
                 result["not_as_asked"] = json!(format!("it does not stop at {asked}: let go side by side it reads less and more, never that. The closest it reached is {v}{mark}. {back}: no more tries by dragging, clicking or keys. Only a field that takes a typed number could do better. Go on with the rest of the task, and say in your answer that it cannot be set to {asked} and what it reads."));
             }
         }
@@ -540,7 +560,7 @@ impl Run<'_> {
             let name = if label.trim().is_empty() { "the setting".to_string() } else { label.trim().to_string() };
             // One slider, whatever it was called the last time.
             self.unread_gone(y);
-            self.keep(Setting { name: name.clone(), asked: Some(asked), seen: None, name_at: [0.0, y, 0.0, 0.0], at: [0.0; 4], tries: Vec::new(), here: true });
+            self.keep(Setting { name: name.clone(), asked: Some(asked), seen: None, name_at: [0.0, y, 0.0, 0.0], at: [0.0; 4], tries: Vec::new(), here: true, since: None });
             return Some(name);
         };
         let (n, text) = number_of(&line.1)?;
@@ -556,7 +576,7 @@ impl Run<'_> {
         }
         let (name_at, name) = name?;
         self.unread_gone(y);
-        let name = self.keep(Setting { name, asked, seen: Some(text), name_at, at: line.0, tries: Vec::new(), here: true });
+        let name = self.keep(Setting { name, asked, seen: Some(text), name_at, at: line.0, tries: Vec::new(), here: true, since: None });
         self.next_try(&name, x, n, result);
         Some(name)
     }
@@ -585,7 +605,7 @@ impl Run<'_> {
     /// Reads those again whose place changed with this step, while their name
     /// still stands there: a field that takes only up to 100, a reset. What a
     /// window now covers keeps its last reading.
-    fn read_again(&mut self, fresh: Option<&str>, click: Option<(f64, f64)>, result: &mut Value) -> bool {
+    fn read_again(&mut self, fresh: Option<&str>, other: Option<String>, click: Option<(f64, f64)>, result: &mut Value) -> bool {
         let mut read = false;
         for i in 0..self.settings.len() {
             let s = self.settings[i].clone();
@@ -607,7 +627,15 @@ impl Run<'_> {
             };
             let was = s.seen.as_deref().and_then(|w| numbers(w).first().copied());
             if was.is_none_or(|w| w.v != n.v) {
-                result["changed_to"] = json!(format!("{} now reads {text}", s.name));
+                // A click in its own row sets it.
+                let own = click.is_some_and(|(_, y)| y >= 0.0 && (y / 1000.0 * self.points.1 - middle(&s.at)).abs() <= 14.0);
+                let as_asked = |w: &str| s.asked.as_deref().and_then(|a| numbers(a).first().copied()).zip(numbers(w).first().copied()).is_some_and(|(a, w)| agrees(a, w));
+                let before = s.since.as_ref().map(|(_, w)| w.clone()).or(s.seen.clone()).filter(|w| as_asked(w));
+                self.settings[i].since = other.clone().filter(|_| !own && !as_asked(&text)).zip(before);
+                result["changed_to"] = json!(match &self.settings[i].since {
+                    Some((by, w)) => format!("the place of {} read {w} and now reads {text}. If the press on “{by}” selected another thing, that is its number, and the thing you set keeps its own", s.name),
+                    None => format!("{} now reads {text}", s.name),
+                });
                 self.settings[i].seen = Some(text);
                 // A click on its track is a try like a pull at its knob.
                 if let Some((x, y)) = click
@@ -625,6 +653,9 @@ impl Run<'_> {
     pub(super) fn last_read(&self) -> Option<String> {
         let all: Vec<String> = self.settings.iter().map(|s| {
             let asked = s.asked.as_ref().map(|a| format!(" (wanted {a})")).unwrap_or_default();
+            if let Some((by, was)) = &s.since {
+                return format!("{}: {was}{asked}, but {} since the press on “{by}”, maybe of another thing", s.name, s.seen.as_deref().unwrap_or("not to be read"));
+            }
             format!("{}: {}{asked}", s.name, s.seen.as_deref().unwrap_or("could not be read"))
         }).collect();
         (!all.is_empty()).then(|| all.join("; "))
@@ -647,7 +678,12 @@ impl Run<'_> {
             return None;
         }
         self.values_told = true;
+        // That look at the thing itself is the check before the end.
+        self.requirements_checked |= self.settings.iter().any(|s| s.since.is_some());
         entry["not_as_read"] = json!(wrong);
+        if self.settings.iter().filter(|s| wrong.iter().any(|w| w.starts_with(&format!("“{}”", s.name)))).all(|s| s.since.is_some()) {
+            return Some(format!("not finished yet: {}. Then call done again. If it cannot be looked at any more, call done and say what it read when you set it.", wrong.join("; ")));
+        }
         Some(format!("not finished yet: {}. All settings as last read: {}. Set right what is wrong and read it again. If it cannot be set or read, call done and say what it really reads, or that you could not check it.", wrong.join("; "), self.last_read().unwrap_or_default()))
     }
 }
@@ -680,6 +716,12 @@ mod tests {
     }
 
     #[test]
+    fn a_press_that_sets_values_back_is_told_by_its_name() {
+        assert!(["Reset", "Undo", "Đặt lại", "Reset all"].iter().all(|l| sets_back(l)));
+        assert!(!["clip.mp4", "Preset", "Export", "logo.png"].iter().any(|l| sets_back(l)));
+    }
+
+    #[test]
     fn a_slider_is_given_up_only_when_the_value_lies_between_two_places_side_by_side() {
         // In steps of 8: 85 is between 849 and 850.
         assert_eq!(next_aim(&[(851.0, 88.0)], 85.0), Aim::Unknown);
@@ -697,7 +739,7 @@ mod tests {
 
     #[test]
     fn a_number_goes_to_the_setting_it_is_said_of() {
-        let set = |name: &str, asked: Option<&str>, seen: &str| Setting { name: name.into(), asked: asked.map(str::to_string), seen: Some(seen.into()), name_at: [0.0; 4], at: [0.0; 4], tries: Vec::new(), here: true };
+        let set = |name: &str, asked: Option<&str>, seen: &str| Setting { name: name.into(), asked: asked.map(str::to_string), seen: Some(seen.into()), name_at: [0.0; 4], at: [0.0; 4], tries: Vec::new(), here: true, since: None };
         let held = |all: &[Setting], answer: &str, task: &str| -> Vec<String> { all.iter().enumerate().filter_map(|(i, s)| s.against(answer, task, &all.iter().enumerate().filter(|(k, _)| *k != i).map(|(_, o)| o).collect::<Vec<_>>())).collect() };
         let all = [set("Opacity", Some("85%"), "85%"), set("Retouc", None, "17%"), set("Position", Some("400"), "400")];
         let task = "để logo ở giữa phía trên mờ 15%";

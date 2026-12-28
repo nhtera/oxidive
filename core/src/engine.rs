@@ -22,13 +22,16 @@ use crate::vision;
 
 mod answer;
 mod commit;
+mod held;
 pub mod early;
 mod form;
+mod frame;
 mod game;
 mod grid;
 mod names;
 pub mod nav;
 mod prompt;
+mod span;
 mod values;
 mod web;
 mod work;
@@ -557,6 +560,12 @@ struct Run<'a> {
     /// Text typed this task that no field showed afterwards (the click
     /// before it missed the field): a done is sent back once while it is set.
     typed_missing: Option<String>,
+    /// The last click on a field to type in was not made: what had the
+    /// keyboard then. Cleared by a click that reached something.
+    field_missed: Option<Option<Element>>,
+    /// Where the last click on something only drawn changed the picture: the
+    /// cursor may stand there. Cleared by a key and by any other click.
+    cursor_put: Option<(f64, f64)>,
     commit: Option<commit::Commit>,
     /// An open_app or open_url is running: its settle watches the whole screen.
     opening: bool,
@@ -576,6 +585,19 @@ struct Run<'a> {
     /// An answer was sent back for a value that was not so.
     values_told: bool,
     look_told: bool,
+    /// How often an export waited because a thing over the film is cut, or
+    /// lies where it may be.
+    cut_told: u32,
+    /// The edges were asked for once more.
+    edges_asked: bool,
+    /// Something was typed, dragged, drawn or set in this task: there is work
+    /// that an export would save.
+    worked: bool,
+    /// What lay under the button when it went down, and where.
+    by_hand: Option<(Element, (f64, f64))>,
+    /// Moved, but longer or shorter since: its name, the length it had in
+    /// points, and the words for it.
+    resized: Option<(String, f64, String)>,
     /// How often an answer was sent back.
     dones_back: usize,
     /// The numbers read back after steps, and what showed at the last press.
@@ -605,6 +627,7 @@ struct Run<'a> {
     missed: Option<commit::Missed>,
     /// "Done" was sent back for it.
     missed_told: bool,
+    held: held::Held,
     running_told: bool,
     /// The last key was Return and nothing on screen changed: a page that
     /// searches only with its button. A done right after goes back once.
@@ -769,6 +792,15 @@ fn skipped(why: &str) -> Value {
     json!({"ok": false, "error": format!("{NOT_RUN}{why}")})
 }
 
+/// Whether both ends of a drag were found as one thing: the same name in the
+/// same place, also when a pull since the last look has moved one of its ends.
+fn same_thing(from: &Resolved, to: &Resolved) -> bool {
+    match (from, to) {
+        (Resolved::Click { el: Some(f), .. }, Resolved::Click { el: Some(e), .. }) => f.name == e.name && f.x < e.x + e.w && e.x < f.x + f.w && f.y < e.y + e.h && e.y < f.y + f.h,
+        _ => false,
+    }
+}
+
 impl Run<'_> {
     /// The steps of a reply that `skipped` answered, one event per reason.
     fn log_dropped(&self, results: &[(FnCall, Value)]) {
@@ -822,6 +854,7 @@ impl Run<'_> {
     /// Wait while paused. False when the user stopped instead.
     fn wait_paused(&mut self) -> bool {
         self.watch_off();
+        self.release_held();
         // Paused by the app (Pause, or the talk key held to speak) or by the
         // user taking the pointer.
         self.state(State::Paused, "Paused");
@@ -936,6 +969,7 @@ impl Run<'_> {
 
     fn wait_card_paying(&mut self, kind: &str, text: &str, r: [f64; 4], pay: Option<crate::pay::PayInfo>) -> Option<bool> {
         self.watch_off();
+        self.release_held();
         self.t.held += 1;
         let _ = self.ctl.take_hold();
         let mut kind = kind;
@@ -1367,6 +1401,13 @@ impl Run<'_> {
         (side / self.points.0, side / self.points.1)
     }
 
+    /// The size that a place in points is divided by to tell it to the planner
+    /// on the grid of the picture it sees, the one it answers on.
+    fn look_points(&self) -> (f64, f64) {
+        let (sx, sy) = self.grid_scale();
+        (self.points.0 * sx, self.points.1 * sy)
+    }
+
     /// A planner's call with its places moved from the grid of the square
     /// look to the grid of the screen, once, before anything reads them. Err:
     /// the place is in the padding, where there is no screen.
@@ -1423,6 +1464,24 @@ impl Run<'_> {
         match (args[x].as_f64(), args[y].as_f64()) {
             (Some(x), Some(y)) => (x / 1000.0 * self.points.0, y / 1000.0 * self.points.1),
             _ => NO_AIM,
+        }
+    }
+
+    /// An end of a drag that was found by the name of an area behind the
+    /// point, large or long: the point itself, with what lies there. The middle
+    /// of a timeline or a day plan is never the place that was meant. A point
+    /// a few points past the area's edge counts as the edge.
+    fn by_the_point(&mut self, found: Resolved, aim: (f64, f64)) -> Resolved {
+        const PAST: f64 = 12.0;
+        match found {
+            Resolved::Click { x, y, what, verified, el: Some(e), .. }
+                if (x, y) != aim && crate::target::lane(&e) && aim.0 >= e.x - PAST && aim.0 <= e.x + e.w + PAST && aim.1 >= e.y - PAST && aim.1 <= e.y + e.h + PAST =>
+            {
+                let (x, y) = (aim.0.clamp(e.x + 1.0, e.x + e.w - 1.0), aim.1.clamp(e.y + 1.0, e.y + e.h - 1.0));
+                let el = self.d.element_at(x, y).unwrap_or(e);
+                Resolved::Click { x, y, what, how: crate::target::ON_AREA, verified, el: Some(el) }
+            }
+            other => other,
         }
     }
 
@@ -2235,7 +2294,7 @@ impl Run<'_> {
         // An answer sent back and the look before the end are this Mac's own
         // checks, no steps that failed. An answer goes back three times at
         // most; a game's goal has a count of its own.
-        let own = call.name == "done" || entry["look_first"] == true;
+        let own = call.name == "done" || entry["look_first"] == true || entry["cut_off"].is_array();
         if call.name == "done" && missed.is_some() && !empty && self.cfg.mode == Mode::Act && entry["goal_not_shown"] != true {
             self.dones_back += 1;
             if self.dones_back > 3 {
@@ -2414,14 +2473,38 @@ impl Run<'_> {
                 return Ok(self.refuse(&label, format!("{app} is on your excluded list"), format!("not done: {app} is excluded by the user; Oxidive does not act in it")));
             }
         }
+        self.worked |= matches!(call.name.as_str(), "type_text" | "drag" | "set_value" | "fill_form" | "stroke");
         match call.name.as_str() {
             "click" => {
                 // The model says itself that this ends a piece of work whose
                 // look the task describes: one look at it before the press.
-                if mode == Mode::Act && a["finishes"] == json!(true) && !self.look_told {
+                if mode == Mode::Act
+                    && let Some(said) = self.other_length(a["label"].as_str().unwrap_or(""))
+                {
+                    entry["other_length"] = json!(said);
+                    return Ok(Next::Failed(json!({"ok": false, "error": format!("not pressed yet: {said}")})));
+                }
+                if mode == Mode::Act && !self.look_told && (a["finishes"] == json!(true) || self.worked && exports(a["label"].as_str().unwrap_or(""))) {
                     self.look_told = true;
                     entry["look_first"] = json!(true);
-                    return Ok(Next::Failed(json!({"ok": false, "error": "not pressed yet: look at the finished picture first, in the new screenshot. For each size, place or look that the request names, say to yourself what the picture shows: how wide the thing is against the whole picture, which edges it touches, what it covers. Put right what differs, then press this again. If all is as asked, press it again now."})));
+                    return Ok(Next::Failed(json!({"ok": false, "error": "not pressed yet: look at the finished picture first, in the new screenshot. For each size, place or look that the request names, say to yourself what the picture shows: how wide the thing is against the whole picture, which edges it touches, what it covers. Is the frame the shape of the film, page or picture that the work is made of? Empty or black bands beside it, or above and below it, mean that the frame took its shape from something else (often from what was put in first): unless the request asks for that shape, set the frame's ratio to that of the film. Judge places and sizes against the film itself, not against the bands. Does the whole of each logo, text and picture that lies over it show? One that its edge cuts off, or that lies partly outside it, is wrong unless the request asks for that: “at the top” means near the top edge and all of it inside; move it in until nothing of it is cut. Zoom in on the picture first when the thing is faint or small, and give two things with the next press. film: the left, top, right and bottom edge of the film in the preview, on your grid. seen: for each picture laid over the film its name, the same four edges of the part of it that shows, and own_width and own_height, the shape of its own whole picture (as in the media list, where nothing cuts it; 1 and 1 for a square); an empty list if there is none. Read the edges off the picture as they are, the faint background of a logo too and not only its letters: Oxidive measures with them whether a part is cut off, since the preview shows only what is inside. For a value you set (how see-through, how large), check which item is selected first: the panel shows the values of that item only, and one that shows for another item proves nothing. For each thing you added that has a place in time (a clip, a picture, a sound or a text on a timeline, an entry in a day plan), say also when it starts and ends there, and compare it with the time the request names or plainly means. If the request says nothing about its time, leave it as it is and tell the user in your answer when it starts and ends. Put right what differs, then press this again. If all is as asked, press it again now."})));
+                }
+                if mode == Mode::Act && self.look_told && self.cut_told < 3 && self.worked && (a["finishes"] == json!(true) || exports(a["label"].as_str().unwrap_or(""))) {
+                    // Pressed again without the edges: asked for once more.
+                    let given = a["seen"].is_array();
+                    if !given && !self.edges_asked && exports(a["label"].as_str().unwrap_or("")) {
+                        self.edges_asked = true;
+                        entry["cut_off"] = json!(["no edges given"]);
+                        return Ok(Next::Failed(json!({"ok": false, "error": "not pressed yet: give film and seen with this press, read off the newest picture: the edges of the film in the preview, and for each picture laid over it its name, the edges of the part that shows and own_width and own_height, the shape of its whole picture. If nothing is laid over a film here, give seen as an empty list. Look also whether the frame has the shape of the film."})));
+                    }
+                    self.edges_asked |= given;
+                    let look = self.look_points();
+                    let cut = frame::cut_off(&a["film"], &a["seen"], (look.0 / 1000.0, look.1 / 1000.0));
+                    if !cut.is_empty() {
+                        self.cut_told += 1;
+                        entry["cut_off"] = json!(cut);
+                        return Ok(Next::Failed(json!({"ok": false, "error": format!("not pressed yet: {}. Put it right (after typing a new value look at the picture again), then press this again with film and seen read anew. If the request asks for it to lie or be cut there, or its own shape was given wrong, press again without seen, or with the right own_width and own_height.", cut.join("; "))})));
+                    }
                 }
                 let label = a["label"].as_str().unwrap_or("").to_string();
                 let aim = self.aim_of(a, "x", "y");
@@ -2482,7 +2565,10 @@ impl Run<'_> {
                         found => found,
                     },
                 };
-                let (r, said) = if mode == Mode::Act { self.by_the_picture(r, &label, aim, a["for_typing"].as_bool() == Some(true), entry) } else { (r, String::new()) };
+                // Two or three clicks choose the text of a field, and a label may
+                // say that it is one: that is to type too.
+                let to_type = a["for_typing"].as_bool() == Some(true) || a["count"].as_u64().is_some_and(|n| n >= 2) || crate::target::field_words(&label);
+                let (r, said) = if mode == Mode::Act { self.by_the_picture(r, &label, aim, to_type, entry) } else { (r, String::new()) };
                 // A large text with other things drawn on it, by its row or its
                 // name: its middle says nothing. The aim does, where there is
                 // one; to type there without one is no use.
@@ -2511,6 +2597,9 @@ impl Run<'_> {
                             return Ok(self.is_robot_check());
                         }
                         let hint = nearby_names(&all, aim, 15);
+                        if mode == Mode::Act && to_type {
+                            self.field_missed = Some(self.d.focused());
+                        }
                         if mode == Mode::Act && !label.trim().is_empty() {
                             let app = self.d.front_app().unwrap_or_default();
                             let grave = a["commits"] == json!(true) || may_harm(&label);
@@ -2644,6 +2733,7 @@ impl Run<'_> {
                 // word with it: what the picture shows on it is read first.
                 let nameless = el.as_ref().is_none_or(|e| commit::nameless(e) || e.role == "AXStaticText" && crate::target::match_score(&label, &e.name) == 1);
                 let (mut blind, mut verified) = (blind, verified);
+                let mut read = said.clone();
                 // The area under the aim is no word on what is drawn there, even
                 // when the label speaks of a canvas, a board or paper.
                 if mode == Mode::Act && !right && !typing && !agreed && how != crate::target::BY_PICTURE && how != crate::target::BY_WORDS && !matches!(verdict, Verdict::Refuse(_))
@@ -2663,17 +2753,19 @@ impl Run<'_> {
                 }
                 if mode == Mode::Act && !right && nameless && !agreed && !matches!(verdict, Verdict::Refuse(_)) && !crate::pay::costs(&label) {
                     let t = Instant::now();
-                    let words = if said.is_empty() { self.button_words(x, y) } else { said.clone() };
+                    if read.is_empty() {
+                        read = self.button_words(x, y);
+                    }
                     entry["button_read_ms"] = json!(ms(t.elapsed()).round());
-                    if crate::pay::costs(&words) {
-                        entry["costs"] = json!(safety::short(&words));
+                    if crate::pay::costs(&read) {
+                        entry["costs"] = json!(safety::short(&read));
                         if self.bypass() {
-                            if let Some(left) = self.left_unbought(&words) {
+                            if let Some(left) = self.left_unbought(&read) {
                                 return Ok(left);
                             }
                         }
                         (blind, verified) = (true, false);
-                        verdict = Verdict::Hold(self.ask_to_buy(&words));
+                        verdict = Verdict::Hold(self.ask_to_buy(&read));
                     }
                 }
                 // Named by the picture alone: whatever may do harm or cost
@@ -2696,19 +2788,29 @@ impl Run<'_> {
                         }
                     }
                 }
-                // Drawn by a page that tells the rest of what is on it: only the
-                // planner's words say what a press there may do.
-                let words = a["says"].as_str().unwrap_or_default();
-                if mode == Mode::Act && !verified && !right && !typing && !agreed && el.is_none() && how != crate::target::BY_PICTURE && !matches!(verdict, Verdict::Refuse(_))
-                    && (a["commits"].as_bool() == Some(true) || [label.as_str(), words].iter().any(|w| may_harm(w) || crate::pay::books(w) || safety::plain_commit(w) && !w.trim().to_lowercase().starts_with("next")))
-                    && self.d.drawn_at(x, y)
+                // Drawn, with no name of its own: the planner's words and those
+                // that the picture shows there say what a press may do. A long
+                // text is no button.
+                let words = &safety::plain_verbs(a["says"].as_str().unwrap_or_default());
+                let on_it = if read.split_whitespace().count() <= 4 { read.as_str() } else { "" };
+                let bare = mode == Mode::Act && !verified && !right && !typing && !agreed && el.is_none() && how != crate::target::BY_PICTURE && !matches!(verdict, Verdict::Refuse(_));
+                // Nothing is written on it: a sign the planner cannot tell is
+                // the user's.
+                let sign = bare && read.is_empty() && !self.game;
+                let untold = sign && a["says"].is_string() && (words.trim().is_empty() || words.trim().to_lowercase().starts_with("unknown"));
+                if bare
+                    && (untold || a["commits"].as_bool() == Some(true) || [label.as_str(), words, on_it].iter().any(|w| may_harm(w) || crate::pay::books(w) || safety::says_yes(w)))
+                    && !(if on_it.is_empty() { self.asked_for_all(&[label.as_str(), words]) } else { self.asked_for(on_it) })
+                    && self.drawn_spot(x, y)
                 {
+                    let what = if on_it.is_empty() { &label } else { on_it };
                     if self.bypass() {
-                        return Ok(self.left_unsure(&label));
+                        return Ok(self.left_unsure(what));
                     }
                     blind = true;
                     if verdict == Verdict::Free {
-                        verdict = Verdict::Hold(self.tell(&format!("Bấm “{shown}”? Tôi không đọc được nút này, nó có thể gửi, xóa, đặt hàng hoặc trả tiền"), &format!("Click “{shown}”? I cannot read this button; it may send, delete, order or pay")));
+                        let what = safety::short(what);
+                        verdict = Verdict::Hold(self.tell(&format!("Bấm “{what}”? Nút này chỉ là hình vẽ, nó có thể gửi, xóa, đặt hàng hoặc trả tiền"), &format!("Click “{what}”? This button is only drawn; it may send, delete, order or pay")));
                     }
                 }
                 // Not a field, a tick box or a row that only bears such a name.
@@ -2763,6 +2865,13 @@ impl Run<'_> {
                     }
                 }
                 let told = self.told_which.take().is_some_and(|w| w == crate::nav::fold(&name));
+                // Told of both places, the planner aimed at neither: the one with
+                // a name of its own is not taken for the one it means.
+                if told && how != "row" && let Some(e) = &el && crate::target::gap(e, aim) > 8.0 {
+                    self.told_which = Some(crate::nav::fold(&name));
+                    let (name, here, _) = commit::places(e, &[], self.look_points());
+                    return Ok(Next::Failed(json!({"ok": false, "error": format!("not pressed: there is no “{name}” at that place. The nearest is the one at {here}, one of the two you were told about. Click the one the request means by label with its own x and y, as they were told or as the new screenshot shows them.")})));
+                }
                 if mode == Mode::Act && how == "row" && !told && let Some(e) = &el
                     && let Some(held) = self.which_of_them(e, entry)
                 {
@@ -2943,15 +3052,27 @@ impl Run<'_> {
                         // focused, and the search text went into the address.
                         let field = matches!(role.as_str(), "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField");
                         self.last_field = if field { Some(name.clone()) } else { None };
+                        // Oxidive's own click moved the pointer, whatever
+                        // comes of it: it is not the user's hand.
+                        self.pointer = if by_ax { self.d.cursor() } else { Some((px, py)) };
                         // What is typed next would go wherever the cursor was.
+                        // A second click in the same field changes nothing.
+                        let there = self.cursor_put.take().filter(|c| (c.0 - x).abs() <= 40.0 && (c.1 - y).abs() <= 14.0);
                         if let Some(before) = number
+                            && there.is_none()
                             && !self.d.focused().is_some_and(|e| crate::target::editable(&e) && crate::target::gap(&e, (x, y)) <= 0.0)
                             && crate::vision::samples_differ(&before, &self.picture_at(x, y)) < 0.005
                         {
                             entry["no_cursor"] = json!(true);
                             return Ok(Next::Failed(json!({"ok": false, "error": format!("clicked {what}, and nothing changed there: it does not look like a field you can type in, so nothing was typed. Find another control for it, or tell the user that this number cannot be changed here")})));
                         }
+                        if drawn && (changed > 0.0 || there.is_some()) {
+                            self.cursor_put = Some((x, y));
+                        }
                         self.last_click = if name.is_empty() { label.clone() } else { name.clone() };
+                        if !el.as_ref().is_some_and(|e| e.role == "AXWindow" || crate::target::area_text(e)) {
+                            self.field_missed = None;
+                        }
                         self.aimed = plain.then(|| form::Aimed { label: label.clone(), el: el.clone(), before: had_keys, for_typing });
                         if field && plain {
                             let inside = |e: &Element| e.name == name || (e.x <= x && x <= e.x + e.w && e.y <= y && y <= e.y + e.h);
@@ -2967,9 +3088,6 @@ impl Run<'_> {
                         } else if (count > 1 || changes_something(&role, &name)) && changed > 0.0 {
                             self.t.undo_partial = true;
                         }
-                        // Where the pointer really is now (unchanged after a
-                        // background press), so this is not taken for the user.
-                        self.pointer = if by_ax { self.d.cursor() } else { Some((px, py)) };
                         entry["pointer_after"] = json!(self.d.cursor());
                         entry["settle_ms"] = json!(settle.round());
                         entry["reaction_ms"] = json!(self.last_reaction.map(|r| r.round()));
@@ -2990,7 +3108,27 @@ impl Run<'_> {
                 let t = Instant::now();
                 self.room_at(mode, &[aim, to_aim], entry);
                 let (from, all_from) = self.locate_to_press(&from_label, aim, entry);
+                let from = self.by_the_point(from, aim);
                 let (to, all_to) = self.locate_to_press(&to_label, to_aim, entry);
+                let to = self.by_the_point(to, to_aim);
+                // Both ends named after the thing that is pulled: it goes to
+                // the point given, not onto its own middle.
+                // So does one the same words name, when nothing else bears them.
+                let same = same_thing(&from, &to);
+                let to = match (&from, to) {
+                    (Resolved::Click { verified: true, el: Some(_), .. }, Resolved::Refuse { .. }) if from_label == to_label && to_aim != NO_AIM && self.on_screen(to_aim) => {
+                        let el = self.d.element_at(to_aim.0, to_aim.1);
+                        Resolved::Click { x: to_aim.0, y: to_aim.1, what: to_label.clone(), how: crate::target::ON_AREA, verified: true, el }
+                    }
+                    (_, to) => to,
+                };
+                let to = match to {
+                    Resolved::Click { x, y, what, verified, el: Some(e), .. } if same && to_aim != NO_AIM && (x, y) != to_aim && self.on_screen(to_aim) => {
+                        let el = self.d.element_at(to_aim.0, to_aim.1).or(Some(e));
+                        Resolved::Click { x: to_aim.0, y: to_aim.1, what, how: crate::target::ON_AREA, verified, el }
+                    }
+                    to => to,
+                };
                 let find = ms(t.elapsed());
                 self.t.find += find;
                 entry["find_ms"] = json!((find * 10.0).round() / 10.0);
@@ -3018,6 +3156,20 @@ impl Run<'_> {
                 let (a_in, b_in) = (safety::inside(&own, x, y), safety::inside(&own, tx, ty));
                 if (a_in || b_in) && (entry["under_bar"].is_string() || !self.room_at(mode, &[(x, y), (tx, ty)], entry)) {
                     return Ok(self.refuse(&from_label, "That is Oxidive's own window".into(), "not dragged: one end is on Oxidive's own window".into()));
+                }
+                // Another app's window over an end would take the press or
+                // the drop. A file goes from Finder into another app too:
+                // an end that names the app, or a control on top there, is meant.
+                let task = self.cfg.task.clone();
+                let to_app = a["to_app"].as_str().unwrap_or("");
+                let named = |v: bool, e: &Option<Element>| e.clone().filter(|_| v);
+                if let Some(owner) = self.takes_it((x, y), named(v1, &e1).as_ref(), &[&from_label, &task]) {
+                    self.t.point_refusals += 1;
+                    return Ok(Next::Failed(json!({"ok": false, "error": format!("not dragged: at the start {owner}'s window is on top, not the app you work in, so the drag would begin there. Close or move what covers it, or bring the right app forward with open_app, then look again")})));
+                }
+                if let Some(owner) = self.takes_it((tx, ty), named(v2, &e2).as_ref(), &[&to_label, to_app, &task]) {
+                    self.t.point_refusals += 1;
+                    return Ok(Next::Failed(json!({"ok": false, "error": format!("not dragged: at the end {owner}'s window is on top, not the app you work in. If it is to be dropped into {owner}, call drag again with to_app: \"{owner}\"; otherwise give the right place, or close or move what covers it")})));
                 }
                 let name_role = |e: &Option<Element>| e.as_ref().map(|e| (e.name.clone(), e.role.clone())).unwrap_or_default();
                 let ((n1, r1), (n2, r2)) = (name_role(&e1), name_role(&e2));
@@ -3087,7 +3239,13 @@ impl Run<'_> {
                         self.pointer = Some(a1);
                         entry["settle_ms"] = json!(settle.round());
                         entry["reaction_ms"] = json!(self.last_reaction.map(|r| r.round()));
-                        Ok(Next::Ok(json!({"ok": true, "dragged": caption, "verified": v1 && v2, "screen_changed_percent": round1(changed)})))
+                        let mut result = json!({"ok": true, "dragged": caption, "verified": v1 && v2, "screen_changed_percent": round1(changed)});
+                        if changed > 0.0
+                            && let Some(said) = e1.as_ref().and_then(|e| self.span_after(e, (x, y), (tx, ty)))
+                        {
+                            result["measured"] = json!(said);
+                        }
+                        Ok(Next::Ok(result))
                     }
                 }
             }
@@ -3203,6 +3361,9 @@ impl Run<'_> {
                 }
             }
             "type_text" | "key" => {
+                if call.name == "key" {
+                    self.cursor_put = None;
+                }
                 let typing = call.name == "type_text";
                 let v = a[if typing { "text" } else { "combo" }].as_str().unwrap_or("").to_string();
                 // Before the cursor is put into a page's only field below:
@@ -3882,8 +4043,17 @@ impl Run<'_> {
             }
             "done" => {
                 let summary = a["summary"].as_str().unwrap_or("").to_string();
+                if let Some(no) = self.still_held() {
+                    return Ok(no);
+                }
                 if mode == Mode::Act && self.answered_late() {
                     return Ok(Next::Failed(json!({"ok": false, "error": "not yet: the screen has changed since you last looked. Look again, then call done and say what it shows now. Do not press the button again."})));
+                }
+                if mode == Mode::Act
+                    && let Some(said) = self.other_length("")
+                {
+                    entry["other_length"] = json!(said);
+                    return Ok(Next::Failed(json!({"ok": false, "error": format!("not finished yet: {said}")})));
                 }
                 // The button for it was refused each time: nobody did it.
                 if mode == Mode::Act
@@ -4084,7 +4254,7 @@ impl Run<'_> {
                     } else {
                         "If the screen already shows everything, call done again at once."
                     };
-                    return Ok(Next::Failed(json!({"ok": false, "error": format!("not finished yet: first check the task part by part. For each thing the user asked for (every value, name, setting, file and answer), confirm it on the current screen or with read_text. {how} Otherwise do whatever is missing, then call done again, giving the answer the user asked for in the summary.{}", self.last_read().map(|l| format!(" Settings as last read: {l}.")).unwrap_or_default())})));
+                    return Ok(Next::Failed(json!({"ok": false, "error": format!("not finished yet: first check the task part by part. For each thing the user asked for (every value, name, time, setting, file and answer), confirm it on the current screen or with read_text. {how} Otherwise do whatever is missing, then call done again, giving the answer the user asked for in the summary.{}", self.last_read().map(|l| format!(" Settings as last read: {l}.")).unwrap_or_default())})));
                 }
                 // A number in the answer that the task did not give and no
                 // text read on screen showed was made up (a model once read
@@ -4186,6 +4356,18 @@ impl Run<'_> {
                 if !self.room_at(mode, &[(x, y)], entry) {
                     return Ok(Next::Failed(json!({"ok": false, "error": "not pressed: that point is on Oxidive's own window"})));
                 }
+                if !down && let Some(no) = self.let_go_before() {
+                    return Ok(no);
+                }
+                let task = self.cfg.task.clone();
+                if let Some(owner) = self.takes_it((x, y), None, &[&task]) {
+                    self.t.point_refusals += 1;
+                    return Ok(Next::Failed(json!({"ok": false, "error": if down {
+                        format!("not pressed: at that point {owner}'s window is on top, not the app you work in. Close or move what covers it, or bring the right app forward with open_app, then look again")
+                    } else {
+                        format!("not released: at that point {owner}'s window is on top, not the app you work in, and the button is still held. Release it over the app you work in; to drop something into {owner}, release it where it was pressed, then use drag with to_app")
+                    }})));
+                }
                 if down && mode == Mode::Act
                     && let Some(no) = self.bare_press(x, y)
                 {
@@ -4203,11 +4385,30 @@ impl Run<'_> {
                 }
                 self.state(State::Acting, caption);
                 let (px, py) = (x.round() as i32, y.round() as i32);
-                let (changed, settle) = self.act((px, py), self.policy, |d| d.mouse_button(px, py, down))?;
+                if down {
+                    self.holds(Some((px, py)));
+                }
+                if down {
+                    self.by_hand = self.d.element_at(x, y).map(|e| (e, (x, y)));
+                }
+                let pressed = self.act((px, py), self.policy, |d| d.mouse_button(px, py, down));
+                // Up again, or refused at the last look and never pressed.
+                if !down && pressed.is_ok() || down && pressed.is_err() && self.d.button_down() != Some(true) {
+                    self.holds(None);
+                }
+                let (changed, settle) = pressed?;
                 self.pointer = self.d.cursor();
                 entry["settle_ms"] = json!(settle.round());
                         entry["reaction_ms"] = json!(self.last_reaction.map(|r| r.round()));
-                Ok(Next::Ok(json!({"ok": true, "screen_changed_percent": round1(changed), "with_real_pointer": true})))
+                let mut result = json!({"ok": true, "screen_changed_percent": round1(changed), "with_real_pointer": true});
+                if !down
+                    && let Some((e, from)) = self.by_hand.take()
+                    && (x - from.0).hypot(y - from.1) > 3.0
+                    && let Some(said) = self.span_after(&e, from, (x, y))
+                {
+                    result["measured"] = json!(said);
+                }
+                Ok(Next::Ok(result))
             }
             "choose_file" => {
                 // In an open file dialog (Open, Upload, Attach): go to the
@@ -4376,6 +4577,13 @@ impl Run<'_> {
                     return Ok(Next::Failed(json!({"ok": false, "error": "not drawn: the stroke has no length (all points at one spot); give points on the 0-999 screen grid"})));
                 }
                 let ends = (ipts[0], ipts[ipts.len() - 1]);
+                let task = self.cfg.task.clone();
+                for p in [ends.0, ends.1] {
+                    if let Some(owner) = self.takes_it((p.0 as f64, p.1 as f64), None, &[&label, &task]) {
+                        self.t.point_refusals += 1;
+                        return Ok(Next::Failed(json!({"ok": false, "error": format!("not drawn: an end of the stroke is on {owner}'s window, which is on top there, not the app you work in. Close or move it, or draw beside it")})));
+                    }
+                }
                 if mode == Mode::Act && (ends.0.0 - ends.1.0).abs() < 40 && (ends.0.1 - ends.1.1).abs() < 40
                     && let Some(no) = self.bare_press(ends.0.0 as f64, ends.0.1 as f64)
                 {
@@ -4402,7 +4610,7 @@ impl Run<'_> {
                     // Where the canvas is, on the 0-999 grid, so the next
                     // strokes can be placed inside it from the start.
                     let g = |v: f64, n: f64| (v / n * 1000.0).round();
-                    let (pw, ph) = (pw * self.grid_scale().0, ph * self.grid_scale().1);
+                    let (pw, ph) = self.look_points();
                     r["canvas_on_grid"] = json!({"x": g(e.x, pw), "y": g(e.y, ph), "w": g(e.w, pw), "h": g(e.h, ph)});
                 }
                 if changed < 0.05 {
@@ -5245,9 +5453,10 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
         let near = nearby_names(&self.cached, (x, y), 6);
         (self.emit)(Event::Aim { kind: "guide".into(), caption: safety::short(if e.name.is_empty() { &e.role } else { &e.name }), x: e.x, y: e.y, w: e.w, h: e.h });
         let value = if e.value.trim().is_empty() { String::new() } else { format!(" = {}", e.value.trim()) };
+        let (pw, ph) = self.look_points();
         Some(format!(
-            "The user's mouse pointer is on this element, which is what \"this\" in the task means: {} \"{}\"{value}, at x {:.0}, y {:.0} (points). Controls near it: {near}. If the task asks what it is or does, answer from what you see and these names; do not click it unless the task asks you to.",
-            e.role.trim_start_matches("AX"), e.name.trim(), x, y
+            "The user's mouse pointer is on this element, which is what \"this\" in the task means: {} \"{}\"{value}, at x {:.0}, y {:.0}. Controls near it: {near}. If the task asks what it is or does, answer from what you see and these names; do not click it unless the task asks you to.",
+            e.role.trim_start_matches("AX"), e.name.trim(), x / pw * 1000.0, y / ph * 1000.0
         ))
     }
 
@@ -6816,6 +7025,8 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         quotes_checked: false,
         unconfirmed: false,
         typed_missing: None,
+        field_missed: None,
+        cursor_put: None,
         commit: None,
         last_field: None,
         aimed: None,
@@ -6825,6 +7036,11 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         typed: None,
         typed_told: false,
         look_told: false,
+        cut_told: 0,
+        edges_asked: false,
+        worked: false,
+        by_hand: None,
+        resized: None,
         dones_back: 0,
         read_numbers: String::new(),
         at_press: None,
@@ -6843,6 +7059,7 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         refusal_told: false,
         missed: None,
         missed_told: false,
+        held: Default::default(),
         running_told: false,
         rows: Vec::new(),
         opening: false,
@@ -6911,19 +7128,19 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         if let Some(c) = crate::game::command(&cfg.task) {
             let s = run.game_command(c);
             run.t.local = true;
-            return (Outcome::Done, s, run.t);
+            return (Outcome::Done, s, std::mem::take(&mut run.t));
         }
         if crate::game::unclear(&cfg.task) {
             run.t.local = true;
-            return (Outcome::NeedsYou, run.which_game(), run.t);
+            return (Outcome::NeedsYou, run.which_game(), std::mem::take(&mut run.t));
         }
         match run.play_again(&cfg.task) {
             Ok(None) => {}
             Ok(Some((o, s))) => {
                 run.t.local = true;
-                return (o, s, run.t);
+                return (o, s, std::mem::take(&mut run.t));
             }
-            Err(e) => return (Outcome::Failed, format!("{e:#}"), run.t),
+            Err(e) => return (Outcome::Failed, format!("{e:#}"), std::mem::take(&mut run.t)),
         }
     }
     if cfg.game && !cfg.spoken {
@@ -6931,28 +7148,28 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
             Ok(None) => {}
             Ok(Some((o, s))) => {
                 run.t.local = true;
-                return (o, s, run.t);
+                return (o, s, std::mem::take(&mut run.t));
             }
-            Err(e) => return (Outcome::Failed, format!("{e:#}"), run.t),
+            Err(e) => return (Outcome::Failed, format!("{e:#}"), std::mem::take(&mut run.t)),
         }
     }
     if !cfg.spoken && crate::instant::is_undo(&cfg.task) && run.undoes_files() {
         run.t.local = true;
         let (o, s) = run.undo_files(false).unwrap_or_else(|e| (Outcome::Failed, format!("{e:#}")));
-        return (o, s, run.t);
+        return (o, s, std::mem::take(&mut run.t));
     }
     // Voice navigation: here and at once, or handed over when unsure.
     if let Some(n) = crate::nav::parse(&cfg.task).filter(|_| !cfg.spoken && !cfg.game) {
         match run.run_nav(&n) {
             Ok(Some((o, s))) => {
                 run.t.local = true;
-                return (o, s, run.t);
+                return (o, s, std::mem::take(&mut run.t));
             }
             Ok(None) => {}
-            Err(e) => return (Outcome::Failed, format!("{e:#}"), run.t),
+            Err(e) => return (Outcome::Failed, format!("{e:#}"), std::mem::take(&mut run.t)),
         }
         if planner.url.is_empty() && crate::instant::parse(&cfg.task).is_none() {
-            return (Outcome::Failed, "no Gemini API key: add it in Oxidive settings".into(), run.t);
+            return (Outcome::Failed, "no Gemini API key: add it in Oxidive settings".into(), std::mem::take(&mut run.t));
         }
     }
     if crate::instant::parse(&cfg.task).is_none() && !crate::mcp_client::servers_in(&cfg.mcp_servers).is_empty() {
@@ -6983,7 +7200,7 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
     };
     let (outcome, summary) = run.end_commit(outcome, summary);
     run.t.notebook = std::mem::take(&mut run.notebook);
-    (outcome, summary, run.t)
+    (outcome, summary, std::mem::take(&mut run.t))
 }
 
 /// OXIDIVE_INSTANT_CLICK=1 turns on the strict instant click (rival idea 1).
@@ -7028,10 +7245,10 @@ pub(crate) fn evidence_on() -> bool {
 }
 
 /// Whether the window on top at a click's point would take a click meant
-/// for the front app: another app's ordinary window, or a banner. The Dock,
-/// menus and status items (other layers) are left alone.
+/// for the front app: another app's ordinary or floating window, or a banner.
+/// The Dock, menus, status items and system panels (other layers) are left alone.
 fn covers_click(top: &crate::desktop::TopWindow) -> bool {
-    !top.front && (top.layer == 0 || matches!(top.owner.as_str(), "Notification Center" | "NotificationCenter" | "Spotlight"))
+    !top.front && ((0..=7).contains(&top.layer) || matches!(top.owner.as_str(), "Notification Center" | "NotificationCenter" | "Spotlight"))
 }
 
 /// OXIDIVE_FENCE=1: the window guard also checks the first action of a
@@ -7215,6 +7432,21 @@ mod talk_over;
 const UNSEEN: &str = "unseen";
 
 /// A web browser, by the name the Mac shows in front ("Chrome", "Safari").
+/// A button that makes a file of the work: "Export", "Export video", "Xuất".
+fn exports(label: &str) -> bool {
+    // A name from the program's own code: "MainWindowTitleBarExportBtn".
+    if let Some(l) = label.trim().strip_suffix("Btn").or(label.trim().strip_suffix("Button")).filter(|l| !l.is_empty() && l.chars().all(|c| c.is_ascii_alphanumeric())) {
+        return ["Export", "ExportOk", "Render"].iter().any(|w| l.ends_with(w));
+    }
+    let w = label.to_lowercase();
+    let mut w = w.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty());
+    match w.next() {
+        Some("export" | "render") => true,
+        Some("xuất") => !matches!(w.next(), Some("xứ" | "hiện" | "sắc" | "phát" | "bản")),
+        _ => false,
+    }
+}
+
 pub(crate) fn is_browser(app: &str) -> bool {
     let a = app.to_lowercase();
     ["chrome", "safari", "firefox", "arc", "brave", "edge", "chromium", "vivaldi", "opera", "orion", "zen"].iter().any(|b| a.contains(b))

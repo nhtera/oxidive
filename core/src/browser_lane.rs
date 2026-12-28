@@ -363,6 +363,16 @@ impl Desktop for BrowserDesktop {
         self.read_rows(ELEMENTS_JS)
     }
 
+    #[cfg(target_os = "macos")]
+    fn picture_lines(&mut self, picture: &Frame, part: [f64; 4]) -> Vec<([f64; 4], String)> {
+        crate::macos::read::reader(self.w)(picture, part)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn line_reader(&mut self) -> Option<crate::desktop::LineReader> {
+        Some(crate::macos::read::reader(self.w))
+    }
+
     fn page_unread(&mut self) -> bool {
         let (w, h) = (self.w, self.h);
         let told = |e: &Element| {

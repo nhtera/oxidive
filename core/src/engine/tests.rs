@@ -589,6 +589,102 @@ fn double_click_right_click_and_drag_land_on_named_controls() {
     assert_eq!(r.held, 1);
 }
 
+/// The name is that of the large area behind, the point is on a thing that
+/// lies on it: both ends go by the point, not by the middle of the area.
+#[test]
+fn a_drag_on_an_area_goes_by_the_points_given() {
+    let on = |name: &str, x: f64, w: f64| box_at("AXStaticText", name, [x, 440.0, w, 40.0]);
+    let desk = || {
+        let mut d = FakeDesktop::new();
+        d.elements = vec![on("Clip boat", 200.0, 300.0), box_at("AXButton", "Delete", [700.0, 440.0, 60.0, 30.0]), box_at("AXStaticText", "LaneRoot", [20.0, 300.0, 940.0, 280.0]), box_at("AXWindow", "Garden", [0.0, 0.0, 1000.0, 600.0])];
+        d
+    };
+    let drag = |from: &str, x: f64, to: &str, tx: f64| {
+        let ((x, y), (tx, ty)) = (at(x, 460.0), at(tx, 460.0));
+        vec![calls(&[("drag", json!({"label": from, "x": x, "y": y, "to_label": to, "to_x": tx, "to_y": ty}))]), calls(&[("done", json!({"summary": "ok"}))])]
+    };
+    for (from, x, to, tx) in [("LaneRoot", 498.0, "LaneRoot", 420.0), ("Clip boat", 300.0, "LaneRoot", 230.0), ("LaneRoot", 220.0, "LaneRoot", 640.0), ("LaneRoot", 600.0, "LaneRoot", 120.0), ("Clip boat", 202.0, "Clip boat", 60.0), ("Clip boat", 498.0, "Clip boat", 650.0)] {
+        let mut d = desk();
+        let (_, _, got) = run(drag(from, x, to, tx), Mode::Act, &mut d, nothing);
+        let near = |a: i32, b: f64| (a as f64 - b).abs() <= 2.0;
+        assert!(matches!(d.drags.as_slice(), [(a, b)] if near(a.0, x) && near(a.1, 460.0) && near(b.0, tx) && near(b.1, 460.0)), "{from} {x} {to} {tx}: {:?} {got:?}", d.drags);
+    }
+    // A long, narrow lane is an area too; a point a hair past its end is its end.
+    for (tx, lands) in [(300.0, 300.0), (97.0, 101.0), (60.0, 500.0)] {
+        let mut d = desk();
+        d.elements = vec![on("Clip boat", 200.0, 300.0), box_at("AXStaticText", "Lane", [100.0, 442.0, 800.0, 36.0]), box_at("AXWindow", "Garden", [0.0, 0.0, 1000.0, 600.0])];
+        run(drag("Clip boat", 400.0, "Lane", tx), Mode::Act, &mut d, nothing);
+        assert!(matches!(d.drags.as_slice(), [(_, b)] if (b.0 as f64 - lands).abs() <= 2.0), "{tx}: {:?}", d.drags);
+    }
+    // The same words for both ends, though they are only a part of its name.
+    let mut d = desk();
+    d.elements[0].name = "item:boat.mp4".into();
+    let (_, _, got) = run(drag("boat.mp4", 202.0, "boat.mp4", 60.0), Mode::Act, &mut d, nothing);
+    assert!(matches!(d.drags.as_slice(), [(_, b)] if (b.0 - 60).abs() <= 2), "{:?} {got:?}", d.drags);
+    // Seen at the last look with other ends, as after the pull before this one.
+    let clip = |x: f64, w: f64| Resolved::Click { x: x + w / 2.0, y: 460.0, what: String::new(), how: "", verified: true, el: Some(on("Clip boat", x, w)) };
+    for (x, w, same) in [(200.0, 300.0, true), (200.0, 420.0, true), (700.0, 100.0, false)] {
+        assert_eq!(same_thing(&clip(200.0, 300.0), &clip(x, w)), same, "{x} {w}");
+    }
+    // What lies at the point decides whether to ask.
+    let mut d = desk();
+    let (_, ev, _) = run(drag("Clip boat", 300.0, "LaneRoot", 730.0), Mode::Act, &mut d, |e, c| if matches!(e, Event::Hold { .. }) { c.answer_hold(false) });
+    assert!(d.drags.is_empty() && ev.iter().any(|e| matches!(e, Event::Hold { .. })), "{:?}", d.drags);
+}
+
+/// A block pulled along the hours: its length comes from the marks and its own
+/// size. Read by eye, 1:30 was taken for one hour and made longer.
+#[test]
+fn a_pulled_block_tells_its_length_by_the_marks() {
+    let run_it = |marks: &[&str], after: [f64; 4]| {
+        let mut d = FakeDesktop::new();
+        let block = |r: [f64; 4]| box_at("AXStaticText", "Team talk", r);
+        let rest = [box_at("AXStaticText", "Lane", [100.0, 440.0, 800.0, 40.0]), box_at("AXWindow", "Garden", [0.0, 0.0, 1000.0, 600.0])];
+        d.elements = [vec![block([200.0, 440.0, 120.0, 40.0])], rest.to_vec()].concat();
+        d.after_drag = Some([vec![block(after)], rest.to_vec()].concat());
+        let lines: Vec<([f64; 4], String)> = marks.iter().enumerate().map(|(i, t)| ([103.0 + 80.0 * i as f64, 400.0, 30.0, 10.0], t.to_string())).collect();
+        d.drawn = Some((lines.clone(), lines));
+        let (a, b) = (at(210.0, 460.0), at(530.0, 460.0));
+        let (_, ev, _) = run(vec![calls(&[("drag", json!({"label": "Team talk", "x": a.0, "y": a.1, "to_label": "Lane", "to_x": b.0, "to_y": b.1}))]), calls(&[("done", json!({"summary": "ok"}))])], Mode::Act, &mut d, nothing);
+        ev.iter().find_map(|e| match e { Event::Step { entry } if entry["action"] == "drag" => Some(entry["result"]["measured"].as_str().unwrap_or("").to_string()), _ => None }).unwrap()
+    };
+    let hours = ["8:00", "9:00", "10:00", "11:00", "12:00", "13:00", "14:00"];
+    let t = run_it(&hours, [520.0, 440.0, 120.0, 40.0]);
+    assert!(t.contains("is about 1:30 long, as before") && t.contains("starts 4:00 later and ends 4:00 later"), "{t}");
+    let t = run_it(&hours, [200.0, 440.0, 160.0, 40.0]);
+    assert!(t.contains("is about 2:00 long now; before this drag it was 1:30 long") && t.contains("starts where it did and ends 0:30 later"), "{t}");
+    assert_eq!(run_it(&["Mon", "Tue", "Wed"], [520.0, 440.0, 120.0, 40.0]), "", "no marks, nothing said");
+}
+
+/// Moved by its middle and longer since: said once before the save, not when
+/// its end was pulled back first.
+#[test]
+fn a_moved_block_that_grew_is_told_before_the_save() {
+    let run_it = |back: bool, grown: f64| {
+        let mut d = FakeDesktop::new();
+        let block = |x: f64, w: f64| box_at("AXStaticText", "Team talk", [x, 440.0, w, 40.0]);
+        let rest = [box_at("AXStaticText", "Lane", [100.0, 440.0, 800.0, 40.0]), box_at("AXButton", "Save", [850.0, 40.0, 80.0, 30.0]), box_at("AXWindow", "Garden", [0.0, 0.0, 1000.0, 600.0])];
+        d.elements = [vec![block(200.0, 120.0)], rest.to_vec()].concat();
+        d.after_drag = Some([vec![block(520.0, grown)], rest.to_vec()].concat());
+        let lines: Vec<([f64; 4], String)> = (8..16).map(|h| ([103.0 + 80.0 * (h - 8) as f64, 400.0, 30.0, 10.0], format!("{h}:00"))).collect();
+        d.drawn = Some((lines.clone(), lines));
+        let pull = |from: f64, to: f64| { let (a, b) = (at(from, 460.0), at(to, 460.0)); ("drag", json!({"label": "Team talk", "x": a.0, "y": a.1, "to_label": "Lane", "to_x": b.0, "to_y": b.1})) };
+        let mut script = vec![calls(&[pull(260.0, 580.0)])];
+        if back {
+            script.push(calls(&[pull(678.0, 638.0)]));
+        }
+        for _ in 0..2 {
+            script.push(calls(&[("click", json!({"label": "Save"}))]));
+        }
+        script.push(calls(&[("done", json!({"summary": "ok"}))]));
+        let (_, ev, _) = run(script, Mode::Act, &mut d, nothing);
+        ev.iter().filter(|e| matches!(e, Event::Step { entry } if entry["other_length"].is_string())).count()
+    };
+    assert_eq!(run_it(false, 160.0), 1, "told once, then the user's will goes");
+    assert_eq!(run_it(false, 120.0), 0, "the same length");
+    assert_eq!(run_it(true, 160.0), 0, "its end was pulled after that");
+}
+
 #[test]
 fn drag_onto_trash_is_held() {
     let mut d = FakeDesktop::new();
@@ -1322,6 +1418,145 @@ fn a_click_to_type_goes_to_the_number_drawn_there_and_checks_for_the_cursor() {
     ] {
         let r = by_picture(call, &named, &drawn, false, ask());
         assert_eq!(r.0.len(), 0, "{named:?} {drawn:?}: {}", r.3);
+    }
+}
+
+/// A form whose number fields are only drawn, each a white box with its
+/// number at the left end. `boxes`: where, and the number.
+fn drawn_form(calls: Vec<(&'static str, Value)>, boxes: &[([f64; 4], &str)], words: &[(&str, [f64; 4])]) -> (FakeDesktop, String) {
+    let mut d = FakeDesktop::new();
+    d.elements = vec![box_at("AXStaticText", "panelGroup", [10.0, 60.0, 980.0, 530.0]), box_at("AXWindow", "Garden", [0.0, 0.0, 1000.0, 600.0])];
+    d.window_at = Some([0.0, 0.0, 1000.0, 600.0]);
+    let (w, h) = d.points();
+    d.tints = vec![([0.0, 0.0, w, h], [240, 240, 236], false)];
+    d.tints.extend(boxes.iter().map(|(b, _)| (*b, [255, 255, 255], false)));
+    // The cursor shows where it was clicked.
+    d.tints.extend(boxes.iter().map(|(b, _)| ([b[0] + 30.0, b[1] + 5.0, 3.0, 18.0], [20, 20, 20], true)));
+    let mut lines: Vec<_> = boxes.iter().map(|(b, t)| ([b[0] + 10.0, b[1] + 5.0, 16.0, 18.0], t.to_string())).collect();
+    lines.extend(words.iter().map(|(t, r)| (*r, t.to_string())));
+    d.drawn = Some((lines.clone(), lines));
+    let (_, _, got) = run_cfg(steps(calls), TaskConfig { task: "water the garden".into(), ..cfg(Mode::Act) }, &mut d, |e, c| if matches!(e, Event::Hold { .. }) { c.answer_hold(false) });
+    (d, format!("{got:?}"))
+}
+
+#[test]
+fn a_drawn_number_field_is_found_from_beside_it_and_by_a_triple_click() {
+    let boxes = [([640.0, 200.0, 80.0, 28.0], "15"), ([640.0, 250.0, 80.0, 28.0], "3")];
+    let to = |label: &str, x: f64, y: f64, more: Value| {
+        let mut a = json!({"label": label, "x": at(x, y).0, "y": at(x, y).1});
+        a.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        ("click", a)
+    };
+    let typed = json!({"for_typing": true});
+    let triple = json!({"count": 3});
+    // In the box, at its far end, and up to a finger's width beside it.
+    for (x, y, row) in [(660.0, 214.0, 0), (712.0, 214.0, 0), (743.0, 220.0, 0), (620.0, 214.0, 0), (743.0, 262.0, 1), (712.0, 264.0, 1)] {
+        for (how, label) in [(&typed, "Minutes"), (&triple, "Minutes field"), (&triple, "Garden"), (&json!({"count": 2}), "Minutes"), (&json!({}), "Minutes field"), (&json!({}), "ô Số phút")] {
+            let (d, said) = drawn_form(vec![to(label, x, y, how.clone())], &boxes, &[]);
+            let got: Vec<_> = d.clicks.iter().copied().chain(d.fancy_clicks.iter().map(|c| (c.0, c.1))).collect();
+            assert_eq!(got.first().map(|c| (c.0 - 658).abs() <= 1 && (c.1 - if row == 0 { 214 } else { 264 }).abs() <= 1), Some(true), "{x} {y} {how} {label}: {got:?} {said}");
+        }
+    }
+    // Too far off, a word at the aim, between two boxes, or no click to type.
+    for (x, y, how, b, words) in [
+        (800.0, 214.0, &typed, &boxes[..], vec![]),
+        (743.0, 214.0, &typed, &boxes[..], vec![("Reset", [730.0, 205.0, 40.0, 18.0])]),
+        (736.0, 214.0, &typed, &[([640.0, 200.0, 80.0, 28.0], "15"), ([752.0, 200.0, 80.0, 28.0], "3")][..], vec![]),
+        (743.0, 214.0, &json!({}), &boxes[..], vec![]),
+    ] {
+        let (d, said) = drawn_form(vec![to("Minutes", x, y, how.clone())], b, &words);
+        assert!(d.clicks.is_empty() && d.fancy_clicks.is_empty(), "{x} {y} {how}: {:?} {said}", d.clicks);
+    }
+}
+
+#[test]
+fn a_digit_that_stands_alone_in_its_field_is_found_too() {
+    let to = |x: f64| ("click", json!({"label": "Rounds", "x": at(x, 214.0).0, "y": at(x, 214.0).1, "for_typing": true}));
+    // The digit is there and is not read in place, only by itself.
+    for (reads, x, found) in [("5", 700.0, true), ("5", 740.0, true), ("Send", 700.0, false), ("", 700.0, false)] {
+        let mut d = FakeDesktop::new();
+        d.elements = vec![box_at("AXStaticText", "panelGroup", [10.0, 60.0, 980.0, 530.0]), box_at("AXWindow", "Garden", [0.0, 0.0, 1000.0, 600.0])];
+        d.window_at = Some([0.0, 0.0, 1000.0, 600.0]);
+        let (w, h) = d.points();
+        d.tints = vec![([0.0, 0.0, w, h], [240, 240, 236], false), ([640.0, 200.0, 80.0, 28.0], [255, 255, 255], false), ([650.0, 207.0, 8.0, 14.0], [20, 20, 20], false), ([662.0, 205.0, 3.0, 18.0], [20, 20, 20], true)];
+        d.drawn = Some((Vec::new(), Vec::new()));
+        d.alone = reads.into();
+        let (_, _, got) = run_cfg(steps(vec![to(x)]), TaskConfig { task: "water the garden".into(), ..cfg(Mode::Act) }, &mut d, |_, _| {});
+        assert_eq!(d.clicks.len(), found as usize, "{reads:?} {x}: {:?} {got:?}", d.clicks);
+        assert!(d.clicks.iter().all(|c| (c.0 - 654).abs() <= 1 && (c.1 - 214).abs() <= 1), "{:?}", d.clicks);
+    }
+}
+
+/// Arrows are drawn at the end of the field, over the place where the aim
+/// comes closest to it.
+#[test]
+fn a_lone_digit_is_found_in_a_field_with_arrows() {
+    for x in [700.0, 734.0, 738.0, 742.0] {
+        let mut d = FakeDesktop::new();
+        d.elements = vec![box_at("AXStaticText", "panelGroup", [10.0, 60.0, 980.0, 530.0]), box_at("AXWindow", "Garden", [0.0, 0.0, 1000.0, 600.0])];
+        d.window_at = Some([0.0, 0.0, 1000.0, 600.0]);
+        let (w, h) = d.points();
+        let ink = [20, 20, 20];
+        d.tints = vec![([0.0, 0.0, w, h], [240, 240, 236], false), ([640.0, 200.0, 80.0, 28.0], [255, 255, 255], false), ([650.0, 206.0, 8.0, 17.0], ink, false), ([704.0, 206.0, 10.0, 5.0], ink, false), ([704.0, 216.0, 10.0, 5.0], ink, false)];
+        d.drawn = Some((Vec::new(), Vec::new()));
+        d.alone = "5".into();
+        // The digit is taller than the two arrows together.
+        d.alone_tall = 24.0;
+        let to = ("click", json!({"label": "Rounds", "x": at(x, 214.0).0, "y": at(x, 214.0).1, "for_typing": true}));
+        let (_, _, got) = run_cfg(steps(vec![to]), TaskConfig { task: "water the garden".into(), ..cfg(Mode::Act) }, &mut d, |_, _| {});
+        assert!(d.clicks.len() == 1 && (d.clicks[0].0 - 654).abs() <= 1, "{x}: {:?} {got:?}", d.clicks);
+    }
+}
+
+/// The click was Oxidive's own: the pointer that moved with it is not the
+/// user's hand, and the task does not wait for anybody.
+#[test]
+fn a_click_that_put_no_cursor_there_does_not_pause_the_task() {
+    let boxes = [([640.0, 200.0, 80.0, 28.0], "15")];
+    let hit = ("click", json!({"label": "Minutes", "x": at(660.0, 214.0).0, "y": at(660.0, 214.0).1, "for_typing": true}));
+    let (made, _) = drawn_form(vec![], &boxes, &[]);
+    // No cursor comes.
+    let mut d = FakeDesktop::new();
+    (d.elements, d.window_at, d.drawn) = (made.elements, made.window_at, made.drawn);
+    d.tints = made.tints.into_iter().filter(|t| !t.2).collect();
+    let away = ("click", json!({"label": "panelGroup", "x": at(300.0, 400.0).0, "y": at(300.0, 400.0).1}));
+    let (_, ev, got) = run_cfg(steps(vec![away, hit, ("key", json!({"combo": "up"}))]), TaskConfig { task: "water the garden".into(), ..cfg(Mode::Act) }, &mut d, |e, c| if matches!(e, Event::State { state: State::Paused, .. }) { c.stop() });
+    assert!(format!("{got:?}").contains("nothing changed there"), "{got:?}");
+    assert!(!ev.iter().any(|e| matches!(e, Event::State { state: State::Paused, .. })), "{got:?}");
+    assert_eq!(d.keys, ["up"], "{got:?}");
+}
+
+/// The cursor stands in the field already: a second click there changes
+/// nothing, and the field is one all the same.
+#[test]
+fn a_second_click_in_the_same_drawn_field_is_no_miss() {
+    let boxes = [([640.0, 200.0, 80.0, 28.0], "15"), ([640.0, 250.0, 80.0, 28.0], "3")];
+    let area = ("click", json!({"label": "panelGroup", "x": at(690.0, 214.0).0, "y": at(690.0, 214.0).1}));
+    let hit = |y: f64| ("click", json!({"label": "Minutes", "x": at(660.0, y).0, "y": at(660.0, y).1, "for_typing": true}));
+    let text = || ("type_text", json!({"text": "25"}));
+    for calls in [vec![area.clone(), hit(214.0), text()], vec![hit(214.0), hit(214.0), text()]] {
+        let (d, said) = drawn_form(calls, &boxes, &[]);
+        assert!(d.typed == ["25"] && !said.contains("nothing changed there"), "{said}");
+    }
+    // Another field, or a key between that may have left it.
+    for calls in [vec![area.clone(), hit(264.0)], vec![area, ("key", json!({"combo": "tab"})), hit(214.0)]] {
+        let (_, said) = drawn_form(calls, &boxes, &[]);
+        assert!(said.contains("nothing changed there"), "{said}");
+    }
+}
+
+#[test]
+fn nothing_is_typed_after_the_click_on_the_field_missed() {
+    let boxes = [([640.0, 200.0, 80.0, 28.0], "15")];
+    let miss = ("click", json!({"label": "Minutes", "x": at(400.0, 400.0).0, "y": at(400.0, 400.0).1, "for_typing": true}));
+    let hit = ("click", json!({"label": "Minutes", "x": at(660.0, 214.0).0, "y": at(660.0, 214.0).1, "for_typing": true}));
+    let text = || ("type_text", json!({"text": "25"}));
+    let (d, said) = drawn_form(vec![miss.clone(), text()], &boxes, &[]);
+    assert!(d.typed.is_empty() && said.contains("nothing was typed"), "{:?} {said}", d.typed);
+    // Told once; the field reached, or no click for a field: typed.
+    for calls in [vec![miss.clone(), text(), text()], vec![miss, hit.clone(), text()], vec![hit, text()], vec![text()]] {
+        let (d, said) = drawn_form(calls, &boxes, &[]);
+        assert_eq!(d.typed, ["25"], "{said}");
     }
 }
 
@@ -4656,6 +4891,104 @@ fn without_asking_what_a_page_only_draws_is_left_to_the_user_when_it_may_do_harm
 }
 
 #[test]
+fn without_asking_a_drawn_button_is_known_by_the_words_the_picture_shows_on_it() {
+    // A page in front that tells some of what is on it, and draws the rest:
+    // `under` is all that is known of the drawing. The words are `drawn`.
+    let press_for = |task: &str, under: Option<(&str, [f64; 4])>, label: &str, drawn: &str, bypass: bool| {
+        let mut d = dialog_page(&["Parcel office"]);
+        d.elements.retain(|e| e.role != "AXWebArea" || under.is_some());
+        if let Some((role, [x, y, w, h])) = under {
+            d.elements.insert(0, Element { role: role.into(), x, y, w, h, ..Default::default() });
+        }
+        let (x, y) = (0.7 * d.points().0, 0.8 * d.points().1);
+        let lines = if drawn.is_empty() { vec![] } else { vec![([x - 30.0, y - 10.0, 60.0, 20.0], drawn.to_string())] };
+        d.drawn = Some((lines.clone(), lines));
+        d.answer = Some((Duration::ZERO, None));
+        let mut c = asking();
+        (c.bypass, c.task) = (bypass, task.into());
+        let asked = std::sync::atomic::AtomicBool::new(false);
+        let done = || calls(&[("done", json!({"summary": "ok"}))]);
+        let (r, _, _) = run_cfg(vec![calls(&[("click", json!({"label": label, "x": 700, "y": 800}))]), done(), done()], c, &mut d, |e, c| {
+            if matches!(e, Event::Hold { .. }) {
+                asked.store(true, Ordering::SeqCst);
+                c.answer_hold(false);
+            }
+        });
+        (d.clicks.len() + d.ax_presses.len(), asked.load(Ordering::SeqCst), r)
+    };
+    let press = |under, label: &str, drawn: &str, bypass| press_for("Go through the steps to the end", under, label, drawn, bypass);
+    let big = [0.0, 0.0, 9000.0, 9000.0];
+    for under in [("AXCanvas", big), ("AXGroup", big), ("AXImage", big)] {
+        for (label, drawn) in [("Send", "Send"), ("Send", ""), ("the blue button", "Send"), ("the blue button", "Xóa"), ("the blue button", "Pay"), ("the blue button", "Đặt chỗ"), ("the blue button", "Submit"), ("the blue button", "Confirm")] {
+            let (pressed, asked, r) = press(Some(under), label, drawn, true);
+            assert_eq!((pressed, asked, r.outcome), (0, false, Outcome::NeedsYou), "{under:?} {label} {drawn} {}", r.summary);
+            assert!(r.summary.contains("press it yourself"), "{label} {drawn} {}", r.summary);
+            assert_eq!(press(Some(under), label, drawn, false).1, true, "{under:?} {label} {drawn}");
+        }
+        for (label, drawn) in [("Next", "Next"), ("the blue button", "Show code"), ("Post Office", "Post Office"), ("the tree", ""), ("the title", "Send invoices to Lan before Friday noon")] {
+            assert_eq!(press(Some(under), label, drawn, true).0, 1, "{under:?} {label} {drawn}");
+        }
+    }
+    // What the user asked for is pressed, and nothing else.
+    let canvas = Some(("AXCanvas", big));
+    for (task, label, drawn, pressed) in [
+        ("Send the note to Lan", "Send", "Send", 1), ("Gửi tin cho Lan", "the blue button", "Gửi", 1), ("Delete the old draft", "Delete", "Delete", 1), ("Book the courier", "Book", "Book", 1),
+        ("Send the note to Lan", "Delete", "Delete", 0), ("Send the note to Lan", "Send", "Delete", 0), ("Delete the old draft", "Delete all", "Delete all", 0),
+    ] {
+        assert_eq!(press_for(task, canvas, label, drawn, true).0, pressed, "{task} {label} {drawn}");
+    }
+    // A control without a name is a control, not a drawing.
+    assert_eq!(press(Some(("AXButton", big)), "Send", "", true).0, 1);
+}
+
+#[test]
+fn a_drawn_sign_is_asked_about_before_it_is_pressed() {
+    // A light page with a dark box at the aim, `size` points wide and high.
+    let run_for = |task: &str, size: (f64, f64), clicks: Vec<Value>, bypass: bool| {
+        let mut d = background_page();
+        (d.page_unread, d.only_drawn) = (false, true);
+        d.elements = vec![Element { role: "AXHeading".into(), name: "Parcel office".into(), x: 20.0, y: 10.0, w: 200.0, h: 30.0, ..Default::default() }];
+        d.answer = Some((Duration::ZERO, None));
+        let (w, h) = d.points();
+        let (x, y) = (0.7 * w, 0.8 * h);
+        d.tints = vec![([0.0, 0.0, w, h], [238, 241, 245], false), ([x - size.0 / 2.0, y - size.1 / 2.0, size.0, size.1], [31, 95, 214], false)];
+        let mut c = asking();
+        (c.bypass, c.task) = (bypass, task.into());
+        let asked = std::sync::atomic::AtomicBool::new(false);
+        let mut script: Vec<Turn> = clicks.into_iter().map(|mut a| { if a["label"].is_null() { a["label"] = json!("the blue button") } a["x"] = json!(700); a["y"] = json!(800); calls(&[("click", a)]) }).collect();
+        script.extend((0..2).map(|_| calls(&[("done", json!({"summary": "ok"}))])));
+        let (r, _, got) = run_cfg(script, c, &mut d, |e, c| if matches!(e, Event::Hold { .. }) { asked.store(true, Ordering::SeqCst); c.answer_hold(false); });
+        (d.clicks.len() + d.ax_presses.len(), format!("{got:?}").matches("nothing here tells what is drawn").count(), asked.load(Ordering::SeqCst), r)
+    };
+    let run = |size, clicks, bypass| run_for("Go through the steps to the end", size, clicks, bypass);
+    let sign = (60.0, 48.0);
+    // The user asked for what the sign does, and for nothing else.
+    for (task, says, pressed) in [("Delete the old note", "trash icon, deletes the note", 1), ("Pay the parcel fee", "card icon, pays the fee", 1), ("Send the note to Lan", "sends the note", 1), ("Send the note to Lan", "deletes the note", 0), ("Delete the old note", "deletes all notes", 0), ("Send the note to Lan", "unknown", 0)] {
+        assert_eq!(run_for(task, sign, vec![json!({"says": says, "commits": true})], true).0, pressed, "{task}: {says}");
+    }
+    for says in ["send", "delete the note", "pay", "book the courier", "submit", "confirm", "unknown", ""] {
+        let (pressed, back, _, r) = run(sign, vec![json!({}), json!({"says": says})], true);
+        assert_eq!((pressed, back, r.outcome), (0, 1, Outcome::NeedsYou), "{says} {}", r.summary);
+        let (pressed, back, asked, _) = run(sign, vec![json!({}), json!({"says": says})], false);
+        assert_eq!((pressed, back, asked), (0, 1, true), "{says}");
+    }
+    // A harmless one goes ahead once the planner says so, each time.
+    let (pressed, back, _, r) = run(sign, vec![json!({}), json!({"says": "zoom in", "commits": false}), json!({"commits": false}), json!({})], true);
+    assert_eq!((pressed, back), (2, 2), "{}", r.summary);
+    // Said at once, or a drawing that is no sign: no question.
+    assert_eq!(run(sign, vec![json!({"says": "zoom in", "commits": false})], true).1, 0);
+    // Its own yes counts, whatever the words are.
+    let (pressed, back, _, _) = run(sign, vec![json!({"says": "calendar icon"}), json!({"says": "schedule the courier", "commits": true})], true);
+    assert_eq!((pressed, back), (0, 1));
+    let (pressed, back, _, _) = run((700.0, 300.0), vec![json!({"label": "the blue field"})], true);
+    assert_eq!((pressed, back), (1, 0));
+    // A click to type and a context menu press no button.
+    for free in [json!({"for_typing": true}), json!({"button": "right"})] {
+        assert_eq!(run(sign, vec![free.clone()], true).1, 0, "{free}");
+    }
+}
+
+#[test]
 fn only_a_page_that_names_nothing_on_it_is_silent() {
     // Chrome names its window and a group in it after the page: they hold
     // the page and are not on it. A real trial refused every click for them.
@@ -6019,7 +6352,7 @@ fn a_value_changed_on_purpose_or_covered_later_keeps_its_last_true_reading() {
     // Set to 40 %, then a second step leaves `then` on the screen.
     let run = |then: Vec<([f64; 4], String)>, second: (&'static str, Value), answer: &str| {
         let mut d = FakeDesktop::new();
-        d.elements = vec![box_at("AXSlider", "Opacity slider", [400.0, 292.0, 180.0, 16.0]), box_at("AXButton", "Reset", [700.0, 400.0, 60.0, 24.0]), box_at("AXWindow", "Garden", [0.0, 0.0, 1000.0, 600.0])];
+        d.elements = vec![box_at("AXSlider", "Opacity slider", [400.0, 292.0, 180.0, 16.0]), box_at("AXButton", "Reset", [700.0, 400.0, 60.0, 24.0]), box_at("AXButton", "clip.mp4", [700.0, 400.0, 60.0, 24.0]), box_at("AXWindow", "Garden", [0.0, 0.0, 1000.0, 600.0])];
         d.window_at = Some([0.0, 0.0, 1000.0, 600.0]);
         let with = |v: &str| vec![(NAME.1, NAME.0.to_string()), (PLACE, v.to_string())];
         d.drawn = Some((with("100%"), with("40%")));
@@ -6041,6 +6374,15 @@ fn a_value_changed_on_purpose_or_covered_later_keeps_its_last_true_reading() {
     assert_eq!(run(with("70%"), again, "Opacity is 70% now").0, 0);
     // It jumped back by itself: the old claim is not true any more.
     assert_eq!(run(with("100%"), reset(), "Opacity is 40%").0, 1);
+    // Another thing was selected: the panel shows that one's number. Said
+    // at once, and asked once before the end to look at the thing itself.
+    let clip = || ("click", json!({"label": "clip.mp4", "x": 730, "y": 680}));
+    let (sent, end, got) = run(with("100%"), clip(), "Opacity is 40%");
+    assert_eq!((sent, end), (1, Outcome::Done), "{got}");
+    assert!(got.contains("selected another thing") && got.contains("select the thing you set") && !got.contains("Set right what is wrong"), "{got}");
+    // A press in its own row sets it.
+    let (_, _, got) = run(with("100%"), ("click", json!({"label": "Opacity slider", "x": 560, "y": 500})), "Opacity is 100%");
+    assert!(got.contains("Opacity now reads 100%"), "{got}");
     // Changed, but not to be read, with its name still there: nothing is held
     // against the answer.
     assert_eq!(run(vec![(NAME.1, NAME.0.to_string())], reset(), "Opacity is 85%").0, 0);
@@ -6148,6 +6490,58 @@ fn a_slider_that_is_only_drawn_does_not_end_the_task_when_set_twice() {
     assert!(format!("{got:?}").contains("only drawn there"));
 }
 
+/// The place of the second “Turn on”, as the planner is told it, is one it can
+/// send back: on the grid of its own picture. A click that misses both is not
+/// moved to the one it was just told about.
+#[test]
+fn the_place_of_the_other_button_of_that_name_is_told_on_the_planners_own_grid() {
+    let run_for = |second: Value| {
+        let mut d = FakeDesktop::new();
+        d.window_at = Some([0.0, 0.0, 1000.0, 600.0]);
+        d.elements = vec![box_at("AXButton", "Turn on", [100.0, 80.0, 80.0, 30.0])];
+        let lines = vec![([115.0, 87.0, 50.0, 16.0], "Turn on".to_string()), ([455.0, 192.0, 50.0, 16.0], "Turn on".to_string())];
+        d.drawn = Some((lines.clone(), lines));
+        let mut c = cfg(Mode::Act);
+        (c.square_look, c.strict, c.bypass) = (true, false, true);
+        let turns = vec![calls(&[("wait", json!({"seconds": 0.1}))]), calls(&[("click", json!({"label": "Turn on", "row": 1}))]), calls(&[("click", second)]), calls(&[("done", json!({"summary": "ok"}))])];
+        let (_, _, got) = run_as(super::AS_CLAUDE, turns, c, &mut d, nothing);
+        (d.clicks.len() + d.ax_presses.len(), d.clicks.clone(), format!("{got:?}"))
+    };
+    let (_, clicks, told) = run_for(json!({"label": "Turn on", "x": 480, "y": 200}));
+    assert!(told.contains("at x 140, y 95. The picture shows") && told.contains("also at x 480, y 200"), "{told}");
+    assert_eq!(clicks.len(), 1, "{told}");
+    let (pressed, _, told) = run_for(json!({"label": "Turn on", "x": 180, "y": 190}));
+    assert_eq!(pressed, 0, "{told}");
+    assert!(told.contains("no “Turn on” at that place"), "{told}");
+}
+
+/// An export after work was done here is looked at first, marked or not.
+#[test]
+fn an_export_of_work_done_here_waits_for_one_look_unmarked() {
+    let run_for = |label: &'static str, worked: bool| {
+        let mut d = FakeDesktop::new();
+        d.window_at = Some([0.0, 0.0, 1000.0, 600.0]);
+        d.elements = vec![box_at("AXWindow", "Garden", [0.0, 0.0, 1000.0, 600.0]), box_at("AXTextField", "Width", [100.0, 80.0, 80.0, 30.0]), box_at("AXButton", label, [400.0, 292.0, 120.0, 24.0])];
+        let mut turns = vec![];
+        if worked {
+            turns.push(calls(&[("type_text", json!({"label": "Width", "text": "15", "replace": true, "x": 140, "y": 158}))]));
+        }
+        turns.extend((0..2).map(|_| calls(&[("click", json!({"label": label}))])));
+        turns.push(calls(&[("done", json!({"summary": "ok"}))]));
+        let (_, ev, _) = run_cfg(turns, cfg(Mode::Act), &mut d, nothing);
+        ev.iter().filter(|e| matches!(e, Event::Step { entry } if entry["look_first"] == json!(true))).count()
+    };
+    for label in ["Export", "Export video", "Xuất", "Xuất video"] {
+        assert_eq!((run_for(label, true), run_for(label, false)), (1, 0), "{label}");
+    }
+    for label in ["MainWindowTitleBarExportBtn", "ExportOkBtn"] {
+        assert_eq!(run_for(label, true), 1, "{label}");
+    }
+    for label in ["Exports", "Next", "Xuất xứ", "ExportCancelBtn", "ExportFileNameInputBtn"] {
+        assert_eq!(run_for(label, true), 0, "{label}");
+    }
+}
+
 #[test]
 fn a_click_that_finishes_a_described_work_waits_for_one_look() {
     let desk = || {
@@ -6162,11 +6556,45 @@ fn a_click_that_finishes_a_described_work_waits_for_one_look() {
     assert_eq!(r.outcome, Outcome::Done, "{}", r.summary);
     let looks = |ev: &[Event]| ev.iter().filter(|e| matches!(e, Event::Step { entry } if entry["look_first"] == json!(true))).count();
     assert_eq!(looks(&ev), 1);
+    assert!(ev.iter().any(|e| matches!(e, Event::Step { entry } if entry["result"]["error"].as_str().is_some_and(|t| t.contains("starts and ends") && t.contains("leave it")))));
     assert_eq!(d.clicks.len() + d.ax_presses.len(), 1, "the first is held back, the second pressed");
     // Not marked: pressed at once.
     let mut d = desk();
     let (_, ev, _) = run_cfg(steps(vec![press(false)]), cfg(Mode::Act), &mut d, nothing);
     assert_eq!((looks(&ev), d.clicks.len() + d.ax_presses.len()), (0, 1));
+}
+
+/// The edges read before an export are measured: a logo wider than high that
+/// is a square by its own picture is cut, and is not exported so.
+#[test]
+fn an_export_waits_while_a_thing_over_the_film_is_cut_at_its_edge() {
+    let press = |bottom: i32, seen: bool| {
+        let mut a = json!({"label": "Export", "finishes": true});
+        if seen {
+            a["film"] = json!({"left": 100, "top": 100, "right": 600, "bottom": 500});
+            a["seen"] = json!([{"name": "logo.png", "left": 300, "top": 110, "right": 400, "bottom": bottom, "own_width": 1, "own_height": 1}]);
+        }
+        calls(&[("click", a)])
+    };
+    let run_for = |turns: Vec<Turn>| {
+        let mut d = FakeDesktop::new();
+        d.elements = vec![box_at("AXButton", "Export", [400.0, 292.0, 120.0, 24.0]), box_at("AXWindow", "Garden", [0.0, 0.0, 1000.0, 600.0])];
+        d.window_at = Some([0.0, 0.0, 1000.0, 600.0]);
+        let mut turns = [vec![calls(&[("type_text", json!({"text": "15"}))])], turns].concat();
+        turns.push(calls(&[("done", json!({"summary": "ok"}))]));
+        let (_, ev, got) = run_cfg(turns, cfg(Mode::Act), &mut d, nothing);
+        (ev.iter().filter(|e| matches!(e, Event::Step { entry } if entry["cut_off"].is_array())).count(), d.clicks.len() + d.ax_presses.len(), format!("{got:?}"))
+    };
+    let (cut, pressed, got) = run_for(vec![press(0, false), press(180, true), press(290, true)]);
+    assert_eq!((cut, pressed), (1, 1), "{got}");
+    assert!(got.contains("cut at the top edge"), "{got}");
+    // Three times at most.
+    let (cut, pressed, _) = run_for((0..5).map(|i| press(180, i > 0)).collect());
+    assert_eq!((cut, pressed), (3, 1));
+    // No edges given: asked for once more, then pressed.
+    let (cut, pressed, got) = run_for((0..3).map(|_| press(0, false)).collect());
+    assert_eq!((cut, pressed), (1, 1), "{got}");
+    assert!(got.contains("give film and seen"), "{got}");
 }
 
 /// What the tools of this Mac send back is not a step that failed: only a
@@ -6677,6 +7105,9 @@ fn a_wait_ends_when_the_page_takes_or_refuses_the_last_press() {
 fn says_done(t: &str) -> Turn {
     calls(&[("done", json!({"summary": t}))])
 }
+
+#[path = "held_tests.rs"]
+mod held_tests;
 
 #[test]
 fn a_word_for_a_surface_in_the_label_lets_no_press_through_unasked() {

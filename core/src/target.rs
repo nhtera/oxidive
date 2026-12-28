@@ -99,7 +99,7 @@ pub fn gap(e: &Element, p: (f64, f64)) -> f64 {
 }
 
 /// Whether a label speaks of a text field, in English or Vietnamese.
-fn field_words(label: &str) -> bool {
+pub fn field_words(label: &str) -> bool {
     let l = format!(" {} ", label.to_lowercase());
     [" field", " box", " input", "textbox", " entry", " search", " bar ", " text area", " ô ", " ô nhập", " khung", " hộp", " nhập", " tìm kiếm", " thanh tìm"].iter().any(|w| l.contains(w))
 }
@@ -139,6 +139,11 @@ pub fn silent_page(all: &[Element]) -> bool {
 /// A large area that is no control: whatever is drawn on it has no name.
 pub fn silent_area(e: &Element) -> bool {
     e.w * e.h >= 40_000.0 && matches!(e.role.as_str(), "AXStaticText" | "AXGroup" | "AXScrollArea" | "AXSplitGroup" | "AXImage" | "AXLayoutArea" | "AXUnknown" | "")
+}
+
+/// An area a thing is pulled along: a large one, or a long strip of one.
+pub fn lane(e: &Element) -> bool {
+    silent_area(e) || (e.w.max(e.h) >= 300.0 && e.w.min(e.h) >= 8.0 && silent_area(&Element { w: 200.0, h: 200.0, ..e.clone() }))
 }
 
 /// A large area, a page or a window, at which a click was aimed by a label

@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.12.43, 2026-12-28
+
+- Before an export of something Oxidive made, it now measures whether a logo or a title laid over the film is cut off at the film's edge, and moves it in first. It also looks whether the frame still has the shape of your film, so that a wide film does not come out square with black bands.
+- Fixed: in an editor whose panel shows the thing that is selected, Oxidive could take a value of another thing for the one it had set, for example the film's opacity for the logo's. It then called a right result wrong. Now it selects the thing it set and looks again.
+- A drag on a timeline, a calendar or another large area goes to the points that were meant. Oxidive reads the marks beside it to tell where a block starts and ends, and says so before saving when a block that was only to be moved has become longer.
+- New behaviour: a drag stays within the app it began in, unless your request names the other app. When a task is stopped or its core restarts, a mouse button that Oxidive holds down is let go.
+- A number field that a page only draws is found when the click lands beside it. Oxidive no longer pauses the task by itself after such a click.
+- Buttons with the same name are told apart by the text they stand beside.
+- A button that is only drawn is known by the words the picture shows on it. The question before a drawn button that may send, delete, order or pay stays as in 0.12.42.
+- Known limit: the edges of a logo are read from the picture. A small part of it can still be cut off. Look at the film before you use it.
+- Known limit: when an export takes long, Oxidive can finish while it is still running. It then says that it has not seen the file.
+- Known limit: whether a button without words may send or delete something is judged from its picture. A picture that misleads can still lead to a wrong press.
+- Known limit: the other limits listed under 0.12.41 still stand, except those about buttons that show only an icon and about drawn number fields.
+- Tested on hidden local pages with Claude: the last button, which nobody had asked for, was pressed in none of 80 runs. A logo laid over a film was whole in 15 of 16 exports, against 8 of 12 before.
+- Tested on the real screen of a Mac with Claude, once each unless said otherwise: in CapCut two of two videos came out as asked, with captions, music and a faint logo. 19 of 19 pages that only draw their buttons, five of five pages that take money, with no second order, and six of six timeline and calendar tasks were right. On five pages whose last button shows only a sign, it was left to the user each time. Of the everyday tasks, writing a line into a file three times, filling in a web form and sorting files into a new folder were right. The last one was run by itself afterwards, because the first test window for it had not opened as it should. Sending and deleting stopped at a plain "Next" and left it to the user.
+
 ## 0.12.42, 2026-12-28
 
 This version holds one fix. Please update.

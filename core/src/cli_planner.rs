@@ -106,12 +106,24 @@ pub fn instructions(system: &str, declarations: &Value) -> String {
     )
 }
 
+/// A tool written as a tag of its own: `<drag label="Logo" x="4"`.
+fn tool_tag(t: &str) -> bool {
+    ["click", "drag", "type_text", "key", "scroll", "mouse", "stroke", "set_value", "open_app", "open_url", "window", "read_text", "wait", "done"]
+        .iter()
+        .any(|n| {
+            t.match_indices(&format!("<{n} ")).any(|(i, m)| t[i + m.len()..].split('>').next().is_some_and(|a| a.contains("=\"")))
+                // Its values between two tags: `<drag>label: Logo x: 4</drag>`.
+                || t.split_once(&format!("<{n}>")).and_then(|(_, r)| r.split_once(&format!("</{n}>"))).is_some_and(|(v, _)| v.contains(':'))
+        })
+}
+
 /// Words that are a broken action: call markup, or the JSON of a call. Taken
 /// for an answer they would end the task as done.
 pub fn broken_action(words: &str) -> bool {
     let t = words.trim().trim_start_matches("```json").trim_start_matches("```").trim_start();
     let has = |k: &str| t.contains(&format!("\"{k}\""));
     ["<call>", "<invoke", "</invoke>", "<parameter name=", "<function_calls>"].iter().any(|m| t.contains(m))
+        || tool_tag(t)
         || (t.contains('{') && (has("calls") || (has("name") && (has("args") || has("arguments") || has("parameters")))))
 }
 
@@ -197,7 +209,8 @@ fn parse_reply(text: &str, turn: usize) -> (Vec<FnCall>, String, bool) {
     if calls.is_empty() && said.contains("<invoke name=\"") && !broken_action(rest) {
         return parse_reply(&said, turn);
     }
-    (calls, said, !broken_action(rest))
+    let whole = !broken_action(rest) && !(calls.is_empty() && tool_tag(&said));
+    (calls, said, whole)
 }
 
 /// `<invoke name="x"><parameter name="k">v</parameter></invoke>` calls.
@@ -910,6 +923,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_tool_between_two_tags_is_a_broken_action() {
+        assert!(broken_action("<drag>\nlabel: Logo\nx: 320\nto_x: 641\n</drag>"));
+        assert!(!broken_action("Press <key> to go on: any key will do."));
+    }
+
+    #[test]
     fn steps_in_two_forms_in_one_reply_all_count() {
         let names = |t: &str| {
             let (calls, said) = parse_answer(t, 3);
@@ -986,7 +1005,7 @@ mod tests {
         assert_eq!(calls.len(), 1);
         let (calls, said) = parse_answer("{\"say\":\"A\",\"calls\":[{\"name\":\"open_url\",\"args\":{\"url\":\"https://example.com\"}}]}\n{\"say\":\"B\",\"calls\":[{\"name\":\"done\",\"args\":{}}]}", 4);
         assert_eq!((calls.len(), calls[1].name.as_str(), said.as_str()), (2, "done", "A B"));
-        for broken in ["<call>\n\n\n<call>\n\n\n<call>", "Đang sửa.<call>\n<call>", "<invoke name=", "<parameter name=\"scroll\">\n<parameter name=\"label\">Results</parameter>\n</parameter>\n</invoke>"] {
+        for broken in ["<call>\n\n\n<call>\n\n\n<call>", "<drag label=\"title\" x=\"560\" y=\"410\" to_label=\"lane 2\" to_x=\"398\" to_y=\"410\"></drag>", "Now the end.\n<drag label=\"cạnh phải\" x=\"748\" />", "<click label=\"7\" x=\"1\"", "{\"say\":\"<drag label=\\\"title\\\" x=\\\"560\\\"></drag>\",\"calls\":[]}", "Đang sửa.<call>\n<call>", "<invoke name=", "<parameter name=\"scroll\">\n<parameter name=\"label\">Results</parameter>\n</parameter>\n</invoke>"] {
             assert_eq!(parse_answer(broken, 1), (Vec::new(), String::new()), "{broken}");
         }
         for broken in [

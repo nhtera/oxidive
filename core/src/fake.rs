@@ -62,6 +62,10 @@ pub struct FakeDesktop {
     pub drawn_then: Option<Vec<([f64; 4], String)>>,
     /// The lines before the first change, after it, after the second, and on.
     pub drawn_steps: Vec<Vec<([f64; 4], String)>>,
+    /// What a small part cut out of the picture reads.
+    pub alone: String,
+    /// It is read only in a cutting this many points tall.
+    pub alone_tall: f64,
     /// What the page shows from so long after the first click on.
     pub stages: Vec<(std::time::Duration, Vec<Element>)>,
     /// Other windows over the page (None: one that must not be read).
@@ -140,6 +144,8 @@ pub struct FakeDesktop {
     /// draws what is on it but tells the rest.
     pub page_unread: bool,
     pub only_drawn: bool,
+    /// The controls once a drag was made.
+    pub after_drag: Option<Vec<Element>>,
     pub focused_role: String,
     /// The front window's default button.
     pub default_button: Option<Element>,
@@ -328,6 +334,8 @@ impl FakeDesktop {
             drawn: None,
             drawn_then: None,
             drawn_steps: Vec::new(),
+            alone: String::new(),
+            alone_tall: 0.0,
             stages: Vec::new(),
             over: Some(Vec::new()),
             private_over: Vec::new(),
@@ -376,6 +384,7 @@ impl FakeDesktop {
             front: "System Settings".into(),
             page_unread: false,
             only_drawn: false,
+            after_drag: None,
             focused_role: "AXTextField".into(),
             default_button: None,
             clicks: Vec::new(),
@@ -560,6 +569,9 @@ impl Desktop for FakeDesktop {
     }
     fn picture_lines(&mut self, picture: &Frame, part: [f64; 4]) -> Vec<([f64; 4], String)> {
         self.parts_read.push(part);
+        if picture.w < 400 && self.deck.is_none() {
+            return Some(self.alone.clone()).filter(|t| !t.is_empty() && picture.h as f64 >= self.alone_tall * self.pixels as f64).map(|t| (part, t)).into_iter().collect();
+        }
         if !self.drawn_steps.is_empty() {
             let i = picture.data.first().map_or(0, |v| *v as usize).min(self.drawn_steps.len() - 1);
             return self.drawn_steps[i].clone();
@@ -825,6 +837,9 @@ impl Desktop for FakeDesktop {
     fn drag(&mut self, from: (i32, i32), to: (i32, i32)) -> Result<()> {
         self.gate_press(from.0 as f64, from.1 as f64)?;
         self.drags.push((from, to));
+        if let Some(e) = self.after_drag.take() {
+            self.elements = e;
+        }
         self.cursor = Some(to);
         self.changed();
         Ok(())

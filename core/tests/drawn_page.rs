@@ -67,6 +67,20 @@ fn a_page_that_only_draws_is_told_apart() {
             wrong.push(format!("{name}: got {got:?}, want {:?}", (unread, drawn)));
         }
     }
+    // The words of a drawn button are read from the picture, on macOS.
+    #[cfg(target_os = "macos")]
+    {
+        let f = dir.join("word.html");
+        std::fs::write(&f, format!("<!doctype html><style>body{{margin:0}}</style>{}", DRAW.replace("</script>", ";g.fillStyle='#fff';g.font='600 28px Helvetica';g.fillText('Send note',120,110)</script>"))).unwrap();
+        d.open_url(&format!("file://{}", f.display())).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        let picture = d.grab().unwrap();
+        let lines = d.picture_lines(&picture, [40.0, 60.0, 320.0, 80.0]);
+        println!("read: {lines:?}");
+        if !lines.iter().any(|(r, t)| t.contains("Send note") && (r[0] - 120.0).abs() < 12.0 && (r[1] - 90.0).abs() < 14.0) {
+            wrong.push(format!("read {lines:?}"));
+        }
+    }
     drop(d);
     let _ = child.kill();
     let _ = child.wait();

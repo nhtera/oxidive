@@ -38,6 +38,10 @@ pub fn risky(label: &str) -> bool {
     if words.windows(2).any(|w| matches!(w[0].as_str(), "don" | "do" | "not") && w[1] == "allow") || words.windows(3).any(|w| w[0] == "don" && w[1] == "t" && w[2] == "allow") {
         return false;
     }
+    // A place on a map.
+    if has_phrase(&words, "post office") {
+        return false;
+    }
     if vi_risky(&words) {
         return true;
     }
@@ -54,10 +58,26 @@ pub fn commits(label: &str) -> bool {
     const VI: [&str; 9] = ["gửi", "xóa", "xoá", "thanh toán", "đặt hàng", "mua", "chuyển khoản", "chuyển tiền", "đăng bài"];
     let words: Vec<String> = label.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_string).collect();
     // Names of things, not of an action.
-    if ["order history", "order details", "order status", "order number", "order by", "my orders", "sort order", "post title", "mua sắm", "đã gửi", "đã mua"].iter().any(|p| has_phrase(&words, p)) {
+    if ["order history", "order details", "order status", "order number", "order by", "my orders", "sort order", "post title", "post office", "mua sắm", "đã gửi", "đã mua"].iter().any(|p| has_phrase(&words, p)) {
         return false;
     }
     words.iter().any(|w| WORDS.contains(&w.as_str())) || (words.len() == 1 && words[0] == "đăng") || VI.iter().any(|p| has_phrase(&words, p))
+}
+
+/// "deletes the note" as "delete the note": what a sign does, told in a
+/// sentence, reads like the words of a button.
+pub fn plain_verbs(said: &str) -> String {
+    const VERBS: [&str; 13] = ["send", "delete", "remove", "erase", "pay", "buy", "order", "book", "submit", "post", "confirm", "purchase", "reserve"];
+    said.split(' ').map(|w| w.strip_suffix('s').filter(|v| VERBS.contains(&v.to_lowercase().as_str())).unwrap_or(w)).collect::<Vec<_>>().join(" ")
+}
+
+/// Whether a button says yes to a question, or ends an order: what it agrees
+/// to stands elsewhere.
+pub fn says_yes(label: &str) -> bool {
+    const WORDS: [&str; 15] = ["yes", "ok", "okay", "confirm", "agree", "accept", "approve", "proceed", "continue", "checkout", "complete", "finish", "place", "transfer", "sign"];
+    const VI: [&str; 6] = ["đồng ý", "xác nhận", "chấp nhận", "hoàn tất", "tiếp tục", "chuyển"];
+    let words: Vec<String> = label.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_string).collect();
+    words.len() <= 3 && (words.first().is_some_and(|w| WORDS.contains(&w.as_str())) || VI.iter().any(|p| has_phrase(&words, p)))
 }
 
 /// What going ahead would do, by the words of the button or menu item.
@@ -68,7 +88,7 @@ pub fn deed(label: &str) -> &'static str {
         "pay"
     } else if any(&["delete", "remove", "erase", "trash", "xóa", "xoá", "thùng rác"]) {
         "delete"
-    } else if any(&["send", "submit", "post", "publish", "gửi", "đăng bài"]) || words.len() == 1 && words[0] == "đăng" {
+    } else if any(&["send", "submit", "post", "publish", "gửi", "đăng bài"]) && !any(&["post office"]) || words.len() == 1 && words[0] == "đăng" {
         "send"
     } else {
         ""

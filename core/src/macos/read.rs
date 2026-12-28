@@ -23,6 +23,25 @@ fn together(a: Area, b: Area) -> Area {
     (x, y, (a.0 + a.2).max(b.0 + b.2) - x, (a.1 + a.3).max(b.1 + b.3) - y)
 }
 
+/// Reads the lines in a part of a picture that is `wide` points across, both
+/// in points.
+pub fn reader(wide: f64) -> crate::desktop::LineReader {
+    let wide = wide.max(1.0);
+    Box::new(move |picture, part| {
+        let s = picture.w as f64 / wide;
+        let (x, y) = (part[0].max(0.0) * s, part[1].max(0.0) * s);
+        let (w, h) = ((part[2] * s).min(picture.w as f64 - x), (part[3] * s).min(picture.h as f64 - y));
+        if w < 20.0 || h < 20.0 {
+            return Vec::new();
+        }
+        let lines = lines(picture, (x as usize, y as usize, w as usize, h as usize)).unwrap_or_else(|e| {
+            eprintln!("{e:#}");
+            Vec::new()
+        });
+        lines.into_iter().map(|((x, y, w, h), t)| ([x, y, w, h].map(|v| v as f64 / s), t)).collect()
+    })
+}
+
 /// The lines of text in a part of the picture, and where they are in it.
 pub fn lines(f: &Frame, part: Area) -> Result<Vec<(Area, String)>> {
     let jpeg = vision::encode_jpeg(f, Some(part), usize::MAX, 90)?;

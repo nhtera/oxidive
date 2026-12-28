@@ -157,20 +157,7 @@ impl Desktop for MacDesktop {
     }
 
     fn line_reader(&mut self) -> Option<crate::desktop::LineReader> {
-        let wide = self.points().0.max(1.0);
-        Some(Box::new(move |picture, part| {
-            let s = picture.w as f64 / wide;
-            let (x, y) = (part[0].max(0.0) * s, part[1].max(0.0) * s);
-            let (w, h) = ((part[2] * s).min(picture.w as f64 - x), (part[3] * s).min(picture.h as f64 - y));
-            if w < 20.0 || h < 20.0 {
-                return Vec::new();
-            }
-            let lines = read::lines(picture, (x as usize, y as usize, w as usize, h as usize)).unwrap_or_else(|e| {
-                eprintln!("{e:#}");
-                Vec::new()
-            });
-            lines.into_iter().map(|((x, y, w, h), t)| ([x, y, w, h].map(|v| v as f64 / s), t)).collect()
-        }))
+        Some(read::reader(self.points().0))
     }
 
     fn lying_over(&mut self, part: [f64; 4], excluded: &[String]) -> Option<Vec<[f64; 4]>> {
@@ -599,6 +586,11 @@ impl Desktop for MacDesktop {
         self.move_to(x, y)?;
         self.gate(To::Point(x as f64, y as f64))?;
         self.enigo.scroll(dx, Axis::Horizontal).map_err(|e| anyhow!("{e}"))
+    }
+
+    fn button_down(&mut self) -> Option<bool> {
+        // kCGEventSourceStateCombinedSessionState = 0, kCGMouseButtonLeft = 0.
+        Some(unsafe { CGEventSourceButtonState(0, 0) })
     }
 
     fn mouse_button(&mut self, x: i32, y: i32, down: bool) -> Result<()> {
@@ -1566,6 +1558,7 @@ unsafe extern "C" {
     fn CGDisplayPixelsHigh(display: u32) -> usize;
     fn CGPreflightScreenCaptureAccess() -> bool;
     fn CGEventSourceCounterForEventType(state: i32, event: u32) -> u32;
+    fn CGEventSourceButtonState(state: i32, button: u32) -> bool;
 }
 
 #[repr(C)]

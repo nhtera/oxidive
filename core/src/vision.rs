@@ -274,6 +274,78 @@ pub fn shape_at(f: &Frame, at: (usize, usize), r: (usize, usize, usize, usize)) 
     (n > 0 && n * 2 <= gw * gh).then_some((r.0 + lo.0 * STEP, r.1 + lo.1 * STEP, (hi.0 - lo.0 + 1) * STEP, (hi.1 - lo.1 + 1) * STEP))
 }
 
+/// The box drawn around a short text, by its edges: from the text on, each way,
+/// up to where the colour behind it ends, however thin that line is. All in
+/// pixels (x, y, w, h). `None` where no edge comes within `far`.
+pub fn box_around(f: &Frame, text: (usize, usize, usize, usize), far: (usize, usize)) -> Option<(usize, usize, usize, usize)> {
+    let (l, t, r, b) = (text.0, text.1, text.0 + text.2, text.1 + text.3);
+    if text.2 == 0 || text.3 == 0 || r >= f.w || b >= f.h {
+        return None;
+    }
+    let rgb = |x: usize, y: usize| {
+        let i = (y * f.w + x) * 4;
+        [f.data[i] as i32, f.data[i + 1] as i32, f.data[i + 2] as i32]
+    };
+    let mut count = std::collections::HashMap::new();
+    for y in t..b {
+        for x in l..r {
+            *count.entry(rgb(x, y)).or_insert(0) += 1;
+        }
+    }
+    let colour = *count.iter().max_by_key(|(c, n)| (**n, **c))?.0;
+    let ends = |(x, y): &(usize, usize)| (0..3).map(|k| (rgb(*x, *y)[k] - colour[k]).abs()).sum::<i32>() > 24;
+    let cx = (l + r) / 2;
+    let up = (t.saturating_sub(far.1)..t).rev().map(|y| (cx, y)).find(ends)?.1;
+    let down = (b..(b + far.1).min(f.h)).map(|y| (cx, y)).find(ends)?.1;
+    // Along the upper edge, over whatever else is written in the box.
+    let row = up + ((down - up) / 10).max(2);
+    let left = (l.saturating_sub(far.0)..l).rev().map(|x| (x, row)).find(ends)?.0;
+    let right = (r..(r + far.0).min(f.w)).map(|x| (x, row)).find(ends)?.0;
+    Some((left, up, right - left, down - up))
+}
+
+/// What is drawn in a box of one colour, left to right: each piece with a gap
+/// of `gap` pixels to the next.
+pub fn pieces(f: &Frame, b: (usize, usize, usize, usize), gap: usize) -> Vec<(usize, usize, usize, usize)> {
+    let (x1, y1) = ((b.0 + b.2).min(f.w), (b.1 + b.3).min(f.h));
+    let rgb = |x: usize, y: usize| {
+        let i = (y * f.w + x) * 4;
+        [f.data[i] as i32, f.data[i + 1] as i32, f.data[i + 2] as i32]
+    };
+    let mut count = std::collections::HashMap::new();
+    for (x, y) in (b.1..y1).flat_map(|y| (b.0..x1).map(move |x| (x, y))) {
+        *count.entry(rgb(x, y)).or_insert(0) += 1;
+    }
+    let Some(colour) = count.iter().max_by_key(|(c, n)| (**n, **c)).map(|(c, _)| *c) else { return Vec::new() };
+    let mut out: Vec<(usize, usize, usize, usize)> = Vec::new();
+    for x in b.0..x1 {
+        let ink: Vec<usize> = (b.1..y1).filter(|y| (0..3).map(|k| (rgb(x, *y)[k] - colour[k]).abs()).sum::<i32>() > 90).collect();
+        let (Some(top), Some(low)) = (ink.first(), ink.last()) else { continue };
+        match out.last_mut().filter(|l| x <= l.0 + l.2 + gap) {
+            Some(l) => {
+                let (t, b) = (l.1.min(*top), (l.1 + l.3).max(low + 1));
+                *l = (l.0, t, x + 1 - l.0, b - t);
+            }
+            None => out.push((x, *top, 1, low + 1 - top)),
+        }
+    }
+    out
+}
+
+/// A part of the picture three times side by side: the reader passes over a
+/// digit that stands alone.
+pub fn thrice(f: &Frame, part: (usize, usize, usize, usize)) -> Frame {
+    let (w, h) = (part.2.min(f.w.saturating_sub(part.0)), part.3.min(f.h.saturating_sub(part.1)));
+    let mut data = Vec::with_capacity(w * 3 * h * 4);
+    for y in part.1..part.1 + h {
+        let i = (y * f.w + part.0) * 4;
+        for _ in 0..3 {
+            data.extend_from_slice(&f.data[i..i + w * 4]);
+        }
+    }
+    Frame { w: w * 3, h, data, bgra: f.bgra }
+}
+
 /// Private mode: paint everything outside `keep` (x, y, w, h in pixels)
 /// a flat dark grey, so only the chosen app's windows are ever sent.
 pub fn mask_outside(f: &mut Frame, keep: &[(usize, usize, usize, usize)]) {

@@ -49,8 +49,9 @@ fn known_there(rows: &[Element], words: &str, (x, y): (f64, f64)) -> Option<Stri
     }).map(|r| r.role.clone())
 }
 
-/// Its words, its place and the other places, as the planner is told them.
-fn places(e: &Element, others: &[(f64, f64)], (sw, sh): (f64, f64)) -> (String, String, String) {
+/// Its words, its place and the other places, as the planner is told them: on
+/// the grid of the picture it sees (`look_points`).
+pub(super) fn places(e: &Element, others: &[(f64, f64)], (sw, sh): (f64, f64)) -> (String, String, String) {
     let grid = |(x, y): (f64, f64)| format!("x {:.0}, y {:.0}", x / sw * 1000.0, y / sh * 1000.0);
     (safety::short(&e.name), grid(e.center()), others.iter().map(|c| grid(*c)).collect::<Vec<_>>().join(" and at "))
 }
@@ -879,13 +880,19 @@ impl Run<'_> {
     /// the words on the button.
     pub(super) fn by_the_picture(&mut self, r: Resolved, label: &str, aim: (f64, f64), typing: bool, entry: &mut Value) -> (Resolved, String) {
         let button = |role: &str| matches!(role, "AXButton" | "AXLink" | "AXMenuItem" | "AXMenuButton" | "AXTab");
+        // The window, or what lies behind the things drawn: it has no text of
+        // its own to type in.
+        let area = |e: &Element| e.role == "AXWindow" || crate::target::area_text(e);
+        // By name or by row, that area takes the press at its middle.
+        let whole = matches!(&r, Resolved::Click { el: Some(e), .. } if area(e));
         let (words, number, far) = match &r {
             Resolved::Refuse { .. } => (true, typing && !self.d.element_at(aim.0, aim.1).is_some_and(|u| button(&u.role)), false),
             Resolved::Click { x, y, how, el: Some(e), .. } if *how != "on target" => {
                 let off = crate::target::gap(e, aim);
                 let far = (x - aim.0).hypot(y - aim.1) > crate::target::SNAP;
-                (off > crate::target::FIELD_NEAR && (far || button(&e.role) || e.role == "AXStaticText"), typing && off > 0.0 && !far && !crate::target::editable(e) && !button(&e.role), far)
+                (off > crate::target::FIELD_NEAR && (far || button(&e.role) || e.role == "AXStaticText"), typing && (off > 0.0 && !far || area(e)) && !crate::target::editable(e) && !button(&e.role), far && !area(e))
             }
+            Resolved::Click { .. } if whole => (false, typing, false),
             _ => (false, false, false),
         };
         if !words && !number || !self.on_screen(aim) {
@@ -898,7 +905,7 @@ impl Run<'_> {
         let lines = self.lines_at(aim.0, aim.1, down);
         entry["picture_read_ms"] = json!((t.elapsed().as_secs_f64() * 1000.0).round());
         let found = if words { drawn_words(&lines, label, aim, down).map(|l| (l, crate::target::BY_WORDS)) } else { None };
-        let found = found.or_else(|| number.then(|| drawn_number(&lines, aim).or_else(|| self.number_in_box(&lines, aim))).flatten().map(|l| (l, crate::target::BY_NUMBER)));
+        let found = found.or_else(|| number.then(|| drawn_number(&lines, aim).or_else(|| self.number_in_box(&lines, aim)).or_else(|| self.number_beside(&lines, aim))).flatten().map(|l| (l, crate::target::BY_NUMBER)));
         let found = found.or_else(|| {
             let mut all = lines.iter().filter(|(_, t)| far && crate::target::match_score(label, t) == 2);
             all.next().filter(|(b, _)| all.next().is_none() && b[0] > aim.0 - 156.0 && b[0] + b[2] < aim.0 + 156.0 && b[1] > aim.1 - down + 2.0 && b[1] + b[3] < aim.1 + down - 2.0).and_then(|(b, _)| drawn_words(&lines, label, (b[0] + b[2] / 2.0, b[1] + b[3] / 2.0), f64::MAX)).map(|l| (l, crate::target::BY_WORDS))
@@ -947,10 +954,7 @@ impl Run<'_> {
         if ["icon", "button", "symbol", "plane", "airplane", "nút", "biểu tượng", "máy bay"].iter().any(|w| l.contains(w)) {
             return true;
         }
-        let Ok(f) = self.d.grab() else { return false };
-        let px = |v: f64| (v.max(0.0) * self.scale) as usize;
-        let shape = crate::vision::shape_at(&f, (px(x), px(y)), (px(x - 240.0), px(y - 160.0), px(480.0), px(320.0)));
-        shape.is_some_and(|b| (16.0..=200.0).contains(&(b.2 as f64 / self.scale)) && (16.0..=80.0).contains(&(b.3 as f64 / self.scale)))
+        self.sign_at(x, y)
     }
 
     /// What a press may do at a spot of a large area, where only the picture
@@ -966,7 +970,9 @@ impl Run<'_> {
         let read = if read.split_whitespace().count() <= 4 { read } else { String::new() };
         let commits = a["commits"].as_bool();
         let told: Vec<&str> = [label, &says, &read].into_iter().filter(|w| harm(w)).collect();
-        if told.is_empty() && commits != Some(true) {
+        // Asked what the sign does, the planner cannot tell: it is the user's.
+        let untold = nothing && commits != Some(false) && a["says"].as_str().is_some_and(|w| w.trim().is_empty() || w.trim().to_lowercase().starts_with("unknown"));
+        if told.is_empty() && commits != Some(true) && !untold {
             if commits == Some(false) || !nothing || self.game || !self.looks_a_button(if area { label } else { "" }, x, y) {
                 self.area_asked = 0;
                 return Drawn::Plain;
@@ -974,18 +980,13 @@ impl Run<'_> {
             // Nothing is written there: only the planner sees what it is.
             self.area_asked += 1;
             if self.area_asked <= 2 {
-                return Drawn::Back(Next::Failed(json!({"ok": false, "error": "not pressed yet: nothing here tells what is drawn at that spot. Look at the picture and send the click again with commits: true when a press there may send, delete, pay, order, book, submit or confirm anything, or when you cannot tell, and commits: false when it cannot (a place on a drawing, a map or a game, a tool, a next page). Give commits with every click on this area."})));
+                return Drawn::Back(Next::Failed(json!({"ok": false, "error": "not pressed yet: nothing here tells what is drawn at that spot. Look at the picture and send the click again with commits: true when a press there may send, delete, pay, order, book, submit or confirm anything, or when you cannot tell, and commits: false when it cannot (a place on a drawing, a map or a game, a tool, a next page). Give also says: what a press there does, in one to four words, or unknown. Give both with every click on this area."})));
             }
         }
         self.area_asked = 0;
         // What the user asked for, and nothing else, is theirs already.
-        let task = if self.cfg.spoken { &self.heard } else { &self.cfg.task };
-        let wanted = |w: &&str| {
-            let deed = safety::deed(w);
-            if deed == "pay" || crate::pay::books(w) { crate::pay::asks_to_buy(task) } else { !deed.is_empty() && deed == safety::deed(task) && !safety::takes_all(w) }
-        };
         if self.bypass() {
-            if !told.is_empty() && told.iter().all(wanted) {
+            if !told.is_empty() && told.iter().all(|w| self.asked_for(w)) {
                 return Drawn::Plain;
             }
             let what = if read.is_empty() { label } else { &read };
@@ -1021,6 +1022,27 @@ impl Run<'_> {
         on_button(self.lines_at(x, y, 40.0), x, y).join(" ")
     }
 
+    /// Whether the user asked for what this button says it does.
+    pub(super) fn asked_for(&self, button: &str) -> bool {
+        let task = if self.cfg.spoken { &self.heard } else { &self.cfg.task };
+        let deed = safety::deed(button);
+        if deed == "pay" || crate::pay::books(button) { crate::pay::asks_to_buy(task) } else { !deed.is_empty() && deed == safety::deed(task) && !safety::takes_all(button) }
+    }
+
+    /// The same for what the planner says of a sign: one of its words names
+    /// what the user asked for, and none names anything else that may harm.
+    pub(super) fn asked_for_all(&self, said: &[&str]) -> bool {
+        said.iter().any(|w| self.asked_for(w)) && said.iter().all(|w| self.asked_for(w) || !(super::may_harm(w) || crate::pay::books(w) || safety::takes_all(w)))
+    }
+
+    /// Whether a point lies on a drawing: a large area without a name, or
+    /// nothing that anybody tells of. A small control without a name is none.
+    pub(super) fn drawn_spot(&mut self, x: f64, y: f64) -> bool {
+        self.d.drawn_at(x, y)
+            || self.d.front_app().as_deref() != Some(crate::browser_lane::APP_NAME)
+                && self.d.element_at(x, y).is_none_or(|u| u.name.trim().is_empty() && (u.role == "AXCanvas" || crate::target::silent_area(&u)))
+    }
+
     /// The words the picture shows around a point, read on this Mac. None where
     /// another app's window that must not be read lies over it.
     fn lines_at(&mut self, x: f64, y: f64, down: f64) -> Vec<([f64; 4], String)> {
@@ -1031,7 +1053,10 @@ impl Run<'_> {
         let (l, t) = ((x - 160.0).max(w[0]).max(0.0), (y - down).max(w[1]).max(0.0));
         let part = [l, t, (x + 160.0).min(w[0] + w[2]).min(sw) - l, (y + down).min(w[1] + w[3]).min(sh) - t];
         let Some(mut over) = self.d.lying_over(part, &self.cfg.excluded_apps) else { return Vec::new() };
-        over.extend(self.ctl.own_rects());
+        // Oxidive's windows lie on the screen, not on a page behind it.
+        if app != crate::browser_lane::APP_NAME {
+            over.extend(self.ctl.own_rects());
+        }
         if over.iter().any(|r| x >= r[0] && x <= r[0] + r[2] && y >= r[1] && y <= r[1] + r[3]) {
             return Vec::new();
         }
@@ -1039,15 +1064,27 @@ impl Run<'_> {
         self.d.picture_lines(&f, part)
     }
 
+    /// The one-coloured shape in the picture around a point, within `w`.
+    fn shape_around(&mut self, at: (f64, f64), w: [f64; 4]) -> Option<[f64; 4]> {
+        let f = self.d.grab().ok()?;
+        let p = |v: f64| (v.max(0.0) * self.scale) as usize;
+        let b = vision::shape_at(&f, (p(at.0), p(at.1)), (p(w[0]), p(w[1]), p(w[2]), p(w[3])))?;
+        Some([b.0, b.1, b.2, b.3].map(|v| v as f64 / self.scale))
+    }
+
+    /// Whether the picture shows a small box at a point, as a button with a
+    /// sign has, and not a map, a sheet or a picture.
+    pub(super) fn sign_at(&mut self, x: f64, y: f64) -> bool {
+        let around = [(x - 240.0).max(0.0), (y - 160.0).max(0.0), 480.0, 320.0];
+        self.shape_around((x, y), around).is_some_and(|b| (16.0..=200.0).contains(&b[2]) && (16.0..=80.0).contains(&b[3]))
+    }
+
     /// The number in the drawn box that the aim is in, when nothing else is
     /// written there: the aim may be at the other end of a wide field.
     fn number_in_box(&mut self, lines: &[([f64; 4], String)], aim: (f64, f64)) -> Option<([f64; 4], String)> {
         let app = self.d.front_app().unwrap_or_default();
         let w = self.d.app_windows(&app).into_iter().find(|w| aim.0 >= w[0] && aim.0 <= w[0] + w[2] && aim.1 >= w[1] && aim.1 <= w[1] + w[3])?;
-        let f = self.d.grab().ok()?;
-        let p = |v: f64| (v.max(0.0) * self.scale) as usize;
-        let b = vision::shape_at(&f, (p(aim.0), p(aim.1)), (p(w[0]), p(w[1]), p(w[2]), p(w[3])))?;
-        let [x, y, bw, bh] = [b.0, b.1, b.2, b.3].map(|v| v as f64 / self.scale);
+        let [x, y, bw, bh] = self.shape_around(aim, w)?;
         if !(24.0..=320.0).contains(&bw) || !(14.0..=60.0).contains(&bh) || aim.0 < x || aim.0 > x + bw || aim.1 < y || aim.1 > y + bh {
             return None;
         }
@@ -1056,6 +1093,71 @@ impl Run<'_> {
             [l] if is_number(&l.1) => Some((*l).clone()),
             _ => None,
         }
+    }
+
+    /// The number in a drawn box that the aim is in or just beside, whatever
+    /// the box looks like. None at other words, or between two boxes.
+    fn number_beside(&mut self, lines: &[([f64; 4], String)], aim: (f64, f64)) -> Option<([f64; 4], String)> {
+        let mid = |r: &[f64; 4]| (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
+        let within = |b: &[f64; 4], p: (f64, f64), by: f64| p.0 >= b[0] - by && p.0 <= b[0] + b[2] + by && p.1 >= b[1] - by && p.1 <= b[1] + b[3] + by;
+        if lines.iter().any(|(r, t)| !is_number(t) && within(r, aim, 4.0)) {
+            return None;
+        }
+        let f = self.d.grab().ok()?;
+        let p = |v: f64| (v.max(0.0) * self.scale).round() as usize;
+        let off = |b: &[f64; 4]| {
+            let (dx, dy) = ((b[0] - aim.0).max(aim.0 - b[0] - b[2]).max(0.0), (b[1] - aim.1).max(aim.1 - b[1] - b[3]).max(0.0));
+            (dx <= crate::target::FIELD_NEAR && dy <= 8.0).then(|| dx.hypot(dy))
+        };
+        // The box around a place, where it has a field's size.
+        let boxed = |r: [f64; 4]| {
+            let b = vision::box_around(&f, (p(r[0]), p(r[1]), p(r[2]), p(r[3])), (p(320.0), p(60.0)))?;
+            let b = [b.0, b.1, b.2, b.3].map(|v| v as f64 / self.scale);
+            ((24.0..=320.0).contains(&b[2]) && (14.0..=60.0).contains(&b[3])).then_some(b)
+        };
+        let written = |b: &[f64; 4]| lines.iter().filter(|(o, _)| within(b, mid(o), 0.0)).count();
+        let mut near: Vec<(f64, [f64; 4], Option<([f64; 4], String)>)> =
+            lines.iter().filter(|(_, t)| is_number(t)).filter_map(|l| boxed(l.0).filter(|b| written(b) == 1).and_then(|b| Some((off(&b)?, b, Some(l.clone()))))).collect();
+        // A digit alone is often not read: the boxes in reach that seem empty.
+        for dx in [0.0, -12.0, 12.0, -22.0, 22.0, -34.0, 34.0, -46.0, 46.0] {
+            if let Some(b) = boxed([aim.0 + dx - 4.0, aim.1 - 4.0, 8.0, 8.0]).filter(|b| written(b) == 0)
+                && let Some(o) = off(&b)
+            {
+                // Something drawn over the place, such as an arrow, cuts a
+                // box short: of those that overlap the largest is the box.
+                let same = |n: &[f64; 4]| n[0] < b[0] + b[2] && b[0] < n[0] + n[2] && n[1] < b[1] + b[3] && b[1] < n[1] + n[3];
+                if !near.iter().any(|(_, n, read)| same(n) && (read.is_some() || n[2] * n[3] >= b[2] * b[3])) {
+                    near.retain(|(_, n, _)| !same(n));
+                    near.push((o, b, None));
+                }
+            }
+        }
+        near.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let (_, b, read) = match near.as_slice() {
+            [one] => one,
+            [one, next, ..] if one.0 == 0.0 && next.0 > 0.0 || one.0 + 8.0 < next.0 => one,
+            _ => return None,
+        };
+        if read.is_some() {
+            return read.clone();
+        }
+        let inside = (p(b[0] + 3.0), p(b[1] + 3.0), p(b[2] - 6.0), p(b[3] - 6.0));
+        let pieces = vision::pieces(&f, inside, p(6.0));
+        if pieces.len() > 3 {
+            return None;
+        }
+        let mut found = Vec::new();
+        for (x, y, w, h) in pieces {
+            let more = p(4.0);
+            let part = (x.saturating_sub(more), y.saturating_sub(more), w + 2 * more, h + 2 * more);
+            let three = vision::thrice(&f, part);
+            let whole = [0.0, 0.0, self.points.0, three.h as f64 * self.points.0 / three.w.max(1) as f64];
+            let texts = self.d.picture_lines(&three, whole);
+            if !texts.is_empty() && texts.iter().all(|(_, t)| is_number(t)) {
+                found.push(([x, y, w, h].map(|v| v as f64 / self.scale), "number".to_string()));
+            }
+        }
+        (found.len() == 1).then(|| found.remove(0))
     }
 
     /// The part of the screen with the front window there, and what lies over
@@ -1138,7 +1240,7 @@ impl Run<'_> {
         self.asked_which.insert((window, name.clone()));
         self.told_which = Some(name);
         entry["asked_which"] = json!(true);
-        let (name, here, others) = places(e, &others, self.points);
+        let (name, here, others) = places(e, &others, self.look_points());
         Some(Next::Failed(json!({"ok": false, "error": format!("not pressed yet: this row is the “{name}” at {here}. The picture shows “{name}” also at {others}, which is not in visible_controls. Check in the picture which of them the request means and what stands beside each, then click that one by label, x and y. Nothing was pressed, so there is nothing to undo or to report.")})))
     }
 
@@ -1156,7 +1258,7 @@ impl Run<'_> {
         entry["beside_ms"] = json!((ms(t.elapsed()) * 10.0).round() / 10.0);
         match lines {
             Ok(lines) => {
-                if let Some(note) = b.elsewhere(&lines, self.points) {
+                if let Some(note) = b.elsewhere(&lines, self.look_points()) {
                     result["also_drawn"] = json!(note);
                 }
             }
@@ -1171,10 +1273,10 @@ impl Run<'_> {
     /// The same for readings that came only after the press was over: put in
     /// before the results go out, without waiting for them.
     pub(super) fn words_read_late(&mut self, results: &mut [(crate::live::FnCall, Value)]) {
-        let late = std::mem::take(&mut self.late);
+        let (late, points) = (std::mem::take(&mut self.late), self.look_points());
         for (_, r) in results.iter_mut() {
             let Some(i) = r["also_drawn"].as_u64() else { continue };
-            let note = late.get(i as usize).and_then(|b| b.elsewhere(&b.read.try_recv().ok()?, self.points));
+            let note = late.get(i as usize).and_then(|b| b.elsewhere(&b.read.try_recv().ok()?, points));
             eprintln!("read late: {}", note.as_deref().unwrap_or("nothing"));
             match (note, r.as_object_mut()) {
                 (Some(n), _) => r["also_drawn"] = json!(n),
