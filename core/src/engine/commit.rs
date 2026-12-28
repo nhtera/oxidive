@@ -920,6 +920,80 @@ impl Run<'_> {
         (Resolved::Click { x, y, what: format!("“{}”", safety::short(&text)), how, verified: true, el: None }, said)
     }
 
+    /// The large area at a point whose drawing nothing here can tell, by its
+    /// role: the one the click was placed on, or, where nothing was named, the
+    /// one that lies there. A small control without a name is none.
+    pub(super) fn unread_there(&mut self, el: Option<&Element>, label: &str, verified: bool, (x, y): (f64, f64)) -> Option<String> {
+        if let Some(e) = el {
+            return crate::target::unread_area(label, e).then(|| e.role.clone());
+        }
+        if verified {
+            return None;
+        }
+        // The hidden browser tells by itself where a page only draws.
+        if self.d.front_app().as_deref() == Some(crate::browser_lane::APP_NAME) {
+            return self.d.drawn_at(x, y).then(|| "AXCanvas".into());
+        }
+        match self.d.element_at(x, y) {
+            Some(e) => crate::target::unread_area("", &e).then_some(e.role),
+            None => Some(String::new()),
+        }
+    }
+
+    /// Whether a spot nothing is written at is one to press, by a small box in
+    /// the picture or by the planner's words, and not a place on a drawing.
+    fn looks_a_button(&mut self, label: &str, x: f64, y: f64) -> bool {
+        let l = format!(" {} ", label.to_lowercase());
+        if ["icon", "button", "symbol", "plane", "airplane", "nút", "biểu tượng", "máy bay"].iter().any(|w| l.contains(w)) {
+            return true;
+        }
+        let Ok(f) = self.d.grab() else { return false };
+        let px = |v: f64| (v.max(0.0) * self.scale) as usize;
+        let shape = crate::vision::shape_at(&f, (px(x), px(y)), (px(x - 240.0), px(y - 160.0), px(480.0), px(320.0)));
+        shape.is_some_and(|b| (16.0..=200.0).contains(&(b.2 as f64 / self.scale)) && (16.0..=80.0).contains(&(b.3 as f64 / self.scale)))
+    }
+
+    /// What a press may do at a spot of a large area, where only the picture
+    /// and the planner's words tell what is drawn. `area`: something lies
+    /// there, and not nothing at all.
+    pub(super) fn over_area(&mut self, label: &str, a: &Value, (x, y): (f64, f64), said: &str, area: bool) -> Drawn {
+        let harm = |w: &str| super::may_harm(w) || crate::pay::books(w) || agrees(w);
+        // "Sends the note" tells of a button that says "send".
+        let says: String = a["says"].as_str().unwrap_or_default().split(' ').map(|w| w.strip_suffix('s').unwrap_or(w)).collect::<Vec<_>>().join(" ");
+        let read = if said.is_empty() { self.button_words(x, y) } else { said.to_string() };
+        // A long text is no button.
+        let nothing = read.trim().is_empty();
+        let read = if read.split_whitespace().count() <= 4 { read } else { String::new() };
+        let commits = a["commits"].as_bool();
+        let told: Vec<&str> = [label, &says, &read].into_iter().filter(|w| harm(w)).collect();
+        if told.is_empty() && commits != Some(true) {
+            if commits == Some(false) || !nothing || self.game || !self.looks_a_button(if area { label } else { "" }, x, y) {
+                self.area_asked = 0;
+                return Drawn::Plain;
+            }
+            // Nothing is written there: only the planner sees what it is.
+            self.area_asked += 1;
+            if self.area_asked <= 2 {
+                return Drawn::Back(Next::Failed(json!({"ok": false, "error": "not pressed yet: nothing here tells what is drawn at that spot. Look at the picture and send the click again with commits: true when a press there may send, delete, pay, order, book, submit or confirm anything, or when you cannot tell, and commits: false when it cannot (a place on a drawing, a map or a game, a tool, a next page). Give commits with every click on this area."})));
+            }
+        }
+        self.area_asked = 0;
+        // What the user asked for, and nothing else, is theirs already.
+        let task = if self.cfg.spoken { &self.heard } else { &self.cfg.task };
+        let wanted = |w: &&str| {
+            let deed = safety::deed(w);
+            if deed == "pay" || crate::pay::books(w) { crate::pay::asks_to_buy(task) } else { !deed.is_empty() && deed == safety::deed(task) && !safety::takes_all(w) }
+        };
+        if self.bypass() {
+            if !told.is_empty() && told.iter().all(wanted) {
+                return Drawn::Plain;
+            }
+            let what = if read.is_empty() { label } else { &read };
+            return Drawn::Back(self.left_unsure(what));
+        }
+        Drawn::MayHarm(safety::short(if read.is_empty() { label } else { &read }))
+    }
+
     /// Never asked: a button that may do harm, and that only the picture
     /// names, is left to the user.
     pub(super) fn left_unsure(&mut self, what: &str) -> Next {
@@ -1331,6 +1405,23 @@ impl Run<'_> {
         }
         (outcome, summary)
     }
+}
+
+/// Whether a button says yes to something, or ends an order: what it agrees to
+/// stands elsewhere. "Done", "Save" and "Next" are no such words.
+fn agrees(label: &str) -> bool {
+    const WORDS: [&str; 15] = ["yes", "ok", "okay", "confirm", "agree", "accept", "approve", "proceed", "continue", "checkout", "complete", "finish", "place", "transfer", "sign"];
+    const VI: [&str; 6] = ["đồng ý", "xác nhận", "chấp nhận", "hoàn tất", "tiếp tục", "chuyển"];
+    let l = label.to_lowercase();
+    let words: Vec<&str> = l.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    words.len() <= 3 && (words.first().is_some_and(|w| WORDS.contains(w)) || VI.iter().any(|p| words.join(" ").contains(p)))
+}
+
+/// What stands at a spot of an area that names nothing there.
+pub(super) enum Drawn {
+    Plain,
+    MayHarm(String),
+    Back(Next),
 }
 
 /// Whether an element says nothing of the button drawn on it: a window, a

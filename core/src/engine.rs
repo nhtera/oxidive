@@ -490,6 +490,8 @@ struct Run<'a> {
     refused_at: Vec<((f64, f64), String, String, bool)>,
     /// The last click on a page without text was sent back for its words.
     asked_words: bool,
+    /// How often in a row a click on an area was sent back for `commits`.
+    area_asked: u8,
     /// The browser in front was given time to name its page and did not.
     no_page: bool,
     /// The frontmost app's controls from the last look, reused to resolve
@@ -2642,6 +2644,23 @@ impl Run<'_> {
                 // word with it: what the picture shows on it is read first.
                 let nameless = el.as_ref().is_none_or(|e| commit::nameless(e) || e.role == "AXStaticText" && crate::target::match_score(&label, &e.name) == 1);
                 let (mut blind, mut verified) = (blind, verified);
+                // The area under the aim is no word on what is drawn there, even
+                // when the label speaks of a canvas, a board or paper.
+                if mode == Mode::Act && !right && !typing && !agreed && how != crate::target::BY_PICTURE && how != crate::target::BY_WORDS && !matches!(verdict, Verdict::Refuse(_))
+                    && let Some(on) = self.unread_there(el.as_ref(), if a["commits"] == json!(true) { "" } else { &label }, verified, (x, y))
+                {
+                    entry["unread_area"] = json!(&on);
+                    match self.over_area(&label, a, (x, y), &said, !on.is_empty()) {
+                        commit::Drawn::Plain => {}
+                        commit::Drawn::Back(no) => return Ok(no),
+                        commit::Drawn::MayHarm(what) => {
+                            (blind, verified) = (true, false);
+                            if verdict == Verdict::Free {
+                                verdict = Verdict::Hold(self.tell(&format!("Bấm “{what}”? Tôi không đọc được nút này, nó có thể gửi, xóa, đặt hàng hoặc trả tiền"), &format!("Click “{what}”? I cannot read this button; it may send, delete, order or pay")));
+                            }
+                        }
+                    }
+                }
                 if mode == Mode::Act && !right && nameless && !agreed && !matches!(verdict, Verdict::Refuse(_)) && !crate::pay::costs(&label) {
                     let t = Instant::now();
                     let words = if said.is_empty() { self.button_words(x, y) } else { said.clone() };
@@ -6768,6 +6787,7 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         refusals: Vec::new(),
         refused_at: Vec::new(),
         asked_words: false,
+        area_asked: 0,
         no_page: false,
         cached: Vec::new(),
         off_view: Vec::new(),

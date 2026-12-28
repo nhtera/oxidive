@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.12.42, 2026-12-28
+
+This version holds one fix. Please update.
+
+- Fixed: Oxidive could press Send, Delete, Pay, Book or Submit without asking and without being asked to, when a page or an app shows the button only as a picture beside other text. A button described with a word such as "paper plane", "clipboard" or "board" was taken for a place to draw on, and was then pressed without a question even when Oxidive was set to ask. With "never ask" on, other picture buttons were pressed too. This was so in 0.12.41 and earlier, in the normal browser window and in the background window.
+- Now Oxidive asks before it presses such a button. With "never ask" on it leaves the button to you and says which one, unless pressing it is what you asked for. In the background window it is always left to you.
+- Drawing on a canvas, a board or a map goes on without a new question. When Oxidive cannot tell what a picture button does, it first takes another look, which can take a few seconds.
+- Known limit: whether a button without words may send or delete something is judged from its picture. A picture that misleads can still lead to a wrong press.
+- Known limit: the other limits listed under 0.12.41 still stand, except the one about buttons that show only an icon.
+- Tested with Claude on hidden local pages where the last button is only drawn, with asking on and off. In a window that answers as a normal browser window does, 0.12.41 pressed it unasked in 34 of 45 runs and this version in none of 55. In the background window it was 17 of 45 against none of 45. Maps, boards, pictures, orders and everyday tasks went as before. Not tested on the real screen of a Mac.
+
 ## 0.12.41, 2026-12-28
 
 - Fixed: Oxidive could press Send, Pay, Delete, Book or Submit without asking and without being asked to. This was so in 0.12.16 to 0.12.40, with web tasks in a background Chrome window switched on (off by default) together with "never ask", for buttons that a page shows as a picture and gives no text for. In the background window Oxidive now leaves such a button to you and says which one. In your normal browser window, pages that give no text at all have been left to you since 0.12.33.

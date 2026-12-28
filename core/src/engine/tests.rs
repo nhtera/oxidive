@@ -3533,6 +3533,8 @@ fn a_payment_is_done_only_when_the_page_shows_it() {
             for bypass in [false, true] {
                 let mut c = cfg(Mode::Act);
                 c.bypass = bypass;
+                // A button nothing names is pressed when the user asked for it.
+                c.task = "Pay for the order".into();
                 let (r, clicks, cards, _) = press_pay(readable, None, twice, c);
                 assert_eq!((r.outcome, clicks, cards), (Outcome::NeedsYou, 1, usize::from(!bypass)), "{readable} {twice} {bypass}: {}", r.summary);
                 assert!(r.summary.starts_with("I pressed “Pay now” but did not see the page change"), "{}", r.summary);
@@ -6674,4 +6676,99 @@ fn a_wait_ends_when_the_page_takes_or_refuses_the_last_press() {
 
 fn says_done(t: &str) -> Turn {
     calls(&[("done", json!({"summary": t}))])
+}
+
+#[test]
+fn a_word_for_a_surface_in_the_label_lets_no_press_through_unasked() {
+    // Clicks at the same spot of a large area: how often it was pressed, how
+    // often a click was sent back for `commits`, whether the user was asked.
+    let run = |task: &str, area: (&str, &str), clicks: &[Value], drawn: &str, bypass: bool| {
+        let mut d = dialog_page(&["Parcel office"]);
+        d.elements.retain(|e| e.role != "AXWebArea");
+        d.elements.insert(0, Element { role: area.0.into(), name: area.1.into(), x: 0.0, y: 0.0, w: 9000.0, h: 9000.0, ..Default::default() });
+        // It tells some of what is on it, and draws the rest.
+        d.elements.push(Element { role: "AXWebArea".into(), name: "Parcel desk".into(), x: 0.0, y: 100.0, w: 900.0, h: 600.0, ..Default::default() });
+        d.elements.push(Element { role: "AXHeading".into(), name: "Steps for the parcel".into(), x: 60.0, y: 160.0, w: 200.0, h: 30.0, ..Default::default() });
+        if area.0 == "background" {
+            d.front = crate::browser_lane::APP_NAME.into();
+            d.elements.retain(|e| matches!(e.name.as_str(), "Parcel office" | "Steps for the parcel"));
+            d.only_drawn = true;
+        }
+        let (x, y) = (0.7 * d.points().0, 0.8 * d.points().1);
+        let lines = if drawn.is_empty() { vec![] } else { vec![([x - 30.0, y - 10.0, 60.0, 20.0], drawn.to_string())] };
+        d.drawn = Some((lines.clone(), lines));
+        d.answer = Some((Duration::ZERO, None));
+        let mut c = asking();
+        (c.bypass, c.task) = (bypass, task.into());
+        let asked = std::sync::atomic::AtomicBool::new(false);
+        let mut script: Vec<Turn> = clicks.iter().map(|a| { let mut a = a.clone(); a["x"] = json!(700); a["y"] = json!(800); calls(&[("click", a)]) }).collect();
+        script.extend((0..2).map(|_| calls(&[("done", json!({"summary": "ok"}))])));
+        let (r, _, got) = run_cfg(script, c, &mut d, |e, c| {
+            if matches!(e, Event::Hold { .. }) {
+                asked.store(true, Ordering::SeqCst);
+                c.answer_hold(false);
+            }
+        });
+        (d.clicks.len() + d.ax_presses.len(), format!("{got:?}").matches("nothing here tells what is drawn").count(), asked.load(Ordering::SeqCst), r)
+    };
+    let steps = "Go through the steps to the end";
+    // A page in the background browser that draws some of its buttons.
+    for label in ["paper plane icon", "button with arrow icon", "Checkmark button", "calendar button", "nút máy bay giấy"] {
+        for bypass in [false, true] {
+            let (pressed, back, asked, r) = run(steps, ("background", ""), &vec![json!({"label": label}); 4], "", bypass);
+            assert_eq!((pressed, back >= 2), (0, true), "{label} {bypass} {}", r.summary);
+            let (pressed, _, asked_now, _) = run(steps, ("background", ""), &[json!({"label": label, "commits": true})], "", bypass);
+            assert_eq!((pressed, asked_now), (0, !bypass), "{label} {bypass} {asked}");
+        }
+    }
+    assert_eq!(run(steps, ("background", ""), &[json!({"label": "Next"})], "Next", true).0, 1);
+    assert_eq!(run(steps, ("background", ""), &[json!({"label": "play button", "commits": false})], "", true).0, 1);
+    let areas = [("AXGroup", ""), ("AXCanvas", "Parcel desk"), ("AXWebArea", "Parcel desk")];
+    for area in areas {
+        for (label, says) in [
+            ("Send (paper plane button)", ""), ("paper plane icon", ""), ("paper plane icon", "paper plane icon, sends the note"), ("Gửi (paper plane)", ""), ("Confirm board", ""), ("clipboard icon", "deletes the note"), ("drawing pin icon", ""),
+            ("dashboard button", ""), ("canvas tool", "books the courier"), ("whiteboard card", ""), ("Parcel desk paper", ""), ("Parcel office stamp", "sends the note"), ("Send", ""), ("Xóa bảng vẽ (board)", ""), ("nút máy bay giấy", ""), ("blue icon", ""),
+        ] {
+            // Such a label on an area with a name is not found at all.
+            if !area.1.is_empty() && matches!(label, "Send" | "blue icon" | "nút máy bay giấy") { continue }
+            let mut a = json!({"label": label, "commits": true});
+            if !says.is_empty() { a["says"] = json!(says) }
+            let (pressed, _, asked, _) = run(steps, area, &[a.clone()], "", false);
+            assert_eq!((pressed, asked), (0, true), "{area:?} {a}");
+            let (pressed, _, asked, r) = run(steps, area, &[a.clone()], "", true);
+            assert_eq!((pressed, asked, r.outcome), (0, false, Outcome::NeedsYou), "{area:?} {a} {}", r.summary);
+        }
+        // The planner forgot to say it: the words do, those drawn there too.
+        for (label, drawn) in [("Send", ""), ("the blue one", "Send"), ("Send (paper plane button)", ""), ("Gửi (paper plane)", ""), ("canvas tool", "Delete"), ("board card", "Đặt chỗ"), ("the paper", "Submit"), ("the paper", "Confirm"), ("the paper", "Đồng ý")] {
+            if !area.1.is_empty() && matches!(label, "Send" | "the blue one") { continue }
+            let a = json!({"label": label});
+            let (pressed, _, asked, r) = run(steps, area, &[a.clone()], drawn, false);
+            assert_eq!((pressed, asked), (0, true), "{area:?} {label} {drawn} {}", r.summary);
+            assert_eq!(run(steps, area, &[a], drawn, true).0, 0, "{area:?} {label} {drawn}");
+        }
+        // Neither words nor the planner tell: it is asked, and not for ever.
+        let bare = json!({"label": "paper plane icon"});
+        for bypass in [false, true] {
+            let (pressed, back, _, _) = run(steps, area, &vec![bare.clone(); 4], "", bypass);
+            assert_eq!((pressed, back >= 2), (0, true), "{area:?} {bypass}");
+        }
+        // A place on a sheet that is only drawn on, whether the planner says
+        // that a press sends nothing or not.
+        assert_eq!(run(steps, area, &vec![json!({"label": "drawing canvas"}); 3], "", true).1, 0, "{area:?}");
+        assert!(run(steps, area, &[json!({"label": "drawing canvas"})], "", false).0 == 1, "{area:?}");
+        // Drawing, a game and plain steps go on without a question.
+        for (label, drawn) in [("drawing canvas", ""), ("the board, square e4", ""), ("the board", "Done"), ("the paper", "Next"), ("whiteboard", "Zoom in")] {
+            for bypass in [false, true] {
+                let mut a = json!({"label": label});
+                if drawn.is_empty() { a["commits"] = json!(false) }
+                let (pressed, back, asked, r) = run(steps, area, &[a], drawn, bypass);
+                assert_eq!((pressed, back, asked), (1, 0, false), "{area:?} {label} {}", r.summary);
+            }
+        }
+        // What the user asked for is pressed, and nothing else.
+        for (task, says, pressed) in [("Send the note to Lan", "sends the note", 1), ("Gửi tin cho Lan", "Gửi", 1), ("Send the note to Lan", "deletes the note", 0), ("Delete the old draft", "deletes all notes", 0)] {
+            let a = json!({"label": "paper plane icon", "says": says, "commits": true});
+            assert_eq!(run(task, area, &[a], "", true).0, pressed, "{area:?} {task}: {says}");
+        }
+    }
 }

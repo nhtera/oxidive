@@ -141,6 +141,13 @@ pub fn silent_area(e: &Element) -> bool {
     e.w * e.h >= 40_000.0 && matches!(e.role.as_str(), "AXStaticText" | "AXGroup" | "AXScrollArea" | "AXSplitGroup" | "AXImage" | "AXLayoutArea" | "AXUnknown" | "")
 }
 
+/// A large area, a page or a window, at which a click was aimed by a label
+/// that is not its name: nothing here tells what is drawn at that spot. Words
+/// in the label ("paper plane", "clipboard") do not tell it either.
+pub fn unread_area(label: &str, e: &Element) -> bool {
+    (silent_area(e) || e.w * e.h >= 40_000.0 && matches!(e.role.as_str(), "AXCanvas" | "AXWebArea" | "AXWindow")) && match_score(label, &e.name) < 2
+}
+
 /// How a click on such an area by its row or name was placed.
 pub const ON_AREA: &str = "aim on the area";
 
