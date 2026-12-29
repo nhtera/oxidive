@@ -121,6 +121,8 @@ pub struct FakeDesktop {
     pub dabs: Vec<([f64; 4], Option<u64>)>,
     /// Colours the page draws: where, which, and from the first press on only.
     pub tints: Vec<([f64; 4], [u8; 3], bool)>,
+    /// The close button of a small window over the app.
+    pub close_button: Option<Element>,
     acts: usize,
     born: std::time::Instant,
     pub size: (usize, usize),
@@ -365,6 +367,7 @@ impl FakeDesktop {
             owner: None,
             dabs: Vec::new(),
             tints: Vec::new(),
+            close_button: None,
             acts: 0,
             born: std::time::Instant::now(),
             size: (1000, 600),
@@ -710,6 +713,9 @@ impl Desktop for FakeDesktop {
     }
     fn selected(&mut self) -> Option<crate::desktop::Selected> {
         if self.selections.len() > 1 { Some(self.selections.remove(0)) } else { self.selections.first().cloned() }
+    }
+    fn close_button(&mut self, _x: f64, _y: f64) -> Option<Element> {
+        self.close_button.clone()
     }
     fn window_title(&mut self) -> Option<String> {
         (!self.title.is_empty()).then(|| self.title.clone())

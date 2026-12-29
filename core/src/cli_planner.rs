@@ -117,6 +117,31 @@ fn tool_tag(t: &str) -> bool {
         })
 }
 
+/// A model that lost its way writes one line over and over, in place of the
+/// call it had announced.
+fn stuck_line(t: &str) -> bool {
+    let lines: Vec<&str> = t.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    lines.windows(6).any(|w| w[0].chars().count() >= 8 && w.iter().all(|l| *l == w[0])) || mostly_one_piece(t)
+}
+
+/// Half a reply or more is one piece over and over, however short the piece:
+/// a tag, a word, a mark. Not numbers, which may be an answer read off a page.
+fn mostly_one_piece(t: &str) -> bool {
+    let c: Vec<char> = t.split_whitespace().flat_map(|w| w.chars().chain([' '])).collect();
+    (1..=60.min(c.len() / 12)).any(|p| {
+        let (mut run, mut best, mut end) = (0, 0, 0);
+        for i in p..c.len() {
+            run = if c[i] == c[i - p] { run + 1 } else { 0 };
+            if run > best {
+                (best, end) = (run, i + 1);
+            }
+        }
+        let long = best + p;
+        let piece = &c[end - p.min(end)..end];
+        long >= 120 && long >= p * 12 && long * 2 >= c.len() && !piece.iter().all(|c| c.is_numeric() || c.is_whitespace() || ".,:".contains(*c))
+    })
+}
+
 /// Words that are a broken action: call markup, or the JSON of a call. Taken
 /// for an answer they would end the task as done.
 pub fn broken_action(words: &str) -> bool {
@@ -124,6 +149,7 @@ pub fn broken_action(words: &str) -> bool {
     let has = |k: &str| t.contains(&format!("\"{k}\""));
     ["<call>", "<invoke", "</invoke>", "<parameter name=", "<function_calls>"].iter().any(|m| t.contains(m))
         || tool_tag(t)
+        || stuck_line(t)
         || (t.contains('{') && (has("calls") || (has("name") && (has("args") || has("arguments") || has("parameters")))))
 }
 
@@ -926,6 +952,24 @@ mod tests {
     fn a_tool_between_two_tags_is_a_broken_action() {
         assert!(broken_action("<drag>\nlabel: Logo\nx: 320\nto_x: 641\n</drag>"));
         assert!(!broken_action("Press <key> to go on: any key will do."));
+        // One line over and over, after words that announce a step.
+        let looped = format!("I'll open the list first.\n\n{}", "<note>next step</note>\n\n".repeat(8));
+        assert!(broken_action(&looped) && parse_answer(&looped, 1).1.is_empty());
+        // A short piece, on lines of its own or on one.
+        let br = format!("The text ends with \"bread\" and no trailing newline. I'll type a blank line, then eggs.{}", "\n\n\n<br>".repeat(299));
+        assert!(broken_action(&br) && parse_answer(&br, 1).1.is_empty());
+        for piece in ["<br>", "I'll look. ", "- ", "\n\n…"] {
+            assert!(broken_action(&format!("I'll open it now. {}", piece.repeat(130))), "{piece}");
+        }
+        // Long answers, lists and tables that repeat much and say something.
+        let days = (1..=40).map(|d| format!("- {d} May: closed, no price given\n")).collect::<String>();
+        let table = format!("| Name | Price |\n|{}|{}|\n{}", "-".repeat(30), "-".repeat(30), (1..=20).map(|i| format!("| Lamp {i} | {}.00 |\n", i * 7)).collect::<String>());
+        let zeros = format!("The column reads: {}", "0 0 0 1 ".repeat(40));
+        let rule = format!("Here is the note.\n{}\nMilk, bread and eggs are still on the list, and the shop closes at six today, so go before that. The rest can wait until the weekend, when it opens again at nine.", "-".repeat(130));
+        for good in [days, table, zeros, rule, "ha ha ha ha ha ha ha ha ha".to_string()] {
+            assert!(!broken_action(&good), "{good}");
+        }
+        assert!(!broken_action("0\n0\n0\n0\n0\n0\n0") && !broken_action("Monday: closed today\nMonday: closed today\nTuesday: open"));
     }
 
     #[test]

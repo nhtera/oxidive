@@ -14,6 +14,7 @@ use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Se
 
 use crate::desktop::Desktop;
 
+mod front;
 mod nav;
 pub mod read;
 mod view;
@@ -1093,6 +1094,23 @@ impl Desktop for MacDesktop {
         crate::desktop::top_window_in(&list, x, y, self.points())
     }
 
+    fn close_button(&mut self, x: f64, y: f64) -> Option<Element> {
+        unsafe {
+            if !AXIsProcessTrusted() {
+                return None;
+            }
+            let app = front_app_element().ok()?;
+            let ws = copy_attr(app.as_CFTypeRef() as AXUIElementRef, "AXWindows").filter(|v| v.instance_of::<CFArray>())?;
+            let arr: CFArray<CFType> = CFArray::wrap_under_get_rule(ws.as_CFTypeRef() as CFArrayRef);
+            let rect = |w: AXUIElementRef| Some((pair_attr(w, "AXPosition", kAXValueTypeCGPoint)?, pair_attr(w, "AXSize", kAXValueTypeCGSize)?)).map(|(p, s)| [p.a, p.b, s.a, s.b]);
+            let wins: Vec<_> = arr.iter().filter_map(|w| Some((w.clone(), rect(w.as_CFTypeRef() as AXUIElementRef)?))).collect();
+            let i = crate::target::window_over(&wins.iter().map(|w| w.1).collect::<Vec<_>>(), (x, y))?;
+            let b = copy_attr(wins[i].0.as_CFTypeRef() as AXUIElementRef, "AXCloseButton")?;
+            let [bx, by, bw, bh] = rect(b.as_CFTypeRef() as AXUIElementRef)?;
+            Some(Element { role: "AXButton".into(), name: "close button".into(), x: bx, y: by, w: bw, h: bh, ..Default::default() })
+        }
+    }
+
     fn window_title(&mut self) -> Option<String> {
         unsafe {
             let app = front_app_element().ok()?;
@@ -1515,8 +1533,17 @@ unsafe fn copy_attr(el: AXUIElementRef, name: &str) -> Option<CFType> {
     Some(unsafe { CFType::wrap_under_create_rule(out) })
 }
 
-/// Pid of the frontmost app, from `lsappinfo` (part of macOS).
+/// Pid of the app the user works in: the frontmost one, or, where that is a
+/// helper without a window, the app it is a part of (see `front`).
 fn front_pid() -> Result<i32> {
+    let pid = frontmost()?;
+    let Some(exe) = front::program(pid).filter(|p| front::bundles(p).is_some_and(|(outer, inner)| outer != inner)) else { return Ok(pid) };
+    let list: Vec<front::Win> = windows(pid).into_iter().map(|w| (w.2, w.1.layer, w.1.rect[2], w.1.rect[3])).collect();
+    Ok(front::works_in(pid, &list, |p| front::program(p).is_some_and(|main| front::part_of(&exe, &main, front::identifier))))
+}
+
+/// Pid of the frontmost app, from `lsappinfo` (part of macOS).
+fn frontmost() -> Result<i32> {
     // Accessibility's focused application: about 0.1 ms, where lsappinfo
     // (two child processes) took about 10 ms and ran some 13 times a click.
     // Same answer in the review's measurements; lsappinfo stays the fallback.

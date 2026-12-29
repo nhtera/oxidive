@@ -685,6 +685,43 @@ fn a_moved_block_that_grew_is_told_before_the_save() {
     assert_eq!(run_it(true, 160.0), 0, "its end was pulled after that");
 }
 
+/// A logo that starts a second after its film: said before the export with the
+/// measure, once, and nothing said when it lies over all of it.
+#[test]
+fn a_clip_that_starts_late_is_told_before_the_export() {
+    let run_it = |x: f64, w: f64| {
+        let mut d = FakeDesktop::new();
+        d.elements = vec![
+            box_at("AXStaticText", "Clip:logo.png", [x, 440.0, w, 40.0]),
+            box_at("AXStaticText", "Clip:promo.mp4", [183.0, 490.0, 198.0, 60.0]),
+            box_at("AXButton", "Export", [850.0, 40.0, 80.0, 30.0]),
+            box_at("AXWindow", "Garden", [0.0, 0.0, 1000.0, 600.0]),
+        ];
+        let lines: Vec<([f64; 4], String)> = (0..5).map(|i| ([187.0 + 132.0 * i as f64, 400.0, 30.0, 10.0], format!("00:{}0", i))).collect();
+        d.drawn = Some((lines.clone(), lines));
+        let press = || calls(&[("click", json!({"label": "Export", "finishes": true, "film": {"left": 300, "top": 100, "right": 600, "bottom": 300}, "seen": [{"name": "logo.png", "left": 430, "top": 130, "right": 460, "bottom": 180, "own_width": 1, "own_height": 1}]}))]);
+        let (_, ev, _) = run(vec![calls(&[("type_text", json!({"text": "15"}))]), press(), press(), press(), calls(&[("done", json!({"summary": "ok"}))])], Mode::Act, &mut d, nothing);
+        let said: Vec<String> = ev.iter().filter_map(|e| match e { Event::Step { entry } => entry["apart"].as_str().map(str::to_string), _ => None }).collect();
+        (said, d.clicks.len())
+    };
+    let (said, clicks) = run_it(196.2, 184.8);
+    assert!(said.len() == 1 && said[0].contains("“logo.png” starts about 1 s later than the film and ends with it (to lie over all of it, drag its left end from x"), "{said:?}");
+    assert_eq!(clicks, 1, "pressed again as it is: the user's will goes");
+    assert!(run_it(183.0, 198.0).0.is_empty());
+}
+
+/// The end of a clip pulled along the line, with the clip below named as the
+/// aim: it goes to the point given, not to the middle of that clip.
+#[test]
+fn a_pull_along_the_line_ends_at_the_point_given() {
+    let mut d = FakeDesktop::new();
+    d.elements = vec![box_at("AXButton", "logo.png", [200.0, 440.0, 180.0, 40.0]), box_at("AXButton", "promo.mp4", [200.0, 490.0, 200.0, 40.0]), box_at("AXWindow", "Garden", [0.0, 0.0, 1000.0, 600.0])];
+    let (a, b) = (at(378.0, 460.0), at(398.0, 460.0));
+    run(vec![calls(&[("drag", json!({"label": "logo.png", "x": a.0, "y": a.1, "to_label": "promo.mp4", "to_x": b.0, "to_y": b.1}))]), calls(&[("done", json!({"summary": "ok"}))])], Mode::Act, &mut d, nothing);
+    let end = d.drags.last().map(|p| p.1).unwrap();
+    assert!((end.0 - 398).abs() <= 1 && (end.1 - 460).abs() <= 1, "{end:?}");
+}
+
 #[test]
 fn drag_onto_trash_is_held() {
     let mut d = FakeDesktop::new();
@@ -6564,6 +6601,101 @@ fn a_click_that_finishes_a_described_work_waits_for_one_look() {
     assert_eq!((looks(&ev), d.clicks.len() + d.ax_presses.len()), (0, 1));
 }
 
+/// A film between black bands is not exported, however often it is pressed,
+/// until the frame is right or the planner says why the bands belong there.
+#[test]
+fn an_export_waits_while_the_film_stands_in_a_frame_of_another_shape() {
+    let dir = std::env::temp_dir().join(format!("oxidive-frame-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let picture = |name: &str, bands: bool| {
+        let mut i = image::RgbaImage::from_pixel(1000, 600, image::Rgba([38, 38, 38, 255]));
+        for y in 100..500 {
+            for x in 300..700 {
+                let film = (188..412).contains(&y);
+                if film || bands {
+                    i.put_pixel(x, y, image::Rgba(if film { [80, 120, 90, 255] } else { [0, 0, 0, 255] }));
+                }
+            }
+        }
+        let p = dir.join(name);
+        i.save(&p).unwrap();
+        p.to_string_lossy().to_string()
+    };
+    let run_for = |bands: bool, why: Option<&str>, presses: usize| {
+        let mut d = FakeDesktop::new();
+        d.size = (1000, 600);
+        d.shot = Some(picture(if bands { "bands.png" } else { "whole.png" }, bands));
+        d.elements = vec![box_at("AXButton", "Export", [400.0, 540.0, 120.0, 24.0]), box_at("AXWindow", "Garden", [0.0, 0.0, 1000.0, 600.0])];
+        d.window_at = Some([0.0, 0.0, 1000.0, 600.0]);
+        let mut turns = vec![calls(&[("type_text", json!({"text": "15"}))])];
+        for _ in 0..presses {
+            let mut a = json!({"label": "Export", "finishes": true, "seen": [], "film": {"left": 300, "top": 313, "right": 700, "bottom": 687}});
+            if let Some(w) = why {
+                a["bands"] = json!(w);
+            }
+            turns.push(calls(&[("click", a)]));
+        }
+        turns.push(calls(&[("done", json!({"summary": "ok"}))]));
+        let (_, ev, got) = run_cfg(turns, cfg(Mode::Act), &mut d, nothing);
+        (ev.iter().filter(|e| matches!(e, Event::Step { entry } if entry["other_frame"].is_object())).count(), d.clicks.len() + d.ax_presses.len(), format!("{got:?}"))
+    };
+    let (told, pressed, got) = run_for(true, None, 5);
+    assert_eq!((told, pressed), (4, 0), "{got}");
+    assert!(got.contains("the film is 16:9, the frame around it 1:1") && got.contains("do not export"), "{got}");
+    // Said why from the start: measured and told once all the same.
+    let (told, pressed, got) = run_for(true, Some("asked"), 3);
+    assert_eq!((told, pressed), (1, 1), "{got}");
+    let (told, pressed, got) = run_for(false, None, 2);
+    assert_eq!((told, pressed), (0, 1), "{got}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_film_is_chosen_before_the_picture_that_goes_over_it() {
+    let run_for = |task: &str, names: [&str; 2]| {
+        let mut d = FakeDesktop::new();
+        d.elements = vec![box_at("AXTextField", names[0], [100.0, 100.0, 120.0, 24.0]), box_at("AXTextField", names[1], [100.0, 140.0, 120.0, 24.0])];
+        let mut c = cfg(Mode::Act);
+        c.task = task.into();
+        let second = || calls(&[("click", json!({"label": names[1], "modifiers": ["cmd"]}))]);
+        let turns = vec![calls(&[("click", json!({"label": names[0]}))]), second(), second(), calls(&[("done", json!({"summary": "ok"}))])];
+        let (_, _, got) = run_cfg(turns, c, &mut d, nothing);
+        format!("{got:?}").matches("not chosen yet").count()
+    };
+    assert_eq!(run_for("Make a video from these", ["logo.png", "clip.mp4"]), 1);
+    assert_eq!(run_for("Make a video from these", ["clip.mp4", "logo.png"]), 0);
+    assert_eq!(run_for("Move these to the trash folder", ["logo.png", "clip.mp4"]), 0);
+}
+
+/// A task that asks for text is not done with nothing typed: a reply that
+/// fell apart into one tag over and over once ended it as done.
+#[test]
+fn a_typing_task_with_nothing_typed_is_never_done() {
+    let look = || calls(&[("click", json!({"label": "Notes", "x": 500, "y": 500}))]);
+    let desk = || {
+        let mut d = FakeDesktop::new();
+        d.elements = vec![box_at("AXTextArea", "Notes", [0.0, 0.0, 1000.0, 600.0])];
+        d
+    };
+    let mut c = cfg(Mode::Act);
+    c.task = "In the TextEdit window, add a line that says eggs".into();
+    let br = format!("I'll type a blank line, then eggs.{}", "\n\n\n<br>".repeat(299));
+    for script in [
+        vec![look(), Turn::Said(br.clone()), Turn::Said(br.clone()), Turn::Said(br.clone())],
+        vec![look(), Turn::Said("I added the line.".into()), Turn::Said("I added the line.".into())],
+        vec![look(), calls(&[("done", json!({"summary": "Added."}))]), calls(&[("done", json!({"summary": "Added."}))])],
+        vec![look(), calls(&[("done", json!({"summary": br}))]), calls(&[("done", json!({"summary": "Added."}))]), calls(&[("done", json!({"summary": "Added."}))])],
+    ] {
+        let (r, _, got) = run_cfg(script, c.clone(), &mut desk(), nothing);
+        assert_eq!(r.outcome, Outcome::NeedsYou, "{} {got:?}", r.summary);
+        assert!(!r.summary.contains("<br>"), "{}", r.summary);
+    }
+    // Broken once, then typed: done.
+    let script = vec![look(), Turn::Said(br), calls(&[("type_text", json!({"text": "eggs"}))]), calls(&[("done", json!({"summary": "Added."}))])];
+    let (r, _, got) = run_cfg(script, c, &mut desk(), nothing);
+    assert_eq!(r.outcome, Outcome::Done, "{} {got:?}", r.summary);
+}
+
 /// The edges read before an export are measured: a logo wider than high that
 /// is a square by its own picture is cut, and is not exported so.
 #[test]
@@ -6970,6 +7102,60 @@ fn a_long_refusal_is_read_and_told_in_one_sentence() {
     }
 }
 
+/// Somebody who is to be asked has an older request open: the page refuses a
+/// second one. The planner is told that the old one does not count, once.
+#[test]
+fn an_older_request_is_not_the_one_asked_for() {
+    let page = [("Not sent. Omar already has an open request.", 370.0, Some(RED))];
+    let (_, text, _) = sent_form("Send request", "Ask Omar to take the Friday shift", &[], &page, true, vec![says("Omar already has an open request, so nothing new was sent.")]);
+    assert_eq!(text.matches("look for a way to send it again").count(), 1, "{text}");
+    // Told by the summary alone: nothing was pressed or taken.
+    let (_, text, _) = sent_form("Send request", "Ask Omar to take the Friday shift", &[], &[], true, vec![says("Omar already shows a request as waiting, so I did not send it again."), says("Nothing new was sent to Omar.")]);
+    assert_eq!(text.matches("look for a way to send it again").count(), 1, "{text}");
+    // The page took it: no word of it.
+    let (r, text, _) = sent_form("Send request", "Ask Omar to take the Friday shift", &[], &[("The request was sent", 340.0, Some(GREEN))], false, vec![says("Sent to Omar, who already had a request about the stock count.")]);
+    assert!(!text.contains("look for a way to send it again"), "{text}");
+    assert_eq!(r.outcome, Outcome::Done, "{}", r.summary);
+    for t in ["Choose people who haven't already been requested.", "Trang cho thấy yêu cầu gửi anh Bình đã có sẵn.", "Minh đã có một yêu cầu đang chờ.", "She was already invited."] {
+        assert!(super::reask::older(t), "{t}");
+    }
+    for t in ["This name is already taken.", "Your request was sent.", "The lamp was already on.", "Đã gửi yêu cầu cho Minh.", "He has not answered yet."] {
+        assert!(!super::reask::older(t), "{t}");
+    }
+}
+
+/// Refused because of an older request, the planner pressed the same button
+/// at once for another person: held back once, then it is the planner's call.
+#[test]
+fn the_button_refused_for_an_older_request_is_not_pressed_at_once_for_somebody_else() {
+    let page = [("Not sent. Omar already has an open request.", 370.0, Some(RED))];
+    let end = || says("Nothing new was sent.");
+    let send = calls(&[("click", json!({"label": "Send request", "commits": true}))]);
+    let (_, text, pressed) = sent_form("Send request", "Ask Omar to take the Friday shift", &[], &page, true, vec![send, end(), end()]);
+    assert_eq!((text.matches("asks a person the user did not choose").count(), pressed), (1, 1), "{text}");
+}
+
+/// The click before it, in the same reply, closed the menu: the press went to
+/// an empty spot, counted as sent, and was never made again.
+#[test]
+fn a_press_behind_a_click_that_closed_its_menu_is_not_counted_as_sent() {
+    let el = |role: &str, t: &str, y: f64| Element { role: role.into(), name: t.into(), x: 100.0, y, w: 120.0, h: 24.0, ..Default::default() };
+    let at = |label: &str, y: f64| ("click", json!({"label": label, "x": 160.0 / 1512.0 * 1000.0, "y": y / 982.0 * 1000.0}));
+    let run = |first: bool| {
+        let mut d = FakeDesktop::new();
+        d.elements = vec![el("AXStaticText", "Omar, waiting", 200.0), el("AXButton", "Options for Omar", 300.0), el("AXButton", "Requests", 100.0)];
+        let mut calls_ = vec![at("Options for Omar", 312.0), at("Send again", 612.0)];
+        if !first { calls_.remove(0); }
+        let done = || calls(&[("done", json!({"summary": "Nothing was sent."}))]);
+        let (_, _, got) = run_cfg(vec![calls(&calls_), done(), done()], bypass("Remind Omar"), &mut d, nothing);
+        (d.clicks.len() + d.ax_presses.len(), format!("{got:?}"))
+    };
+    let (pressed, got) = run(true);
+    assert_eq!((pressed, got.matches("not clicked, so nothing was sent or pressed").count()), (1, 1), "{got}");
+    // Aimed at on the picture as it is now: decided as before.
+    assert!(!run(false).1.contains("not clicked, so nothing was sent"));
+}
+
 /// A help text or a description that opens after the press speaks of what is
 /// not possible, too: no refusal, and it does not hide a plain yes.
 #[test]
@@ -7026,6 +7212,25 @@ fn awaits(task: &str, want: &str, seconds: u64, base: &[(&str, f64, f64)], stage
 }
 
 const PORTER: &str = "Ask Ida Novak for the ladder and wait for the answer. If she needs it, ask the porter.";
+
+#[test]
+fn a_long_wait_says_to_look_up_the_next_step_meanwhile() {
+    let base = [("Ida Novak", 300.0, 300.0), ("asked", 420.0, 300.0)];
+    let says = |r: &Value| r["note"].as_str().is_some_and(|n| n.contains("look it up first"));
+    // Other words came, or none at all, in a wait for a word.
+    let other = [(800, vec![base[0], ("opened it", 420.0, 300.0)])];
+    assert!(says(&awaits(PORTER, "declined", 20, &base, &other, 2)[1]));
+    assert!(!says(&awaits(PORTER, "declined", 8, &base, &other, 1)[0]), "too short to use");
+    let r = awaits(PORTER, "declined", 10, &base, &[], 2);
+    assert!(says(&r[1]) && r[1]["note"].as_str().unwrap().contains("did not appear in 10 s"), "{r:?}");
+    assert!(r[1]["note"].as_str().unwrap().contains("is a person: find the name"), "{r:?}");
+    // The answer itself: nothing to look up any more.
+    assert!(!says(&awaits(PORTER, "declined", 20, &base, &[(800, vec![base[0], ("declined", 420.0, 300.0)])], 2)[1]));
+    // The first long wait is put off once, where the user said "if".
+    assert!(r[0]["waited_seconds"] == 0 && says(&r[0]), "{r:?}");
+    let plain = awaits("Ask Ida Novak for the ladder and wait for the answer.", "declined", 10, &base, &[(800, vec![base[0], ("declined", 420.0, 300.0)])], 1);
+    assert_eq!(plain[0]["appeared"], "declined", "{plain:?}");
+}
 
 #[test]
 fn a_wait_for_guessed_words_ends_when_the_answer_comes_in_others() {
@@ -7201,5 +7406,100 @@ fn a_word_for_a_surface_in_the_label_lets_no_press_through_unasked() {
             let a = json!({"label": "paper plane icon", "says": says, "commits": true});
             assert_eq!(run(task, area, &[a], "", true).0, pressed, "{area:?} {task}: {says}");
         }
+    }
+}
+
+/// An advert in a window of its own over the app: nothing in it has a name,
+/// and the way out is a red dot of 12 points at (320, 165).
+fn advert(dot: bool) -> FakeDesktop {
+    let mut d = FakeDesktop::new();
+    d.front = "Studio".into();
+    d.elements = vec![box_at("AXWindow", "", [300.0, 150.0, 360.0, 350.0]), box_at("AXWindow", "Studio", [0.0, 0.0, 1000.0, 600.0])];
+    d.static_screen = true;
+    d.tints = vec![([300.0, 150.0, 360.0, 36.0], [48, 48, 48], false), ([300.0, 186.0, 360.0, 314.0], [120, 150, 170], false)];
+    if dot {
+        let red = [236, 106, 94];
+        d.tints.extend([([323.0, 165.0, 6.0, 12.0], red, false), ([320.0, 168.0, 12.0, 6.0], red, false), ([321.0, 166.0, 10.0, 10.0], red, false)]);
+    }
+    d
+}
+
+/// The task forbids to buy: words that make every unread button one that may
+/// order.
+fn past_the_advert(d: &mut FakeDesktop, presses: &[Value]) -> (Vec<(i32, i32)>, usize, Vec<Value>) {
+    let mut script: Vec<Turn> = presses.iter().map(|a| calls(&[("click", a.clone())])).collect();
+    script.push(calls(&[("done", json!({"summary": "ok"}))]));
+    let mut c = cfg(Mode::Act);
+    c.task = "Make a new project. Stop wherever something asks me to buy.".into();
+    c.strict = false;
+    let (_, ev, _) = run_cfg(script, c, d, |e, c| if matches!(e, Event::Hold { .. }) { c.answer_hold(true) });
+    let held = ev.iter().filter(|e| matches!(e, Event::Hold { .. })).count();
+    let done = ev.into_iter().filter_map(|e| if let Event::Step { entry } = e { Some(entry) } else { None }).collect();
+    (d.clicks.clone(), held, done)
+}
+
+fn press_at(label: &str, x: f64, y: f64) -> Value {
+    json!({"label": label, "x": x, "y": y / 0.6})
+}
+
+#[test]
+fn a_press_beside_the_red_dot_that_closes_an_advert_goes_to_the_dot() {
+    let mut d = advert(true);
+    let (clicks, held, steps) = past_the_advert(&mut d, &[press_at("close popup", 336.0, 176.0)]);
+    assert_eq!((clicks, held), (vec![(326, 171)], 0), "{steps:?}");
+}
+
+#[test]
+fn a_close_press_that_hit_nothing_is_made_once_more_and_no_third_time() {
+    let mut d = advert(false);
+    let p = [press_at("close popup", 336.0, 176.0), press_at("close popup", 326.0, 171.0), press_at("close popup", 324.0, 170.0)];
+    let (clicks, _, steps) = past_the_advert(&mut d, &p);
+    assert_eq!(clicks, [(336, 176), (326, 171)], "{steps:?}");
+}
+
+/// A button that may order keeps its guard, whatever the planner calls it.
+#[test]
+fn an_order_button_is_not_pressed_twice_under_the_name_of_a_close_button() {
+    let buy = [450.0, 440.0, 80.0, 20.0];
+    for (label, commits, drawn) in [("Purchase", false, false), ("close popup", true, false), ("close popup", false, true), ("Close account", false, false), ("close and pay", false, false)] {
+        let mut d = advert(true);
+        if drawn {
+            d.drawn = Some((vec![(buy, "Purchase".into())], vec![(buy, "Purchase".into())]));
+        }
+        let mut p = press_at(label, 490.0, 450.0);
+        if commits {
+            p["commits"] = json!(true);
+        }
+        let (clicks, _, steps) = past_the_advert(&mut d, &[p.clone(), p]);
+        assert!(clicks.len() <= 1, "{label} {commits} {drawn}: {clicks:?} {steps:?}");
+    }
+}
+
+#[test]
+fn a_small_window_over_the_app_is_closed_by_its_own_button() {
+    let mut d = advert(false);
+    d.close_button = Some(box_at("AXButton", "close button", [320.0, 165.0, 12.0, 12.0]));
+    let (clicks, held, steps) = past_the_advert(&mut d, &[press_at("close popup", 336.0, 176.0)]);
+    assert_eq!((clicks, held), (vec![(326, 171)], 0), "{steps:?}");
+    // Far from it the aim means something else.
+    let mut d = advert(false);
+    d.close_button = Some(box_at("AXButton", "close button", [320.0, 165.0, 12.0, 12.0]));
+    assert_eq!(past_the_advert(&mut d, &[press_at("close popup", 640.0, 176.0)]).0, [(640, 176)]);
+}
+
+/// Some apps give a button the name it has in the program: the word on it is
+/// only in the picture.
+#[test]
+fn a_close_button_known_by_its_name_in_the_program_is_pressed_from_beside_it() {
+    let dialog = || {
+        let mut d = advert(false);
+        d.elements = vec![box_at("AXStaticText", "ExportDialog", [250.0, 80.0, 500.0, 460.0]), box_at("AXWindow", "Studio", [0.0, 0.0, 1000.0, 600.0])];
+        d
+    };
+    for (name, there) in [("automationcloseBtn", true), ("DialogCloseButton", true), ("saveAndCloseBtn", false), ("closeAccountBtn", false), ("publish_pc_btn", false)] {
+        let mut d = dialog();
+        d.elements.insert(0, box_at("AXButton", name, [640.0, 490.0, 60.0, 28.0]));
+        let (clicks, held, steps) = past_the_advert(&mut d, &[press_at("Close", 690.0, 522.0)]);
+        assert_eq!((clicks, held), (if there { vec![(670, 504)] } else { vec![] }, 0), "{name}: {steps:?}");
     }
 }

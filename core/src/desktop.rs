@@ -539,6 +539,12 @@ pub trait Desktop {
     fn top_window_at(&mut self, _x: f64, _y: f64) -> Option<TopWindow> {
         None
     }
+    /// The close button that macOS gives the window at a point, where that is
+    /// a smaller window over another one of the front app: never the button of
+    /// the app's main window.
+    fn close_button(&mut self, _x: f64, _y: f64) -> Option<Element> {
+        None
+    }
     /// What is selected in the list the keyboard is on: the first few names,
     /// how many, and the folder or window they are in.
     fn selected(&mut self) -> Option<Selected> {

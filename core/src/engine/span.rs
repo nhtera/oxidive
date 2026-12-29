@@ -41,9 +41,14 @@ fn marks_of(t: &str) -> Vec<(f64, bool)> {
 /// at even steps: three of them, or four where one was read with its line, and
 /// more than half of those in the line. Nothing when they do not agree.
 fn scale(lines: &[([f64; 4], String)], down: bool) -> Option<(f64, bool)> {
+    scale_at(lines, down).map(|(per, colon, _)| (per, colon))
+}
+
+/// The same, and where the line of marks stands across the axis.
+fn scale_at(lines: &[([f64; 4], String)], down: bool) -> Option<(f64, bool, f64)> {
     let i = usize::from(down);
     let marks: Vec<(f64, f64, Vec<(f64, bool)>)> = lines.iter().map(|(r, t)| (r[i], r[1 - i], marks_of(t))).filter(|m| !m.2.is_empty()).collect();
-    let mut best: Option<(usize, f64, bool)> = None;
+    let mut best: Option<(usize, f64, bool, f64)> = None;
     for a in &marks {
         let row: Vec<_> = marks.iter().filter(|o| (o.1 - a.1).abs() <= 6.0).collect();
         for b in row.iter().filter(|b| b.0 - a.0 >= 60.0) {
@@ -75,12 +80,12 @@ fn scale(lines: &[([f64; 4], String)], down: bool) -> Option<(f64, bool)> {
                     // The line that lies closest to all of them.
                     let (mx, mv) = (fits.iter().map(|f| f.0).sum::<f64>() / n as f64, fits.iter().map(|f| f.2).sum::<f64>() / n as f64);
                     let (over, under) = fits.iter().fold((0.0, 0.0), |s, f| (s.0 + (f.0 - mx) * (f.2 - mv), s.1 + (f.0 - mx).powi(2)));
-                    best = Some((n, over / under, va.1));
+                    best = Some((n, over / under, va.1, a.1));
                 }
             }
         }
     }
-    best.map(|(_, per, colon)| (per, colon))
+    best.map(|(_, per, colon, at)| (per, colon, at))
 }
 
 /// As fine as a few points can show, not finer: "1:29" for a meeting of an
@@ -96,7 +101,103 @@ fn told(v: f64, per: f64, colon: bool) -> String {
     }
 }
 
+/// The file a control is named by: "logo.png" of "Clip:logo.png".
+fn file_of(name: &str) -> Option<&str> {
+    name.split([':', '|', '/', '\n']).flat_map(|p| [p.trim()]).find(|p| {
+        p.rsplit_once('.').is_some_and(|(stem, ext)| !stem.trim().is_empty() && (2..=4).contains(&ext.len()) && ext.chars().all(|c| c.is_ascii_alphanumeric()) && ext.chars().any(|c| c.is_ascii_alphabetic()))
+    })
+}
+
+/// A clip that does not begin and end with the film it lies over: its name,
+/// how far its start and its end are off, and the four edges along the line.
+#[derive(Debug, PartialEq)]
+struct Apart {
+    name: String,
+    start: f64,
+    end: f64,
+    own: (f64, f64),
+    film: (f64, f64),
+    middle: f64,
+}
+
+/// The clips under a line of marks, by the files they are named by, against
+/// the longest row of them that holds none of those said to lie over the film.
+/// Two points off is a reading, more is a gap.
+fn apart(all: &[Element], marks: f64, over: &[String]) -> Vec<Apart> {
+    let mut clips: Vec<(&Element, &str)> = all.iter().filter(|e| e.y > marks && e.w >= 8.0 && (12.0..=200.0).contains(&e.h)).filter_map(|e| Some((e, file_of(&e.name)?))).collect();
+    // A name drawn inside its own clip is not another clip.
+    let whole = clips.clone();
+    clips.retain(|(e, _)| !whole.iter().any(|(o, _)| !std::ptr::eq(*o, *e) && (o.w * o.h > e.w * e.h + 1.0) && o.x <= e.x + 1.0 && o.y <= e.y + 1.0 && o.x + o.w >= e.x + e.w - 1.0 && o.y + o.h >= e.y + e.h - 1.0));
+    let mut rows: Vec<Vec<(&Element, &str)>> = Vec::new();
+    for c in clips {
+        match rows.iter_mut().find(|r| (r[0].0.center().1 - c.0.center().1).abs() <= 6.0) {
+            Some(r) => r.push(c),
+            None => rows.push(vec![c]),
+        }
+    }
+    let ends = |r: &[(&Element, &str)]| (r.iter().map(|c| c.0.x).fold(f64::MAX, f64::min), r.iter().map(|c| c.0.x + c.0.w).fold(f64::MIN, f64::max));
+    let laid = |r: &[(&Element, &str)]| r.iter().any(|c| over.iter().any(|o| o.trim().eq_ignore_ascii_case(c.1)));
+    // Of two as long, the lower one: things lie over a film above it.
+    let Some(film) = (0..rows.len()).filter(|i| !laid(&rows[*i])).max_by(|a, b| {
+        let (x, y) = (ends(&rows[*a]), ends(&rows[*b]));
+        let (x, y) = (x.1 - x.0, y.1 - y.0);
+        if (x - y).abs() <= 2.0 { rows[*a][0].0.y.total_cmp(&rows[*b][0].0.y) } else { x.total_cmp(&y) }
+    }) else {
+        return Vec::new();
+    };
+    let f = ends(&rows[film]);
+    let rest = rows.iter().enumerate().filter(|(i, r)| *i != film && r.len() == 1).map(|(_, r)| r[0]);
+    rest.filter_map(|(e, name)| {
+        let own = (e.x, e.x + e.w);
+        let (start, end) = (own.0 - f.0, own.1 - f.1);
+        (own.1 > f.0 && own.0 < f.1 && (start.abs() > 2.0 || end.abs() > 2.0)).then(|| Apart { name: name.to_string(), start, end, own, film: f, middle: e.center().1 })
+    })
+    .collect()
+}
+
 impl Run<'_> {
+    /// Before a film is made: which clip over it starts or ends elsewhere than
+    /// the film, by the controls' own edges. By eye a second was passed over.
+    pub(super) fn not_over_all(&mut self, seen: &Value) -> Option<String> {
+        let whole = [0.0, 0.0, self.points.0, self.points.1];
+        let w = self.d.front_window().unwrap_or(whole);
+        let picture = self.last_after.clone()?;
+        let lines = self.d.picture_lines(&picture, w);
+        let (per, colon, at) = scale_at(&lines, false)?;
+        let all = self.d.elements();
+        let over: Vec<String> = seen.as_array().into_iter().flatten().filter_map(|v| v["name"].as_str().map(str::to_string)).collect();
+        let off = apart(&all, at, &over);
+        // A project of many pieces has its own times.
+        if off.is_empty() || off.len() > 3 {
+            return None;
+        }
+        let look = self.look_points();
+        let unit = look.0 / 1000.0;
+        let long = |d: f64| {
+            let v = (d * per).abs();
+            let v = if v < 10.0 { (v * 10.0).round() / 10.0 } else { v.round() };
+            format!("about {v}{}", if colon { " s" } else { " on the scale of the marks" })
+        };
+        let way = |d: f64, what: &str| if d.abs() <= 2.0 { format!("{what} with it") } else { format!("{what} {} {} than the film", long(d), if d > 0.0 { "later" } else { "earlier" }) };
+        // The pull that puts an end where the film's is, a little inside the
+        // clip, where its handle is.
+        let grid = |x: f64| (x / unit * 10.0).round() / 10.0;
+        let pull = |o: &Apart| {
+            let y = (o.middle / look.1 * 10000.0).round() / 10.0;
+            let one = |end: &str, own: f64, film: f64, into: f64| format!("its {end} end from x {} to x {} at y {y}", grid(own + into), grid(film + into));
+            let ends = [(o.start.abs() > 2.0).then(|| one("left", o.own.0, o.film.0, 2.0)), (o.end.abs() > 2.0).then(|| one("right", o.own.1, o.film.1, -2.0))];
+            ends.into_iter().flatten().collect::<Vec<_>>().join(", and ")
+        };
+        let each: Vec<String> = off.iter().map(|o| format!("“{}” {} and {} (to lie over all of it, drag {}, with its own name as label and to_label)", safety::short(&o.name), way(o.start, "starts"), way(o.end, "ends"), pull(o))).collect();
+        let said = each.join("; ");
+        // The same once more: it is meant so.
+        if self.apart_told.contains(&said) || self.apart_told.len() >= 3 {
+            return None;
+        }
+        self.apart_told.push(said.clone());
+        Some(format!("{said}. Measured from the clips on the timeline, more exact than the eye. If the request wants it over the whole film, a small gap is wrong too: do that pull first, look at the result, then press this again. If the request names another time, put it there. Only if it is meant to be so, or the request says nothing about its time, press this again as it is and say in your answer when it starts and ends."))
+    }
+
     /// After a pull of `was` from one point to another: its length and way in
     /// the unit of the marks beside it.
     pub(super) fn span_after(&mut self, was: &Element, from: (f64, f64), to: (f64, f64)) -> Option<String> {
@@ -166,6 +267,33 @@ mod tests {
 
     fn row(texts: &[&str], from: f64, step: f64, down: bool) -> Vec<([f64; 4], String)> {
         texts.iter().enumerate().map(|(i, t)| { let p = from + step * i as f64; (if down { [40.0, p, 30.0, 10.0] } else { [p, 312.0, 30.0, 10.0] }, t.to_string()) }).collect()
+    }
+
+    #[test]
+    fn a_clip_that_starts_late_is_measured() {
+        let clip = |name: &str, x: f64, y: f64, w: f64| Element { role: "AXStaticText".into(), name: name.into(), x, y, w, h: 50.0, ..Default::default() };
+        // As in a real editor: 13.2 points a second, the bin above the marks.
+        let bin = [clip("logo.png", 100.0, 100.0, 60.0), clip("promo.mp4", 30.0, 100.0, 60.0)];
+        let line = |x: f64, w: f64| [bin.to_vec(), vec![clip("Clip:logo.png", x, 607.0, w), clip("Clip:promo.mp4", 183.0, 660.0, 198.0), clip("Main track", 130.0, 655.0, 900.0)]].concat();
+        assert!(apart(&line(183.0, 198.0), 545.0, &[]).is_empty(), "as long as the film");
+        assert!(apart(&line(184.5, 196.5), 545.0, &[]).is_empty(), "a reading off");
+        for secs in [0.3, 0.5, 1.0, 2.0] {
+            let d = 13.2 * secs;
+            let off = apart(&line(183.0 + d, 198.0 - d), 545.0, &[]);
+            assert!(off.len() == 1 && off[0].name == "logo.png" && (off[0].start - d).abs() < 0.01 && off[0].end.abs() < 0.01, "{off:?}");
+        }
+        assert!((apart(&line(183.0, 66.0), 545.0, &[])[0].end + 132.0).abs() < 0.01, "ends early");
+        // A film cut in two is one film; its name drawn in the clip is no clip.
+        let mut two = line(183.0, 198.0);
+        two[3].w = 100.0;
+        two.push(clip("Clip:promo.mp4", 283.0, 660.0, 98.0));
+        two.push(Element { h: 14.0, ..clip("logo.png", 190.0, 610.0, 40.0) });
+        assert!(apart(&two, 545.0, &[]).is_empty(), "{:?}", apart(&two, 545.0, &[]));
+        assert!(apart(&bin, 545.0, &[]).is_empty());
+        // Longer than the film: still not the film, when it is known to lie over it.
+        let off = apart(&line(183.0, 210.0), 545.0, &["Logo.png".into()]);
+        assert!(off.len() == 1 && off[0].name == "logo.png" && off[0].end == 12.0, "{off:?}");
+        assert_eq!((file_of("Clip:a b.mp4"), file_of("Version 1.25"), file_of("Save")), (Some("a b.mp4"), None, None));
     }
 
     #[test]

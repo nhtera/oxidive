@@ -238,16 +238,22 @@ impl Run<'_> {
         }
         result["page_answer"] = json!(match answer {
             Some(Answer::Refused(words)) => {
-                let t = format!("refused: since “{what}” was pressed the page shows “{words}”. That press did not do it: correct what the page names, go another way, or say in the summary that it was refused");
+                let t = format!("refused: since “{what}” was pressed the page shows “{words}”. That press did not do it: correct what the page names, go another way, or say in the summary that it was refused{}", Self::refused_for_older(&words));
+                if super::reask::older(&words) {
+                    self.older_told = true;
+                    self.older_button = Some(what.clone());
+                }
                 self.refusal = Some(Refusal { what, words });
                 t
             }
             Some(Answer::Taken(words)) => {
                 self.refusal = None;
+                self.taken = true;
                 format!("accepted: the page shows “{words}”")
             }
             Some(Answer::Unclear(words)) => {
                 self.refusal = None;
+                self.taken = true;
                 format!("unclear: since “{what}” was pressed the page shows “{words}”. That is its answer so far: go by what those words say")
             }
             None => return,

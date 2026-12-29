@@ -274,6 +274,102 @@ pub fn shape_at(f: &Frame, at: (usize, usize), r: (usize, usize, usize, usize)) 
     (n > 0 && n * 2 <= gw * gh).then_some((r.0 + lo.0 * STEP, r.1 + lo.1 * STEP, (hi.0 - lo.0 + 1) * STEP, (hi.1 - lo.1 + 1) * STEP))
 }
 
+/// The small signs that close a window whose middle lies within `far` pixels
+/// of a point: a cross of 7 to 30 points, alone or on a disc or a box, or the
+/// red dot of a Mac window. Each stands free on one colour: no letter of a
+/// word, no part of a picture. `s`: pixels to a point. All in pixels.
+pub fn close_signs(f: &Frame, at: (usize, usize), far: usize, s: f64) -> Vec<(usize, usize, usize, usize)> {
+    let px = |v: f64| (v * s).round() as usize;
+    let edge = far + px(20.0);
+    let (x0, y0) = (at.0.saturating_sub(edge), at.1.saturating_sub(edge));
+    let (w, h) = ((at.0 + edge).min(f.w).saturating_sub(x0), (at.1 + edge).min(f.h).saturating_sub(y0));
+    if w == 0 || h == 0 {
+        return Vec::new();
+    }
+    let rgb = |x: usize, y: usize| {
+        let i = ((y0 + y) * f.w + x0 + x) * 4;
+        let c = [f.data[i] as i32, f.data[i + 1] as i32, f.data[i + 2] as i32];
+        if f.bgra { [c[2], c[1], c[0]] } else { c }
+    };
+    let far_off = |a: [i32; 3], b: [i32; 3], by: i32| (0..3).map(|k| (a[k] - b[k]).abs()).sum::<i32>() > by;
+    let off = |a: [i32; 3], b: [i32; 3]| far_off(a, b, 60);
+    // A compressed picture has a faint halo around what is drawn.
+    let drawn = |a: [i32; 3], b: [i32; 3]| far_off(a, b, 100);
+    let mut count = std::collections::HashMap::new();
+    for (x, y) in (0..h).step_by(2).flat_map(|y| (0..w).step_by(2).map(move |x| (x, y))) {
+        let e = count.entry(rgb(x, y).map(|v| v / 8)).or_insert((0, rgb(x, y)));
+        e.0 += 1;
+    }
+    let mut grounds: Vec<(i32, [i32; 3])> = count.into_values().collect();
+    grounds.sort_by(|a, b| b.cmp(a));
+    let mut out: Vec<(usize, usize, usize, usize)> = Vec::new();
+    for (_, ground) in grounds.into_iter().take(4) {
+        let mut seen: Vec<bool> = (0..w * h).map(|i| !drawn(rgb(i % w, i / w), ground)).collect();
+        for i in 0..w * h {
+            if seen[i] {
+                continue;
+            }
+            seen[i] = true;
+            let (mut todo, mut lo, mut hi) = (vec![i], (w, h), (0, 0));
+            while let Some(p) = todo.pop() {
+                let (x, y) = (p % w, p / w);
+                (lo, hi) = ((lo.0.min(x), lo.1.min(y)), (hi.0.max(x), hi.1.max(y)));
+                for (nx, ny) in (y.saturating_sub(1)..(y + 2).min(h)).flat_map(|b| (x.saturating_sub(1)..(x + 2).min(w)).map(move |a| (a, b))) {
+                    if !std::mem::replace(&mut seen[ny * w + nx], true) {
+                        todo.push(ny * w + nx);
+                    }
+                }
+            }
+            let (bw, bh) = (hi.0 - lo.0 + 1, hi.1 - lo.1 + 1);
+            if bw < px(7.0) || bh < px(7.0) || bw > px(30.0) || bh > px(30.0) || bw * 4 > bh * 5 || bh * 4 > bw * 5 {
+                continue;
+            }
+            // Free on every side, on the one colour.
+            let m = px(3.0);
+            if lo.0 < m || lo.1 < m || hi.0 + m >= w || hi.1 + m >= h {
+                continue;
+            }
+            let ring = (lo.0 - m..=hi.0 + m).flat_map(|x| [(x, lo.1 - m), (x, hi.1 + m)]).chain((lo.1 - m..=hi.1 + m).flat_map(|y| [(lo.0 - m, y), (hi.0 + m, y)]));
+            if ring.into_iter().any(|(x, y)| drawn(rgb(x, y), ground)) {
+                continue;
+            }
+            let b = (x0 + lo.0, y0 + lo.1, bw, bh);
+            let mid = (b.0 + bw / 2, b.1 + bh / 2);
+            let gone = (mid.0.abs_diff(at.0).pow(2) + mid.1.abs_diff(at.1).pow(2)) as f64;
+            let at_part = |u: f64, v: f64| rgb(lo.0 + ((bw - 1) as f64 * u).round() as usize, lo.1 + ((bh - 1) as f64 * v).round() as usize);
+            if gone.sqrt() <= far as f64 && !out.iter().any(|o| (o.0 + o.2 / 2).abs_diff(mid.0) < px(4.0) && (o.1 + o.3 / 2).abs_diff(mid.1) < px(4.0)) && (cross(&at_part, ground, &off) || mac_dot(&at_part, ground, &drawn)) {
+                out.push(b);
+            }
+        }
+    }
+    out
+}
+
+/// Whether two strokes cross in a small shape and nothing else is drawn on
+/// it. `at`: the colour at a place in it, from 0 to 1 each way.
+fn cross(at: &dyn Fn(f64, f64) -> [i32; 3], ground: [i32; 3], off: &dyn Fn([i32; 3], [i32; 3]) -> bool) -> bool {
+    // Alone it fills its box, on a disc or in a frame about half of it.
+    [0.0, 0.1, 0.18, 0.25, 0.32].iter().any(|inset| {
+        let p = |t: f64| inset + t * (1.0 - 2.0 * inset);
+        let ink = at(0.5, 0.5);
+        // What it is drawn on: the same at all four sides.
+        let sides = [(0.5, 0.14), (0.5, 0.86), (0.14, 0.5), (0.86, 0.5)].map(|(u, v)| at(p(u), p(v)));
+        let on = sides[0];
+        if !off(ink, on) || sides.iter().any(|c| off(*c, on)) || (*inset == 0.0 && off(on, ground)) {
+            return false;
+        }
+        [0.14, 0.26, 0.38, 0.62, 0.74, 0.86].iter().all(|t| off(at(p(*t), p(*t)), on) && off(at(p(*t), p(1.0 - t)), on))
+    })
+}
+
+/// Whether a small shape is a round red dot, with or without the sign that
+/// macOS shows on it under the pointer.
+fn mac_dot(at: &dyn Fn(f64, f64) -> [i32; 3], ground: [i32; 3], off: &dyn Fn([i32; 3], [i32; 3]) -> bool) -> bool {
+    let red = |c: [i32; 3]| c[0] >= 200 && c[1] <= 130 && c[2] <= 130;
+    let round = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)].iter().all(|(u, v)| !off(at(*u, *v), ground));
+    round && [(0.5, 0.12), (0.5, 0.88), (0.12, 0.5), (0.88, 0.5), (0.22, 0.22), (0.78, 0.22), (0.22, 0.78), (0.78, 0.78)].iter().all(|(u, v)| red(at(*u, *v)))
+}
+
 /// The box drawn around a short text, by its edges: from the text on, each way,
 /// up to where the colour behind it ends, however thin that line is. All in
 /// pixels (x, y, w, h). `None` where no edge comes within `far`.
@@ -443,6 +539,39 @@ mod tests {
 
     fn frame(w: usize, h: usize, v: u8) -> Frame {
         Frame { w, h, data: vec![v; w * h * 4], bgra: true }
+    }
+
+    /// A picture at two pixels to a point: a grey ground, and `paint` over it.
+    fn drawn(paint: impl Fn(f64, f64) -> Option<[u8; 3]>) -> Frame {
+        let mut f = Frame { w: 400, h: 400, data: vec![255; 400 * 400 * 4], bgra: false };
+        for i in 0..400 * 400 {
+            let c = paint((i % 400) as f64 / 2.0, (i / 400) as f64 / 2.0).unwrap_or([48, 48, 48]);
+            f.data[i * 4..i * 4 + 3].copy_from_slice(&c);
+        }
+        f
+    }
+
+    #[test]
+    fn a_sign_that_closes_a_window_is_found_and_other_small_things_are_not() {
+        let (cx, cy) = (100.0, 100.0);
+        let find = |f: &Frame| close_signs(f, (220, 210), 56, 2.0).into_iter().map(|b| ((b.0 + b.2 / 2).abs_diff(200) <= 2 && (b.1 + b.3 / 2).abs_diff(200) <= 2) as u8).collect::<Vec<_>>();
+        let x = move |x: f64, y: f64, r: f64, t: f64| { let (a, b) = (x - cx, y - cy); a.abs() <= r && b.abs() <= r && ((a - b).abs() <= t || (a + b).abs() <= t) };
+        let disc = move |x: f64, y: f64, r: f64| (x - cx).hypot(y - cy) <= r;
+        let (red, white) = ([236, 106, 94], [240, 240, 240]);
+        assert_eq!(find(&drawn(|a, b| disc(a, b, 6.0).then_some(red))), [1], "a red dot");
+        assert_eq!(find(&drawn(|a, b| if x(a, b, 3.0, 0.8) { Some([140, 30, 20]) } else { disc(a, b, 6.0).then_some(red) })), [1], "a red dot with its cross");
+        assert_eq!(find(&drawn(|a, b| x(a, b, 5.0, 1.2).then_some(white))), [1], "a cross");
+        assert_eq!(find(&drawn(|a, b| if x(a, b, 5.0, 1.2) { Some(white) } else { disc(a, b, 12.0).then_some([110, 110, 110]) })), [1], "a cross on a disc");
+        let none = |what: &str, f: &Frame| assert_eq!(find(f), [0u8; 0], "{what}");
+        none("nothing", &drawn(|_, _| None));
+        none("a plus", &drawn(|a, b| ((a - cx).abs() <= 1.2 && (b - cy).abs() <= 6.0 || (b - cy).abs() <= 1.2 && (a - cx).abs() <= 6.0).then_some(white)));
+        none("a green dot", &drawn(|a, b| disc(a, b, 6.0).then_some([97, 197, 84])));
+        none("a red square", &drawn(|a, b| ((a - cx).abs() <= 6.0 && (b - cy).abs() <= 6.0).then_some(red)));
+        none("a ring", &drawn(|a, b| (disc(a, b, 7.0) && !disc(a, b, 5.0)).then_some(white)));
+        none("a button", &drawn(|a, b| ((a - cx).abs() <= 40.0 && (b - cy).abs() <= 12.0).then_some(red)));
+        none("a letter among others", &drawn(|a, b| (x(a, b, 5.0, 1.2) || x(a - 11.5, b, 5.0, 1.2)).then_some(white)));
+        // Two of them: nobody can say which.
+        assert_eq!(find(&drawn(|a, b| (x(a, b, 5.0, 1.2) || x(a - 24.0, b, 5.0, 1.2)).then_some(white))).len(), 2);
     }
 
     #[test]

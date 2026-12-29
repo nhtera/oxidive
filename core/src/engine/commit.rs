@@ -227,7 +227,7 @@ fn page_lines(els: &[Element]) -> Vec<again::Line> {
 
 /// Tools that change nothing on the screen: what shows after them is still
 /// the answer to the press before.
-fn only_looks(tool: &str) -> bool {
+pub(super) fn only_looks(tool: &str) -> bool {
     matches!(tool, "wait" | "read_text" | "zoom" | "done" | "ask_user")
 }
 
@@ -955,6 +955,66 @@ impl Run<'_> {
             return true;
         }
         self.sign_at(x, y)
+    }
+
+    /// A press that sends, pays or deletes, planned behind another action in
+    /// the same reply, at a spot where nothing is by then: no control of that
+    /// name in a window that names its controls, no words in the picture,
+    /// nothing drawn like a button. The click before it had closed its menu. Pressed anyway it did
+    /// nothing, but counted as sent, and was never tried again. Said once for
+    /// each name; the next one is decided on a new picture.
+    pub(super) fn nothing_there(&mut self, label: &str, how: &str, (x, y): (f64, f64)) -> Option<Value> {
+        if !self.queued || how != crate::target::BY_NOTHING || self.gone.iter().any(|l| l == label) || self.d.drawn_at(x, y) || self.looks_a_button(label, x, y) || !self.button_words(x, y).is_empty() {
+            return None;
+        }
+        self.gone.push(label.into());
+        Some(json!({"ok": false, "error": format!("not clicked, so nothing was sent or pressed: there is no “{}” in the window now, and nothing at that place. What it was in, such as a menu, may have closed. Look at the new picture, open it again if needed, then click it", crate::safety::short(label))}))
+    }
+
+    /// Where a press that only closes a window over the app goes: the button
+    /// macOS gives that window, else the one sign near the aim that closes a
+    /// window. `None`: neither is there, or two signs are.
+    pub(super) fn close_sign(&mut self, aim: (f64, f64)) -> Option<Resolved> {
+        if let Some(e) = self.d.close_button(aim.0, aim.1).filter(|e| crate::target::gap(e, aim) <= crate::target::CLOSE_NEAR) {
+            let (x, y) = e.center();
+            return Some(Resolved::Click { x, y, what: e.describe(), how: "the window's own close button", verified: true, el: Some(e) });
+        }
+        // A button that shows "Close" and has another name in the program.
+        let mut there = self.d.elements_near(aim.0, aim.1);
+        if there.is_empty() {
+            there = self.d.elements();
+        }
+        there.retain(|e| e.role == "AXButton" && e.w > 0.0 && e.h > 0.0 && e.w * e.h < 40_000.0 && crate::target::gap(e, aim) <= crate::target::CLOSE_NEAR && again::closes_in_the_program(&e.name));
+        there.dedup_by(|a, b| a.center() == b.center());
+        if let [e] = there.as_slice() {
+            let (x, y) = e.center();
+            return Some(Resolved::Click { x, y, what: e.describe(), how: "the close button beside the aim, by its name in the program", verified: true, el: Some(e.clone()) });
+        }
+        let f = self.d.grab().ok()?;
+        let p = |v: f64| (v.max(0.0) * self.scale).round() as usize;
+        let signs = vision::close_signs(&f, (p(aim.0), p(aim.1)), p(crate::target::CLOSE_NEAR), self.scale);
+        let [b] = signs.as_slice() else { return None };
+        let mid = |at: usize, long: usize| (at as f64 + long as f64 / 2.0) / self.scale;
+        Some(Resolved::Click { x: mid(b.0, b.2), y: mid(b.1, b.3), what: "a close sign".into(), how: crate::target::BY_SIGN, verified: false, el: None })
+    }
+
+    /// Whether a press is one that closes a window and nothing else: by its
+    /// label, and nothing written at the spot says otherwise.
+    pub(super) fn only_closes(&mut self, label: &str, a: &Value, (x, y): (f64, f64)) -> bool {
+        let harm = |w: &str| super::may_harm(w) || crate::pay::costs(w) || crate::pay::books(w) || agrees(w);
+        if !again::closes_a_window(label) || a["commits"] == json!(true) || a["says"].as_str().is_some_and(|s| harm(&safety::plain_verbs(s))) {
+            return false;
+        }
+        let read = self.button_words(x, y);
+        !harm(&read) && !self.d.element_at(x, y).is_some_and(|e| e.w * e.h < 40_000.0 && harm(&e.name))
+    }
+
+    /// Whether the picture around a press that closes a window is as it was.
+    pub(super) fn still_there(&mut self, before: &vision::Frame, (x, y): (f64, f64)) -> bool {
+        let p = |v: f64| (v.max(0.0) * self.scale).round() as usize;
+        let Ok(now) = self.d.grab() else { return false };
+        let (l, t) = (p(x - 60.0), p(y - 60.0));
+        vision::changed_in(before, &now, (l, t, p(x + 60.0).min(before.w).saturating_sub(l), p(y + 60.0).min(before.h).saturating_sub(t))) < 0.1
     }
 
     /// What a press may do at a spot of a large area, where only the picture

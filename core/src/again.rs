@@ -554,6 +554,37 @@ pub fn puts_away(name: &str) -> bool {
     matches!(w.first().map(String::as_str), Some("close" | "cancel" | "back" | "dong" | "huy")) && !any(&w, &["pay", "buy", "send", "delete", "submit", "dong y", "thanh toan"])
 }
 
+/// Words for the button that closes a window lying over the app, and nothing
+/// else: "close popup", "dismiss the advert", "đóng quảng cáo", "red X". Not
+/// what closes a thing of the user's ("Close account", "Close project").
+pub fn closes_a_window(label: &str) -> bool {
+    const CLOSING: [&str; 6] = ["close", "closes", "dismiss", "dong", "tat", "x"];
+    const OVER: [&str; 47] = [
+        "the", "this", "a", "of", "button", "icon", "sign", "mark", "red", "dot", "circle", "small", "corner", "top", "left", "right", "popup", "pop", "up", "window", "dialog", "box", "ad", "ads", "advert", "advertisement", "promo",
+        "promotion", "banner", "sheet", "modal", "overlay", "tip", "nut", "cua", "so", "hop", "thoai", "quang", "cao", "thong", "bao", "bang", "nay", "do", "dau", "goc",
+    ];
+    let l = label.trim().to_lowercase();
+    if matches!(l.as_str(), "×" | "✕" | "✖" | "╳") {
+        return true;
+    }
+    let w = words(label);
+    // "đồng" folds to the same letters as "đóng".
+    !l.contains("đồng") && w.len() <= 8 && w.iter().any(|w| CLOSING.contains(&w.as_str())) && w.iter().all(|w| CLOSING.contains(&w.as_str()) || OVER.contains(&w.as_str()))
+}
+
+/// Whether a button's name is the one it has in the program, not the one it
+/// shows, and says that it closes: "automationcloseBtn", "DialogCloseButton".
+pub fn closes_in_the_program(name: &str) -> bool {
+    let n = name.trim().to_lowercase();
+    if n.is_empty() || n.contains(char::is_whitespace) {
+        return false;
+    }
+    let n = n.trim_end_matches(|c: char| !c.is_alphanumeric());
+    let n = ["button", "btn"].iter().find_map(|e| n.strip_suffix(e)).unwrap_or(n).trim_end_matches(['_', '-', '.']);
+    let more = ["save", "account", "order", "pay", "buy", "delete", "discard", "send", "submit", "project", "file", "app", "all", "quit", "session", "not"];
+    n.strip_suffix("close").is_some_and(|before| !more.iter().any(|w| before.contains(w)))
+}
+
 /// One button under two readings. The amount on it may change meanwhile.
 pub fn same_name(a: &str, b: &str) -> bool {
     let [a, b] = [a, b].map(|t| words(&shown_name(t).chars().filter(|c| !c.is_ascii_digit()).collect::<String>()));
@@ -563,6 +594,22 @@ pub fn same_name(a: &str, b: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn words_that_close_a_window_and_nothing_of_the_users() {
+        for t in ["close popup", "Close", "Close button", "close the ad", "Dismiss", "x", "×", "red close button top left", "Đóng", "đóng quảng cáo", "nút đóng cửa sổ này", "tắt quảng cáo"] {
+            assert!(closes_a_window(t), "{t}");
+        }
+        for t in ["", "Close account", "Close project", "Close order", "Close without saving", "close and pay", "Purchase", "Đồng ý", "đồng", "popup", "OK", "Close CapCut", "Cancel", "Close all", "Discard", "đóng tiền", "Close deal"] {
+            assert!(!closes_a_window(t), "{t}");
+        }
+        for t in ["automationcloseBtn", "DialogCloseButton", "close_btn", "btn-close", "close"] {
+            assert!(closes_in_the_program(t), "{t}");
+        }
+        for t in ["", "saveAndCloseBtn", "closeAccountBtn", "projectClose", "Close window", "ExportOkBtn", "closed", "disclosure", "appCloseBtn"] {
+            assert!(!closes_in_the_program(t), "{t}");
+        }
+    }
 
     #[test]
     fn a_page_says_plainly_that_it_failed_or_went_through() {

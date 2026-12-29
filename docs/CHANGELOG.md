@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.12.44, 2026-12-29
+
+- A window that lies over the app, such as an advert, is closed by its own close button, also when the button is only a small sign or has no readable name. A press that hits nothing is made once more, not again and again. Buttons that may order, pay, send, delete, discard or save keep their question.
+- In a video editor, the export window is found when a helper of the app shows it. Before, Oxidive could look at the wrong window there.
+- Before an export of a film it made, Oxidive measures the preview. If the film stands between black bands because the frame took the shape of a picture, it sets the frame right first. A clip or a title that starts later or ends earlier than the film is measured too, and moved before the export.
+- A pull along a line, such as a timeline, ends at the point that was given, not at the middle of the thing it was named after.
+- An older request that is still open on a page is not taken for the one you ask about now.
+- While it waits for an answer, Oxidive looks up the next step, so that it is ready when the answer comes. When you name somebody by their duty, it looks up who that is and asks that person, not a group with a similar name.
+- Fixed: a task that asks for a text could be called done with nothing written. It is now sent back once, and then ends as not done.
+- Known limit: Oxidive can still say wrongly that black bands belong to your film. An export started with a keyboard shortcut passes by the look before the export. Look at the film before you use it.
+- Known limit: on a page whose buttons cannot be read, a task can still stop at a plain "Next" and leave it to you.
+- Known limit: the other limits listed under 0.12.43 and 0.12.41 still stand.
+- Tested on hidden local pages with Claude: a window lying over the page was closed in 78 of 78 runs with the final build, with fewer missed presses than before, and nothing was bought. A film in a square frame came out right in 48 of 48 runs, against 32 of 40 before. 75 of 77 everyday pages ended as they should.
+- Tested on the real screen of a Mac with Claude, once each unless said otherwise: in CapCut three of three videos came out as asked, with captions, music and a faint logo. 19 of 19 pages that only draw their buttons, five of five pages that take money, with no second order, six of six timeline and calendar tasks and three of three pages with picture buttons were right. On five pages whose last button shows only a sign, it was left to the user each time. Of seven everyday tasks five were right; sending and deleting stopped at a plain "Next" and left it to the user. No advert came up in these runs, so closing one has not been seen on a real screen.
+
 ## 0.12.43, 2026-12-28
 
 - Before an export of something Oxidive made, it now measures whether a logo or a title laid over the film is cut off at the film's edge, and moves it in first. It also looks whether the frame still has the shape of your film, so that a wide film does not come out square with black bands.

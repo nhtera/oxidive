@@ -106,6 +106,8 @@ pub fn field_words(label: &str) -> bool {
 
 /// How a click was placed on a page that names nothing on it, though the
 /// label asked for something by name.
+/// Nothing at the aim, and nothing in the window, has the label's name.
+pub const BY_NOTHING: &str = "aim only, could not be confirmed";
 pub const BY_PICTURE: &str = "aim only, the page names none of its controls";
 
 /// How a click was placed by words that the picture shows at the aim and no
@@ -118,6 +120,21 @@ pub const BY_NUMBER: &str = "a number is drawn there, read from the picture";
 /// How a click was kept: the label is in other words than the control at the
 /// aim, and only a text elsewhere has a part of it.
 pub const BY_AIM: &str = "the control at the aim (named in other words)";
+
+/// The same for a small sign that closes a window: a cross, or the red dot of
+/// a Mac window.
+pub const BY_SIGN: &str = "the close sign drawn beside the aim";
+
+/// How far (points) a sign that closes a window may lie from the aim.
+pub const CLOSE_NEAR: f64 = 28.0;
+
+/// Which of an app's windows, the front one first, is a smaller one that lies
+/// at a point over a larger window of the app.
+pub fn window_over(windows: &[[f64; 4]], (x, y): (f64, f64)) -> Option<usize> {
+    let i = windows.iter().position(|w| x >= w[0] && y >= w[1] && x <= w[0] + w[2] && y <= w[1] + w[3])?;
+    let size = |w: &[f64; 4]| w[2] * w[3];
+    windows[i + 1..].iter().any(|w| size(w) > size(&windows[i]) * 1.5).then_some(i)
+}
 
 /// The web page in view.
 pub fn web_page(all: &[Element]) -> Option<&Element> {
@@ -293,7 +310,7 @@ pub fn resolve(label: &str, aim: (f64, f64), under: Option<&Element>, all: &[Ele
         Some(u) if !norm(&u.name).is_empty() && !norm(label).is_empty() => Resolved::Refuse { there: u.describe() },
         // The hit test names nothing yet, on a page that names nothing.
         _ if silent_page(all) && web_page(all).is_some_and(|p| gap(p, aim) <= 0.0) => Resolved::Click { x: aim.0, y: aim.1, what: "unknown".into(), how: BY_PICTURE, verified: false, el: None },
-        _ => Resolved::Click { x: aim.0, y: aim.1, what: "unknown".into(), how: "aim only, could not be confirmed", verified: false, el: None },
+        _ => Resolved::Click { x: aim.0, y: aim.1, what: "unknown".into(), how: BY_NOTHING, verified: false, el: None },
     }
 }
 
@@ -314,6 +331,27 @@ mod tests {
         Element { role: "AXTextField".into(), name: name.into(), x, y, w, h, ..Default::default() }
     }
     const LONG: &str = "Click a piece, then its square. Or type a move (e2e4, Nf3, O-O) and press Enter:";
+
+    #[test]
+    fn only_a_smaller_window_over_another_is_one_to_close() {
+        let (big, small) = ([0.0, 30.0, 1500.0, 900.0], [500.0, 270.0, 360.0, 400.0]);
+        assert_eq!(window_over(&[small, big], (510.0, 280.0)), Some(0));
+        assert_eq!(window_over(&[small, big], (20.0, 40.0)), None, "the app's own window");
+        assert_eq!(window_over(&[small], (510.0, 280.0)), None, "the only window");
+        assert_eq!(window_over(&[big, small], (510.0, 280.0)), None);
+        assert_eq!(window_over(&[[0.0, 30.0, 1400.0, 900.0], big], (20.0, 40.0)), None, "two documents");
+    }
+
+    #[test]
+    fn the_whole_dialog_under_a_control_does_not_cover_it_and_what_lies_on_it_does() {
+        let of = |role: &str, name: &str, r: [f64; 4]| Element { role: role.into(), name: name.into(), x: r[0], y: r[1], w: r[2], h: r[3], ..Default::default() };
+        let path = of("AXStaticText", "PathInput", [860.0, 242.0, 210.0, 24.0]);
+        // The hit test names the dialog the field is drawn in.
+        assert!(hit_matches(&of("AXStaticText", "ExportDialog", [396.0, 116.0, 720.0, 662.0]), &path));
+        for (role, name) in [("AXButton", "Replace"), ("AXPopUpButton", "Format"), ("AXMenuItem", "Copy"), ("AXSheet", "Save"), ("AXTextField", "Name")] {
+            assert!(!hit_matches(&of(role, name, [700.0, 200.0, 400.0, 200.0]), &path), "{role}");
+        }
+    }
 
     #[test]
     fn a_field_named_in_other_words_under_the_aim_is_clicked() {
