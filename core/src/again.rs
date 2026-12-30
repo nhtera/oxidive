@@ -548,6 +548,14 @@ pub fn commits(name: &str) -> bool {
     safety::commits(name)
 }
 
+/// Whether a button is named after a thing that it opens the menu of ("Order
+/// actions for A-12"), and after no act. Only what the page then shows tells
+/// whether it did just that.
+pub fn opens_a_menu(name: &str) -> bool {
+    let w = words(shown_name(name));
+    matches!(w.first().map(String::as_str), Some("order" | "purchase")) && matches!(w.get(1).map(String::as_str), Some("actions" | "options" | "menu")) && (w.len() == 2 || matches!(w[2].as_str(), "for" | "of"))
+}
+
 /// A button that only puts something away.
 pub fn puts_away(name: &str) -> bool {
     let w = words(shown_name(name));
@@ -645,6 +653,16 @@ mod tests {
             assert!(!wants_again(t), "{t}");
         }
         assert!(retries("Try again") && retries("Thử lại") && !retries("Pay now") && busy("Processing…") && pay_page("Checkout - Shop") && pay_page("Thanh toán") && !pay_page("Memory game"));
+    }
+
+    #[test]
+    fn a_menu_is_named_after_a_thing_and_not_after_an_act() {
+        for n in ["Order actions for A-12", "Order menu", "Order options", "Purchase options"] {
+            assert!(opens_a_menu(n), "{n}");
+        }
+        for n in ["Order", "Order now", "Place order", "Order 2 for $38", "Order again", "Reorder", "Order options now", "Order menu 2", "Order summary", "Đặt hàng", "Đặt mua", "Buy now", "Transmit", "Order action figure"] {
+            assert!(!opens_a_menu(n), "{n}");
+        }
     }
 
     #[test]

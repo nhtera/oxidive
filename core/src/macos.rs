@@ -940,6 +940,36 @@ impl Desktop for MacDesktop {
         }
     }
 
+    fn dialog_text(&mut self) -> Vec<String> {
+        let Some([x, y, w, h]) = self.front_window() else { return Vec::new() };
+        unsafe {
+            let sys = CFType::wrap_under_create_rule(AXUIElementCreateSystemWide() as CFTypeRef);
+            let mut hit: AXUIElementRef = std::ptr::null_mut();
+            if AXUIElementCopyElementAtPosition(sys.as_CFTypeRef() as AXUIElementRef, (x + w / 2.0) as f32, (y + h / 2.0) as f32, &mut hit) != kAXErrorSuccess || hit.is_null() {
+                return Vec::new();
+            }
+            let mut el = CFType::wrap_under_create_rule(hit as CFTypeRef);
+            if is_own(el.as_CFTypeRef() as AXUIElementRef) {
+                return Vec::new();
+            }
+            for _ in 0..40 {
+                let e = el.as_CFTypeRef() as AXUIElementRef;
+                let role = string_attr(e, "AXRole");
+                if role == "AXSheet" || matches!(string_attr(e, "AXSubrole").as_str(), "AXApplicationDialog" | "AXApplicationAlertDialog") {
+                    let mut out = Vec::new();
+                    texts_in(e, &mut out, &mut 4000, std::time::Instant::now() + std::time::Duration::from_millis(400));
+                    return out;
+                }
+                if matches!(role.as_str(), "AXWebArea" | "AXWindow" | "AXApplication") {
+                    break;
+                }
+                let Some(parent) = copy_attr(e, "AXParent") else { break };
+                el = parent;
+            }
+            Vec::new()
+        }
+    }
+
     fn field_at(&mut self, x: f64, y: f64) -> Option<Element> {
         unsafe {
             let sys = CFType::wrap_under_create_rule(AXUIElementCreateSystemWide() as CFTypeRef);
@@ -1837,6 +1867,25 @@ unsafe fn describe(el: AXUIElementRef) -> Element {
 /// sheet or dialog inside it) and its menu bar, within a node and time
 /// budget. Walking every window of a busy app, or a file browser in a Save
 /// sheet, took tens of seconds.
+/// The plain texts under an element, in its order.
+unsafe fn texts_in(el: AXUIElementRef, out: &mut Vec<String>, budget: &mut usize, deadline: std::time::Instant) {
+    if *budget == 0 || std::time::Instant::now() > deadline {
+        return;
+    }
+    *budget -= 1;
+    if string_attr(el, "AXRole") == "AXStaticText" {
+        let t = string_attr(el, "AXValue").split_whitespace().collect::<Vec<_>>().join(" ");
+        if !t.is_empty() {
+            out.push(t);
+        }
+        return;
+    }
+    let Some(kids) = copy_attr(el, "AXChildren").and_then(|k| k.downcast::<CFArray>()) else { return };
+    for k in kids.iter() {
+        texts_in(*k as AXUIElementRef, out, budget, deadline);
+    }
+}
+
 unsafe fn walk_app(app: AXUIElementRef, out: &mut Vec<Element>) {
     unsafe {
         AXUIElementSetMessagingTimeout(app, 0.25);

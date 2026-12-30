@@ -56,6 +56,8 @@ pub struct Deck {
 }
 
 pub struct FakeDesktop {
+    /// The texts of an open dialog, the ones scrolled away too.
+    pub dialog: Vec<String>,
     /// The lines in the picture, until the screen first changes and after it.
     pub drawn: Option<(Vec<([f64; 4], String)>, Vec<([f64; 4], String)>)>,
     /// The lines after the second change.
@@ -119,12 +121,14 @@ pub struct FakeDesktop {
     /// Small spots of the picture that change: where, and after every action
     /// (None) or by themselves, every so many ms (a clock, a spinner).
     pub dabs: Vec<([f64; 4], Option<u64>)>,
+    /// A figure that walks right by itself: where it began, and points a second.
+    pub walker: Option<([f64; 4], f64)>,
     /// Colours the page draws: where, which, and from the first press on only.
     pub tints: Vec<([f64; 4], [u8; 3], bool)>,
     /// The close button of a small window over the app.
     pub close_button: Option<Element>,
     acts: usize,
-    born: std::time::Instant,
+    pub born: std::time::Instant,
     pub size: (usize, usize),
     /// Pixels per point of the pretend screen's pictures (2: Retina).
     pub pixels: usize,
@@ -138,7 +142,7 @@ pub struct FakeDesktop {
     /// How the page answers a click: after this long, with these controls
     /// (None: only the picture changes).
     pub answer: Option<(std::time::Duration, Option<Vec<Element>>)>,
-    clicked_at: Option<std::time::Instant>,
+    pub clicked_at: Option<std::time::Instant>,
     /// Another tab: its title and controls. Ctrl+Tab changes to it and back.
     pub tab: Option<(String, Vec<Element>)>,
     pub front: String,
@@ -162,8 +166,11 @@ pub struct FakeDesktop {
     pub quit: Vec<String>,
     /// Actions change nothing on screen (to test the stuck detector).
     pub static_screen: bool,
+    pub own_pointer: bool,
     /// Every look finds another picture.
     pub moves_between_looks: bool,
+    /// Its pictures take turns: every other one a shade lighter.
+    pub takes_turns: bool,
     /// How long the words of a picture take to read.
     pub reading_takes: std::time::Duration,
     /// Every action is answered, and a moment later the screen is the one
@@ -232,6 +239,12 @@ pub struct Form {
     pub keeps_focus: bool,
     /// The app does not give up the focus for a click on a field.
     pub stubborn: bool,
+    /// The page draws its list itself: the items are plain texts under it,
+    /// each listed once, and a second press on the list closes it.
+    pub drawn_list: bool,
+    /// A field that offers items for what is typed holds only one of them:
+    /// text alone is no choice. What was chosen in it.
+    pub picked: Option<String>,
     /// The page writes this into a field by itself after the first typing.
     pub rewrites: Option<(usize, String)>,
     /// The name of the button that sends the form.
@@ -260,7 +273,9 @@ impl Form {
     }
     fn items(&self) -> Vec<Element> {
         let Some(l) = self.open.map(|i| &self.els[i]) else { return Vec::new() };
-        self.options.iter().enumerate().map(|(k, o)| Element { role: "AXMenuItem".into(), name: o.clone(), x: l.x - 8.0, y: l.y + 6.0 + 28.0 * k as f64, w: l.w, h: 28.0, ..Default::default() }).collect()
+        let role = if self.drawn_list { "AXStaticText" } else { "AXMenuItem" };
+        let typed = if l.role == "AXComboBox" { l.value.to_lowercase() } else { String::new() };
+        self.options.iter().filter(|o| o.to_lowercase().contains(&typed)).enumerate().map(|(k, o)| Element { role: role.into(), name: o.clone(), x: l.x - 8.0, y: l.y + 6.0 + 28.0 * k as f64, w: l.w, h: 28.0, ..Default::default() }).collect()
     }
     fn at(els: &[Element], x: f64, y: f64) -> Option<usize> {
         els.iter().position(|e| x >= e.x && y >= e.y && x <= e.x + e.w && y <= e.y + e.h)
@@ -268,6 +283,9 @@ impl Form {
     /// Chrome lists every item of an open list a second time, at places
     /// where another item is.
     fn ghosts(&self) -> Vec<Element> {
+        if self.drawn_list {
+            return Vec::new();
+        }
         self.items().into_iter().map(|e| Element { y: e.y - 56.0, ..e }).collect()
     }
     /// The controls as a look reads them: a text field does not tell its text.
@@ -279,7 +297,8 @@ impl Form {
         let items = self.items();
         if let Some(l) = self.open.take() {
             if let Some(k) = Self::at(&items, x, y) {
-                self.els[l].value = self.options[k].clone();
+                self.els[l].value = items[k].name.clone();
+                self.picked = Some(items[k].name.clone());
             }
             return;
         }
@@ -287,12 +306,20 @@ impl Form {
         if self.els[i].role == "AXStaticText" {
             // The label of a field or a list gives it the focus, no more.
             let name = self.els[i].name.clone();
-            let Some(of) = self.els.iter().position(|e| e.role != "AXStaticText" && e.name == name) else { return };
+            let Some(of) = self.els.iter().position(|e| e.role != "AXStaticText" && e.name == name) else {
+                // A text that belongs to nothing: the page has the keyboard.
+                self.focus = None;
+                return;
+            };
             i = of;
             self.focus = Some(i);
             return;
         }
         match self.els[i].role.as_str() {
+            "AXComboBox" => {
+                self.open = Some(i);
+                self.focus = Some(i);
+            }
             "AXPopUpButton" => {
                 self.open = Some(i);
                 if !self.keeps_focus {
@@ -311,7 +338,7 @@ impl Form {
         }
     }
     fn write(&mut self, text: &str) {
-        if self.open.is_some() {
+        if self.open.is_some_and(|i| self.els[i].role != "AXComboBox") {
             return;
         }
         let Some(e) = self.focus.map(|i| &mut self.els[i]).filter(|e| crate::target::editable(e)) else { return };
@@ -334,6 +361,7 @@ impl FakeDesktop {
         let el = |role: &str, name: &str, x: f64, y: f64| Element { role: role.into(), name: name.into(), x, y, w: 120.0, h: 30.0, ..Default::default() };
         Self {
             drawn: None,
+            dialog: Vec::new(),
             drawn_then: None,
             drawn_steps: Vec::new(),
             alone: String::new(),
@@ -366,6 +394,7 @@ impl FakeDesktop {
             find_count: None,
             owner: None,
             dabs: Vec::new(),
+            walker: None,
             tints: Vec::new(),
             close_button: None,
             acts: 0,
@@ -397,7 +426,9 @@ impl FakeDesktop {
             quit_after_types: None,
             quit: Vec::new(),
             static_screen: false,
+            own_pointer: false,
             moves_between_looks: false,
+            takes_turns: false,
             reading_takes: std::time::Duration::ZERO,
             same_again: false,
             pages: Vec::new(),
@@ -537,12 +568,18 @@ impl Desktop for FakeDesktop {
         }
         let (w, h) = (self.size.0 * self.pixels, self.size.1 * self.pixels);
         let at = self.page.as_ref().and_then(|p| p.lock().ok().map(|p| (p.pos as i64 % 251) as u8)).unwrap_or(0);
-        let mut f = Frame { w, h, data: vec![self.version.wrapping_add(at); w * h * 4], bgra: false };
+        let mut f = Frame { w, h, data: vec![self.version.wrapping_add(at).wrapping_add(if self.takes_turns && self.grabs % 2 == 1 { 60 } else { 0 }); w * h * 4], bgra: false };
         for (r, every) in &self.dabs {
             let n = every.map_or(self.acts, |ms| (self.born.elapsed().as_millis() as u64 / ms) as usize);
             let [x, y, dw, dh] = r.map(|v| v as usize * self.pixels);
             for row in y..(y + dh).min(h) {
                 f.data[(row * w + x) * 4..(row * w + (x + dw).min(w)) * 4].fill((40 + n % 5 * 40) as u8);
+            }
+        }
+        if let Some(([x, y, dw, dh], speed)) = self.walker {
+            let x = ((x + speed * self.born.elapsed().as_secs_f64()) * self.pixels as f64) as usize;
+            for row in (y as usize * self.pixels..(y + dh) as usize * self.pixels).take_while(|r| *r < h) {
+                f.data[(row * w + x.min(w)) * 4..(row * w + (x + dw as usize * self.pixels).min(w)) * 4].fill(250);
             }
         }
         for (r, colour, after) in &self.tints {
@@ -682,6 +719,9 @@ impl Desktop for FakeDesktop {
         f.open = None;
         f.focus = Form::at(&f.els, x, y);
         Ok(true)
+    }
+    fn dialog_text(&mut self) -> Vec<String> {
+        self.dialog.clone()
     }
     fn focused(&mut self) -> Option<Element> {
         if let Some(f) = &self.form {
@@ -994,6 +1034,9 @@ impl Desktop for FakeDesktop {
             self.changed();
         }
         self.presses
+    }
+    fn own_pointer(&self) -> bool {
+        self.own_pointer
     }
     fn mouse_idle(&mut self) -> Option<f64> {
         self.user_moved_at.map(|t| t.elapsed().as_secs_f64())

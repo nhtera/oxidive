@@ -139,6 +139,13 @@ pub(super) struct Commit {
     by: Option<String>,
 }
 
+impl Commit {
+    /// The last thing done, and sure to order, pay, send or delete.
+    pub(super) fn last_and_strict(&self) -> bool {
+        !self.acted_since && !self.weak
+    }
+}
+
 /// A press that may not be repeated yet: nothing answered it, or it pays and
 /// the page has not said how that ended.
 pub(super) struct Open {
@@ -223,6 +230,38 @@ fn page_lines(els: &[Element]) -> Vec<again::Line> {
         }
     }
     out
+}
+
+/// Whether all that is new since `before` is a menu near `at`: two or more
+/// buttons in a column, and no word around them that the page did not show
+/// already (the number of a new order, "Working"). `exact`: `before` with its
+/// digits.
+fn menu_only(before: &[String], exact_before: &[String], now: &[Element], at: (f64, f64)) -> bool {
+    let shown: Vec<String> = now.iter().map(plain).collect();
+    if before.iter().any(|t| !shown.contains(t)) {
+        return false;
+    }
+    let words = |t: &str| t.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_string).collect::<Vec<_>>();
+    let fresh: Vec<&Element> = now.iter().filter(|e| !exact_before.contains(&exact(e))).filter(|e| !words(&e.name).is_empty() || !words(&e.value).is_empty()).collect();
+    let (mut items, rest): (Vec<&Element>, Vec<&Element>) = fresh.into_iter().partition(|e| matches!(e.role.as_str(), "AXButton" | "AXMenuItem" | "AXLink"));
+    items.sort_by(|a, b| a.y.total_cmp(&b.y));
+    let column = items.len() > 1 && items.windows(2).all(|p| (p[0].x - p[1].x).abs() <= 12.0 && p[1].y >= p[0].y + p[0].h - 4.0 && p[1].y - (p[0].y + p[0].h) <= 40.0);
+    if !column {
+        return false;
+    }
+    let edge = |f: fn(&Element) -> f64, max: bool| items.iter().map(|e| f(e)).reduce(if max { f64::max } else { f64::min }).unwrap_or(0.0);
+    let (left, top, right, bottom) = (edge(|e| e.x, false), edge(|e| e.y, false), edge(|e| e.x + e.w, true), edge(|e| e.y + e.h, true));
+    let off = |v: f64, a: f64, b: f64| (a - v).max(v - b).max(0.0);
+    if off(at.0, left, right) > 80.0 || off(at.1, top, bottom) > 80.0 {
+        return false;
+    }
+    let known: std::collections::HashSet<String> = exact_before.iter().flat_map(|t| words(t)).collect();
+    rest.iter().all(|e| {
+        let (x, y) = e.center();
+        // A button's own words, or a line of the menu that names what it is for.
+        items.iter().any(|i| x >= i.x && x <= i.x + i.w && y >= i.y && y <= i.y + i.h)
+            || x >= left - 12.0 && x <= right + 12.0 && y >= top - 60.0 && y <= bottom + 12.0 && [&e.name, &e.value].iter().all(|t| words(t).iter().all(|w| known.contains(w)))
+    })
 }
 
 /// Tools that change nothing on the screen: what shows after them is still
@@ -366,6 +405,27 @@ impl Run<'_> {
         (part >= if c.sure { 0.03 } else { 0.004 }).then(|| format!("{:.1}% of the window outside {:?}", part * 100.0, &skip[skip.len().saturating_sub(2)..]))
     }
 
+    /// Whether the last press, on a button named after a thing ("Order actions
+    /// for ...") or one that the page itself marks as opening a menu, opened a
+    /// menu beside it and changed nothing else. The name alone proves nothing:
+    /// anything more on the page, or gone from it, and the press counts.
+    fn only_opened_a_menu(&mut self) -> bool {
+        let Some(c) = self.commit.as_ref().filter(|c| c.sure && !c.weak) else { return false };
+        let Some(at) = c.at else { return false };
+        let popup = |t: &String| again::same_name(name_in(t), &c.what).then(|| t.starts_with("AXPopUpButton") || t.starts_with("AXMenuButton"));
+        let marked: Vec<bool> = c.before.texts.iter().filter_map(popup).collect();
+        if !again::opens_a_menu(&c.what) && (marked.is_empty() || marked.contains(&false)) {
+            return false;
+        }
+        let (app, title, windows) = (c.before.app.clone(), c.before.title.clone(), c.before.windows.len());
+        if self.d.front_app().unwrap_or_default() != app || self.d.window_title().unwrap_or_default() != title || self.d.app_windows(&app).len() != windows {
+            return false;
+        }
+        let els = self.d.window_texts();
+        let Some(c) = &self.commit else { return false };
+        menu_only(&c.before.texts, &c.before.exact, &els, at)
+    }
+
     /// Give the window its time to answer, then keep the verdict: what
     /// changes after the next action is that action's doing.
     fn close_commit(&mut self) {
@@ -378,6 +438,12 @@ impl Run<'_> {
             seen = self.commit_shows();
         }
         self.t.settle += ms(t.elapsed());
+        // It opened a menu and did nothing else: no order, and what was
+        // pressed before it stays as it was.
+        if seen && self.only_opened_a_menu() {
+            self.commit = None;
+            return;
+        }
         let mut opened = false;
         if let Some(c) = &mut self.commit {
             (c.answered, c.closed) = (Some(seen), true);
@@ -631,6 +697,9 @@ impl Run<'_> {
     pub(super) fn after_tool(&mut self, call: &crate::live::FnCall, result: Option<&Value>) {
         if only_looks(&call.name) || call.name == "scroll" {
             return;
+        }
+        if result.is_some() {
+            self.unsaved = None;
         }
         let words = |w: &str| ["AXStaticText", "AXHeading", "AXCell", "AXRow", "AXImage"].iter().any(|r| w.starts_with(r));
         let idle = match call.name.as_str() {
@@ -923,6 +992,12 @@ impl Run<'_> {
         }
         entry["by_the_picture"] = json!(safety::short(&text));
         let (x, y) = (at[0] + at[2] / 2.0, at[1] + at[3] / 2.0);
+        // Where a control tells how far it goes, only what is drawn on it is its
+        // own: not the price printed beside a link.
+        let mut lines = lines;
+        if let Some(u) = self.d.element_at(x, y).filter(|u| button(&u.role)) {
+            lines.retain(|(b, _)| crate::target::gap(&u, (b[0] + b[2] / 2.0, b[1] + b[3] / 2.0)) <= 0.0);
+        }
         let said = on_button(lines, x, y).join(" ");
         (Resolved::Click { x, y, what: format!("“{}”", safety::short(&text)), how, verified: true, el: None }, said)
     }
@@ -1355,7 +1430,7 @@ impl Run<'_> {
         let now = crate::vision::sampled(&f, ((x * s) as usize, (y * s) as usize, (w * s) as usize, (h * s) as usize));
         let mut before = self.close_ups.iter().filter(|c| c.0 == sig).peekable();
         let first = before.peek().is_none();
-        if before.any(|c| crate::vision::samples_differ(&c.1, &now) < 0.01) {
+        if before.any(|c| crate::vision::samples_differ(&c.1, &now) < 0.001) {
             return false;
         }
         self.close_ups.push_back((sig.to_string(), now));

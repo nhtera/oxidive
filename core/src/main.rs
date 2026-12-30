@@ -940,6 +940,23 @@ fn platformer(args: &[String], fake: bool) -> Result<()> {
     Ok(())
 }
 
+/// Play a worm game on a board of cells with the local player alone:
+/// `oxidive-core steer --target red --count 10 --keys up,down,left,right`.
+fn steer(args: &[String], fake: bool) -> Result<()> {
+    use oxidive_core::steer::{self, Config};
+    let mut cfg = Config { target: arg(args, "--target").and_then(|c| oxidive_core::reflex::parse_color(&c)), start_key: arg(args, "--start-key"), count: arg(args, "--count").and_then(|v| v.parse().ok()).unwrap_or(0), max_secs: arg(args, "--secs").and_then(|v| v.parse().ok()).unwrap_or(300.0), ..Default::default() };
+    if let Some(k) = arg(args, "--keys") {
+        cfg.keys = k.split(',').map(|k| k.trim().to_string()).collect::<Vec<_>>().try_into().ok().context("--keys needs four: up,down,left,right")?;
+    }
+    let mut d = open_desktop(fake)?;
+    let window = game_area(args, &mut *d)?;
+    let area = oxidive_core::engine::canvas_in(&d.elements(), window).unwrap_or(window);
+    let mut host = oxidive_core::runner::DesktopHost::new(&mut *d);
+    let g = steer::run(&mut host, &cfg, area, &|| false)?;
+    println!("{}", json!({"secs": (g.secs * 10.0).round() / 10.0, "collected": g.eaten, "steps": g.steps, "turns": g.turns, "tick_ms": g.tick_ms.round(), "step_ms": g.step_ms.round(), "ended": g.ended}));
+    Ok(())
+}
+
 /// Play a tap-timing game with the tapper reflex alone:
 /// `oxidive-core tapper --keys d,f,j,k --start-key space`. `--pipe` as for `runner`.
 fn tapper(args: &[String], fake: bool) -> Result<()> {
@@ -1453,6 +1470,7 @@ fn main() -> Result<()> {
         Some("flyer") => flyer(&args, fake),
         Some("platformer") => platformer(&args, fake),
         Some("tapper") => tapper(&args, fake),
+        Some("steer") => steer(&args, fake),
         Some("web") => web(&args),
         #[cfg(target_os = "macos")]
         Some("ax-bench") => ax_bench(&args),

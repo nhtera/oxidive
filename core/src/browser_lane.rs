@@ -55,7 +55,7 @@ const AROUND_JS: &str = r#"(() => {
 })()"#;
 
 const ELEMENTS_JS: &str = r#"(() => {
-  const sel = 'a,button,input,textarea,select,summary,label,[role=button],[role=link],[role=tab],[role=checkbox],[role=menuitem],[role=option],[role=textbox],[contenteditable=true],[onclick],h1,h2,h3';
+  const sel = 'a,button,input,textarea,select,summary,label,[role=button],[role=link],[role=tab],[role=checkbox],[role=menuitem],[role=option],[role=textbox],[role=combobox],[aria-haspopup=listbox],[contenteditable=true],[onclick],h1,h2,h3';
   const lab = (el) => { const l = el.labels && el.labels[0]; if (!l) return ''; const c = l.cloneNode(true); c.querySelectorAll('input,select,textarea,button').forEach(x => x.remove()); return c.innerText || c.textContent || ''; };
   const out = [];
   for (const el of document.querySelectorAll(sel)) {
@@ -67,13 +67,15 @@ const ELEMENTS_JS: &str = r#"(() => {
     const tag = el.tagName.toLowerCase();
     const type = (el.getAttribute('type') || '').toLowerCase();
     const aria = {button:'AXButton',link:'AXLink',tab:'AXTab',checkbox:'AXCheckBox',menuitem:'AXMenuItem',option:'AXMenuItem',textbox:'AXTextField'};
-    let role = aria[el.getAttribute('role')] || ({a:'AXLink',button:'AXButton',select:'AXPopUpButton',textarea:'AXTextArea',summary:'AXDisclosureTriangle',label:'AXStaticText',h1:'AXHeading',h2:'AXHeading',h3:'AXHeading'})[tag]
+    const pops = el.getAttribute('role') === 'combobox' || el.getAttribute('aria-haspopup') === 'listbox', types = tag === 'input' || tag === 'textarea' || el.isContentEditable;
+    let role = pops ? (types ? 'AXComboBox' : 'AXPopUpButton') : aria[el.getAttribute('role')] || ({a:'AXLink',button:'AXButton',select:'AXPopUpButton',textarea:'AXTextArea',summary:'AXDisclosureTriangle',label:'AXStaticText',h1:'AXHeading',h2:'AXHeading',h3:'AXHeading'})[tag]
       || (tag === 'input' ? (type === 'checkbox' ? 'AXCheckBox' : type === 'radio' ? 'AXRadioButton' : ['submit','button','reset'].includes(type) ? 'AXButton' : type === 'search' ? 'AXSearchField' : 'AXTextField') : el.isContentEditable ? 'AXTextArea' : 'AXGroup');
-    let name = el.getAttribute('aria-label') || lab(el) || el.getAttribute('placeholder') || el.innerText || el.value || el.getAttribute('name') || el.title || '';
+    let name = el.getAttribute('aria-label') || lab(el) || el.getAttribute('placeholder') || (tag === 'select' ? '' : el.innerText || el.value) || el.getAttribute('name') || el.title || '';
     name = String(name).replace(/\s+/g, ' ').trim().slice(0, 80);
     if (type === 'password') role = 'AXSecureTextField';
     let value = '';
     if (tag === 'select') value = el.options[el.selectedIndex] ? el.options[el.selectedIndex].text : '';
+    else if (pops && !types) value = String(el.innerText).replace(/\s+/g, ' ').trim().slice(0, 80);
     else if (type === 'checkbox' || type === 'radio') value = el.checked ? 'on' : 'off';
     else if ((tag === 'input' || tag === 'textarea') && type !== 'password') value = String(el.value).slice(0, 80);
     out.push([role, name, value, r.left, r.top, r.width, r.height]);
@@ -101,6 +103,18 @@ const TEXTS_JS: &str = r#"(() => {
   return out;
 })()"#;
 
+/// The texts of the dialog at a point, the ones scrolled away too.
+const DIALOG_JS: &str = r#"(() => {
+  const d = document.elementFromPoint(AT)?.closest('dialog,[role=dialog],[role=alertdialog],[aria-modal=true]'), out = [];
+  if (!d) return out;
+  const w = document.createTreeWalker(d, NodeFilter.SHOW_TEXT);
+  for (let n = w.nextNode(); n && out.length < 1500; n = w.nextNode()) {
+    const t = n.textContent.replace(/\s+/g, ' ').trim(), p = n.parentElement;
+    if (t && p && !p.closest('script,style,noscript,option,[aria-hidden=true]') && p.checkVisibility({visibilityProperty: true})) out.push(t);
+  }
+  return out;
+})()"#;
+
 /// Whether the innermost thing at a point is a picture, or a page within the
 /// page, that no named control holds: what it shows is in no list above. A
 /// small picture is an icon, known by what stands around it.
@@ -111,6 +125,32 @@ const DRAWN_JS: &str = r#"(() => {
   if (!['canvas','iframe','embed','object','video','img'].includes(tag) || tag === 'img' && (el.alt.trim() || r.width <= 64 && r.height <= 64)) return false;
   const c = tag !== 'iframe' && el.closest('a,button,label,summary,[role=button],[role=link],[role=tab],[role=menuitem],[role=option]');
   return !(c && (c.getAttribute('aria-label') || c.innerText || c.title || '').trim());
+})()"#;
+
+/// A control that its list, menu or page has scrolled away still has a place,
+/// where a click would hit something else (and close the menu): scrolled to
+/// where it can be hit. "seen", "hidden", or its new place.
+const INTO_VIEW_JS: &str = r#"(() => {
+  const [X, Y, W, H] = AT;
+  const near = (r) => Math.abs(r.left - X) < 1.5 && Math.abs(r.top - Y) < 1.5 && Math.abs(r.width - W) < 1.5 && Math.abs(r.height - H) < 1.5;
+  const all = [...document.querySelectorAll('*')].filter(e => near(e.getBoundingClientRect()));
+  if (!all.length) return 'seen';
+  const el = all[0];
+  const mid = () => { const r = el.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; };
+  const hit = () => { const h = document.elementFromPoint(...mid()); return !!h && (el.contains(h) || h.contains(el) && all.includes(h)); };
+  if (hit()) return 'seen';
+  const [x, y] = mid();
+  let away = x < 0 || y < 0 || x > innerWidth || y > innerHeight;
+  for (let p = el.parentElement; p && p !== document.body && p !== document.documentElement && !away; p = p.parentElement) {
+    if (getComputedStyle(p).overflow === 'visible') continue;
+    const r = p.getBoundingClientRect();
+    away = x < r.left || x > r.right || y < r.top || y > r.bottom;
+  }
+  if (!away) return 'seen';
+  el.scrollIntoView({block: 'center', inline: 'nearest', behavior: 'instant'});
+  if (!hit()) return 'hidden';
+  const r = el.getBoundingClientRect();
+  return [r.left, r.top, r.width, r.height];
 })()"#;
 
 /// Run in every page of the background window, before the page's own
@@ -405,8 +445,42 @@ impl Desktop for BrowserDesktop {
             .min_by(|a, b| (a.w * a.h).total_cmp(&(b.w * b.h)))
     }
 
+    fn dialog_text(&mut self) -> Vec<String> {
+        let js = DIALOG_JS.replace("AT", &format!("{}, {}", self.w / 2.0, self.h / 2.0));
+        self.eval(&js).ok().and_then(|v| Some(v.as_array()?.iter().filter_map(|t| t.as_str().map(String::from)).collect())).unwrap_or_default()
+    }
+
+    fn field_at(&mut self, x: f64, y: f64) -> Option<Element> {
+        self.element_at(x, y).filter(|e| matches!(e.role.as_str(), "AXPopUpButton" | "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField"))
+    }
+
+    fn list_items(&mut self, x: f64, y: f64) -> Option<Vec<String>> {
+        let v = self.eval(&format!("(() => {{ const s = document.elementsFromPoint({x}, {y}).map(e => e.closest('select')).find(Boolean); return s && !s.multiple && !s.disabled ? [...s.options].filter(o => !o.disabled).map(o => o.text.replace(/\\s+/g, ' ').trim()) : null; }})()")).ok()?;
+        Some(v.as_array()?.iter().filter_map(|t| t.as_str().map(String::from)).collect())
+    }
+
+    fn choose_item(&mut self, x: f64, y: f64, item: usize) -> Result<()> {
+        self.gate_press(x, y)?;
+        self.eval(&format!("(() => {{ const s = document.elementsFromPoint({x}, {y}).map(e => e.closest('select')).find(Boolean), o = s && [...s.options].filter(o => !o.disabled)[{item}]; if (!o) return false; s.focus(); s.selectedIndex = o.index; for (const k of ['input', 'change']) s.dispatchEvent(new Event(k, {{bubbles: true}})); return true; }})()"))?;
+        Ok(())
+    }
+
+    fn bring_into_view(&mut self, el: &Element) -> crate::desktop::View {
+        use crate::desktop::View;
+        let js = INTO_VIEW_JS.replace("AT", &format!("[{}, {}, {}, {}]", el.x, el.y, el.w, el.h));
+        match self.eval(&js) {
+            Ok(Value::Array(a)) if a.len() == 4 => {
+                let n = |i: usize| a[i].as_f64().unwrap_or(0.0);
+                View::Moved(Element { x: n(0), y: n(1), w: n(2), h: n(3), ..el.clone() })
+            }
+            Ok(Value::String(s)) if s == "hidden" => View::Hidden,
+            _ => View::Seen,
+        }
+    }
+
+    // A drawing or a plain box takes keys too (a game does): it is no field.
     fn focused(&mut self) -> Option<Element> {
-        let v = self.eval("(() => { const e = document.activeElement; if (!e || e === document.body) return null; const r = e.getBoundingClientRect(); return [e.type === 'password' ? 'AXSecureTextField' : e.tagName === 'TEXTAREA' ? 'AXTextArea' : (e.tagName === 'BUTTON' || e.getAttribute('role') === 'button' || ['submit', 'button', 'image', 'reset'].includes(e.type)) ? 'AXButton' : e.tagName === 'A' ? 'AXLink' : 'AXTextField', e.getAttribute('aria-label') || (['BUTTON', 'A'].includes(e.tagName) || e.getAttribute('role') === 'button' ? e.innerText : ['submit', 'button', 'reset'].includes(e.type) ? e.value : '') || e.name || '', r.left, r.top, r.width, r.height]; })()").ok()?;
+        let v = self.eval("(() => { const e = document.activeElement; if (!e || e === document.body) return null; const r = e.getBoundingClientRect(); return [e.type === 'password' ? 'AXSecureTextField' : e.tagName === 'TEXTAREA' ? 'AXTextArea' : (e.tagName === 'BUTTON' || e.getAttribute('role') === 'button' || ['submit', 'button', 'image', 'reset'].includes(e.type)) ? 'AXButton' : e.tagName === 'A' ? 'AXLink' : e.tagName === 'CANVAS' ? 'AXCanvas' : ['DIV', 'SECTION', 'MAIN', 'svg'].includes(e.tagName) && !e.isContentEditable && !['textbox', 'searchbox', 'combobox', 'spinbutton'].includes(e.getAttribute('role')) ? 'AXGroup' : e.getAttribute('role') === 'combobox' && 'value' in e ? 'AXComboBox' : 'AXTextField', e.getAttribute('aria-label') || (['BUTTON', 'A'].includes(e.tagName) || e.getAttribute('role') === 'button' ? e.innerText : ['submit', 'button', 'reset'].includes(e.type) ? e.value : '') || e.name || '', r.left, r.top, r.width, r.height]; })()").ok()?;
         let a = v.as_array()?;
         Some(Element { role: a[0].as_str()?.into(), name: a[1].as_str()?.into(), x: a[2].as_f64()?, y: a[3].as_f64()?, w: a[4].as_f64()?, h: a[5].as_f64()?, ..Default::default() })
     }
@@ -469,7 +543,9 @@ impl Desktop for BrowserDesktop {
             let (x, y) = (from.0 as f64 + (to.0 - from.0) as f64 * f, from.1 as f64 + (to.1 - from.1) as f64 * f);
             self.call("Input.dispatchMouseEvent", json!({"type": "mouseMoved", "x": x, "y": y, "button": "left", "buttons": 1}))?;
         }
-        self.mouse("mouseReleased", to.0, to.1, "left", 1, 0)
+        self.mouse("mouseReleased", to.0, to.1, "left", 1, 0)?;
+        self.cursor = to;
+        Ok(())
     }
 
     fn type_text(&mut self, text: &str) -> Result<()> {
@@ -479,10 +555,13 @@ impl Desktop for BrowserDesktop {
         let picked = self.eval(&format!(
             "(() => {{ const e = document.activeElement; if (!e || e.tagName !== 'SELECT') return null; const t = {}.toLowerCase(); \
              const o = [...e.options].find(o => o.text.toLowerCase() === t) || [...e.options].find(o => o.text.toLowerCase().startsWith(t)); \
-             if (!o) return false; e.value = o.value; e.dispatchEvent(new Event('input', {{bubbles: true}})); e.dispatchEvent(new Event('change', {{bubbles: true}})); return true; }})()",
+             if (!t || !o) return false; e.value = o.value; e.dispatchEvent(new Event('input', {{bubbles: true}})); e.dispatchEvent(new Event('change', {{bubbles: true}})); return true; }})()",
             json!(text.trim_end_matches('\n'))
         ))?;
-        if picked.is_boolean() {
+        if picked == json!(false) {
+            return Err(anyhow!("nothing was chosen: this list has no item “{}”", text.trim()));
+        }
+        if picked == json!(true) {
             return Ok(());
         }
         // A line end put in as text is dropped by a one-line field: those at
@@ -565,6 +644,10 @@ impl Desktop for BrowserDesktop {
     fn mouse_idle(&mut self) -> Option<f64> {
         Some(1e6)
     }
+
+    fn own_pointer(&self) -> bool {
+        true
+    }
 }
 
 /// Besides a web address, words that make a task a web search, in English
@@ -579,12 +662,30 @@ const LOCAL_WORDS: &[&str] = &[
     "clipboard", "paste", "trang này", "thẻ", "tệp", "thư mục", "dán",
 ];
 
+/// Those of them that are ordinary words too ("the parcel notes").
+const COMMON_WORDS: &[&str] = &["notes", "numbers", "pages", "mail", "messages", "music", "photos", "word"];
+
+/// In a task with a web address: whether one of those words, at `i`, means
+/// the app. It does when written as a name, or said as a place to go to.
+fn means_app(raw: &[&str], i: usize) -> bool {
+    const TO: &[&str] = &["open", "launch", "in", "into", "to", "from", "with", "using", "via", "my", "then", "mở", "vào", "trong", "bằng", "sang", "qua", "app", "ứng"];
+    let clean = |w: &str| w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
+    let word = raw[i].trim_start_matches(|c: char| !c.is_alphanumeric());
+    // "in the notes", "to my notes".
+    let before = raw[..i].iter().rev().map(|w| clean(w)).find(|w| !matches!(w.as_str(), "the" | "a" | "an" | "new" | "apple"));
+    word.starts_with(char::is_uppercase) || i == 0 || before.is_some_and(|w| TO.contains(&w.as_str())) || raw.get(i + 1).is_some_and(|w| clean(w) == "app")
+}
+
 /// A task that only needs web pages: it names a site (or a web search),
 /// and no other app, file or window of the user's.
 pub fn is_web_task(task: &str) -> bool {
     let t = task.to_lowercase();
     let words: Vec<&str> = t.split(|c: char| !c.is_alphanumeric() && c != '.' && c != '/' && c != ':').filter(|w| !w.is_empty()).collect();
-    let local = LOCAL_WORDS.iter().any(|w| if w.contains(' ') || !w.is_ascii() { t.contains(w) } else { words.iter().any(|x| x.trim_end_matches('.') == *w) });
+    // Beside a web address an ordinary word is an app only when it is meant so.
+    let raw: Vec<&str> = task.split_whitespace().collect();
+    let app = |word: &str| (0..raw.len()).any(|i| raw[i].to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| w == word) && means_app(&raw, i));
+    let ordinary = |word: &str| COMMON_WORDS.contains(&word) && first_url(task).is_some() && !app(word);
+    let local = LOCAL_WORDS.iter().filter(|w| !ordinary(w)).any(|w| if w.contains(' ') || !w.is_ascii() { t.contains(w) } else { words.iter().any(|x| x.trim_end_matches(['.', ':']) == *w) });
     let spaced = format!(" {} ", words.join(" "));
     !local && (WEB_WORDS.iter().any(|w| spaced.contains(&format!(" {w} "))) || first_url(task).is_some())
 }
@@ -627,6 +728,21 @@ mod tests {
             assert!(is_web_task(t), "{t}");
         }
         for t in ["Copy the heading of example.com into a new TextEdit document", "Close my other tabs", "Open Calculator and add 2 and 3", "Save this page as a file", "Read the page in Safari", "Open Notes", "What does this do?", "Sign up on the website with name Test", "On the action test page in the browser, hover over Products"] {
+            assert!(!is_web_task(t), "{t}");
+        }
+        // The names of some apps are ordinary words too: beside a web address
+        // they mean an app only when the sentence says so.
+        for t in [
+            "On example.com/depot, read the parcel notes and pick the lightest one", "Open https://example.com and tell me how many unread messages the inbox page shows",
+            "Go to shop.example.com, find the pages about returns and the numbers to call", "On example.com press the word that means dog", "At example.com choose the music lesson on Friday",
+        ] {
+            assert!(is_web_task(t), "{t}");
+        }
+        for t in [
+            "Copy the heading of example.com into Notes", "read example.com and put the heading into notes", "Read example.com and add it to my notes", "open notes and type the title of example.com",
+            "Send the heading of example.com with the mail app", "Đọc example.com rồi ghi vào notes", "Download the report from example.com", "Read example.com in a new tab", "Read the parcel notes", "put the title of example.com in the notes",
+            "Search Google for the parcel notes", "read example.com, then notes: add the title", "Read example.com and message it to Lan in messages",
+        ] {
             assert!(!is_web_task(t), "{t}");
         }
         assert_eq!(first_url("Open example.com/pricing, then sign up."), Some("https://example.com/pricing".into()));

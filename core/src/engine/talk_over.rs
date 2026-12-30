@@ -81,16 +81,18 @@ fn run(by: By, first: (&'static str, Value), speak: impl FnOnce(&Control) + Send
     let then = click("Appearance", at(50.0, 110.0));
     let done = ("done", json!({"summary": "ok"}));
     let steps = vec![first.clone(), then.clone(), done.clone()];
+    // Held to the end: a stand-in is over when it is dropped.
+    let mut server = None;
     let (url, key) = match by {
         By::Claude | By::DeafClaude | By::Codex => {
             NEXT_SESSION.with(|n| n.replace(Some(Box::new(script(by, &first, &then)))));
             // For a renewed connection, which none of these should need.
-            (mock_server(vec![calls(&[done])], Duration::from_millis(1)).unwrap().url, None)
+            (server.insert(mock_server(vec![calls(&[done])], Duration::from_millis(1)).unwrap()).url.clone(), None)
         }
         By::ChatApi => (format!("{}/v1", slow_api(steps, |n| if n == 1 { THINKS } else { Duration::ZERO }).0), Some("k".into())),
         By::GeminiLive => {
             let turns = steps.iter().map(|s| if s.0 == "say" { Turn::Said(s.1.as_str().unwrap().into()) } else { calls(std::slice::from_ref(s)) }).collect();
-            (mock_server(turns, THINKS).unwrap().url, None)
+            (server.insert(mock_server(turns, THINKS).unwrap()).url.clone(), None)
         }
     };
     let ctl = Arc::new(Control::new(Arc::new(Mutex::new(Vec::new()))));
@@ -112,6 +114,7 @@ fn run(by: By, first: (&'static str, Value), speak: impl FnOnce(&Control) + Send
             taken.lock().unwrap().get_or_insert_with(|| spoke.lock().unwrap().unwrap().elapsed());
         }
     });
+    drop(server);
     let pressed = |y: i32| d.clicks.iter().chain(&d.ax_presses).filter(|c| (c.1 - y).abs() < 15).count();
     let seen = Seen { outcome: r.outcome, taken: taken.into_inner().unwrap(), wrong: pressed(150), right: pressed(110), lost: ctl.has_said(), reconnects: r.reconnects };
     println!("TALK-OVER {by:?}: {seen:?}");

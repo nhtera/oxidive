@@ -1425,14 +1425,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     /// Open the planner session while the user types or speaks, so the
-    /// task starts about a second sooner. Gemini Live only; nothing is sent
-    /// but the setup, and the session is dropped if unused for 30 s.
+    /// task starts about a second sooner. Gemini Live, which gets nothing
+    /// but the setup, and Claude Code and Codex, which are started and get
+    /// nothing at all. The session is dropped if unused for 30 s.
     private func prewarm() {
         let provider = Provider.current
-        guard provider.id == "gemini", UserDefaults.standard.bool(forKey: "privacyAccepted") else { return }
-        let env = ProcessInfo.processInfo.environment
-        guard let key = Keychain.read(provider.id) ?? env["GEMINI_API_KEY"] else { return }
-        core.send(["cmd": "prewarm", "task": "", "model": Provider.model, "planner_url": Provider.url, "key": key, "web_link": UserDefaults.standard.bool(forKey: "webLink"), "mac_sound": MacSound.on, "language": Prefs.voiceLanguage])
+        guard provider.cli || provider.id == "gemini", UserDefaults.standard.bool(forKey: "privacyAccepted") else { return }
+        var ask: [String: Any] = ["cmd": "prewarm", "task": "", "model": Provider.model, "planner_url": Provider.url, "web_link": UserDefaults.standard.bool(forKey: "webLink"), "mac_sound": MacSound.on, "language": Prefs.voiceLanguage]
+        if !provider.cli {
+            guard let key = Keychain.read(provider.id) ?? ProcessInfo.processInfo.environment["GEMINI_API_KEY"] else { return }
+            ask["key"] = key
+        }
+        core.send(ask)
     }
 
     private func toggleBar() {

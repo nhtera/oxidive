@@ -142,6 +142,28 @@ fn mostly_one_piece(t: &str) -> bool {
     })
 }
 
+/// Where to cut a reply, still being written, that has run away: Claude now
+/// and then sends the same wait, or the same call with nothing in it, dozens
+/// of times over, for up to a minute. Two of them are kept. The same key or
+/// click with its arguments may be meant (six presses of an arrow).
+fn runs_away(t: &str) -> Option<usize> {
+    const TIMES: usize = 5;
+    let ends: Vec<usize> = t.match_indices("</invoke>").map(|(i, m)| i + m.len()).collect();
+    let run = ends.len().checked_sub(TIMES)?;
+    let calls = parse_invokes(&t[..*ends.last()?], 0);
+    let bare = |c: &FnCall| {
+        let mut a = c.args.as_object().cloned().unwrap_or_default();
+        a.remove("saw");
+        (c.name.clone(), a)
+    };
+    let last = bare(calls.last()?);
+    if calls.len() != ends.len() || !(last.0 == "wait" || last.1.is_empty()) || calls[run..].iter().any(|c| bare(c) != last) {
+        return None;
+    }
+    let first = calls.iter().rposition(|c| bare(c) != last).map_or(0, |i| i + 1);
+    Some(ends[first + 1])
+}
+
 /// Words that are a broken action: call markup, or the JSON of a call. Taken
 /// for an answer they would end the task as done.
 pub fn broken_action(words: &str) -> bool {
@@ -472,6 +494,8 @@ pub struct CliSession {
     running: Arc<Mutex<String>>,
     /// Whether a silence before the first answer is cut short.
     quick: bool,
+    /// Claude Code: the answer it is writing now, as far as it has come.
+    so_far: Arc<Mutex<String>>,
 }
 
 /// A first answer takes 3 s in the middle and 5 s at the slow end with the
@@ -498,6 +522,13 @@ fn answers_quickly(kind: Kind, model: Option<&str>) -> bool {
     matches!(kind, Kind::Claude) && model.unwrap_or(CLAUDE_DEFAULT).contains("sonnet")
 }
 
+/// What Codex must not do in Oxidive's own session: use tools of its own, or
+/// run what the user hooked to their own work with it.
+const CODEX_OFF: [&str; 15] = [
+    "shell_tool", "unified_exec", "apps", "plugins", "browser_use", "browser_use_external", "computer_use", "image_generation",
+    "multi_agent", "view_image", "in_app_browser", "collaboration_modes", "shell_snapshot", "remote_plugin", "hooks",
+];
+
 impl CliSession {
     /// A conversation with a shell script in place of Claude Code.
     #[cfg(test)]
@@ -508,6 +539,11 @@ impl CliSession {
     /// The same for either CLI.
     #[cfg(test)]
     pub fn scripted_as(kind: Kind, sh: &str) -> Self {
+        Self::scripted_with(kind, sh, channel().0)
+    }
+
+    #[cfg(test)]
+    fn scripted_with(kind: Kind, sh: &str, rpc: Sender<(u64, Result<Value>)>) -> Self {
         let mut child = Command::new("/bin/sh").args(["-c", sh]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
         let (tx, replies) = channel();
         let exact = Arc::new(Mutex::new(String::new()));
@@ -515,9 +551,11 @@ impl CliSession {
         let stdin = Arc::new(Mutex::new(child.stdin.take().unwrap()));
         let running = Arc::new(Mutex::new(String::new()));
         let (i, turn) = (stdin.clone(), running.clone());
+        let so_far = Arc::new(Mutex::new(String::new()));
+        let w = so_far.clone();
         std::thread::spawn(move || match kind {
-            Kind::Claude => read_claude(out, tx, &e),
-            Kind::Codex => read_codex(out, i, tx, channel().0, &e, &turn),
+            Kind::Claude => read_claude(out, tx, &e, &w),
+            Kind::Codex => read_codex(out, i, tx, rpc, &e, &turn),
         });
         Self {
             kind,
@@ -538,6 +576,7 @@ impl CliSession {
             given_up: 0,
             running: running.clone(),
             quick: true,
+            so_far,
         }
     }
 
@@ -554,7 +593,7 @@ impl CliSession {
         match kind {
             Kind::Claude => {
                 cmd.args([
-                    "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+                    "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
                     "--tools", "", "--setting-sources", "", "--strict-mcp-config", "--no-session-persistence",
                     "--disable-slash-commands", "--effort", "low", "--system-prompt",
                 ]);
@@ -563,10 +602,7 @@ impl CliSession {
             }
             Kind::Codex => {
                 cmd.arg("app-server");
-                for f in [
-                    "shell_tool", "unified_exec", "apps", "plugins", "browser_use", "browser_use_external", "computer_use", "image_generation",
-                    "multi_agent", "view_image", "in_app_browser", "collaboration_modes", "shell_snapshot", "remote_plugin",
-                ] {
+                for f in CODEX_OFF {
                     cmd.args(["-c", &format!("features.{f}=false")]);
                 }
                 cmd.args(["-c", "web_search=\"disabled\"", "-c", "mcp_servers={}"]);
@@ -580,7 +616,9 @@ impl CliSession {
         let exact = Arc::new(Mutex::new(String::new()));
         let quick = answers_quickly(kind, model.as_deref());
         let running = Arc::new(Mutex::new(String::new()));
+        let so_far = Arc::new(Mutex::new(String::new()));
         let mut s = Self {
+            so_far: so_far.clone(),
             kind,
             child,
             stdin: stdin.clone(),
@@ -602,7 +640,7 @@ impl CliSession {
         };
         match kind {
             Kind::Claude => {
-                std::thread::spawn(move || read_claude(stdout, tx, &exact));
+                std::thread::spawn(move || read_claude(stdout, tx, &exact, &so_far));
             }
             Kind::Codex => {
                 let (rpc_tx, rpc_rx) = channel();
@@ -629,6 +667,7 @@ impl CliSession {
             let start = Instant::now();
             while start.elapsed() < Duration::from_secs(30) {
                 match rpc.recv_timeout(Duration::from_millis(200)) {
+                    Ok((_, Ok(r))) if signed_out(&r) => bail!(SIGNED_OUT),
                     Ok((got, r)) if got == id => return r,
                     Ok(_) => continue,
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
@@ -641,13 +680,18 @@ impl CliSession {
         wait(id)?;
         writeln!(self.stdin.lock().unwrap(), "{}", json!({"jsonrpc": "2.0", "method": "initialized"}))?;
         // Signed out, a turn would fail only after 15 s of its own retries.
-        let id = self.rpc("account/read", json!({"refreshToken": false}))?;
-        if wait(id).is_ok_and(|a| a["account"].is_null() && a["requiresOpenaiAuth"] == true) {
-            bail!("Codex: not logged in");
-        }
+        // The answer takes over a second: `read_codex` looks for it.
+        self.rpc("account/read", json!({"refreshToken": false}))?;
+        // The user's own servers: `mcp_servers={}` leaves them on.
+        let id = self.rpc("config/read", json!({"includeLayers": false}))?;
+        let off: serde_json::Map<String, Value> = match wait(id) {
+            Ok(c) => c["config"]["mcp_servers"].as_object().into_iter().flatten().filter(|(k, _)| k.chars().all(|c| c.is_ascii_alphanumeric() || "-_".contains(c))).map(|(k, _)| (format!("mcp_servers.{k}.enabled"), json!(false))).collect(),
+            Err(e) if e.to_string() == SIGNED_OUT => return Err(e),
+            Err(_) => Default::default(),
+        };
         let id = self.rpc(
             "thread/start",
-            json!({"cwd": self.dir, "approvalPolicy": "never", "sandbox": "read-only", "ephemeral": true, "baseInstructions": text, "model": self.model}),
+            json!({"cwd": self.dir, "approvalPolicy": "never", "sandbox": "read-only", "ephemeral": true, "baseInstructions": text, "model": self.model, "config": off}),
         )?;
         let r = wait(id)?;
         self.thread = r["thread"]["id"].as_str().context("Codex gave no conversation id")?.to_string();
@@ -704,8 +748,8 @@ fn note_model(exact: &Mutex<String>, said: &Value) {
 }
 
 /// Claude Code: the assistant's text of each turn, sent when its result
-/// line arrives.
-fn read_claude(out: impl std::io::Read, tx: Sender<Result<String>>, exact: &Mutex<String>) {
+/// line arrives. Until then what has come of it stands in `so_far`.
+fn read_claude(out: impl std::io::Read, tx: Sender<Result<String>>, exact: &Mutex<String>, so_far: &Mutex<String>) {
     let mut text = String::new();
     for line in BufReader::new(out).lines() {
         let Ok(line) = line else { break };
@@ -719,6 +763,11 @@ fn read_claude(out: impl std::io::Read, tx: Sender<Result<String>>, exact: &Mute
                     return;
                 }
                 note_model(exact, &v["model"]);
+            }
+            Some("stream_event") => {
+                if let Some(t) = v["event"]["delta"]["text"].as_str() {
+                    so_far.lock().unwrap().push_str(t);
+                }
             }
             Some("assistant") => {
                 // The model of this very answer: Claude Code can fall back to another.
@@ -739,6 +788,7 @@ fn read_claude(out: impl std::io::Read, tx: Sender<Result<String>>, exact: &Mute
                     Ok(std::mem::take(&mut text))
                 };
                 text.clear();
+                so_far.lock().unwrap().clear();
                 if tx.send(r).is_err() {
                     return;
                 }
@@ -747,6 +797,13 @@ fn read_claude(out: impl std::io::Read, tx: Sender<Result<String>>, exact: &Mute
         }
     }
     let _ = tx.send(Err(anyhow!("Claude Code stopped. Is it signed in? Run `claude` in Terminal")));
+}
+
+const SIGNED_OUT: &str = "Codex: not logged in";
+
+/// Codex's answer about the account when it needs one and has none.
+fn signed_out(answer: &Value) -> bool {
+    answer["account"].is_null() && answer["requiresOpenaiAuth"] == true
 }
 
 /// Codex app-server: answers to our requests go to `rpc`; each finished
@@ -762,6 +819,9 @@ fn read_codex(out: impl std::io::Read, stdin: Arc<Mutex<ChildStdin>>, tx: Sender
                 Some(e) => Err(anyhow!("Codex: {}", e["message"].as_str().unwrap_or(&e.to_string()))),
                 None => Ok(v["result"].clone()),
             };
+            if r.as_ref().is_ok_and(signed_out) && tx.send(Err(anyhow!(SIGNED_OUT))).is_err() {
+                return;
+            }
             let _ = rpc.send((id, r));
             continue;
         }
@@ -804,6 +864,10 @@ fn read_codex(out: impl std::io::Read, stdin: Arc<Mutex<ChildStdin>>, tx: Sender
 }
 
 impl Session for CliSession {
+    fn alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
     /// The CLI shortens a long conversation by itself.
     fn forgets_unseen(&self) -> bool {
         true
@@ -847,7 +911,18 @@ impl Session for CliSession {
         }
         let start = Instant::now();
         let limit = patience(self.slowest, self.quick, limit);
+        let mut read = 0;
         let text = loop {
+            // What is still to come of a turn that was given up is not this one's.
+            if self.given_up == 0 {
+                let now = self.so_far.lock().unwrap().clone();
+                let cut = (now.len() > read).then(|| runs_away(&now)).flatten();
+                read = now.len();
+                if let Some(i) = cut {
+                    self.give_up()?;
+                    break now[..i].to_string();
+                }
+            }
             if cancel() {
                 return Ok(vec![Event::Interrupted]);
             }
@@ -948,6 +1023,64 @@ impl Drop for CliSession {
 mod tests {
     use super::*;
 
+    /// Codex's start against a script that answers each question by its name,
+    /// the one about the account only after `account` has run.
+    fn codex_starts(account: &str) -> (CliSession, Result<()>, Vec<Value>, Duration) {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let asked = std::env::temp_dir().join(format!("oxidive-codex-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+        let sh = format!(
+            r#"while read -r l; do printf '%s\n' "$l" >> '{}'; i=$(printf '%s' "$l" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+            case "$l" in
+            *'"initialize"'*) echo '{{"id":'$i',"result":{{}}}}';;
+            *'account/read'*) (i=$i; {account}) & ;;
+            *'config/read'*) echo '{{"id":'$i',"result":{{"config":{{"mcp_servers":{{"notes":{{"command":"n"}},"a.b":{{"command":"m"}}}}}}}}}}';;
+            *'thread/start'*) echo '{{"id":'$i',"result":{{"thread":{{"id":"t1"}},"model":"m"}}}}';;
+            *'turn/start'*) echo '{{"id":'$i',"result":{{}}}}';;
+            esac; done"#,
+            asked.display()
+        );
+        let (tx, rpc) = channel();
+        let mut s = CliSession::scripted_with(Kind::Codex, &sh, tx);
+        let t = Instant::now();
+        let r = s.codex_start(&rpc, "be brief");
+        let took = t.elapsed();
+        let lines = std::fs::read_to_string(&asked).unwrap_or_default().lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+        let _ = std::fs::remove_file(&asked);
+        (s, r, lines, took)
+    }
+
+    #[test]
+    fn codex_starts_without_waiting_for_the_account() {
+        let (_s, r, _, took) = codex_starts(r#"sleep 2; echo '{"id":'$i',"result":{"account":{"type":"chatgpt"},"requiresOpenaiAuth":true}}'"#);
+        assert!(r.is_ok() && took < Duration::from_millis(1500), "{r:?} {took:?}");
+    }
+
+    #[test]
+    fn signed_out_of_codex_is_told_whenever_it_is_known() {
+        let out = |wait: &str| format!(r#"sleep {wait}; echo '{{"id":'$i',"result":{{"account":null,"requiresOpenaiAuth":true}}}}'"#);
+        let (mut s, r, _, _) = codex_starts(&out("1"));
+        assert!(r.is_ok(), "{r:?}");
+        s.send_text("open the notes").unwrap();
+        let e = s.next_events(Duration::from_secs(10), &|| false).unwrap_err().to_string();
+        assert!(e.contains("not logged in"), "{e}");
+        // Codex with another provider needs no account.
+        let (mut s, r, _, _) = codex_starts(r#"echo '{"id":'$i',"result":{"account":null,"requiresOpenaiAuth":false}}'"#);
+        assert!(r.is_ok(), "{r:?}");
+        s.send_text("open the notes").unwrap();
+        let e = s.next_events(Duration::from_secs(2), &|| false).unwrap_err().to_string();
+        assert!(e.contains("sent nothing"), "{e}");
+    }
+
+    #[test]
+    fn oxidives_codex_leaves_the_users_own_servers_off() {
+        let (_s, r, asked, _) = codex_starts(":");
+        assert!(r.is_ok(), "{r:?}");
+        let start = asked.iter().find(|v| v["method"] == "thread/start").unwrap();
+        // A name with a dot can't be told in a setting's path.
+        assert_eq!(start["params"]["config"], json!({"mcp_servers.notes.enabled": false}));
+        assert!(CODEX_OFF.contains(&"hooks"));
+    }
+
     #[test]
     fn a_tool_between_two_tags_is_a_broken_action() {
         assert!(broken_action("<drag>\nlabel: Logo\nx: 320\nto_x: 641\n</drag>"));
@@ -1022,6 +1155,41 @@ mod tests {
         };
         assert!(wait(false).unwrap_err().contains("sent nothing"));
         assert!(wait(true).unwrap().contains("hello"), "the one after a silence is not cut short");
+    }
+
+    #[test]
+    fn a_reply_that_runs_away_is_cut_off() {
+        let wait = "<invoke name=\"wait\">\n<parameter name=\"saw\">still waiting</parameter>\n<parameter name=\"seconds\">60</parameter>\n</invoke>\n\n";
+        let bare = "<invoke name=\"click\">\n</invoke>\n\n";
+        let key = "<invoke name=\"key\">\n<parameter name=\"combo\">right</parameter>\n</invoke>\n\n";
+        let head = "Asked.\n\n<invoke name=\"click\">\n<parameter name=\"label\">Ask</parameter>\n</invoke>\n\n";
+        for one in [wait, bare] {
+            assert_eq!(runs_away(&format!("{head}{}", one.repeat(4))), None);
+            let t = format!("{head}{}<invoke na", one.repeat(9));
+            let (calls, said) = parse_answer(&t[..runs_away(&t).unwrap()], 1);
+            assert_eq!((calls.len(), said.as_str()), (3, "Asked."), "{calls:?}");
+        }
+        // The same key again and again may be meant, and so may waits between keys.
+        assert_eq!(runs_away(&key.repeat(12)), None);
+        assert_eq!(runs_away(&format!("{key}{wait}").repeat(8)), None);
+        // In a conversation: the turn is stopped, the next one is answered.
+        let part = |t: &str| json!({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": t}}}).to_string().replace('\\', "\\\\");
+        let full = |t: &str| json!({"type": "assistant", "message": {"content": [{"type": "text", "text": t}]}}).to_string().replace('\\', "\\\\");
+        let end = r#"{"type":"result","is_error":false,"result":""}"#;
+        let sh = format!(
+            "read a; for i in 1 2 3 4 5 6 7 8 9; do echo '{}'; done; read b; case \"$b\" in *interrupt*) echo '{end}';; esac; read c; echo '{}'; echo '{end}'; sleep 5",
+            part(bare), full("{\"say\":\"hello\",\"calls\":[]}")
+        );
+        let mut c = CliSession::scripted(&sh);
+        c.take_your_time();
+        c.send_turn("hi").unwrap();
+        let start = Instant::now();
+        let got = c.next_events(Duration::from_secs(8), &|| false).unwrap();
+        assert!(matches!(&got[..], [Event::Calls(l)] if l.len() == 2), "{got:?}");
+        assert!(start.elapsed() < Duration::from_secs(4));
+        c.send_turn("go on").unwrap();
+        let got = format!("{:?}", c.next_events(Duration::from_secs(8), &|| false).unwrap());
+        assert!(got.contains("hello"), "{got}");
     }
 
     #[test]
@@ -1143,7 +1311,7 @@ mod tests {
         ]
         .map(|v| v.to_string())
         .join("\n");
-        read_claude(out.as_bytes(), tx, &exact);
+        read_claude(out.as_bytes(), tx, &exact, &Mutex::new(String::new()));
         assert_eq!(rx.recv().unwrap().unwrap(), "hi");
         assert_eq!(*exact.lock().unwrap(), "claude-haiku-5-5");
     }

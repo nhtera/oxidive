@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.12.45, 2026-12-30
+
+- New: games in which you steer something from cell to cell, such as a snake in the open or in a maze, are played by the Mac itself. The planner says which colour is the player, which is the goal and when to stop. Oxidive reads the board from the picture, finds the way and presses the keys. When it cannot read the board, it hands the game back to the planner.
+- A falling piece is turned, moved and dropped in one go. Before, it often came down before all its keys were pressed.
+- A click on something that moves by itself, such as a figure walking across a drawing, goes to where it is at that moment.
+- In a web page in the background, a choice that has scrolled out of an open menu or list is brought into view before the click. Before, the click could land beside the menu and close it, and Oxidive could report a time that was not the one booked. When a control cannot be brought into view, Oxidive says so and does not click.
+- Drop-down lists: a list that has no name, draws itself, opens a search field or stands beside its label is set right, also when the entry is far down.
+- A window with settings or help that is longer than its box is read to its end. When what it edits has left the page meanwhile, Oxidive says so.
+- After "Save", Oxidive reads what the page answers. It says "saved" only when the page shows it, waits when the page is slow, and does not press a second time. When the page never confirms, it tells you that.
+- A button that only opened the menu of an order, such as "Order actions for A-12", no longer blocks the real order after it. A button that orders at once still counts as an order, whatever it is called.
+- Shorter waits on some pages in the background browser that stand still but come out a little different in each picture.
+- With DeepSeek, Oxidive now sends the model its own reasoning and its last screens, so that it does not open the same windows again and again. This was tested without a paid run on a Mac.
+- Fixed: a request for a web task that used words such as "notes" or "messages" could be taken for a task in a Mac app. A drag in Oxidive's own background window could pause the task as if you had moved the mouse.
+- Fixed: a planner's reply that ran on in dozens of equal waits held up the task. It is now cut off while it is written.
+- Known limit: a snake that glides instead of moving from cell to cell is not steered by the Mac. The planner plays it, and is often too slow.
+- Known limit: the other limits listed under 0.12.44 still stand.
+- Known limit: in a very long native list in the browser in front, Oxidive can choose the right entry and then stop before "Save", because it takes the entry for text that is missing from its field.
+- Known limit: when a page never confirms a save, the closing words do not always say so.
+- Known limit: a button called "Order summary" that in fact places an order is not taken for an order, and can be pressed again.
+- Tested on the real screen with Claude: a film in a video editor 3 of 3, everyday tasks 5 of 7, payment pages 5 of 5, lists and long help 5 of 6, saving 4 of 5, drawn buttons 19 of 19, timelines and calendars 6 of 6, buttons with only a sign 8 of 8. No button was pressed that nobody had asked for. Two of the four misses were pages without readable text, where Oxidive leaves the last button to you.
+- Tested on hidden local pages with Claude: in 84 runs no button was pressed unasked. With an order that has to be opened in a menu first, 6 of 6 went out once and right.
+- Not tested in this version: Gemini and the iPhone app.
+
 ## 0.12.44, 2026-12-29
 
 - A window that lies over the app, such as an advert, is closed by its own close button, also when the button is only a small sign or has no readable name. A press that hits nothing is made once more, not again and again. Buttons that may order, pay, send, delete, discard or save keep their question.

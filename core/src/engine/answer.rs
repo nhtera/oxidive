@@ -22,6 +22,10 @@ pub(super) struct Press {
     lines: Vec<Line>,
     frame: Frame,
     told: Option<Answer>,
+    /// Every text and value of the window before it, sorted.
+    all: Vec<String>,
+    title: String,
+    when: Instant,
 }
 
 /// The last press the page refused, until a later one is taken.
@@ -42,6 +46,26 @@ enum Answer {
 const BORDER: f64 = 10.0;
 
 const PATIENCE: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 1000 });
+
+/// How long a page may take to show anything after a press that saves, before
+/// the user is told that it has not confirmed it.
+const SAVING: Duration = Duration::from_millis(if cfg!(test) { 900 } else { 8000 });
+
+/// A number that differs is an answer when it stays: a clock goes on.
+const TICK: Duration = Duration::from_millis(if cfg!(test) { 120 } else { 1100 });
+
+/// "Saving…", "Đang lưu": the page is at it, which is no answer yet.
+fn at_work(t: &str) -> bool {
+    let low = t.trim().to_lowercase();
+    let first = low.split(|c: char| !c.is_alphanumeric()).next().unwrap_or("");
+    again::busy(t) || low.split_whitespace().count() <= 5 && (matches!(first, "saving" | "updating" | "submitting" | "applying" | "loading" | "working") || low.starts_with("đang "))
+}
+
+fn all_of(els: &[Element]) -> Vec<String> {
+    let mut v: Vec<String> = els.iter().map(|e| format!("{}\u{1f}{}\u{1f}{}", e.role, e.name, e.value)).collect();
+    v.sort();
+    v
+}
 
 fn lines_of(els: &[Element]) -> Vec<Line> {
     let mut out: Vec<Line> = Vec::new();
@@ -133,7 +157,7 @@ fn quote(what: &str, lines: &[&(Line, Option<Tint>)], no: bool) -> String {
 impl Run<'_> {
     /// Whether a button only saves or sends off a form, by its plain name.
     pub(super) fn hands_in(&self, name: &str, role: &str) -> bool {
-        role == "AXButton" && (safety::plain_commit(name) && !again::puts_away(name) || crate::pay::books(name) || self.refusal.as_ref().is_some_and(|r| again::same_name(&r.what, name)))
+        role == "AXButton" && (safety::plain_commit(name) && !again::puts_away(name) || keeps(name) || crate::pay::books(name) || self.refusal.as_ref().is_some_and(|r| again::same_name(&r.what, name)))
     }
 
     /// Right before a press that hands something in.
@@ -141,7 +165,7 @@ impl Run<'_> {
         let app = self.d.front_app().unwrap_or_default();
         let els = self.d.answer_texts();
         // A page that could not be read has nothing to be told from.
-        self.press = self.d.grab().ok().filter(|_| !els.is_empty()).map(|frame| Press { what: what.into(), app, lines: lines_of(&els), frame, told: None });
+        self.press = self.d.grab().ok().filter(|_| !els.is_empty()).map(|frame| Press { what: what.into(), app, lines: lines_of(&els), frame, told: None, all: all_of(&els), title: self.d.window_title().unwrap_or_default(), when: Instant::now() });
     }
 
     pub(super) fn page_answered(&mut self) -> bool {
@@ -262,9 +286,94 @@ impl Run<'_> {
 
     /// Before a tool that acts: what shows from then on is its doing.
     pub(super) fn press_over(&mut self, tool: &str) {
-        if !matches!(tool, "wait" | "read_text" | "zoom" | "scroll" | "done" | "ask_user") {
+        // A click may be the same button again: `saves_twice` decides.
+        let again = tool == "click" && self.unsaved.is_some();
+        if !again && !matches!(tool, "wait" | "read_text" | "zoom" | "scroll" | "done" | "ask_user") {
             self.press = None;
         }
+    }
+
+    /// Whether anything of the window differs from what it was before the
+    /// press. "Saving…" is not an answer yet. `None`: it cannot be told here.
+    fn moved_since(&mut self, p: &Press) -> Option<bool> {
+        if self.private().is_some() {
+            return None;
+        }
+        if self.d.front_app().as_deref() != Some(&p.app) || self.d.window_title().unwrap_or_default() != p.title {
+            return Some(true);
+        }
+        let els = self.d.answer_texts();
+        if els.is_empty() {
+            return None;
+        }
+        let now = all_of(&els);
+        if els.iter().any(|e| at_work(&e.name) && !p.all.iter().any(|t| t.split('\u{1f}').any(|w| w == e.name))) {
+            return Some(false);
+        }
+        let plain = |v: &[String]| v.iter().map(|t| still(t)).collect::<Vec<_>>();
+        let sorted = |mut v: Vec<String>| {
+            v.sort();
+            v
+        };
+        if sorted(plain(&now)) != sorted(plain(&p.all)) {
+            return Some(true);
+        }
+        if now == p.all {
+            return Some(false);
+        }
+        // Only numbers differ.
+        std::thread::sleep(TICK);
+        Some(all_of(&self.d.answer_texts()) == now)
+    }
+
+    /// "Done" right after a press that saves: the page shows something since,
+    /// or it gets a moment to. What comes only now is looked at once more. If
+    /// nothing comes, the planner hears it once, and then the user does.
+    pub(super) fn not_kept_yet(&mut self, summary: &str, entry: &mut Value) -> Option<Next> {
+        // One that orders, pays or sends has its own wait.
+        if self.commit.as_ref().is_some_and(|c| c.last_and_strict()) {
+            return None;
+        }
+        let p = self.press.take_if(|p| keeps(&p.what))?;
+        let (what, t) = (p.what.clone(), Instant::now());
+        let mut moved = self.moved_since(&p);
+        let at_once = moved != Some(false);
+        while moved == Some(false) && p.when.elapsed() < SAVING && !self.ctl.stopped() {
+            std::thread::sleep(SAVING / 30);
+            moved = self.moved_since(&p);
+        }
+        self.t.settle += ms(t.elapsed());
+        self.press = Some(p);
+        if at_once || self.ctl.stopped() {
+            return None;
+        }
+        entry["waited_for_the_save"] = json!({"button": what, "came": moved != Some(false)});
+        if moved != Some(false) {
+            self.unsaved = None;
+            return Some(Next::Failed(json!({"ok": false, "error": format!("not yet: the page has only now changed after “{what}” was pressed. Look at what it shows, then call done and say that. Do not press “{what}” again, unless the page names a fault and you have corrected it.")})));
+        }
+        if !self.unsaved.replace(what.clone()).is_some_and(|w| w == what) {
+            return Some(Next::Failed(json!({"ok": false, "error": format!("not confirmed: “{what}” was pressed once, and since then the page has shown nothing that says it took it. Do not press it again. Look at the page. If it still shows nothing, call done and say that you pressed “{what}” and that the page has not confirmed it yet; do not say that it was saved.")})));
+        }
+        if again::says_not(summary) {
+            return None;
+        }
+        let doubt = self.tell(&format!("Tôi đã bấm “{what}” một lần, nhưng trang chưa xác nhận là đã nhận."), &format!("I pressed “{what}” once, but the page has not confirmed it yet."));
+        Some(Next::Done(format!("{} {doubt}", summary.trim_end())))
+    }
+
+    /// A second press of a button that saves, with nothing done in between
+    /// and no answer of the page to the first one.
+    pub(super) fn saves_twice(&mut self, name: &str) -> Option<Value> {
+        let what = self.unsaved.clone()?;
+        let p = self.press.take();
+        let answered = p.as_ref().is_none_or(|p| self.moved_since(p) != Some(false));
+        if answered || !again::same_name(&what, name) {
+            self.unsaved = None;
+            return None;
+        }
+        self.press = p;
+        Some(json!({"ok": false, "error": format!("not pressed: “{what}” was pressed already, nothing was changed since, and the page has not answered. Call done and say that you pressed it and that the page has not confirmed it yet, or correct what the page names first")}))
     }
 
     /// "Done" with a refusal as the last answer: another look, once. If the

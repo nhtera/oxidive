@@ -21,6 +21,10 @@ pub(super) fn seed_last(place: &str, call: FnCall) {
     *LAST.lock().unwrap() = Some(Last { at: Instant::now(), place: place.into(), call });
 }
 
+/// Seconds from the last look to the press: finding what is there, the card
+/// or the ring, the pointer. Measured in a web page: 0.45 to 0.54.
+const PRESS_TAKES: f64 = 0.5;
+
 /// Why a local player stopped before the game did.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Hands {
@@ -94,6 +98,74 @@ impl Run<'_> {
     /// The front window, whatever score its title shows.
     fn place(&mut self) -> String {
         place_of(self.d)
+    }
+
+    /// A click on something that moves by itself, aimed anew at where it is
+    /// now. Only on a drawing, where nothing has a name, and only when the
+    /// planner says that it moves: all that guards a click comes after this
+    /// and looks at the new place. `seen`: when the planner got its picture.
+    /// Also: whether to tell the planner that something moves there, when it
+    /// did not say so. The first three such clicks of a task are looked at.
+    pub(super) fn chase(&mut self, call: &FnCall, seen: Instant) -> (Option<FnCall>, bool) {
+        let a = &call.args;
+        if call.name != "click" || a["x"].is_null() || self.cfg.mode != Mode::Act {
+            return (None, false);
+        }
+        let words: Vec<String> = a["label"].as_str().unwrap_or("").split_whitespace().map(str::to_lowercase).collect();
+        let said = a["moving"] == json!(true) || a["moving"] != json!(false) && words.iter().any(|w| self.movers.contains(w));
+        if !said && self.movers_asked >= 3 {
+            return (None, false);
+        }
+        let Some((x, y)) = self.moved_to(call, seen, !said) else { return (None, false) };
+        if !said {
+            return (None, true);
+        }
+        self.movers.extend(words.last().cloned());
+        let mut moved = FnCall { id: call.id.clone(), name: call.name.clone(), args: a.clone() };
+        moved.args["x"] = json!(x);
+        moved.args["y"] = json!(y);
+        if let Some(o) = moved.args.as_object_mut() {
+            o.remove("row");
+        }
+        (Some(moved), false)
+    }
+
+    /// Where on the grid the moving thing a click means is by now.
+    fn moved_to(&mut self, call: &FnCall, seen: Instant, asks: bool) -> Option<(f64, f64)> {
+        let a = &call.args;
+        let (pw, ph) = self.points;
+        let aim = (a["x"].as_f64()? / 1000.0 * pw, a["y"].as_f64()? / 1000.0 * ph);
+        let front = self.d.front_app().unwrap_or_default();
+        let window = self.game_window(&front);
+        let all = self.d.elements();
+        // A page in the background does not list its drawing among its parts;
+        // it says what is at a point.
+        let listed = canvas_in(&all, window);
+        if listed.is_none() && !self.d.drawn_at(aim.0, aim.1) {
+            return None;
+        }
+        let (x, y, w, h) = listed.unwrap_or(window);
+        let holds = |e: &Element| aim.0 >= e.x && aim.1 >= e.y && aim.0 <= e.x + e.w && aim.1 <= e.y + e.h;
+        if aim.0 < x || aim.1 < y || aim.0 > x + w || aim.1 > y + h || all.iter().any(|e| holds(e) && matches!(e.role.as_str(), "AXButton" | "AXLink" | "AXMenuItem" | "AXTextField" | "AXTextArea")) {
+            return None;
+        }
+        self.movers_asked += asks as u32;
+        let (start, age) = (Instant::now(), seen.elapsed().as_secs_f64());
+        let mut looks = Vec::new();
+        for i in 0..3 {
+            let due = Duration::from_millis(100 * i);
+            std::thread::sleep(due.saturating_sub(start.elapsed()));
+            looks.push((start.elapsed().as_secs_f64(), self.d.grab().ok()?));
+        }
+        let s = looks[0].1.w as f64 / pw;
+        let area = [x * s, y * s, w * s, h * s].map(|v| v.max(0.0) as usize);
+        let late = start.elapsed().as_secs_f64() - looks[2].0;
+        let now = crate::chase::where_now([&looks[0].1, &looks[1].1, &looks[2].1], [looks[0].0, looks[1].0, looks[2].0], area, (aim.0 * s, aim.1 * s), age, late + PRESS_TAKES, s)?;
+        let now = ((now.0 / s).clamp(x, x + w), (now.1 / s).clamp(y, y + h));
+        if listed.is_none() && !self.d.drawn_at(now.0, now.1) {
+            return None;
+        }
+        Some((now.0 / pw * 1000.0, now.1 / ph * 1000.0))
     }
 
     /// Where a local player looks: the window its keys go to, not the whole

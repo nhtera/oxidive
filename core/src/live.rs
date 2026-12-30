@@ -234,6 +234,10 @@ pub trait Session: Send {
         false
     }
     fn next_events(&mut self, limit: Duration, cancel: &dyn Fn() -> bool) -> Result<Vec<Event>>;
+    /// Whether a session opened ahead can still be used.
+    fn alive(&mut self) -> bool {
+        true
+    }
     /// Whether an answer under way can be given up at no cost to the
     /// conversation (`give_up`). Without it, the answer is waited for.
     fn can_give_up(&self) -> bool {
@@ -414,7 +418,7 @@ pub fn needs_the_user(error: &str) -> Option<String> {
 
 /// When a connection was opened. `Instant` stands still while the Mac sleeps,
 /// so the clock on the wall counts as well.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Opened(Instant, std::time::SystemTime);
 
 impl Opened {
@@ -641,10 +645,20 @@ pub fn calls(list: &[(&str, Value)]) -> Turn {
 /// Local stand-in for Gemini Live. After setup it answers each text or tool
 /// response with the next turn of `script`; once the script is used up it
 /// only ends turns. It accepts new connections, so a closed session can be
-/// resumed. Everything it receives is kept in `received`.
+/// resumed. Everything it receives is kept in `received`. It takes no more
+/// connections once this is dropped; the ones it has go on to their end.
 pub struct MockServer {
     pub url: String,
     pub received: Arc<Mutex<Vec<Value>>>,
+    over: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for MockServer {
+    fn drop(&mut self) {
+        self.over.store(true, std::sync::atomic::Ordering::SeqCst);
+        // It waits for a connection: this one lets it see that it is over.
+        let _ = TcpStream::connect(self.url.trim_start_matches("ws://"));
+    }
 }
 
 /// A recorded run as a planner script: the steps that worked, one per turn,
@@ -703,9 +717,14 @@ pub fn mock_server_with(script: Vec<Turn>, think: Duration, second: &str) -> Res
     // connection open for the transcript.
     let at = Arc::new(Mutex::new((0usize, 0usize)));
     let (script, second) = (Arc::new(script), second.to_string());
+    let over = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ends = over.clone();
     std::thread::spawn(move || {
         for (conn, stream) in listener.incoming().enumerate() {
             let Ok(stream) = stream else { return };
+            if ends.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
             let (rec, at, script, second) = (rec.clone(), at.clone(), script.clone(), second.clone());
             std::thread::spawn(move || {
                 let Ok(ws) = tungstenite::accept(stream) else { return };
@@ -713,7 +732,7 @@ pub fn mock_server_with(script: Vec<Turn>, think: Duration, second: &str) -> Res
             });
         }
     });
-    Ok(MockServer { url: format!("ws://{addr}"), received })
+    Ok(MockServer { url: format!("ws://{addr}"), received, over })
 }
 
 fn mock_talk(mut ws: WebSocket<TcpStream>, conn: usize, rec: &Mutex<Vec<Value>>, at: &Mutex<(usize, usize)>, script: &[Turn], think: Duration, second: &str) {
@@ -843,6 +862,21 @@ mod tests {
         let v = json!({"serverContent": {"modelTurn": {"parts": [{"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": "AAAA"}}]}}});
         assert_eq!(parse_server(&v), vec![Event::Audio("AAAA".into())]);
         assert_eq!(parse_server(&json!({"goAway": {"timeLeft": "5s"}})), vec![Event::GoAway]);
+    }
+
+    /// Hundreds of tests each start one: those that never ended used up all
+    /// the threads a test machine has.
+    #[test]
+    fn a_stand_in_server_ends_when_it_is_dropped() {
+        let m = mock_server(vec![], Duration::ZERO).unwrap();
+        let at = m.url.trim_start_matches("ws://").to_string();
+        assert!(TcpStream::connect(&at).is_ok());
+        drop(m);
+        let gone = (0..100).any(|_| {
+            std::thread::sleep(Duration::from_millis(10));
+            TcpStream::connect(&at).is_err()
+        });
+        assert!(gone, "it still takes connections");
     }
 
     #[test]

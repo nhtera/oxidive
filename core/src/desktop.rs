@@ -474,6 +474,11 @@ pub trait Desktop {
     fn mouse_idle(&mut self) -> Option<f64> {
         None
     }
+    /// The pointer here is Oxidive's alone (a browser window of its own):
+    /// when it is not where it was expected, the user did not move it.
+    fn own_pointer(&self) -> bool {
+        false
+    }
     /// Drag through a path of points with the button held (a freehand
     /// stroke). The default drags from the first point to the last.
     fn draw_path(&mut self, pts: &[(i32, i32)]) -> Result<()> {
@@ -490,11 +495,25 @@ pub trait Desktop {
     fn scrolls_at(&mut self, _x: f64, _y: f64) -> bool {
         true
     }
+    /// Every text of the dialog that lies over the middle of the window, in
+    /// its order, the part that is scrolled away too. Empty: none is open.
+    fn dialog_text(&mut self) -> Vec<String> {
+        Vec::new()
+    }
     /// The field or list at a point, with the text or the choice it holds
     /// now in `value`. None for a password, for anything else, and when
     /// another app's window is there.
     fn field_at(&mut self, _x: f64, _y: f64) -> Option<Element> {
         None
+    }
+    /// The items of the list at a point whose menu cannot be shown here (a
+    /// page in the background). None: open it like anybody else.
+    fn list_items(&mut self, _x: f64, _y: f64) -> Option<Vec<String>> {
+        None
+    }
+    /// Choose the item with that place in `list_items`.
+    fn choose_item(&mut self, _x: f64, _y: f64, _item: usize) -> Result<()> {
+        Ok(())
     }
     /// Give the text field under this point the keyboard focus through
     /// Accessibility (a click that landed but left the focus elsewhere).
