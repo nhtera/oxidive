@@ -309,6 +309,11 @@ pub trait Desktop {
     fn watcher(&mut self, _excluded: Vec<String>) -> Option<crate::watch::Reader> {
         None
     }
+    /// Reads one app's window, in front or not, from a thread of its own
+    /// (`tell.rs`). None: no such app, or it can't be read that way.
+    fn app_reader(&mut self, _app: &str, _excluded: Vec<String>) -> Option<crate::tell::Reader> {
+        None
+    }
     fn elements_near(&mut self, _x: f64, _y: f64) -> Vec<Element> {
         self.elements()
     }

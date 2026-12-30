@@ -7987,3 +7987,88 @@ fn a_close_button_known_by_its_name_in_the_program_is_pressed_from_beside_it() {
         assert_eq!((clicks, held), (if there { vec![(670, 504)] } else { vec![] }, 0), "{name}: {steps:?}");
     }
 }
+
+/// "Tell me when the export is done": the task ends at once, with two looks,
+/// and the user is told when the words show; no model is asked meanwhile.
+#[test]
+fn tell_when_ends_the_task_and_tells_later() {
+    let _on = tell_env();
+    let mut d = FakeDesktop::new();
+    d.passing = Some(vec![(0, 2500, "Exporting 40%".into()), (2500, 600_000, "Export complete".into())]);
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let t = told.clone();
+    crate::tell::desk().on_news(move |o, n| t.lock().unwrap().push(crate::tell::words(o, n)));
+    let app = d.front.clone();
+    let order = json!({"app": app, "texts": ["Export complete", "Export failed"], "say": "Your export is ready."});
+    let script = vec![
+        calls(&[("tell_when", json!({"texts": ["Exporting"], "say": "x"}))]),
+        calls(&[("tell_when", order), ("done", json!({"summary": "I will tell you when the export is done"}))]),
+        calls(&[("done", json!({"summary": "I will tell you when the export is done"}))]),
+    ];
+    let t0 = Instant::now();
+    let mut c = cfg(Mode::Act);
+    c.task = "Tell me when the export is done".into();
+    let (r, ev, _) = run_cfg(script, c, &mut d, nothing);
+    assert_eq!(r.outcome, Outcome::Done, "{}", r.summary);
+    let said: Vec<Value> = ev.iter().filter_map(|e| if let Event::Step { entry } = e { Some(entry["result"].clone()) } else { None }).collect();
+    assert!(said[0]["error"].as_str().unwrap().contains("shows already"), "{said:?}");
+    assert_eq!(said[1]["ok"], true, "{said:?}");
+    assert!(told.lock().unwrap().is_empty() && t0.elapsed() < Duration::from_millis(2400), "{:?}", t0.elapsed());
+    std::thread::sleep(Duration::from_millis(4000));
+    assert_eq!(*told.lock().unwrap(), ["Your export is ready."]);
+}
+
+/// The trial's switch, on while this lives.
+fn tell_env() -> impl Drop {
+    struct Off;
+    impl Drop for Off {
+        fn drop(&mut self) {
+            unsafe { std::env::remove_var("OXIDIVE_TELL") };
+        }
+    }
+    unsafe { std::env::set_var("OXIDIVE_TELL", "1") };
+    Off
+}
+
+/// The same export of 310 seconds, waited for in the task and watched after
+/// it: what each asks of the planner. Slow, so only by name:
+/// `cargo test -p oxidive-core --lib a_long_job -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn a_long_job_waited_for_and_watched() {
+    let _on = tell_env();
+    let screen = |t: &str| {
+        let mut e = with_an_order().elements;
+        e.extend((0..60).map(|k| box_at("AXButton", &format!("{} {k}", ["Save order", "Total amount", "Search the shop", "Order number"][k % 4]), [20.0 + (k % 6) as f64 * 150.0, 260.0 + (k / 6) as f64 * 30.0, 120.0, 24.0])));
+        e.push(box_at("AXStaticText", t, [400.0, 200.0, 200.0, 20.0]));
+        e
+    };
+    let last = 310;
+    let mut told_at = None;
+    for watched in [false, true] {
+        let (mut d, done) = (with_an_order(), json!({"summary": "ok"}));
+        d.elements = screen("Export 0%");
+        let steps = if watched {
+            d.passing = Some(vec![(0, last * 1000, "Exporting".into()), (last * 1000, u64::MAX, "Export complete".into())]);
+            vec![("tell_when", json!({"texts": ["Export complete"], "say": "ready"})), ("done", done.clone()), ("done", done)]
+        } else {
+            d.stages = (1..=last).map(|s| (Duration::from_secs(s), screen(&if s < last { format!("Export {}%", s * 100 / last) } else { "Export complete".into() }))).collect();
+            let wait = ("wait", json!({"text": "Export complete", "seconds": 120}));
+            vec![("click", json!({"label": "Search the shop 2"})), wait.clone(), wait.clone(), wait, ("done", done.clone()), ("done", done)]
+        };
+        let (url, got) = api(steps);
+        let told = Arc::new(Mutex::new(None));
+        let (t, t0) = (told.clone(), Instant::now());
+        crate::tell::desk().on_news(move |_, _| *t.lock().unwrap() = Some(t0.elapsed()));
+        let ctl = Control::new(Arc::new(Mutex::new(Vec::new())));
+        let r = run_task(&long(), &Planner { url: format!("{url}/v1"), key: Some("k".into()) }, &mut d, &ctl, fast(), &|e| if let Event::Step { entry } = &e && entry["action"] == "wait" { println!("  {}", entry["result"]) });
+        let got = got.lock().unwrap().clone();
+        let tokens: f64 = got.iter().map(|b| crate::http_planner::tests::weight(b, 1024.0 * 640.0 / 750.0)).sum();
+        println!("watched {watched}: {:?}, task busy {:.0} s, {} requests, about {tokens:.0} tokens in", r.outcome, r.secs, got.len());
+        while watched && told_at.is_none() && t0.elapsed() < Duration::from_secs(last + 20) {
+            std::thread::sleep(Duration::from_millis(50));
+            told_at = *told.lock().unwrap();
+        }
+    }
+    println!("told {:.1} s after the start", told_at.unwrap().as_secs_f64());
+}

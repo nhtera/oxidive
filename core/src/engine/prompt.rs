@@ -86,6 +86,14 @@ pub fn declarations_for(game: bool) -> Value {
             "description": "Everything every earlier screen of this task showed is kept word for word on this Mac, though older screens leave your view. Before you choose, answer or type something that depends on an earlier screen you no longer see, call recall with a few words for it (a name, a label): it returns the matching lines at once. Never guess and never ask the user for what a screen has shown.",
             "parameters": {"type": "OBJECT", "properties": {"words": {"type": "STRING"}}, "required": ["words"]}}));
     }
+    if crate::tell::on() && !game
+        && let Some(a) = v.as_array_mut()
+    {
+        let s = json!({"type": "STRING"});
+        a.push(json!({"name": "tell_when", "behavior": "BLOCKING",
+            "description": "For a request to be told when something that takes long has happened (a download, an export, a build, an upload, a reply): Oxidive goes on watching that app's window by itself after the task has ended, for up to minutes, and tells the user. Use it instead of wait when it may take more than two minutes, or when the user only wants to be told. Bring the page that shows it to the front first. texts: short words of which one will show once it has ended, well or badly (Completed, Failed), as this app writes them. gone: words that show now, only while it still runs (Downloading), when you do not know what will show. say: the sentence the user is told then, in their language. Then call done and say that you will tell them. It only tells: it cannot press anything afterwards. cancel true ends all watching.",
+            "parameters": {"type": "OBJECT", "properties": {"app": s, "texts": {"type": "ARRAY", "items": s}, "gone": s, "say": s, "minutes": {"type": "INTEGER"}, "cancel": {"type": "BOOLEAN"}}, "required": []}}));
+    }
     if crate::files::on()
         && let Some(a) = v.as_array_mut()
     {

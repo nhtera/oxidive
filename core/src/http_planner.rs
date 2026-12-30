@@ -486,7 +486,7 @@ impl Session for HttpSession {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #[test]
     fn the_planner_names_the_task_kind_in_two_words() {
         let k = |l: f64, t: f64| Some(crate::decision::TaskKind { lookahead: l, tile_game: t });
@@ -625,7 +625,7 @@ mod tests {
 
     /// Tokens of a piece of a request, near enough for a comparison: four
     /// characters each, and a picture by Anthropic's width x height / 750.
-    fn weight(v: &Value, picture: f64) -> f64 {
+    pub(crate) fn weight(v: &Value, picture: f64) -> f64 {
         match v {
             Value::Object(o) if o.get("type").is_some_and(|t| t == "image_url") => picture,
             Value::Object(o) => o.iter().filter(|(k, _)| *k != "cache_control").map(|(k, x)| k.len() as f64 / 4.0 + weight(x, picture)).sum(),

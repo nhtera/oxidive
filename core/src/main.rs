@@ -251,6 +251,14 @@ fn status() -> Event {
     Event::Status { accessibility: false, screen_recording: false }
 }
 
+/// A notification in macOS's own corner, for the trial of `tell.rs`: the app
+/// does not show `Told` yet. The words go in as an argument, never as script.
+fn notify(text: &str) {
+    if cfg!(target_os = "macos") {
+        let _ = std::process::Command::new("/usr/bin/osascript").args(["-e", "on run a", "-e", "display notification (item 1 of a) with title \"Oxidive\"", "-e", "end run", "--", text]).status();
+    }
+}
+
 fn serve(fake: bool) -> Result<()> {
     let out = Arc::new(Mutex::new(std::io::stdout()));
     let emit: Emit = {
@@ -262,6 +270,14 @@ fn serve(fake: bool) -> Result<()> {
             }
         })
     };
+    {
+        let emit = emit.clone();
+        oxidive_core::tell::desk().on_news(move |o, n| {
+            let text = oxidive_core::tell::words(o, n);
+            notify(&text);
+            emit(Event::Told { text });
+        });
+    }
     emit(Event::Ready { version: env!("CARGO_PKG_VERSION").into() });
     let own_rects = Arc::new(Mutex::new(Vec::new()));
     // The voice lane runs on its own thread and connection.
@@ -673,6 +689,11 @@ fn run(args: &[String], fake: bool) -> Result<()> {
     }
     // Terminal runs are recorded too, so they can be replayed.
     let rec = if fake { None } else { recorder(&cfg.task) };
+    oxidive_core::tell::desk().on_news(|o, n| {
+        let text = oxidive_core::tell::words(o, n);
+        notify(&text);
+        println!("{}", serde_json::to_string(&Event::Told { text }).unwrap_or_default());
+    });
     let receipt = run_task(&cfg, &planner, d.as_mut(), &ctl, Policy::default(), &|e| {
         if let (Some(r), Ok(line)) = (&rec, serde_json::to_string(&e)) {
             if let Ok(mut f) = r.lock() {
@@ -695,6 +716,14 @@ fn run(args: &[String], fake: bool) -> Result<()> {
             println!("{line}");
         }
     });
+    // Something is still watched for: this process waits to tell it.
+    let t = std::time::Instant::now();
+    while !oxidive_core::tell::desk().orders().is_empty() {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if t.elapsed() > Duration::from_millis(100) {
+        eprintln!("watched for {:.0} s after the task", t.elapsed().as_secs_f64());
+    }
     if let Ok(expr) = std::env::var("OXIDIVE_BG_CHECK") {
         eprintln!("BG_CHECK {}", d.page_eval(&expr).unwrap_or(serde_json::Value::Null));
     }

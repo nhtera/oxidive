@@ -50,3 +50,4 @@ pub mod target;
 pub mod vision;
 pub mod voice;
 pub mod watch;
+pub mod tell;

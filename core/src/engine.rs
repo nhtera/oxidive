@@ -247,7 +247,7 @@ fn gone_since(before: &[Element], now: &[Element], shows: impl Fn(&Element) -> b
 
 /// Whether a text on the screen has these words in it, in small letters or
 /// large. Two letters are found in anything.
-fn holds(text: &str, want: &str) -> bool {
+pub(crate) fn holds(text: &str, want: &str) -> bool {
     let want = want.trim();
     text.contains(want) || want.chars().count() >= 4 && text.to_lowercase().contains(&want.to_lowercase())
 }
@@ -2279,7 +2279,7 @@ impl Run<'_> {
             // Arrow keys in a key-played game (2048) repeat on purpose; a move
             // that did nothing gets a hint instead of ending the game.
             let arrow = call.name == "key" && is_move_key(a["combo"].as_str().unwrap_or(""));
-            if !self.game && !arrow && !matches!(call.name.as_str(), "wait" | "read_text" | "recall" | "hear_mac" | "draw" | "ask_user" | "files") {
+            if !self.game && !arrow && !matches!(call.name.as_str(), "wait" | "read_text" | "recall" | "tell_when" | "hear_mac" | "draw" | "ask_user" | "files") {
                 let sig = format!("{}{}", call.name, a);
                 // "Nothing changed" is judged inside the app's own windows:
                 // another app animating (a video, a chat streaming) must not
@@ -4138,6 +4138,12 @@ impl Run<'_> {
                     Err(e) => Next::Failed(json!({"ok": false, "error": format!("{e:#}")})),
                 })
             }
+            "tell_when" => {
+                if mode != Mode::Act {
+                    return Ok(Next::Ok(json!({"ok": true, "dry_run": true})));
+                }
+                self.tell_when(a)
+            }
             "recall" => {
                 let lines = self.record.recall(a["words"].as_str().unwrap_or(""));
                 Ok(Next::Ok(if lines.is_empty() {
@@ -5661,6 +5667,38 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
             ctx["between_looks_note"] = json!(crate::between::NOTE);
         }
         ctx
+    }
+
+    /// Goes on watching an app's window for the user once the task has ended.
+    fn tell_when(&mut self, a: &Value) -> Result<Next> {
+        let no = |why: String| Ok(Next::Failed(json!({"ok": false, "error": format!("not watching: {why}")})));
+        if !crate::tell::on() || self.private().is_some() {
+            return no("this is switched off here".into());
+        }
+        if a["cancel"].as_bool() == Some(true) {
+            return Ok(Next::Ok(json!({"ok": true, "ended": crate::tell::desk().end()})));
+        }
+        let app = a["app"].as_str().map(str::trim).filter(|t| !t.is_empty()).map(str::to_string).or_else(|| self.d.front_app()).unwrap_or_default();
+        if safety::is_excluded(&app, &self.cfg.excluded_apps) {
+            return no(format!("{app} is on the user's excluded list"));
+        }
+        let text = |k: &str| a[k].as_str().unwrap_or("").trim().to_string();
+        let order = crate::tell::Order {
+            texts: a["texts"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect(),
+            gone: text("gone"),
+            say: crate::notebook::line(&text("say"), 200),
+            app: app.clone(),
+        };
+        let Some(mut read) = self.d.app_reader(&app, self.cfg.excluded_apps.clone()) else { return no(format!("{app} is not open, or its window can't be read")) };
+        let Some((title, texts)) = read().filter(|r| !r.1.is_empty()) else { return no(format!("{app}'s window says nothing that can be read: use wait")) };
+        if let Some(why) = crate::tell::refusal(&order, &title, &texts) {
+            return no(why);
+        }
+        let limit = Duration::from_secs(a["minutes"].as_u64().unwrap_or(120).max(1) * 60).min(crate::tell::LONGEST);
+        Ok(match crate::tell::desk().start(order, &title, read, limit) {
+            Err(why) => return no(why),
+            Ok(()) => Next::Ok(json!({"ok": true, "watching": app, "window": title, "minutes": limit.as_secs() / 60, "note": "Oxidive watches by itself now. Do not wait for it: call done and tell the user that you will let them know. The page must stay open in that window"})),
+        })
     }
 
     /// Between two looks they count as seen for the answer, and orders to an

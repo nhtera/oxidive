@@ -191,6 +191,30 @@ impl Desktop for MacDesktop {
         }))
     }
 
+    fn app_reader(&mut self, app: &str, excluded: Vec<String>) -> Option<crate::tell::Reader> {
+        let (pid, screen) = (pid_of(app)?, self.points());
+        if crate::safety::is_excluded(app, &excluded) {
+            return None;
+        }
+        unsafe extern "C" {
+            fn kill(pid: i32, signal: i32) -> i32;
+        }
+        Some(Box::new(move || {
+            // Signal 0 asks only whether the process is still there.
+            if unsafe { kill(pid, 0) } != 0 {
+                return None;
+            }
+            let app = unsafe { CFType::wrap_under_create_rule(AXUIElementCreateApplication(pid) as CFTypeRef) };
+            let app = app.as_CFTypeRef() as AXUIElementRef;
+            let mut out = Vec::new();
+            let title = unsafe {
+                walk_app(app, &mut out);
+                copy_attr(app, "AXFocusedWindow").or_else(|| copy_attr(app, "AXMainWindow")).map(|w| string_attr(w.as_CFTypeRef() as AXUIElementRef, "AXTitle")).unwrap_or_default()
+            };
+            Some((title, crate::watch::texts(&out, screen)))
+        }))
+    }
+
     fn window_elements(&mut self) -> Vec<Element> {
         let mut out = Vec::new();
         unsafe {

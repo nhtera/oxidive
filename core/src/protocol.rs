@@ -574,6 +574,9 @@ pub enum Event {
     /// Answered with `mac_heard`; until the task ends, what is said later
     /// comes as `mac_said`.
     HearMac { id: u64, seconds: u64, language: String },
+    /// What the user asked to be told about has happened, or can't be watched
+    /// any more (`tell.rs`); comes long after the task's `done`.
+    Told { text: String },
     /// A navigation request was carried out here, without the planner.
     Navigated { what: String },
 }

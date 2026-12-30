@@ -607,6 +607,13 @@ impl Desktop for FakeDesktop {
             Some(still.iter().cloned().chain(passing.iter().filter(|p| p.0 <= now && now < p.1).map(|p| (p.2.clone(), false))).collect())
         }))
     }
+    fn app_reader(&mut self, app: &str, _excluded: Vec<String>) -> Option<crate::tell::Reader> {
+        if app != self.front {
+            return None;
+        }
+        let (title, mut read) = (self.title.clone(), self.watcher(Vec::new())?);
+        Some(Box::new(move || read().map(|t| (title.clone(), t))))
+    }
     fn picture_lines(&mut self, picture: &Frame, part: [f64; 4]) -> Vec<([f64; 4], String)> {
         self.parts_read.push(part);
         if picture.w < 400 && self.deck.is_none() {
