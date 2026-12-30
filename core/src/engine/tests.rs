@@ -4599,6 +4599,21 @@ fn says_after_reading(words: &'static str) -> impl Fn(&Event, &Control) {
     }
 }
 
+/// What a chat API is sent in a task of forty steps on a full screen.
+pub(crate) fn requests_of_a_long_task() -> Vec<Value> {
+    let (url, got) = api(forty_steps());
+    let mut d = with_an_order();
+    for k in 0..60 {
+        let name = format!("{} {k}", ["Save order", "Total amount", "Search the shop", "Order number"][k % 4]);
+        d.elements.push(Element { role: "AXButton".into(), name, x: 20.0 + (k % 6) as f64 * 150.0, y: 260.0 + (k / 6) as f64 * 30.0, w: 120.0, h: 24.0, ..Default::default() });
+    }
+    let ctl = Control::new(Arc::new(Mutex::new(Vec::new())));
+    let r = run_task(&long(), &Planner { url: format!("{url}/v1"), key: Some("k".into()) }, &mut d, &ctl, fast(), &|_| {});
+    assert_eq!(r.outcome, Outcome::Done, "{}", r.summary);
+    let got = got.lock().unwrap().clone();
+    got
+}
+
 const CORRECTION: &str = "no, send it to Lan instead";
 
 #[test]

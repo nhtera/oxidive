@@ -85,6 +85,8 @@ pub struct HttpSession {
     /// Reasoning effort to ask for, when set.
     pub reasoning: Option<String>,
     memory: Memory,
+    /// Ask for the prompt cache where it must be asked for (`takes_marks`).
+    marks: bool,
 }
 
 impl HttpSession {
@@ -102,6 +104,7 @@ impl HttpSession {
             last_calls: Vec::new(),
             reasoning: None,
             memory: Memory::of(base, model),
+            marks: std::env::var("OXIDIVE_CACHE_MARKS").is_ok_and(|v| v == "1"),
         }
     }
 
@@ -171,6 +174,11 @@ impl HttpSession {
     fn request(&mut self) {
         self.trim();
         let mut body = json!({"model": self.model, "messages": self.messages, "tools": self.tools, "tool_choice": "auto"});
+        if self.marks && takes_marks(&self.base, &self.model)
+            && let Some(m) = body["messages"].as_array_mut()
+        {
+            mark(m);
+        }
         // OpenAI's newer models refuse max_tokens and want max_completion_tokens.
         body[if self.base.contains("api.openai.com") { "max_completion_tokens" } else { "max_tokens" }] = json!(2048);
         // OpenAI's fast tier answers sooner; Open Voice Cursor uses it too.
@@ -211,6 +219,32 @@ impl HttpSession {
             let _ = tx.send(r);
         });
         self.inflight = Some(rx);
+    }
+}
+
+/// Claude models are only cached where the request asks for it, unlike
+/// OpenAI's, Google's and DeepSeek's, which OpenRouter and Vercel AI Gateway
+/// cache by themselves. (Anthropic's own OpenAI-compatible API has no cache.)
+/// Trial, off unless OXIDIVE_CACHE_MARKS=1.
+fn takes_marks(base: &str, model: &str) -> bool {
+    (base.contains("openrouter.ai") || base.contains("ai-gateway.vercel.sh")) && model.to_lowercase().contains("claude")
+}
+
+/// Marks the two places up to which the next request will be the same: the
+/// system prompt (the tools go before it), and the last user turn but one.
+/// Not the newest turns: `trim` takes their picture and list of controls out
+/// before the next request, so what is kept up to there is never read again
+/// (the gateway's own `caching: "auto"` marks just those).
+fn mark(messages: &mut [Value]) {
+    let turn = messages.iter().enumerate().filter(|(_, m)| m["role"] == "user").map(|(i, _)| i).rev().nth(1);
+    for i in [Some(0), turn].into_iter().flatten() {
+        let Some(m) = messages.get_mut(i) else { continue };
+        if let Some(t) = m["content"].as_str().map(str::to_string) {
+            m["content"] = json!([{"type": "text", "text": t}]);
+        }
+        if let Some(p) = m["content"].as_array_mut().and_then(|a| a.last_mut()) {
+            p["cache_control"] = json!({"type": "ephemeral"});
+        }
     }
 }
 
@@ -587,6 +621,119 @@ mod tests {
         for (base, model) in [("https://api.openai.com/v1", "gpt-5.4-mini"), ("http://localhost:11434/v1", "deepseek-r1")] {
             assert_eq!(pictures(&after_looks(base, model, 10).0), 1, "{model}");
         }
+    }
+
+    /// Tokens of a piece of a request, near enough for a comparison: four
+    /// characters each, and a picture by Anthropic's width x height / 750.
+    fn weight(v: &Value, picture: f64) -> f64 {
+        match v {
+            Value::Object(o) if o.get("type").is_some_and(|t| t == "image_url") => picture,
+            Value::Object(o) => o.iter().filter(|(k, _)| *k != "cache_control").map(|(k, x)| k.len() as f64 / 4.0 + weight(x, picture)).sum(),
+            Value::Array(a) => a.iter().map(|x| weight(x, picture)).sum(),
+            Value::String(s) => s.chars().count() as f64 / 4.0,
+            _ => 0.5,
+        }
+    }
+
+    /// Anthropic's cache as documented: a request keeps its start up to each
+    /// mark, and reads the longest start kept before that ends at one of its
+    /// marks or up to 19 blocks before it. (read, written, neither) in tokens.
+    struct Cache(std::collections::HashSet<String>);
+
+    impl Cache {
+        fn ask(&mut self, body: &Value, picture: f64) -> [f64; 3] {
+            let mut blocks = vec![(body["tools"].clone(), false)];
+            for m in body["messages"].as_array().unwrap() {
+                match m["content"].as_array() {
+                    Some(parts) => blocks.extend(parts.iter().map(|p| {
+                        let mut plain = p.clone();
+                        let marked = plain.as_object_mut().unwrap().remove("cache_control").is_some();
+                        (json!([m["role"], plain]), marked)
+                    })),
+                    None => blocks.push((m.clone(), false)),
+                }
+            }
+            let mut start = String::new();
+            let starts: Vec<String> = blocks.iter().map(|(b, _)| {
+                start.push_str(&b.to_string());
+                start.clone()
+            }).collect();
+            let marks: Vec<usize> = (0..blocks.len()).filter(|&i| blocks[i].1).collect();
+            let read = marks.iter().flat_map(|&m| m.saturating_sub(19)..=m).filter(|&i| self.0.contains(&starts[i])).max();
+            for &m in &marks {
+                self.0.insert(starts[m].clone());
+            }
+            let sum = |r: std::ops::Range<usize>| blocks[r].iter().map(|(b, _)| weight(b, picture)).sum::<f64>();
+            let (r, w) = (read.map_or(0, |i| i + 1), marks.last().map_or(0, |i| i + 1));
+            [sum(0..r), sum(r..w.max(r)), sum(w.max(r)..blocks.len())]
+        }
+    }
+
+    /// Fresh tokens cost 1, written ones 1.25, read ones 0.1.
+    fn cost(all: &[Value], picture: f64) -> ([f64; 3], f64) {
+        let mut c = Cache(Default::default());
+        let sum = all.iter().map(|b| c.ask(b, picture)).fold([0.0; 3], |a, b| [a[0] + b[0], a[1] + b[1], a[2] + b[2]]);
+        (sum, sum[0] * 0.1 + sum[1] * 1.25 + sum[2])
+    }
+
+    #[test]
+    fn marks_make_claude_cheaper_through_openrouter_and_the_gateway() {
+        // What the gateway's own automatic marks do, by its documentation:
+        // the last message, and the one before the last user message.
+        let auto = |m: &mut Vec<Value>| {
+            let n = m.len() - 1;
+            for i in [n, n.saturating_sub(1)] {
+                if let Some(t) = m[i]["content"].as_str().map(str::to_string) {
+                    m[i]["content"] = json!([{"type": "text", "text": t}]);
+                }
+                m[i]["content"].as_array_mut().unwrap().last_mut().unwrap()["cache_control"] = json!({"type": "ephemeral"});
+            }
+        };
+        // The engine's own requests for a task on a screen of 60 controls.
+        let sent = crate::engine::tests::requests_of_a_long_task();
+        let with = |marks: &dyn Fn(&mut Vec<Value>), n: usize| -> Vec<Value> {
+            sent[..n].iter().map(|b| {
+                let mut b = b.clone();
+                marks(b["messages"].as_array_mut().unwrap());
+                b
+            }).collect()
+        };
+        for n in [5, 15, 40] {
+            // A 1024 x 640 picture.
+            let p = 1024.0 * 640.0 / 750.0;
+            let (now, a, ours) = (cost(&with(&|_| {}, n), p), cost(&with(&auto, n), p), cost(&with(&|m| mark(m), n), p));
+            println!("{n} looks: now {:?} = {:.0}; gateway's auto {:?} = {:.0} ({:+.0}%); ours {:?} = {:.0} ({:+.0}%)", now.0.map(f64::round), now.1, a.0.map(f64::round), a.1, (a.1 / now.1 - 1.0) * 100.0, ours.0.map(f64::round), ours.1, (ours.1 / now.1 - 1.0) * 100.0);
+            // At worst only the tools and the system prompt are kept.
+            let least = cost(&with(&|m| mark(&mut m[..1]), n), p);
+            // OpenAI, Google and DeepSeek keep any start by themselves.
+            let mut same = 0.0;
+            let mut all = 0.0;
+            for w in sent[..n].windows(2) {
+                let [a, b] = [&w[0]["messages"], &w[1]["messages"]].map(|m| m.as_array().unwrap());
+                let k = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+                same += weight(&w[1]["tools"], p) + b[..k].iter().map(|m| weight(m, p)).sum::<f64>();
+                all += weight(&w[1], p);
+            }
+            println!("  only the system prompt kept: {:.0} ({:+.0}%); same start as the request before: {:.0}%", least.1, (least.1 / now.1 - 1.0) * 100.0, same / all * 100.0);
+            assert!(ours.1 < now.1 * 0.6 && ours.1 < a.1 && ours.1 <= least.1 && least.1 < now.1, "{n}");
+        }
+    }
+
+    #[test]
+    fn only_claude_on_a_gateway_is_marked_and_only_the_request() {
+        assert!(takes_marks("https://openrouter.ai/api/v1", "anthropic/claude-haiku-5.5") && takes_marks("https://ai-gateway.vercel.sh/v1", "anthropic/claude-opus-5.6"));
+        assert!(!takes_marks("https://api.anthropic.com/v1", "claude-haiku-5.5") && !takes_marks("https://openrouter.ai/api/v1", "openai/gpt-5.4-mini"));
+        let (h, _) = after_looks("https://openrouter.ai/api/v1", "anthropic/claude-haiku-5.5", 6);
+        let mut m = h.messages.clone();
+        mark(&mut m);
+        let marked: Vec<usize> = (0..m.len()).filter(|&i| m[i].to_string().contains("cache_control")).collect();
+        let users: Vec<usize> = (0..m.len()).filter(|&i| m[i]["role"] == "user").collect();
+        assert_eq!(marked, [0, users[users.len() - 2]]);
+        assert_eq!(m[0]["content"][0]["text"], "sys");
+        // With one user turn, only the system prompt.
+        let mut first = vec![json!({"role": "system", "content": "sys"}), json!({"role": "user", "content": [{"type": "text", "text": "go"}]})];
+        mark(&mut first);
+        assert_eq!(first.iter().filter(|m| m.to_string().contains("cache_control")).count(), 1);
     }
 
     #[test]
