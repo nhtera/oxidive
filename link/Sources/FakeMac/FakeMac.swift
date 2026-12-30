@@ -21,6 +21,8 @@ public final class FakeMac: GatewayHost {
         public var name = "MacBook Pro"
         /// Video for a phone that can show it.
         public var video = false
+        /// Says nothing of what it can do, as the first release.
+        public var old = false
         public init() {}
     }
 
@@ -36,7 +38,8 @@ public final class FakeMac: GatewayHost {
     public weak var gateway: Gateway?
     public let sink = FakeHand()
     public var hand: InputSink { sink }
-    public var info: MacInfo { queue.sync { MacInfo(name: o.name, language: o.vietnamese ? "vi-VN" : "en-US", control: controlAllowed, locked: locked) } }
+    public var info: MacInfo { queue.sync { MacInfo(name: o.name, language: o.vietnamese ? "vi-VN" : "en-US", control: controlAllowed, locked: locked, can: o.old ? nil : Feature.allCases) } }
+    public func part(_ a: Area, _ grade: Grade, most: Int, done: @escaping (Data?) -> Void) { queue.async { done(self.sharp.part(self.scene, a, grade, most: most)) } }
     public var controlAllowed = true
     /// What a phone's mouse and keyboard did, for the log; never what was typed.
     public var log: (([String: Any]) -> Void)?
@@ -55,6 +58,7 @@ public final class FakeMac: GatewayHost {
     private let o: Options
     private let queue = DispatchQueue(label: "oxidive.fake")
     private let screen = FakeScreen()
+    private lazy var sharp = FakeScreen(scale: 5)
     private var scene = FakeScreen.Scene()
     private var run = 0
     private var began = Date()
@@ -128,13 +132,21 @@ public final class FakeMac: GatewayHost {
     private var thumbs: [String: Data] = [:]
     private var lastResult = ""
 
+    /// As if someone locked or unlocked it. Pictures go on on purpose: a phone
+    /// must not show them.
+    public func lockScreen(_ on: Bool) { queue.async { self.lock(on) } }
     private func lock(_ on: Bool) {
+        guard locked != on else { return }
         locked = on
         if on { was = scene.app; scene.app = .locked } else { scene.app = was }
         gateway?.infoChanged()
         draw()
     }
     private var was = FakeScreen.App.files
+    /// As if someone stopped the recording from macOS's menu. Pictures go on
+    /// on purpose: no phone may get them.
+    public func stopPictures() { gateway?.picturesStopped() }
+    public func picturesAgain(for phones: [Phone]) { queue.async { self.draw() } }
 
     // MARK: scripts
 

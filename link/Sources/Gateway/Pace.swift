@@ -17,6 +17,16 @@ public struct Grade: Equatable, Comparable {
     public var rate: Double { [1, 0.5, 0.4, 0.3][level] }
     /// Less sharp than on a good network.
     public var soft: Bool { level >= 2 }
+    /// A part of `width` pixels in no more than `most` bytes: less exact first,
+    /// then smaller. nil when it would show little more than the whole picture,
+    /// which has `whole` pixels for the same place.
+    public func fitting(_ width: Double, whole: Double, most: Int, make: (_ width: Double, _ jpeg: Double) -> Data?) -> Data? {
+        for (size, exact) in [(1, jpeg), (1, 0.4), (0.8, 0.4), (0.65, 0.35), (0.5, 0.35)] where width * size > whole * 1.15 {
+            guard let d = make((width * size).rounded(.down), min(jpeg, exact)) else { return nil }
+            if d.count <= most { return d }
+        }
+        return nil
+    }
     public static func < (a: Grade, b: Grade) -> Bool { a.level < b.level }
 }
 
@@ -41,9 +51,16 @@ struct Pace {
     private(set) var grade = Grade()
     private var onTheWay: [(n: UInt32, at: Double)] = []
     private var changed = -Double.infinity
+    private var lastTook = 0.0
+    /// Known at once, long before the grade says so: no place for extras.
+    var slow: Bool { grade.level > 0 || lastTook > 0.25 }
     private var lates: [Double] = [], lateAt = -Double.infinity
-    /// The grade has not got worse since.
-    private var calm = 0.0
+    /// The grade has not got worse since. While the last pictures were late it
+    /// is not calm either: on a network that needs 1.5 to 3 s for each, three
+    /// late ones take longer than the shortest wait, and it went back to full
+    /// pictures in between.
+    private var worseAt = 0.0
+    private var calm: Double { lates.isEmpty ? worseAt : max(worseAt, lateAt) }
     /// How long it has to be calm before better pictures are tried.
     private(set) var wait = Self.shortest
     private var tried: Double?
@@ -75,6 +92,7 @@ struct Pace {
     mutating func seen(_ n: UInt32, at t: Double) {
         guard let i = onTheWay.firstIndex(where: { $0.n == n }) else { return }
         let it = onTheWay[i], took = t - it.at
+        lastTook = took
         why = (Int(took * 1000), onTheWay.count)
         onTheWay.removeSubrange(...i)
         guard it.at >= changed + Self.settle, it.at >= (began ?? t) + Self.start else { return }
@@ -94,13 +112,13 @@ struct Pace {
         if let up = tried, t - up > 10 { (tried, wait) = (nil, max(Self.shortest, wait / 2)) }
         guard grade.level > 0, t - calm >= wait, t - (onTheWay.first?.at ?? t) < Self.late else { return }
         grade = Grade(grade.level - 1)
-        (changed, calm, tried, lates) = (t, t, t, [])
+        (changed, worseAt, tried, lates) = (t, t, t, [])
     }
 
     private mutating func worse(_ by: Int, at t: Double) {
         // Better pictures were too much: longer until the next try.
         if tried != nil { (tried, wait) = (nil, min(Self.longest, wait * 2)) }
         grade = Grade(grade.level + by)
-        (changed, calm, lates) = (t, t, [])
+        (changed, worseAt, lates) = (t, t, [])
     }
 }

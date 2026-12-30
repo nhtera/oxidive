@@ -94,6 +94,7 @@ pub fn wait_settled(d: &mut dyn Desktop, before: &Frame, t0: Instant, at: (i32, 
 /// `vision::TILE` tile): what moves by itself is not an answer.
 pub fn wait_settled_masked(d: &mut dyn Desktop, before: &Frame, t0: Instant, at: (i32, i32), p: Policy, ignore: Option<&[bool]>, cancel: &dyn Fn() -> bool) -> Result<Settled> {
     let mut prev = d.grab()?;
+    let mut last_but_one: Option<Frame> = None;
     let first = vision::tile_diff_masked(before, &prev, ignore);
     let mut reaction = first.bbox.map(|_| t0.elapsed());
     let mut answered = first.bbox.is_some_and(|b| !is_near(b, at, p.near));
@@ -110,7 +111,10 @@ pub fn wait_settled_masked(d: &mut dyn Desktop, before: &Frame, t0: Instant, at:
     loop {
         let cur = d.grab()?;
         let step = vision::tile_diff_masked(&prev, &cur, ignore);
-        if let Some(b) = step.bbox {
+        // A browser may draw one still page in two shades by turns: a picture
+        // just like the last but one is no movement.
+        let by_turns = step.bbox.is_some() && last_but_one.as_ref().is_some_and(|p| vision::tile_diff_masked(p, &cur, ignore).bbox.is_none());
+        if let Some(b) = step.bbox.filter(|_| !by_turns) {
             note(vision::changed_tiles_masked(&prev, &cur, ignore));
             reaction.get_or_insert_with(|| t0.elapsed());
             answered |= !is_near(b, at, p.near);
@@ -125,7 +129,7 @@ pub fn wait_settled_masked(d: &mut dyn Desktop, before: &Frame, t0: Instant, at:
                 last_change = Instant::now();
             }
         }
-        prev = cur;
+        last_but_one = Some(std::mem::replace(&mut prev, cur));
         let still = last_change.elapsed() >= p.quiet;
         // A playing video or an animation never goes quiet: once the screen
         // has answered and patience is spent, take it as it is.
@@ -145,5 +149,31 @@ pub fn wait_settled_masked(d: &mut dyn Desktop, before: &Frame, t0: Instant, at:
             return Ok(Settled { reaction, total: t0.elapsed(), diff, after: prev, moved: n as f64 / moved.len().max(1) as f64 });
         }
         std::thread::sleep(Duration::from_millis(8));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::FakeDesktop;
+
+    fn wait(d: &mut FakeDesktop) -> Settled {
+        let before = d.grab().unwrap();
+        d.click(100, 100).unwrap();
+        wait_settled(d, &before, Instant::now(), (100, 100), Policy::default(), &|| false).unwrap()
+    }
+
+    /// Some pages come out of the browser in two shades by turns while they
+    /// stand still: no reason to wait on. A page that goes on changing is.
+    #[test]
+    fn two_pictures_by_turns_are_a_still_page() {
+        let mut d = FakeDesktop::new();
+        d.takes_turns = true;
+        let s = wait(&mut d);
+        assert!(s.total < Duration::from_millis(700), "{:?}", s.total);
+        let mut d = FakeDesktop::new();
+        d.moves_between_looks = true;
+        let s = wait(&mut d);
+        assert!(s.total >= Duration::from_millis(1400), "{:?}", s.total);
     }
 }

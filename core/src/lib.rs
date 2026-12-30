@@ -3,7 +3,7 @@
 //! screen to settle. The app shell drives it over JSON lines (`serve`).
 pub mod again;
 pub mod between;
-pub mod capture;
+pub mod chase;
 pub mod chrome;
 #[cfg(unix)]
 pub mod chrome_hold;
@@ -37,12 +37,14 @@ pub mod pointer;
 pub mod protocol;
 pub mod recent;
 pub mod record;
+pub mod awaited;
 pub mod running;
 pub mod reflex;
 pub mod runner;
 pub mod redact;
 pub mod safety;
 pub mod settle;
+pub mod steer;
 pub mod tapper;
 pub mod target;
 pub mod vision;

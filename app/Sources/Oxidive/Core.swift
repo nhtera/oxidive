@@ -121,7 +121,7 @@ final class Core {
                 Log.app("a task was stuck on thinking for \(Int(limit)) s; restarting the core")
                 self.taskState = ""
                 self.onEvent?(["ev": "error", "fatal": true, "text": "Oxidive got stuck for 90 seconds and restarted. The task was stopped; you can run it again."])
-                p.terminate()
+                self.end(p, after: "stop")
                 return
             }
             self.send(["cmd": "ping"])
@@ -161,7 +161,15 @@ final class Core {
     func quit() {
         quitting = true
         heartbeat?.invalidate()
-        send(["cmd": "quit"])
-        process?.terminate()
+        if let process { end(process, after: "quit") }
+    }
+
+    /// End the core, but let it finish first what must not be left halfway:
+    /// a mouse button held down stays down when its process is killed.
+    func end(_ p: Process, after cmd: String, wait: TimeInterval = 0.6) {
+        send(["cmd": cmd])
+        let limit = Date().addingTimeInterval(wait)
+        while p.isRunning && Date() < limit { usleep(10_000) }
+        p.terminate()
     }
 }

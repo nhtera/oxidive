@@ -9,6 +9,11 @@ public protocol GatewayHost: AnyObject {
     var hand: InputSink { get }
     /// Told to a phone that asks for something while `info.locked`.
     var whyLocked: String { get }
+    /// Told to an older phone, which has no button for it, while its pictures
+    /// are stopped: how they come back.
+    var whyStopped: String { get }
+    /// The same once only someone at the Mac can bring them back.
+    var whyHeld: String { get }
 
     /// Show the digits and ask the person at the Mac. Until `answer(true)`
     /// the phone gets nothing. It may be called once, from any thread.
@@ -25,6 +30,15 @@ public protocol GatewayHost: AnyObject {
     /// While `presence.video`: one more picture is wanted, by `show(video:)`,
     /// once there is something new; at once if it is to be a whole one (`key`).
     func nextPicture(key: Bool)
+    /// While `presence.closer`: that part of the screen as it is now, as JPEG
+    /// in full detail, under every rule that the whole picture obeys. nil
+    /// when there is none, or none in `most` bytes. Any thread.
+    func part(_ a: Area, _ grade: Grade, most: Int, done: @escaping (Data?) -> Void)
+    /// After `picturesStopped`: they may be made again, as these phones get
+    /// them back. The person at the Mac should be told.
+    func picturesAgain(for phones: [Phone])
+    /// From now on pictures stay off until `allowPictures`, or no longer.
+    func picturesHeld(_ on: Bool)
     /// A phone took the mouse and keyboard. `nil`: nobody has them;
     /// `finished` when the person said so and did not just drop off.
     func control(by phone: Phone?, finished: Bool)
@@ -32,7 +46,12 @@ public protocol GatewayHost: AnyObject {
 
 public extension GatewayHost {
     func nextPicture(key: Bool) {}
+    func part(_ a: Area, _ grade: Grade, most: Int, done: @escaping (Data?) -> Void) { done(nil) }
     var whyLocked: String { "This Mac is locked." }
+    var whyStopped: String { "The pictures were stopped on the Mac." }
+    var whyHeld: String { "The pictures were stopped on the Mac and can only be allowed there." }
+    func picturesAgain(for phones: [Phone]) {}
+    func picturesHeld(_ on: Bool) {}
 }
 
 public enum VoiceInput: Equatable {
@@ -52,6 +71,8 @@ public struct Presence: Equatable {
     public var grade = Grade()
     /// It is to be video, made when asked for.
     public var video = false
+    /// A phone looks at a part closely.
+    public var closer = false
     /// A phone's microphone is open.
     public var listening = false
     public init() {}

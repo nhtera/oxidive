@@ -77,6 +77,54 @@ final class MacSoundTests: XCTestCase {
         XCTAssertTrue(MacSound.standsAlone(finder.processIdentifier))
     }
 
+    /// The Mac's sound is being written down; a phone's turn begins, ends, and
+    /// its words come in; then the Mac's sound is begun again. Never two at once.
+    func testAPhonesTurnComesBeforeTheMacsSound() {
+        let turns = SoundTurns(), talk = UserTalk(), lock = NSLock()
+        turns.step = 0.02
+        var log: [String] = [], tell: ((String?) -> Void)?, making = false
+        func add(_ s: String) { lock.withLock { log.append(s) } }
+        func all() -> [String] { lock.withLock { log } }
+        func until(_ n: Int) { let end = Date().addingTimeInterval(5); while all().count < n, Date() < end { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) } }
+        talk.phoneWords = { making }
+        talk.onPhone = { add("phone begins"); turns.giveWay() }
+        DispatchQueue.global().async {
+            let t = turns.words({ DispatchQueue.main.sync { talk.now } }) { done in
+                add("Mac begins")
+                lock.withLock { tell = done }
+                return { add("Mac breaks off"); done("half") }
+            }
+            add("Mac says \(t ?? "nothing")")
+        }
+        until(1)
+        talk.phone = true
+        until(3)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        XCTAssertEqual(all(), ["Mac begins", "phone begins", "Mac breaks off"], "it waits while the phone speaks")
+        (making, talk.phone) = (true, false)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        XCTAssertEqual(all().count, 3, "and until its words are in")
+        making = false
+        until(4)
+        lock.withLock { tell }?("the whole")
+        until(5)
+        XCTAssertEqual(all().suffix(2), ["Mac begins", "Mac says the whole"])
+        // The key at the Mac counts as well.
+        talk.atMac = { true }
+        XCTAssertTrue(talk.now)
+    }
+
+    /// Somebody who speaks for long is not cut into; the Mac's sound goes without words.
+    func testTheMacsSoundNeverBeginsInTheMiddleOfALongTurn() {
+        let turns = SoundTurns()
+        (turns.step, turns.steps) = (0.01, 5)
+        XCTAssertNil(turns.words({ true }) { _ in XCTFail("it began"); return {} })
+        // One that begins in the very moment that this does.
+        var asked = 0, stopped = 0
+        XCTAssertNil(turns.words({ asked += 1; return asked > 1 }) { done in { stopped += 1; done(nil) } })
+        XCTAssertEqual(stopped, 1)
+    }
+
     func testWhatIsSaidBeforeAPauseIsKept() {
         var s = SaidParts()
         XCTAssertEqual(s.text, "")

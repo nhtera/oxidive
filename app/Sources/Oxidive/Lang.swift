@@ -9,7 +9,7 @@ func L(_ en: String) -> String {
     for verb in ["Waiting for", "Right-click", "Double-click", "Click", "Type", "Press", "Open"] where en.hasPrefix(verb + " ") {
         if let t = Lang.vi[verb] { return t + en.dropFirst(verb.count) }
     }
-    for changed in ["The amount changed.", "The payment method changed."] where en.hasPrefix(changed + " ") {
+    for changed in ["The amount changed.", "The payment method changed.", "This could happen twice: a button like this was pressed already."] where en.hasPrefix(changed + " ") {
         if let t = Lang.vi[changed] { return t + " " + L(String(en.dropFirst(changed.count + 1))) }
     }
     if en.hasPrefix("Your turn: ") { return "Bạn làm bước này: " + L(String(en.dropFirst(11))) }
@@ -66,7 +66,18 @@ enum Lang {
         "Does the iPhone show the same number? If not, do not connect.": "iPhone có hiện đúng số này không? Nếu khác thì đừng cho nối.",
         "Do not connect": "Không cho nối",
         "Same number, connect": "Đúng số, cho nối",
+        "Screen on iPhones": "Màn hình trên iPhone",
+        "The screen was stopped twice on the Mac. It stays off until someone allows it there, in the Oxidive menu. Speaking and Stop still work.": "Chia sẻ màn hình đã bị dừng hai lần trên Mac. iPhone sẽ không thấy màn hình cho đến khi có người cho phép trong menu Oxidive trên Mac. Bạn vẫn nói và bấm Dừng được.",
+        "%@ can see this Mac's screen again.": "%@ lại xem được màn hình máy Mac này.",
+        "iPhones do not see the screen until you allow it in the Oxidive menu.": "iPhone sẽ không xem được màn hình cho đến khi bạn cho phép trong menu Oxidive.",
+        "You stopped the screen twice, so iPhones do not see it.": "Bạn đã dừng hình màn hình hai lần nên iPhone không xem được.",
+        "Let iPhones see the screen again…": "Cho iPhone xem lại màn hình…",
+        "Let iPhones see this Mac's screen again?": "Cho iPhone xem lại màn hình máy Mac này?",
+        "It was stopped twice here. Connected iPhones that show the screen get it back at once.": "Hình đã bị dừng hai lần tại đây. iPhone đang nối và đang mở màn hình sẽ thấy lại ngay.",
+        "Keep it off": "Vẫn tắt",
+        "Let them see it": "Cho xem",
         "This Mac is locked. Unlock it there first; Stop still works.": "Mac đang khoá. Hãy mở khoá ngay trên máy; nút Dừng vẫn dùng được.",
+        "The screen was stopped on the Mac. Speaking and Stop still work. To see it again, close this app and open it again.": "Hình màn hình đã bị dừng trên Mac. Nói và nút Dừng vẫn dùng được. Muốn xem lại, hãy đóng rồi mở lại ứng dụng này.",
         "One of Oxidive's own windows is there. It can only be used at the Mac.": "Chỗ đó là cửa sổ của Oxidive, chỉ dùng được ngay trên máy Mac.",
         "Not sent: macOS is asking something. Only someone at the Mac can answer it.": "Chưa gửi: macOS đang hỏi, chỉ trả lời được ngay trên máy Mac.",
         "Not sent: macOS is asking for a password. It can only be typed at the Mac.": "Chưa gửi: macOS đang hỏi mật khẩu, chỉ gõ được ngay trên máy Mac.",
@@ -95,8 +106,10 @@ enum Lang {
         "was": "trước đó",
         "Could not read the amount. Check the page before you go on.": "Không đọc được số tiền. Xem lại trang trước khi đồng ý.",
         "The amount changed.": "Số tiền đã đổi.",
+        "This could happen twice: a button like this was pressed already.": "Việc này có thể xảy ra hai lần: một nút như vậy đã được bấm rồi.",
         "The payment method changed.": "Cách trả tiền đã đổi.",
         "Answer in the box below, or do it yourself on screen, then press Continue.": "Trả lời ở ô bên dưới, hoặc tự làm trên màn hình rồi bấm Tiếp tục.",
+        "Answer in the box above, or do it yourself on screen, then press Continue.": "Trả lời ở ô bên trên, hoặc tự làm trên màn hình rồi bấm Tiếp tục.",
         "Going ahead in %d s. Press Cancel to stop it.": "Sẽ làm sau %d giây. Bấm Huỷ để dừng.",
         "Oxidive waits for you. It never goes ahead on its own.": "Oxidive đang chờ bạn và sẽ không tự làm tiếp.",
         "You asked": "Bạn yêu cầu",
@@ -273,6 +286,9 @@ enum Lang {
         "Show the whole bar (Option+Space)": "Hiện cả thanh lệnh (Option+Space)",
         "Show the whole bar": "Hiện cả thanh lệnh",
         "Shrink to a small pill in the corner": "Thu nhỏ thành viên nhỏ ở góc",
+        "Shrink to a small pill": "Thu nhỏ thành viên nhỏ",
+        "Show the bar at the notch": "Hiển thị thanh lệnh ở tai thỏ",
+        "It sits around the camera and opens downwards. Where menus or icons are close, it is only as wide as the camera. On a screen without a notch the bar keeps its usual place.": "Thanh nằm quanh camera và mở xuống dưới. Khi menu hoặc biểu tượng nằm sát, thanh thu lại bằng đúng camera. Trên màn hình không có tai thỏ, thanh vẫn ở chỗ như cũ.",
         "Speech to text": "Nhận dạng giọng nói",
         "Stable": "Ổn định (Stable)",
         "Standing instructions": "Chỉ dẫn luôn áp dụng",

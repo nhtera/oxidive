@@ -107,6 +107,12 @@ pub fn mark(items: impl Iterator<Item = String>) -> u64 {
     })
 }
 
+/// The lines of text in a part of a picture, and where they are, in points.
+pub type LineReader = Box<dyn FnOnce(&crate::vision::Frame, [f64; 4]) -> Vec<([f64; 4], String)> + Send>;
+
+/// The longest text read as a page's answer to a press.
+pub const LONG: usize = 300;
+
 pub trait Desktop {
     /// The last look before input is sent. None for a desktop that is only a
     /// page of its own (no system input).
@@ -137,6 +143,52 @@ pub trait Desktop {
             }
             said
         })
+    }
+    /// What is at a point, innermost first, then what it lies in.
+    fn around(&mut self, x: f64, y: f64) -> Vec<Element> {
+        let holds = |e: &Element| x >= e.x && y >= e.y && x <= e.x + e.w && y <= e.y + e.h;
+        let first = self.element_at(x, y);
+        first.into_iter().chain(self.elements().into_iter().filter(holds)).collect()
+    }
+    /// What has the keyboard focus, then what it lies in.
+    fn around_focus(&mut self) -> Vec<Element> {
+        self.focused().into_iter().collect()
+    }
+    /// Asked before anything is pressed at a point: the gate, and no "I'm not
+    /// a robot" check is ever answered for the user.
+    fn gate_press(&mut self, x: f64, y: f64) -> Result<()> {
+        self.gate(crate::guard::To::Point(x, y))?;
+        let at = self.around(x, y);
+        self.no_robot_check(&at, false)
+    }
+    /// The same before a key: space and Return press what has the focus, and
+    /// a paste fills it.
+    fn gate_key(&mut self, combo: &str) -> Result<()> {
+        self.gate(crate::guard::To::Keys)?;
+        let main = combo.rsplit('+').next().unwrap_or("").trim().to_lowercase();
+        let presses = matches!(main.as_str(), "space" | "return" | "enter" | "");
+        if !presses && main != "v" {
+            return Ok(());
+        }
+        let at = self.around_focus();
+        self.no_robot_check(&at, !presses)
+    }
+    /// The same before text goes to what has the focus.
+    fn gate_text(&mut self) -> Result<()> {
+        self.gate(crate::guard::To::Keys)?;
+        let at = self.around_focus();
+        self.no_robot_check(&at, true)
+    }
+    fn no_robot_check(&mut self, at: &[Element], text: bool) -> Result<()> {
+        let screen = self.points();
+        let field = |e: &Element| crate::safety::robot_answer(&e.role, &e.name);
+        let bare = at.first().filter(|e| e.role == "AXCheckBox" && e.name.trim().is_empty()).cloned();
+        let theirs = crate::safety::robot_check(at, screen) || (text && at.first().is_some_and(field)) || bare.is_some_and(|b| crate::safety::robot_words_beside(&b, &self.window_texts()));
+        match self.guard() {
+            Some(g) if theirs => g.robot(),
+            None if theirs => Err(anyhow::anyhow!("not sent: only the user answers a check that a person is there")),
+            _ => Ok(()),
+        }
     }
     /// Asked before an app or a page is opened, or a window placed.
     fn gate_open(&mut self, what: &str) -> Result<()> {
@@ -237,6 +289,21 @@ pub trait Desktop {
     fn picture_texts(&mut self, _excluded: &[String]) -> Vec<String> {
         Vec::new()
     }
+    /// The lines of text in a part of a picture of the screen, read on this
+    /// Mac, and where they are, in points. Empty: not read here.
+    fn picture_lines(&mut self, _picture: &crate::vision::Frame, _part: [f64; 4]) -> Vec<([f64; 4], String)> {
+        Vec::new()
+    }
+    /// What reads such lines on another thread, while this one waits for the
+    /// screen to answer an action. None: not read here.
+    fn line_reader(&mut self) -> Option<LineReader> {
+        None
+    }
+    /// Other apps' windows that lie over a part of the front window. None: one
+    /// of them must not be read, so neither may the picture.
+    fn lying_over(&mut self, _part: [f64; 4], _excluded: &[String]) -> Option<Vec<[f64; 4]>> {
+        Some(Vec::new())
+    }
     /// Reads the front window's texts from a thread of its own (`watch.rs`).
     /// `excluded` apps are not read. None: this desktop can't be watched.
     fn watcher(&mut self, _excluded: Vec<String>) -> Option<crate::watch::Reader> {
@@ -250,10 +317,25 @@ pub trait Desktop {
     fn window_elements(&mut self) -> Vec<Element> {
         self.elements()
     }
+    /// Whether the page in view tells nothing of what is on it, where
+    /// elements() has no page of its own to tell it by.
+    fn page_unread(&mut self) -> bool {
+        false
+    }
+    /// Whether a point lies on something the page draws and says nothing
+    /// about, though it may tell what is elsewhere on it.
+    fn drawn_at(&mut self, _x: f64, _y: f64) -> bool {
+        false
+    }
     /// Every short text and control the window shows, with its place, for
     /// reading what a payment page says. Defaults to elements().
     fn window_texts(&mut self) -> Vec<Element> {
         self.elements()
+    }
+    /// The same with texts of up to LONG characters: a page may take a whole
+    /// paragraph to say no.
+    fn answer_texts(&mut self) -> Vec<Element> {
+        self.window_texts()
     }
     /// The app (process) that owns the element at a point: a privacy prompt
     /// belongs to a system helper, not to the app in front.
@@ -309,6 +391,10 @@ pub trait Desktop {
     /// Scroll sideways by whole wheel steps; positive `dx` scrolls right.
     fn scroll_x(&mut self, _x: i32, _y: i32, _dx: i32) -> Result<()> {
         Ok(())
+    }
+    /// Whether the left button is down, by the system; `None`: not known.
+    fn button_down(&mut self) -> Option<bool> {
+        None
     }
     /// Press (down) or release (up) the left button at a point, for a free-form drag or drawing.
     fn mouse_button(&mut self, x: i32, y: i32, down: bool) -> Result<()> {
@@ -388,6 +474,11 @@ pub trait Desktop {
     fn mouse_idle(&mut self) -> Option<f64> {
         None
     }
+    /// The pointer here is Oxidive's alone (a browser window of its own):
+    /// when it is not where it was expected, the user did not move it.
+    fn own_pointer(&self) -> bool {
+        false
+    }
     /// Drag through a path of points with the button held (a freehand
     /// stroke). The default drags from the first point to the last.
     fn draw_path(&mut self, pts: &[(i32, i32)]) -> Result<()> {
@@ -399,11 +490,30 @@ pub trait Desktop {
     fn ax_press(&mut self, _x: f64, _y: f64) -> Result<bool> {
         Ok(false)
     }
+    /// Whether something at the point can be scrolled, as far as
+    /// Accessibility tells.
+    fn scrolls_at(&mut self, _x: f64, _y: f64) -> bool {
+        true
+    }
+    /// Every text of the dialog that lies over the middle of the window, in
+    /// its order, the part that is scrolled away too. Empty: none is open.
+    fn dialog_text(&mut self) -> Vec<String> {
+        Vec::new()
+    }
     /// The field or list at a point, with the text or the choice it holds
     /// now in `value`. None for a password, for anything else, and when
     /// another app's window is there.
     fn field_at(&mut self, _x: f64, _y: f64) -> Option<Element> {
         None
+    }
+    /// The items of the list at a point whose menu cannot be shown here (a
+    /// page in the background). None: open it like anybody else.
+    fn list_items(&mut self, _x: f64, _y: f64) -> Option<Vec<String>> {
+        None
+    }
+    /// Choose the item with that place in `list_items`.
+    fn choose_item(&mut self, _x: f64, _y: f64, _item: usize) -> Result<()> {
+        Ok(())
     }
     /// Give the text field under this point the keyboard focus through
     /// Accessibility (a click that landed but left the focus elsewhere).
@@ -446,6 +556,12 @@ pub trait Desktop {
     /// its window-server layer, and whether it belongs to the front app.
     /// A click there reaches that window, whatever the last look showed.
     fn top_window_at(&mut self, _x: f64, _y: f64) -> Option<TopWindow> {
+        None
+    }
+    /// The close button that macOS gives the window at a point, where that is
+    /// a smaller window over another one of the front app: never the button of
+    /// the app's main window.
+    fn close_button(&mut self, _x: f64, _y: f64) -> Option<Element> {
         None
     }
     /// What is selected in the list the keyboard is on: the first few names,

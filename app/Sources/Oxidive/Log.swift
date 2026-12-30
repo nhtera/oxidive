@@ -5,7 +5,10 @@ import Foundation
 /// one older copy (.1). No API key, no task screenshots, no typed text of
 /// password fields ever goes here.
 enum Log {
-    static let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Oxidive")
+    /// Tests keep theirs apart: they run as the same user as the real app.
+    static let dir = NSClassFromString("XCTestCase") != nil
+        ? FileManager.default.temporaryDirectory.appendingPathComponent("oxidive-test-logs")
+        : FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Oxidive")
     private static let queue = DispatchQueue(label: "oxidive.log")
     private static let limit = 2_000_000
     private static let stamp: DateFormatter = {

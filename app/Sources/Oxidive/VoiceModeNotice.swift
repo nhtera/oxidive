@@ -82,7 +82,9 @@ enum VoiceModeNotice {
             let vf = main?.visibleFrame ?? .zero
             (middle, low) = (vf.midX, vf.minY + 30)
             var at = main
-            if d.object(forKey: "barMidX") != nil {
+            if NotchPlace.on, NotchPlace.notch(main) != nil {
+                low = vf.maxY - size.height + room - 6
+            } else if d.object(forKey: "barMidX") != nil {
                 let saved = NSPoint(x: d.double(forKey: "barMidX"), y: d.double(forKey: "barMinY"))
                 if let s = NSScreen.screens.first(where: { $0.visibleFrame.contains(NSPoint(x: saved.x, y: saved.y + 20)) }) {
                     (middle, low, at) = (saved.x, saved.y, s)

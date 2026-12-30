@@ -177,7 +177,17 @@ final class BarShots: XCTestCase {
             ("18-no-sound", { $0.showVoice(.listening) }),
             ("13-pill-listening", { $0.beginTask(said); $0.compact = true; $0.showVoice(.listening) }),
         ]
-        for (name, set) in states {
+        // The same states around a camera.
+        let shown = ["1-idle", "4-listening-words", "7-working", "10-hold", "11-done", "12-pill", "38-resting", "43-done-asking", "20-needs-you", "15-long-working"]
+        var all = states
+        for (name, set) in states where shown.contains(name) {
+            all.append(("notch-" + name, { $0.notch = CGSize(width: 185, height: 32); set($0) }))
+        }
+        // And with icons close to it.
+        for (name, set) in states where ["12-pill", "38-resting"].contains(name) {
+            all.append(("notch-narrow-" + name, { $0.notch = CGSize(width: 185, height: 32); $0.beside = 0; set($0) }))
+        }
+        for (name, set) in all {
             let store = Store()
             set(store)
             let now = Date().timeIntervalSinceReferenceDate
@@ -194,5 +204,27 @@ final class BarShots: XCTestCase {
             host.cacheDisplay(in: host.bounds, to: rep)
             try XCTUnwrap(rep.representation(using: .png, properties: [:])).write(to: URL(fileURLWithPath: "\(dir)/\(name).png"))
         }
+    }
+
+    /// The pill leaves the corner where the task has something to click, and
+    /// stays off the point in every case where a corner is free.
+    func testThePillLeavesTheCornerTheTaskClicksIn() {
+        let vf = NSRect(x: 0, y: 70, width: 1440, height: 800), size = NSSize(width: 220, height: 58)
+        let at = { (clear: NSRect?) in AppDelegate.pillFrame(size, in: vf, clear: clear) }
+        XCTAssertEqual(at(nil).maxX, 1430)
+        XCTAssertEqual(at(NSRect(x: 600, y: 90, width: 24, height: 24)), at(nil), "the middle is free anyway")
+        let corner = NSRect(x: 1380, y: 90, width: 24, height: 24)
+        XCTAssertFalse(at(corner).intersects(corner))
+        XCTAssertEqual(at(corner).minX, 10)
+        XCTAssertEqual(at(NSRect(x: 20, y: 90, width: 24, height: 24)), at(nil))
+    }
+
+    /// A question, typing and Guide keep the bar where it is.
+    func testTheBarMakesNoRoomWhileTheUserNeedsIt() {
+        let may = { (set: (Store) -> Void) in let s = Store(); s.phase = .acting; set(s); return AppDelegate.mayShrink(s) }
+        XCTAssertTrue(may { _ in })
+        XCTAssertFalse(may { $0.hold = "Click “Pay”" })
+        XCTAssertFalse(may { $0.draft = "wait" })
+        XCTAssertFalse(may { $0.mode = .guide })
     }
 }

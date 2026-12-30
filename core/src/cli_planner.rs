@@ -106,12 +106,72 @@ pub fn instructions(system: &str, declarations: &Value) -> String {
     )
 }
 
+/// A tool written as a tag of its own: `<drag label="Logo" x="4"`.
+fn tool_tag(t: &str) -> bool {
+    ["click", "drag", "type_text", "key", "scroll", "mouse", "stroke", "set_value", "open_app", "open_url", "window", "read_text", "wait", "done"]
+        .iter()
+        .any(|n| {
+            t.match_indices(&format!("<{n} ")).any(|(i, m)| t[i + m.len()..].split('>').next().is_some_and(|a| a.contains("=\"")))
+                // Its values between two tags: `<drag>label: Logo x: 4</drag>`.
+                || t.split_once(&format!("<{n}>")).and_then(|(_, r)| r.split_once(&format!("</{n}>"))).is_some_and(|(v, _)| v.contains(':'))
+        })
+}
+
+/// A model that lost its way writes one line over and over, in place of the
+/// call it had announced.
+fn stuck_line(t: &str) -> bool {
+    let lines: Vec<&str> = t.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    lines.windows(6).any(|w| w[0].chars().count() >= 8 && w.iter().all(|l| *l == w[0])) || mostly_one_piece(t)
+}
+
+/// Half a reply or more is one piece over and over, however short the piece:
+/// a tag, a word, a mark. Not numbers, which may be an answer read off a page.
+fn mostly_one_piece(t: &str) -> bool {
+    let c: Vec<char> = t.split_whitespace().flat_map(|w| w.chars().chain([' '])).collect();
+    (1..=60.min(c.len() / 12)).any(|p| {
+        let (mut run, mut best, mut end) = (0, 0, 0);
+        for i in p..c.len() {
+            run = if c[i] == c[i - p] { run + 1 } else { 0 };
+            if run > best {
+                (best, end) = (run, i + 1);
+            }
+        }
+        let long = best + p;
+        let piece = &c[end - p.min(end)..end];
+        long >= 120 && long >= p * 12 && long * 2 >= c.len() && !piece.iter().all(|c| c.is_numeric() || c.is_whitespace() || ".,:".contains(*c))
+    })
+}
+
+/// Where to cut a reply, still being written, that has run away: Claude now
+/// and then sends the same wait, or the same call with nothing in it, dozens
+/// of times over, for up to a minute. Two of them are kept. The same key or
+/// click with its arguments may be meant (six presses of an arrow).
+fn runs_away(t: &str) -> Option<usize> {
+    const TIMES: usize = 5;
+    let ends: Vec<usize> = t.match_indices("</invoke>").map(|(i, m)| i + m.len()).collect();
+    let run = ends.len().checked_sub(TIMES)?;
+    let calls = parse_invokes(&t[..*ends.last()?], 0);
+    let bare = |c: &FnCall| {
+        let mut a = c.args.as_object().cloned().unwrap_or_default();
+        a.remove("saw");
+        (c.name.clone(), a)
+    };
+    let last = bare(calls.last()?);
+    if calls.len() != ends.len() || !(last.0 == "wait" || last.1.is_empty()) || calls[run..].iter().any(|c| bare(c) != last) {
+        return None;
+    }
+    let first = calls.iter().rposition(|c| bare(c) != last).map_or(0, |i| i + 1);
+    Some(ends[first + 1])
+}
+
 /// Words that are a broken action: call markup, or the JSON of a call. Taken
 /// for an answer they would end the task as done.
 pub fn broken_action(words: &str) -> bool {
     let t = words.trim().trim_start_matches("```json").trim_start_matches("```").trim_start();
     let has = |k: &str| t.contains(&format!("\"{k}\""));
     ["<call>", "<invoke", "</invoke>", "<parameter name=", "<function_calls>"].iter().any(|m| t.contains(m))
+        || tool_tag(t)
+        || stuck_line(t)
         || (t.contains('{') && (has("calls") || (has("name") && (has("args") || has("arguments") || has("parameters")))))
 }
 
@@ -143,8 +203,21 @@ fn parse_reply(text: &str, turn: usize) -> (Vec<FnCall>, String, bool) {
             }
         }
         if !calls.is_empty() {
-            let said = t[..t.find("<invoke").unwrap_or(0)].trim().to_string();
-            return (calls, said, true);
+            let before = t[..t.find("<invoke").unwrap_or(0)].trim();
+            if !before.contains("\"calls\"") {
+                return (calls, before.to_string(), true);
+            }
+            // The first steps came as JSON and the rest as markup: all of them
+            // count, in order. Steps that cannot be read end it there: a "done"
+            // after them would tell of work that never happened.
+            let (mut first, said, whole) = parse_reply(before, turn);
+            if whole {
+                first.extend(calls);
+                for (i, c) in first.iter_mut().enumerate() {
+                    c.id = format!("t{turn}c{i}");
+                }
+            }
+            return (first, said, whole);
         }
     }
     // One object, or several in a row (some models send one per step):
@@ -180,7 +253,12 @@ fn parse_reply(text: &str, turn: usize) -> (Vec<FnCall>, String, bool) {
         return (Vec::new(), t.to_string(), !starts && !broken_action(t));
     }
     let rest = &t[a + objects.byte_offset().min(t.len() - a)..];
-    (calls, said, !broken_action(rest))
+    // The calls came as markup among the words.
+    if calls.is_empty() && said.contains("<invoke name=\"") && !broken_action(rest) {
+        return parse_reply(&said, turn);
+    }
+    let whole = !broken_action(rest) && !(calls.is_empty() && tool_tag(&said));
+    (calls, said, whole)
 }
 
 /// `<invoke name="x"><parameter name="k">v</parameter></invoke>` calls.
@@ -409,31 +487,79 @@ pub struct CliSession {
     turn: usize,
     /// The longest an answer has taken in this conversation; None before the first.
     slowest: Option<Duration>,
+    /// Answers given up that are still to come: each turn ends with one,
+    /// also when it was cut off, and these are dropped.
+    given_up: usize,
+    /// Codex: the turn it works on now; empty between turns.
+    running: Arc<Mutex<String>>,
+    /// Whether a silence before the first answer is cut short.
+    quick: bool,
+    /// Claude Code: the answer it is writing now, as far as it has come.
+    so_far: Arc<Mutex<String>>,
 }
+
+/// A first answer takes 3 s in the middle and 5 s at the slow end with the
+/// models that `quick` stands for; one that takes this long hardly ever comes.
+const FIRST_PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 15 });
 
 /// No silence shorter than this is taken for a lost answer.
 const LEAST_PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 12 });
 
 /// How long to wait for an answer. A CLI now and then goes silent for good,
 /// in a conversation that answered within seconds until then: that shows
-/// long before `limit`. A conversation without an answer yet, a new one
-/// after such a silence too, gets all of `limit`.
-fn patience(slowest: Option<Duration>, limit: Duration) -> Duration {
-    slowest.map_or(limit, |s| (s * 4).max(LEAST_PATIENCE).min(limit))
+/// long before `limit`. One without an answer yet gets `FIRST_PATIENCE` when
+/// it is `quick`, else all of `limit`.
+fn patience(slowest: Option<Duration>, quick: bool, limit: Duration) -> Duration {
+    match slowest {
+        Some(s) => (s * 4).max(LEAST_PATIENCE).min(limit),
+        None if quick => FIRST_PATIENCE.min(limit),
+        None => limit,
+    }
 }
+
+/// The models whose first answers were measured. Others may need longer.
+fn answers_quickly(kind: Kind, model: Option<&str>) -> bool {
+    matches!(kind, Kind::Claude) && model.unwrap_or(CLAUDE_DEFAULT).contains("sonnet")
+}
+
+/// What Codex must not do in Oxidive's own session: use tools of its own, or
+/// run what the user hooked to their own work with it.
+const CODEX_OFF: [&str; 15] = [
+    "shell_tool", "unified_exec", "apps", "plugins", "browser_use", "browser_use_external", "computer_use", "image_generation",
+    "multi_agent", "view_image", "in_app_browser", "collaboration_modes", "shell_snapshot", "remote_plugin", "hooks",
+];
 
 impl CliSession {
     /// A conversation with a shell script in place of Claude Code.
     #[cfg(test)]
     pub fn scripted(sh: &str) -> Self {
+        Self::scripted_as(Kind::Claude, sh)
+    }
+
+    /// The same for either CLI.
+    #[cfg(test)]
+    pub fn scripted_as(kind: Kind, sh: &str) -> Self {
+        Self::scripted_with(kind, sh, channel().0)
+    }
+
+    #[cfg(test)]
+    fn scripted_with(kind: Kind, sh: &str, rpc: Sender<(u64, Result<Value>)>) -> Self {
         let mut child = Command::new("/bin/sh").args(["-c", sh]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
         let (tx, replies) = channel();
         let exact = Arc::new(Mutex::new(String::new()));
         let (out, e) = (child.stdout.take().unwrap(), exact.clone());
-        std::thread::spawn(move || read_claude(out, tx, &e));
+        let stdin = Arc::new(Mutex::new(child.stdin.take().unwrap()));
+        let running = Arc::new(Mutex::new(String::new()));
+        let (i, turn) = (stdin.clone(), running.clone());
+        let so_far = Arc::new(Mutex::new(String::new()));
+        let w = so_far.clone();
+        std::thread::spawn(move || match kind {
+            Kind::Claude => read_claude(out, tx, &e, &w),
+            Kind::Codex => read_codex(out, i, tx, rpc, &e, &turn),
+        });
         Self {
-            kind: Kind::Claude,
-            stdin: Arc::new(Mutex::new(child.stdin.take().unwrap())),
+            kind,
+            stdin,
             child,
             replies,
             thread: String::new(),
@@ -447,6 +573,10 @@ impl CliSession {
             pending: Vec::new(),
             turn: 0,
             slowest: None,
+            given_up: 0,
+            running: running.clone(),
+            quick: true,
+            so_far,
         }
     }
 
@@ -463,7 +593,7 @@ impl CliSession {
         match kind {
             Kind::Claude => {
                 cmd.args([
-                    "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+                    "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
                     "--tools", "", "--setting-sources", "", "--strict-mcp-config", "--no-session-persistence",
                     "--disable-slash-commands", "--effort", "low", "--system-prompt",
                 ]);
@@ -472,10 +602,7 @@ impl CliSession {
             }
             Kind::Codex => {
                 cmd.arg("app-server");
-                for f in [
-                    "shell_tool", "unified_exec", "apps", "plugins", "browser_use", "browser_use_external", "computer_use", "image_generation",
-                    "multi_agent", "view_image", "in_app_browser", "collaboration_modes", "shell_snapshot", "remote_plugin",
-                ] {
+                for f in CODEX_OFF {
                     cmd.args(["-c", &format!("features.{f}=false")]);
                 }
                 cmd.args(["-c", "web_search=\"disabled\"", "-c", "mcp_servers={}"]);
@@ -487,7 +614,11 @@ impl CliSession {
         let (tx, rx) = channel();
         let next_id = Arc::new(Mutex::new(1u64));
         let exact = Arc::new(Mutex::new(String::new()));
+        let quick = answers_quickly(kind, model.as_deref());
+        let running = Arc::new(Mutex::new(String::new()));
+        let so_far = Arc::new(Mutex::new(String::new()));
         let mut s = Self {
+            so_far: so_far.clone(),
             kind,
             child,
             stdin: stdin.clone(),
@@ -503,14 +634,17 @@ impl CliSession {
             pending: Vec::new(),
             turn: 0,
             slowest: None,
+            given_up: 0,
+            running: running.clone(),
+            quick,
         };
         match kind {
             Kind::Claude => {
-                std::thread::spawn(move || read_claude(stdout, tx, &exact));
+                std::thread::spawn(move || read_claude(stdout, tx, &exact, &so_far));
             }
             Kind::Codex => {
                 let (rpc_tx, rpc_rx) = channel();
-                std::thread::spawn(move || read_codex(stdout, stdin, tx, rpc_tx, &exact));
+                std::thread::spawn(move || read_codex(stdout, stdin, tx, rpc_tx, &exact, &running));
                 s.codex_start(&rpc_rx, &text)?;
             }
         }
@@ -533,6 +667,7 @@ impl CliSession {
             let start = Instant::now();
             while start.elapsed() < Duration::from_secs(30) {
                 match rpc.recv_timeout(Duration::from_millis(200)) {
+                    Ok((_, Ok(r))) if signed_out(&r) => bail!(SIGNED_OUT),
                     Ok((got, r)) if got == id => return r,
                     Ok(_) => continue,
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
@@ -545,13 +680,18 @@ impl CliSession {
         wait(id)?;
         writeln!(self.stdin.lock().unwrap(), "{}", json!({"jsonrpc": "2.0", "method": "initialized"}))?;
         // Signed out, a turn would fail only after 15 s of its own retries.
-        let id = self.rpc("account/read", json!({"refreshToken": false}))?;
-        if wait(id).is_ok_and(|a| a["account"].is_null() && a["requiresOpenaiAuth"] == true) {
-            bail!("Codex: not logged in");
-        }
+        // The answer takes over a second: `read_codex` looks for it.
+        self.rpc("account/read", json!({"refreshToken": false}))?;
+        // The user's own servers: `mcp_servers={}` leaves them on.
+        let id = self.rpc("config/read", json!({"includeLayers": false}))?;
+        let off: serde_json::Map<String, Value> = match wait(id) {
+            Ok(c) => c["config"]["mcp_servers"].as_object().into_iter().flatten().filter(|(k, _)| k.chars().all(|c| c.is_ascii_alphanumeric() || "-_".contains(c))).map(|(k, _)| (format!("mcp_servers.{k}.enabled"), json!(false))).collect(),
+            Err(e) if e.to_string() == SIGNED_OUT => return Err(e),
+            Err(_) => Default::default(),
+        };
         let id = self.rpc(
             "thread/start",
-            json!({"cwd": self.dir, "approvalPolicy": "never", "sandbox": "read-only", "ephemeral": true, "baseInstructions": text, "model": self.model}),
+            json!({"cwd": self.dir, "approvalPolicy": "never", "sandbox": "read-only", "ephemeral": true, "baseInstructions": text, "model": self.model, "config": off}),
         )?;
         let r = wait(id)?;
         self.thread = r["thread"]["id"].as_str().context("Codex gave no conversation id")?.to_string();
@@ -608,8 +748,8 @@ fn note_model(exact: &Mutex<String>, said: &Value) {
 }
 
 /// Claude Code: the assistant's text of each turn, sent when its result
-/// line arrives.
-fn read_claude(out: impl std::io::Read, tx: Sender<Result<String>>, exact: &Mutex<String>) {
+/// line arrives. Until then what has come of it stands in `so_far`.
+fn read_claude(out: impl std::io::Read, tx: Sender<Result<String>>, exact: &Mutex<String>, so_far: &Mutex<String>) {
     let mut text = String::new();
     for line in BufReader::new(out).lines() {
         let Ok(line) = line else { break };
@@ -623,6 +763,11 @@ fn read_claude(out: impl std::io::Read, tx: Sender<Result<String>>, exact: &Mute
                     return;
                 }
                 note_model(exact, &v["model"]);
+            }
+            Some("stream_event") => {
+                if let Some(t) = v["event"]["delta"]["text"].as_str() {
+                    so_far.lock().unwrap().push_str(t);
+                }
             }
             Some("assistant") => {
                 // The model of this very answer: Claude Code can fall back to another.
@@ -643,6 +788,7 @@ fn read_claude(out: impl std::io::Read, tx: Sender<Result<String>>, exact: &Mute
                     Ok(std::mem::take(&mut text))
                 };
                 text.clear();
+                so_far.lock().unwrap().clear();
                 if tx.send(r).is_err() {
                     return;
                 }
@@ -653,9 +799,16 @@ fn read_claude(out: impl std::io::Read, tx: Sender<Result<String>>, exact: &Mute
     let _ = tx.send(Err(anyhow!("Claude Code stopped. Is it signed in? Run `claude` in Terminal")));
 }
 
+const SIGNED_OUT: &str = "Codex: not logged in";
+
+/// Codex's answer about the account when it needs one and has none.
+fn signed_out(answer: &Value) -> bool {
+    answer["account"].is_null() && answer["requiresOpenaiAuth"] == true
+}
+
 /// Codex app-server: answers to our requests go to `rpc`; each finished
 /// turn's last message goes to `tx`. Every approval it asks for is declined.
-fn read_codex(out: impl std::io::Read, stdin: Arc<Mutex<ChildStdin>>, tx: Sender<Result<String>>, rpc: Sender<(u64, Result<Value>)>, exact: &Mutex<String>) {
+fn read_codex(out: impl std::io::Read, stdin: Arc<Mutex<ChildStdin>>, tx: Sender<Result<String>>, rpc: Sender<(u64, Result<Value>)>, exact: &Mutex<String>, running: &Mutex<String>) {
     let mut text = String::new();
     for line in BufReader::new(out).lines() {
         let Ok(line) = line else { break };
@@ -666,6 +819,9 @@ fn read_codex(out: impl std::io::Read, stdin: Arc<Mutex<ChildStdin>>, tx: Sender
                 Some(e) => Err(anyhow!("Codex: {}", e["message"].as_str().unwrap_or(&e.to_string()))),
                 None => Ok(v["result"].clone()),
             };
+            if r.as_ref().is_ok_and(signed_out) && tx.send(Err(anyhow!(SIGNED_OUT))).is_err() {
+                return;
+            }
             let _ = rpc.send((id, r));
             continue;
         }
@@ -675,6 +831,7 @@ fn read_codex(out: impl std::io::Read, stdin: Arc<Mutex<ChildStdin>>, tx: Sender
             continue;
         }
         match method {
+            "turn/started" => *running.lock().unwrap() = v["params"]["turn"]["id"].as_str().unwrap_or("").to_string(),
             "item/completed" => {
                 let item = &v["params"]["item"];
                 if item["type"] == "agentMessage" {
@@ -683,6 +840,7 @@ fn read_codex(out: impl std::io::Read, stdin: Arc<Mutex<ChildStdin>>, tx: Sender
             }
             "turn/completed" => {
                 let turn = &v["params"]["turn"];
+                running.lock().unwrap().clear();
                 let r = if turn["status"] == "failed" {
                     Err(anyhow!("Codex: {}", turn["error"]["message"].as_str().unwrap_or("the turn failed")))
                 } else {
@@ -706,6 +864,10 @@ fn read_codex(out: impl std::io::Read, stdin: Arc<Mutex<ChildStdin>>, tx: Sender
 }
 
 impl Session for CliSession {
+    fn alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
     /// The CLI shortens a long conversation by itself.
     fn forgets_unseen(&self) -> bool {
         true
@@ -748,8 +910,19 @@ impl Session for CliSession {
             return Ok(vec![Event::Closed]);
         }
         let start = Instant::now();
-        let limit = patience(self.slowest, limit);
+        let limit = patience(self.slowest, self.quick, limit);
+        let mut read = 0;
         let text = loop {
+            // What is still to come of a turn that was given up is not this one's.
+            if self.given_up == 0 {
+                let now = self.so_far.lock().unwrap().clone();
+                let cut = (now.len() > read).then(|| runs_away(&now)).flatten();
+                read = now.len();
+                if let Some(i) = cut {
+                    self.give_up()?;
+                    break now[..i].to_string();
+                }
+            }
             if cancel() {
                 return Ok(vec![Event::Interrupted]);
             }
@@ -757,6 +930,8 @@ impl Session for CliSession {
                 bail!("{} sent nothing for {} s", label(self.kind), limit.as_secs());
             }
             match self.replies.recv_timeout(Duration::from_millis(50)) {
+                // The end of a turn that was given up, as an error or not.
+                Ok(_) if self.given_up > 0 => self.given_up -= 1,
                 Ok(r) => break r?,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(_) => bail!("{} stopped", label(self.kind)),
@@ -780,8 +955,56 @@ impl Session for CliSession {
         Some(self.exact.lock().unwrap().clone()).filter(|m| !m.is_empty())
     }
 
+    fn can_give_up(&self) -> bool {
+        true
+    }
+
+    /// Both CLIs take an order to stop the turn and keep the conversation:
+    /// checked with Claude Code 2.1.358 and Codex 0.180.0. A turn that had
+    /// just ended is no trouble: its answer is dropped like the others. A CLI
+    /// that ignores the order answers late, and nothing is lost.
+    fn give_up(&mut self) -> Result<()> {
+        if !std::mem::take(&mut self.inflight) {
+            return Ok(());
+        }
+        match self.kind {
+            Kind::Claude => {
+                let id = format!("stop-{}", self.turn);
+                writeln!(self.stdin.lock().unwrap(), "{}", json!({"type": "control_request", "request_id": id, "request": {"subtype": "interrupt"}}))?;
+                self.given_up += 1;
+            }
+            Kind::Codex => {
+                // The turn's id comes a few milliseconds after it was sent.
+                let start = Instant::now();
+                loop {
+                    match self.replies.recv_timeout(Duration::from_millis(5)) {
+                        // An earlier turn that was given up.
+                        Ok(_) if self.given_up > 0 => self.given_up -= 1,
+                        Ok(_) => return Ok(()),
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(_) => bail!("{} stopped", label(self.kind)),
+                    }
+                    let turn = self.running.lock().unwrap().clone();
+                    if self.given_up == 0 && !turn.is_empty() {
+                        self.rpc("turn/interrupt", json!({"threadId": self.thread, "turnId": turn}))?;
+                        self.given_up += 1;
+                        return Ok(());
+                    }
+                    if start.elapsed() > Duration::from_secs(2) {
+                        bail!("Codex did not start its turn");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn handle(&self) -> Option<String> {
         None
+    }
+
+    fn take_your_time(&mut self) {
+        self.quick = false;
     }
 
     fn close(mut self: Box<Self>) {
@@ -800,6 +1023,103 @@ impl Drop for CliSession {
 mod tests {
     use super::*;
 
+    /// Codex's start against a script that answers each question by its name,
+    /// the one about the account only after `account` has run.
+    fn codex_starts(account: &str) -> (CliSession, Result<()>, Vec<Value>, Duration) {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let asked = std::env::temp_dir().join(format!("oxidive-codex-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+        let sh = format!(
+            r#"while read -r l; do printf '%s\n' "$l" >> '{}'; i=$(printf '%s' "$l" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+            case "$l" in
+            *'"initialize"'*) echo '{{"id":'$i',"result":{{}}}}';;
+            *'account/read'*) (i=$i; {account}) & ;;
+            *'config/read'*) echo '{{"id":'$i',"result":{{"config":{{"mcp_servers":{{"notes":{{"command":"n"}},"a.b":{{"command":"m"}}}}}}}}}}';;
+            *'thread/start'*) echo '{{"id":'$i',"result":{{"thread":{{"id":"t1"}},"model":"m"}}}}';;
+            *'turn/start'*) echo '{{"id":'$i',"result":{{}}}}';;
+            esac; done"#,
+            asked.display()
+        );
+        let (tx, rpc) = channel();
+        let mut s = CliSession::scripted_with(Kind::Codex, &sh, tx);
+        let t = Instant::now();
+        let r = s.codex_start(&rpc, "be brief");
+        let took = t.elapsed();
+        let lines = std::fs::read_to_string(&asked).unwrap_or_default().lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+        let _ = std::fs::remove_file(&asked);
+        (s, r, lines, took)
+    }
+
+    #[test]
+    fn codex_starts_without_waiting_for_the_account() {
+        let (_s, r, _, took) = codex_starts(r#"sleep 2; echo '{"id":'$i',"result":{"account":{"type":"chatgpt"},"requiresOpenaiAuth":true}}'"#);
+        assert!(r.is_ok() && took < Duration::from_millis(1500), "{r:?} {took:?}");
+    }
+
+    #[test]
+    fn signed_out_of_codex_is_told_whenever_it_is_known() {
+        let out = |wait: &str| format!(r#"sleep {wait}; echo '{{"id":'$i',"result":{{"account":null,"requiresOpenaiAuth":true}}}}'"#);
+        let (mut s, r, _, _) = codex_starts(&out("1"));
+        assert!(r.is_ok(), "{r:?}");
+        s.send_text("open the notes").unwrap();
+        let e = s.next_events(Duration::from_secs(10), &|| false).unwrap_err().to_string();
+        assert!(e.contains("not logged in"), "{e}");
+        // Codex with another provider needs no account.
+        let (mut s, r, _, _) = codex_starts(r#"echo '{"id":'$i',"result":{"account":null,"requiresOpenaiAuth":false}}'"#);
+        assert!(r.is_ok(), "{r:?}");
+        s.send_text("open the notes").unwrap();
+        let e = s.next_events(Duration::from_secs(2), &|| false).unwrap_err().to_string();
+        assert!(e.contains("sent nothing"), "{e}");
+    }
+
+    #[test]
+    fn oxidives_codex_leaves_the_users_own_servers_off() {
+        let (_s, r, asked, _) = codex_starts(":");
+        assert!(r.is_ok(), "{r:?}");
+        let start = asked.iter().find(|v| v["method"] == "thread/start").unwrap();
+        // A name with a dot can't be told in a setting's path.
+        assert_eq!(start["params"]["config"], json!({"mcp_servers.notes.enabled": false}));
+        assert!(CODEX_OFF.contains(&"hooks"));
+    }
+
+    #[test]
+    fn a_tool_between_two_tags_is_a_broken_action() {
+        assert!(broken_action("<drag>\nlabel: Logo\nx: 320\nto_x: 641\n</drag>"));
+        assert!(!broken_action("Press <key> to go on: any key will do."));
+        // One line over and over, after words that announce a step.
+        let looped = format!("I'll open the list first.\n\n{}", "<note>next step</note>\n\n".repeat(8));
+        assert!(broken_action(&looped) && parse_answer(&looped, 1).1.is_empty());
+        // A short piece, on lines of its own or on one.
+        let br = format!("The text ends with \"bread\" and no trailing newline. I'll type a blank line, then eggs.{}", "\n\n\n<br>".repeat(299));
+        assert!(broken_action(&br) && parse_answer(&br, 1).1.is_empty());
+        for piece in ["<br>", "I'll look. ", "- ", "\n\n…"] {
+            assert!(broken_action(&format!("I'll open it now. {}", piece.repeat(130))), "{piece}");
+        }
+        // Long answers, lists and tables that repeat much and say something.
+        let days = (1..=40).map(|d| format!("- {d} May: closed, no price given\n")).collect::<String>();
+        let table = format!("| Name | Price |\n|{}|{}|\n{}", "-".repeat(30), "-".repeat(30), (1..=20).map(|i| format!("| Lamp {i} | {}.00 |\n", i * 7)).collect::<String>());
+        let zeros = format!("The column reads: {}", "0 0 0 1 ".repeat(40));
+        let rule = format!("Here is the note.\n{}\nMilk, bread and eggs are still on the list, and the shop closes at six today, so go before that. The rest can wait until the weekend, when it opens again at nine.", "-".repeat(130));
+        for good in [days, table, zeros, rule, "ha ha ha ha ha ha ha ha ha".to_string()] {
+            assert!(!broken_action(&good), "{good}");
+        }
+        assert!(!broken_action("0\n0\n0\n0\n0\n0\n0") && !broken_action("Monday: closed today\nMonday: closed today\nTuesday: open"));
+    }
+
+    #[test]
+    fn steps_in_two_forms_in_one_reply_all_count() {
+        let names = |t: &str| {
+            let (calls, said) = parse_answer(t, 3);
+            (calls.iter().map(|c| format!("{} {}", c.id, c.name)).collect::<Vec<_>>(), said)
+        };
+        let done = "<invoke name=\"done\">\n<parameter name=\"summary\">Typed 1040.</parameter>\n</invoke>";
+        let json = "{\"say\":\"Typing.\",\"calls\":[{\"name\":\"type_text\",\"args\":{\"label\":\"Temperature\",\"text\":\"1040\"}}]}";
+        assert_eq!(names(&format!("{json}\n\n{done}")), (vec!["t3c0 type_text".into(), "t3c1 done".into()], "Typing.".into()));
+        // The first step cannot be read: nothing after it, least of all done.
+        assert_eq!(names(&format!("{}\n{done}", &json[..json.len() - 12])).0, Vec::<String>::new());
+        // Plain words before the markup are words, as before.
+        assert_eq!(names(&format!("Ok.\n{done}")), (vec!["t3c0 done".into()], "Ok.".into()));
+    }
+
     #[test]
     fn addresses_name_the_cli_and_model() {
         assert_eq!(parse("cli:claude"), Some((Kind::Claude, None)));
@@ -811,10 +1131,65 @@ mod tests {
     #[test]
     fn a_silence_is_cut_short_only_after_quick_answers() {
         let s = Duration::from_secs;
-        assert_eq!(patience(None, s(45)), s(45), "the first answer gets all the time");
-        assert_eq!(patience(Some(Duration::from_millis(1)), s(45)), LEAST_PATIENCE);
-        assert_eq!(patience(Some(s(6)), s(45)), s(24), "a slower model gets more");
-        assert_eq!(patience(Some(s(30)), s(45)), s(45));
+        assert_eq!(patience(None, false, s(45)), s(45), "a first answer gets all the time");
+        assert_eq!(patience(None, true, s(45)), FIRST_PATIENCE, "unless the model is known to be quick");
+        assert_eq!(patience(Some(Duration::from_millis(1)), true, s(45)), LEAST_PATIENCE);
+        assert_eq!(patience(Some(s(6)), true, s(45)), s(24), "a slower model gets more");
+        assert_eq!(patience(Some(s(30)), true, s(45)), s(45));
+    }
+
+    #[test]
+    fn only_a_measured_model_is_hurried_and_only_once() {
+        assert!(answers_quickly(Kind::Claude, None));
+        assert!(answers_quickly(Kind::Claude, Some("claude-sonnet-5-5")));
+        assert!(!answers_quickly(Kind::Claude, Some("opus")));
+        assert!(!answers_quickly(Kind::Codex, None));
+        let slow = r#"read a; sleep 2; echo '{"type":"assistant","message":{"content":[{"type":"text","text":"{\"say\":\"hello\",\"calls\":[]}"}]}}'; echo '{"type":"result","is_error":false,"result":""}'; sleep 5"#;
+        let wait = |renewed: bool| {
+            let mut c = CliSession::scripted(slow);
+            if renewed {
+                c.take_your_time();
+            }
+            c.send_turn("hi").unwrap();
+            c.next_events(Duration::from_secs(45), &|| false).map(|e| format!("{e:?}")).map_err(|e| format!("{e:#}"))
+        };
+        assert!(wait(false).unwrap_err().contains("sent nothing"));
+        assert!(wait(true).unwrap().contains("hello"), "the one after a silence is not cut short");
+    }
+
+    #[test]
+    fn a_reply_that_runs_away_is_cut_off() {
+        let wait = "<invoke name=\"wait\">\n<parameter name=\"saw\">still waiting</parameter>\n<parameter name=\"seconds\">60</parameter>\n</invoke>\n\n";
+        let bare = "<invoke name=\"click\">\n</invoke>\n\n";
+        let key = "<invoke name=\"key\">\n<parameter name=\"combo\">right</parameter>\n</invoke>\n\n";
+        let head = "Asked.\n\n<invoke name=\"click\">\n<parameter name=\"label\">Ask</parameter>\n</invoke>\n\n";
+        for one in [wait, bare] {
+            assert_eq!(runs_away(&format!("{head}{}", one.repeat(4))), None);
+            let t = format!("{head}{}<invoke na", one.repeat(9));
+            let (calls, said) = parse_answer(&t[..runs_away(&t).unwrap()], 1);
+            assert_eq!((calls.len(), said.as_str()), (3, "Asked."), "{calls:?}");
+        }
+        // The same key again and again may be meant, and so may waits between keys.
+        assert_eq!(runs_away(&key.repeat(12)), None);
+        assert_eq!(runs_away(&format!("{key}{wait}").repeat(8)), None);
+        // In a conversation: the turn is stopped, the next one is answered.
+        let part = |t: &str| json!({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": t}}}).to_string().replace('\\', "\\\\");
+        let full = |t: &str| json!({"type": "assistant", "message": {"content": [{"type": "text", "text": t}]}}).to_string().replace('\\', "\\\\");
+        let end = r#"{"type":"result","is_error":false,"result":""}"#;
+        let sh = format!(
+            "read a; for i in 1 2 3 4 5 6 7 8 9; do echo '{}'; done; read b; case \"$b\" in *interrupt*) echo '{end}';; esac; read c; echo '{}'; echo '{end}'; sleep 5",
+            part(bare), full("{\"say\":\"hello\",\"calls\":[]}")
+        );
+        let mut c = CliSession::scripted(&sh);
+        c.take_your_time();
+        c.send_turn("hi").unwrap();
+        let start = Instant::now();
+        let got = c.next_events(Duration::from_secs(8), &|| false).unwrap();
+        assert!(matches!(&got[..], [Event::Calls(l)] if l.len() == 2), "{got:?}");
+        assert!(start.elapsed() < Duration::from_secs(4));
+        c.send_turn("go on").unwrap();
+        let got = format!("{:?}", c.next_events(Duration::from_secs(8), &|| false).unwrap());
+        assert!(got.contains("hello"), "{got}");
     }
 
     #[test]
@@ -823,6 +1198,9 @@ mod tests {
         assert_eq!(said, "Opening it");
         assert_eq!(calls.len(), 2);
         assert_eq!((calls[0].name.as_str(), calls[0].args["name"].as_str(), calls[1].id.as_str()), ("open_app", Some("Calculator"), "t3c1"));
+        // The markup inside the words of a JSON reply that has no calls.
+        let (calls, said, whole) = parse_reply("{\"say\":\"Undo it.\\n<invoke name=\\\"click\\\">\\n<parameter name=\\\"label\\\">7</parameter>\\n</invoke>\",\"calls\":[]}", 2);
+        assert!(whole && calls.len() == 1 && calls[0].args["label"] == "7" && said == "Undo it.", "{calls:?} {said}");
         let (calls, _) = parse_answer("Ok.\n<invoke name=\"click\">\n<parameter name=\"label\">7</parameter>\n<parameter name=\"x\">120</parameter>\n</invoke>", 2);
         assert_eq!((calls[0].name.as_str(), calls[0].args["label"].as_str(), calls[0].args["x"].as_i64()), ("click", Some("7"), Some(120)));
         // An empty call before the real one, as Claude Code sends it at times.
@@ -839,7 +1217,7 @@ mod tests {
         assert_eq!(calls.len(), 1);
         let (calls, said) = parse_answer("{\"say\":\"A\",\"calls\":[{\"name\":\"open_url\",\"args\":{\"url\":\"https://example.com\"}}]}\n{\"say\":\"B\",\"calls\":[{\"name\":\"done\",\"args\":{}}]}", 4);
         assert_eq!((calls.len(), calls[1].name.as_str(), said.as_str()), (2, "done", "A B"));
-        for broken in ["<call>\n\n\n<call>\n\n\n<call>", "Đang sửa.<call>\n<call>", "<invoke name=", "<parameter name=\"scroll\">\n<parameter name=\"label\">Results</parameter>\n</parameter>\n</invoke>"] {
+        for broken in ["<call>\n\n\n<call>\n\n\n<call>", "<drag label=\"title\" x=\"560\" y=\"410\" to_label=\"lane 2\" to_x=\"398\" to_y=\"410\"></drag>", "Now the end.\n<drag label=\"cạnh phải\" x=\"748\" />", "<click label=\"7\" x=\"1\"", "{\"say\":\"<drag label=\\\"title\\\" x=\\\"560\\\"></drag>\",\"calls\":[]}", "Đang sửa.<call>\n<call>", "<invoke name=", "<parameter name=\"scroll\">\n<parameter name=\"label\">Results</parameter>\n</parameter>\n</invoke>"] {
             assert_eq!(parse_answer(broken, 1), (Vec::new(), String::new()), "{broken}");
         }
         for broken in [
@@ -933,7 +1311,7 @@ mod tests {
         ]
         .map(|v| v.to_string())
         .join("\n");
-        read_claude(out.as_bytes(), tx, &exact);
+        read_claude(out.as_bytes(), tx, &exact, &Mutex::new(String::new()));
         assert_eq!(rx.recv().unwrap().unwrap(), "hi");
         assert_eq!(*exact.lock().unwrap(), "claude-haiku-5-5");
     }

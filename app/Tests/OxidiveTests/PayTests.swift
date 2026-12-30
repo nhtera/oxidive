@@ -16,5 +16,6 @@ final class PayTests: XCTestCase {
 
     func testAChangedAmountIsSaidInTheUsersLanguage() {
         XCTAssertEqual(L("The amount changed. Click “Đặt hàng”"), "Số tiền đã đổi. " + L("Click “Đặt hàng”"))
+        XCTAssertEqual(L("This could happen twice: a button like this was pressed already. Click “Đặt hàng”"), "Việc này có thể xảy ra hai lần: một nút như vậy đã được bấm rồi. " + L("Click “Đặt hàng”"))
     }
 }

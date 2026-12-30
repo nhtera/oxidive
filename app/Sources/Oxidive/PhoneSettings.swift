@@ -26,6 +26,15 @@ struct PhoneSettings: View {
             if on, let p = link.problem { Label(p, systemImage: "exclamationmark.triangle").foregroundStyle(.orange) }
         }
         if on {
+            if link.held {
+                Section {
+                    HStack {
+                        Text(L("You stopped the screen twice, so iPhones do not see it."))
+                        Spacer()
+                        Button(L("Let iPhones see the screen again…")) { link.askToShow() }
+                    }
+                }
+            }
             Section(L("Connect an iPhone")) { pairing }
             Section(L("Connected iPhones")) {
                 if let f = link.notRemoved { Label(f, systemImage: "exclamationmark.triangle").foregroundStyle(.orange) }
@@ -142,6 +151,23 @@ struct PhoneQuestion: View {
     @ObservedObject var link: PhoneLink
 
     var body: some View {
+        if let a = link.asking, a.digits == nil { show } else { pair }
+    }
+
+    private var show: some View {
+        VStack(spacing: 14) {
+            Image(systemName: "iphone").font(.system(size: 28)).foregroundStyle(.secondary)
+            Text(L("Let iPhones see this Mac's screen again?")).font(.headline).multilineTextAlignment(.center)
+            Text(L("It was stopped twice here. Connected iPhones that show the screen get it back at once.")).font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
+            HStack {
+                Button(L("Keep it off")) { link.settle(false) }.keyboardShortcut(.cancelAction)
+                Button(L("Let them see it")) { link.approve() }
+            }
+        }
+        .padding(20).frame(width: 380)
+    }
+
+    private var pair: some View {
         VStack(spacing: 14) {
             Image(systemName: "iphone").font(.system(size: 28)).foregroundStyle(.secondary)
             Text(String(format: L("%@ wants to connect"), link.asking?.name ?? "")).font(.headline).multilineTextAlignment(.center)

@@ -6,9 +6,9 @@ import type { LoaderConfig, LoaderOutput } from "fumadocs-core/source";
 
 // The search index is one static file the browser downloads on first search.
 // Indexing every paragraph costs about 11x the Markdown's size, so the build
-// uses the fullest level that stays under the budget: all text, then titles,
-// headings and the first paragraph of each section, then titles and headings.
-// The first level that fits is used; none fitting fails the build.
+// thins the longest pages first, one at a time, until it fits: all text, then
+// titles, headings and the first paragraph of each section, then titles and
+// headings. Nothing fitting fails the build.
 // The budget is on the gzip size, close to what is transferred (Cloudflare
 // serves brotli, smaller still): the JSON compresses about 4-7x.
 
@@ -69,9 +69,28 @@ async function structuredDataOf(page: PageLike): Promise<StructuredData> {
   return data as StructuredData;
 }
 
-/** The search index as JSON text, at the fullest level within `budget` gzipped bytes. */
-export async function buildSearchIndex<C extends LoaderConfig>(source: LoaderOutput<C>, budget = INDEX_BUDGET): Promise<{ level: IndexLevel; json: string }> {
-  for (const level of INDEX_LEVELS) {
+/**
+ * The search index as JSON text, within `budget` gzipped bytes. Every page starts with its full
+ * text; while the index is over the budget, the longest page not yet thinned drops one level (all
+ * pages to "lead" first, longest first, then to "headings"). So one long page, such as the
+ * changelog, costs only its own body text and the other pages stay fully searchable.
+ * `level` is the thinnest level any page got; `thinned` lists the pages below "full".
+ */
+export async function buildSearchIndex<C extends LoaderConfig>(
+  source: LoaderOutput<C>,
+  budget = INDEX_BUDGET,
+): Promise<{ level: IndexLevel; json: string; thinned: string[] }> {
+  const pages = source.getPages();
+  const data = new Map<string, StructuredData>();
+  for (const page of pages) data.set(page.url, await structuredDataOf(page as unknown as PageLike));
+  const size = (url: string) => data.get(url)!.contents.reduce((n, c) => n + c.content.length, 0);
+  const longestFirst = pages.map((p) => p.url).sort((a, b) => size(b) - size(a));
+  const levels = new Map<string, IndexLevel>(longestFirst.map((url) => [url, "full"]));
+  const steps: [string, IndexLevel][] = [
+    ...longestFirst.map((url): [string, IndexLevel] => [url, "lead"]),
+    ...longestFirst.map((url): [string, IndexLevel] => [url, "headings"]),
+  ];
+  for (let step = 0; ; step++) {
     const server = createFromSource(source, {
       language: "english",
       buildIndex: async (page) => ({
@@ -79,11 +98,18 @@ export async function buildSearchIndex<C extends LoaderConfig>(source: LoaderOut
         description: page.data.description,
         url: page.url,
         id: page.url,
-        structuredData: trimStructuredData(await structuredDataOf(page as unknown as PageLike), level),
+        structuredData: trimStructuredData(data.get(page.url)!, levels.get(page.url) ?? "full"),
       }),
     });
     const json = JSON.stringify(await server.export());
-    if ((await gzipSize(json)) <= budget) return { level, json };
+    if ((await gzipSize(json)) <= budget) {
+      const used = [...levels.values()];
+      const level = [...INDEX_LEVELS].reverse().find((l) => used.includes(l)) ?? "full";
+      return { level, json, thinned: longestFirst.filter((url) => levels.get(url) !== "full") };
+    }
+    if (step >= steps.length) break;
+    const [url, next] = steps[step];
+    levels.set(url, next);
   }
   throw new Error(`search index is over ${budget} gzipped bytes even with titles and headings only`);
 }

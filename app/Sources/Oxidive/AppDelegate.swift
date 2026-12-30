@@ -13,6 +13,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// which the user's own Oxidive shares.
     private var statusItem: NSStatusItem?
     private var sharedItem: NSMenuItem!
+    /// There only while iPhones may not see the screen.
+    private var heldItem: NSMenuItem!
     private var recentItem: NSMenuItem!
     private var recipesItem: NSMenuItem!
     private var bar: BarPanel!
@@ -78,7 +80,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var phoneListening = false
     private var applyMicrophone: (() -> Void)?
     /// What is being said comes from a phone.
-    private var phoneTurn = false
+    private var phoneTurn: Bool { get { talk.phone } set { talk.phone = newValue } }
+    private let talk = UserTalk()
     /// The words of a phone's turn that ended are still to come.
     private var phoneWords = false
     private var phoneSound = PhoneSound()
@@ -148,9 +151,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             hide: { [weak self] in self?.hideBar() },
             setCompact: { [weak self] in self?.userSetCompact($0) },
             wake: { [weak self] in self?.showBar(focus: true) },
+            peek: { [weak self] in self?.peek($0) },
+            widen: { [weak self] in self?.widen($0) },
             relayout: { [weak self] in self?.resizeBar() },
             drawn: { [weak self] in
                 self?.pieces = $0
+                self?.measured += 1
                 self?.sendOwnRects()
             },
             talk: { [weak self] in self?.voice.button() },
@@ -177,6 +183,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 return
             }
             if e["ev"] as? String == "hear_mac" { return self.hearMac(e) }
+            if e["ev"] as? String == "make_room" { return self.makeRoom(e) }
             if ["done", "error"].contains(e["ev"] as? String ?? "") { MacSound.shared.forget() }
             if self.dropped(e) { return }
             // A try that was called off is not over for the phones: the
@@ -247,7 +254,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         core.start()
         core.send(["cmd": "status"])
-        MacSound.shared.talking = { [weak self] in self?.store.phase == .listening || self?.voice.keyDown == true }
+        talk.atMac = { [weak self] in self?.store.phase == .listening || self?.voice.keyDown == true }
+        talk.phoneWords = { [weak self] in self?.phoneSaid == true && self?.store.voice == .recognising }
+        talk.onPhone = { MacSound.shared.giveWay() }
+        MacSound.shared.talking = { [talk] in talk.now }
         MacSound.shared.onSaid = { [weak self] text in self?.core.send(["cmd": "mac_said", "text": text]) }
         MacSound.shared.watch()
         startPhones()
@@ -431,13 +441,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let self else { return }
             self.sendOwnRects()
             // Remember where the full bar was dragged to (not the corner pill).
-            if !self.store.compact && !self.needsPlace {
+            // Nor its place at the camera, which is no one's choice of spot.
+            if !self.store.compact && !self.needsPlace && self.store.notch == nil {
                 Prefs.save(Double(self.bar.frame.midX), "barMidX")
                 Prefs.save(Double(self.bar.frame.minY), "barMinY")
             }
         }
+        // The setting, or another screen with or without a camera housing.
+        for name in [NotchPlace.changed, NSApplication.didChangeScreenParametersNotification] {
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                guard let self, name == NotchPlace.changed || NotchPlace.on else { return }
+                self.tuck()
+                // The pill finds its own corner.
+                self.needsPlace = !(self.store.compact && self.store.phase.working)
+                self.resizeBar()
+            }
+        }
+        // After sleep a window may be off the camera by the height of the menu bar.
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+                guard let self, self.store.notch != nil else { return }
+                self.resizeBar()
+            }
+        }
+        // Another desktop, or an app that fills the screen. macOS tells as the
+        // move starts: asked again once it is over.
+        for name in [NSWorkspace.activeSpaceDidChangeNotification, NSWorkspace.didActivateApplicationNotification] {
+            NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                self?.tuck()
+                self?.lookBeside()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+                    self?.tuck()
+                    self?.lookBeside()
+                }
+            }
+        }
         // A question always opens the whole bar; so does the end of a task.
-        store.$hold.removeDuplicates().sink { [weak self] h in if h != nil { self?.setCompact(false) } }.store(in: &subs)
+        // This runs just before the question comes or goes. At the camera both
+        // go in one movement too: the window gets its size a frame after the
+        // content does, and the bar would drop or jump for that frame.
+        store.$hold.removeDuplicates().sink { [weak self] h in
+            guard let self else { return }
+            if h != nil && self.store.compact {
+                self.setCompact(false)
+            } else if (h == nil) != (self.store.hold == nil), self.store.notch != nil {
+                self.reshape {}
+            }
+        }.store(in: &subs)
         NotificationCenter.default.addObserver(forName: NSWindow.didResizeNotification, object: bar, queue: .main) { [weak self] _ in self?.sendOwnRects() }
 
         // Updates from GitHub Releases: installed between tasks.
@@ -544,6 +594,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         sharedItem = NSMenuItem(title: L("Screen shared with the planner"), action: nil, keyEquivalent: "")
         sharedItem.isHidden = true
         menu.addItem(sharedItem)
+        heldItem = NSMenuItem(title: L("Let iPhones see the screen again…"), action: #selector(menuLetPhonesSee), keyEquivalent: "")
+        heldItem.target = self
+        heldItem.isHidden = !PhoneLink.shared.held
+        menu.addItem(heldItem)
         menu.addItem(.separator())
         voiceModeItem = NSMenuItem(title: L("Voice mode"), action: nil, keyEquivalent: "")
         gameModeItem = NSMenuItem(title: L("Game mode"), action: nil, keyEquivalent: "")
@@ -598,6 +652,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func menuGameMode(_ i: NSMenuItem) {
         if let c = (i.representedObject as? String).flatMap(GameChoice.init) { GameChoice.set(c) }
     }
+    @objc private func menuLetPhonesSee() { PhoneLink.shared.askToShow() }
     @objc private func menuSettings() { openSettings() }
     @objc private func menuUpdate() {
         if updater.available != nil { updater.installWhenIdle() } else { updater.check(manual: true) }
@@ -740,7 +795,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Where the bar goes: where it was last dragged to (its centre and
     /// bottom edge), if that is still on a screen; else bottom centre.
     private func placeBar() {
+        if tellPlace() {
+            // It has another shape there: measured again once it is laid out.
+            DispatchQueue.main.async { [weak self] in self?.resizeBar() }
+        }
         let size = barSize()
+        if let at = atCamera() {
+            bar.setFrame(NotchPlace.frame(size, screen: at.screen.frame), display: true)
+            return
+        }
         let d = UserDefaults.standard
         if d.object(forKey: "barMidX") != nil {
             let mid = d.double(forKey: "barMidX"), y = d.double(forKey: "barMinY")
@@ -755,31 +818,94 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         bar.setFrame(NSRect(x: x, y: screen.visibleFrame.minY + 30, width: size.width, height: size.height), display: true)
     }
 
+    /// The screen the bar is on, or will be on once it is shown.
+    private func barScreen() -> NSScreen? {
+        if bar.isVisible, let s = bar.screen { return s }
+        let d = UserDefaults.standard
+        if d.object(forKey: "barMidX") != nil {
+            let p = NSPoint(x: d.double(forKey: "barMidX"), y: d.double(forKey: "barMinY") + 20)
+            if let s = NSScreen.screens.first(where: { $0.visibleFrame.contains(p) }) { return s }
+        }
+        return NSScreen.main
+    }
+
+    /// The screen and the camera housing the bar hangs from. Nil in its usual
+    /// place, and while the pill has to leave the camera for something the
+    /// task clicks beside it.
+    private func atCamera() -> (screen: NSScreen, notch: CGSize)? {
+        guard NotchPlace.on, let screen = barScreen(), let notch = NotchPlace.notch(screen) else { return nil }
+        if store.compact && store.phase.working, let room {
+            let narrow = !store.widened && NotchPlace.tight(store.beside, NotchPlace.pillSide)
+            if NotchPlace.pill(screen: screen.frame, notch: notch, narrow: narrow).intersects(room) { return nil }
+        }
+        return (screen, notch)
+    }
+
+    /// Tell the view where it is. True when that changed its shape.
+    private func tellPlace() -> Bool {
+        let notch = atCamera()?.notch
+        // Over the menu bar only around the camera.
+        bar.level = notch == nil ? .floating : .statusBar
+        bar.isMovableByWindowBackground = notch == nil
+        guard store.notch != notch else { return false }
+        store.notch = notch
+        besideTimer?.invalidate()
+        besideTimer = nil
+        if notch != nil {
+            // Icons come and go without a word from macOS.
+            let t = Timer(timeInterval: 5, repeats: true) { [weak self] _ in self?.lookBeside() }
+            t.tolerance = 2
+            RunLoop.main.add(t, forMode: .common)
+            besideTimer = t
+            DispatchQueue.main.async { [weak self] in self?.lookBeside() }
+        }
+        return true
+    }
+
     private func barSize() -> NSSize {
         let host = bar.contentViewController as? NSHostingController<AnyView>
-        let s = host?.sizeThatFits(in: NSSize(width: CommandBarView.widest + 2 * CommandBarView.margin, height: 2000)) ?? .zero
+        let s = host?.sizeThatFits(in: NSSize(width: CommandBarView.widest + 2 * CommandBarView.margin, height: BarPin.measuring)) ?? .zero
+        // It hangs from the edge: room above it would show as a gap.
+        if store.notch != nil { return s }
         if store.compact && store.phase.working { return NSSize(width: s.width, height: max(s.height, 58)) }
         return NSSize(width: max(s.width, CommandBarView.widest + 2 * CommandBarView.margin), height: max(s.height, CommandBarView.height + 2 * CommandBarView.margin))
     }
 
     /// The small pill sits in the bottom-right corner of the bar's screen.
     private func cornerFrame() -> NSRect {
-        let size = barSize()
-        let vf = (bar.screen ?? NSScreen.main)?.visibleFrame ?? .zero
-        return NSRect(x: vf.maxX - size.width - 10, y: vf.minY + 10, width: size.width, height: size.height)
+        AppDelegate.pillFrame(barSize(), in: (bar.screen ?? NSScreen.main)?.visibleFrame ?? .zero, clear: room)
+    }
+
+    /// In the bottom-left corner while the task has something to click in the
+    /// other one (`clear`).
+    static func pillFrame(_ size: NSSize, in vf: NSRect, clear: NSRect?) -> NSRect {
+        let right = NSRect(x: vf.maxX - size.width - 10, y: vf.minY + 10, width: size.width, height: size.height)
+        guard let clear, right.intersects(clear) else { return right }
+        let left = NSRect(x: vf.minX + 10, y: right.minY, width: size.width, height: size.height)
+        return left.intersects(clear) ? right : left
     }
 
     /// Grow or shrink the bar with its content (hold card, receipt), keeping
     /// its bottom edge where it is.
     private func resizeBar() {
         guard bar.isVisible else { return }
+        if tellPlace() {
+            DispatchQueue.main.async { [weak self] in self?.resizeBar() }
+            return
+        }
         if needsPlace {
             // Just opened from the pill: back to its own place, not wider
             // around the corner.
             needsPlace = false
             placeBar()
         } else if store.compact && store.phase.working && store.hold == nil {
-            bar.setFrame(cornerFrame(), display: true)
+            if let at = atCamera() {
+                bar.setFrame(NotchPlace.frame(barSize(), screen: at.screen.frame), display: true)
+            } else {
+                bar.setFrame(cornerFrame(), display: true)
+            }
+        } else if store.notch != nil {
+            placeBar()
         } else {
             let size = barSize()
             let f = bar.frame
@@ -825,6 +951,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         store.historyIndex = -1
         store.showReceipt = false
         store.asking = false
+        tucked = false
+        morph.cancel()
         bar.orderOut(nil)
         sendOwnRects()
     }
@@ -834,20 +962,152 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let on = on && store.phase.working
         guard on != store.compact else { return }
         needsPlace = !on
-        let shown = bar.isVisible && bar.alphaValue > 0
-        // Unseen while its size and its place change, then faded in.
-        if shown { bar.alphaValue = 0 }
-        store.compact = on
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.resizeBar()
-            if shown {
-                NSAnimationContext.runAnimationGroup { c in
-                    c.duration = 0.18
-                    self.bar.animator().alphaValue = 1
-                }
+        widenWork?.cancel()
+        reshape {
+            store.compact = on
+            store.widened = false
+        }
+    }
+
+    // MARK: menus and icons beside the camera
+
+    private var besideTimer: Timer?
+    private var besideBusy = false
+    private let besideQueue = DispatchQueue(label: "oxidive.beside", qos: .utility)
+
+    /// How much room the menu bar leaves beside the camera now.
+    private func lookBeside() {
+        guard !besideBusy, bar.isVisible, store.notch != nil, let at = atCamera(), let top = NSScreen.screens.first?.frame.height else { return }
+        besideBusy = true
+        let f = at.screen.frame, front = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let screen = CGRect(x: f.minX, y: top - f.maxY, width: f.width, height: f.height)
+        besideQueue.async { [weak self] in
+            let room = NotchPlace.beside(screen: screen, notch: at.notch, items: NotchPlace.items(front: front))
+            DispatchQueue.main.async {
+                self?.besideBusy = false
+                self?.setBeside(room)
             }
         }
+    }
+
+    private func setBeside(_ room: CGFloat) {
+        guard store.beside != room else { return }
+        let was = store.beside
+        let flips = [(store.resting, NotchPlace.restSide), (store.compact && store.phase.working && !store.widened, NotchPlace.pillSide)]
+            .contains { $0.0 && NotchPlace.tight(was, $0.1) != NotchPlace.tight(room, $0.1) }
+        if flips { reshape { store.beside = room } } else { store.beside = room }
+    }
+
+    private var widenWork: DispatchWorkItem?
+
+    /// The narrow pill shows Stop while the pointer is on it.
+    private func widen(_ on: Bool) {
+        widenWork?.cancel()
+        widenWork = nil
+        guard on ? store.narrow : store.widened else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.store.compact, self.store.phase.working, self.store.widened != on else { return }
+            self.reshape { self.store.widened = on }
+        }
+        widenWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + NotchPlace.dwell, execute: work)
+    }
+
+    // MARK: from one shape to the next
+
+    private let morph = BarMorph()
+    private var shapes = 0
+    /// Counts what the view reported as drawn.
+    private var measured = 0
+
+    /// Change the bar's size and place in one movement: a dark shape goes from
+    /// the old one to the new one, and the bar comes up over it. With Reduce
+    /// Motion on the bar only fades in.
+    private func reshape(_ change: () -> Void) {
+        let shown = bar.isVisible && (bar.alphaValue > 0 || morph.running)
+        guard shown else {
+            change()
+            DispatchQueue.main.async { [weak self] in self?.resizeBar() }
+            return
+        }
+        if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion, let screen = bar.screen, let from = drawnFrame() {
+            let moving = morph.running
+            morph.hold(at: from, hung: store.notch != nil, under: bar, on: screen)
+            // Its window reaches the screen a frame or two after it is asked
+            // for: the bar stays over it until then, or nothing is there.
+            if !moving { AppDelegate.letDraw(frames: 2) }
+        }
+        unseen()
+        // Nothing answers a question that cannot be seen: its time starts in `land`.
+        if QuestionGuard.shared.isUp { QuestionGuard.shared.show(at: .infinity) }
+        // And the bar is gone before it gets its new content.
+        AppDelegate.letDraw(frames: 1)
+        shapes += 1
+        let turn = shapes, before = measured
+        change()
+        DispatchQueue.main.async { [weak self] in
+            self?.resizeBar()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) { self?.land(turn, before, tries: 4) }
+        }
+    }
+
+    /// Hand what was changed so far to the window server and give it time to
+    /// draw it. Waits on purpose: nothing else may change in between.
+    private static func letDraw(frames: Int) {
+        CATransaction.flush()
+        usleep(UInt32(frames) * 17_000)
+    }
+
+    /// Out of sight before its content changes: a fade still running would
+    /// bring it back, and the window server may take the new content first.
+    private func unseen() {
+        NSAnimationContext.runAnimationGroup { c in
+            c.duration = 0
+            bar.animator().alphaValue = 0
+        }
+        bar.alphaValue = 0
+        CATransaction.flush()
+    }
+
+    /// Once the view has said where it is drawn now. The last change wins, and
+    /// always brings the bar back into sight.
+    private func land(_ turn: Int, _ before: Int, tries: Int) {
+        guard turn == shapes else { return }
+        if morph.running && measured == before && tries > 0 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.016) { [weak self] in self?.land(turn, before, tries: tries - 1) }
+            return
+        }
+        if morph.running, measured != before, let to = drawnFrame() {
+            morph.run(to: to, hung: store.notch != nil)
+            rise(turn, over: to, after: 0.1, latest: ProcessInfo.processInfo.systemUptime + 0.32)
+        } else {
+            morph.cancel()
+            rise(turn, over: nil, after: 0, latest: 0)
+        }
+    }
+
+    /// Bring the bar back into sight over the shape. While the shape still
+    /// grows, a bar half in sight is a grey rim around it: it waits until the
+    /// shape has reached all of it, but never past `latest`.
+    private func rise(_ turn: Int, over to: NSRect?, after wait: TimeInterval, latest: TimeInterval) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
+            guard let self, turn == self.shapes else { return }
+            if let to, !self.morph.covers(to), ProcessInfo.processInfo.systemUptime < latest {
+                return self.rise(turn, over: to, after: 0.008, latest: latest)
+            }
+            if QuestionGuard.shared.isUp { QuestionGuard.shared.show(at: ProcessInfo.processInfo.systemUptime) }
+            NSAnimationContext.runAnimationGroup { c in
+                c.duration = 0.15
+                self.bar.animator().alphaValue = 1
+            }
+        }
+    }
+
+    /// All that is drawn of the bar as one rectangle, counted from the bottom.
+    private func drawnFrame() -> NSRect? {
+        guard !pieces.isEmpty, let height = NSScreen.screens.first?.frame.height else { return nil }
+        let all = drawnBar().map { $0.insetBy(dx: 4, dy: 4) }.reduce(CGRect.null) { $0.union($1) }
+        return all.isNull ? nil : NSRect(x: all.minX, y: height - all.maxY, width: all.width, height: all.height)
     }
 
     // MARK: at rest
@@ -874,19 +1134,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func planRest() {
         restWork?.cancel()
         restWork = nil
-        guard UserDefaults.standard.bool(forKey: "autoShrink"), AppDelegate.mayRest(store) else { return setResting(false) }
+        guard UserDefaults.standard.bool(forKey: "autoShrink"), AppDelegate.mayRest(store) else {
+            // In use now: from here on it folds as slowly as any other time.
+            peeked = false
+            return setResting(false)
+        }
         // The open bar says how to speak: it stays until the first request.
         guard UserDefaults.standard.bool(forKey: "hasAsked") else { return }
         // While it has the keyboard the user is in it.
         guard !store.resting, !bar.isKeyWindow else { return }
-        restIn(AppDelegate.restDelay(store))
+        restIn(peeked ? NotchPlace.look : AppDelegate.restDelay(store))
     }
 
     private func restIn(_ delay: TimeInterval) {
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.bar.isVisible, !self.bar.isKeyWindow, AppDelegate.mayRest(self.store) else { return }
             let mouse = NSEvent.mouseLocation, top = NSScreen.screens.first?.frame.height ?? 0
-            if self.drawnBar().contains(where: { $0.contains(CGPoint(x: mouse.x, y: top - mouse.y)) }) { return self.restIn(1.5) }
+            if self.drawnBar().contains(where: { $0.contains(CGPoint(x: mouse.x, y: top - mouse.y)) }) {
+                self.pointerSeen = Date()
+                return self.restIn(self.peeked ? NotchPlace.look : 1.5)
+            }
+            // Counted from when the pointer left, not from the last look.
+            if self.peeked {
+                let left = NotchPlace.linger - Date().timeIntervalSince(self.pointerSeen)
+                if left > 0 { return self.restIn(min(left, NotchPlace.look)) }
+            }
             self.setResting(true)
         }
         restWork = work
@@ -895,23 +1167,62 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func setResting(_ on: Bool) {
         guard on != store.resting else { return }
-        let shown = bar.isVisible && bar.alphaValue > 0
-        if shown { bar.alphaValue = 0 }
-        store.resting = on
-        // Text selected back then is not what the next task is about.
-        if on {
-            store.selection = nil
-            store.asking = false
-        }
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.resizeBar()
-            guard shown else { return }
-            NSAnimationContext.runAnimationGroup { c in
-                c.duration = 0.16
-                self.bar.animator().alphaValue = 1
+        if on { peeked = false }
+        defer {
+            if on {
+                // Once the movement is over.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in self?.tuck() }
+            } else if tucked {
+                tucked = false
+                bar.orderFrontRegardless()
             }
         }
+        reshape {
+            store.resting = on
+            // Text selected back then is not what the next task is about.
+            if on {
+                store.selection = nil
+                store.asking = false
+            }
+        }
+    }
+
+    /// Opened by the pointer alone: folds soon after it leaves.
+    private var peeked = false
+    /// When the pointer was last on the bar it opened.
+    private var pointerSeen = Date.distantPast
+    private var peekWork: DispatchWorkItem?
+
+    /// The pointer rests on the mark at the camera: the bar opens without
+    /// taking the keyboard.
+    private func peek(_ inside: Bool) {
+        peekWork?.cancel()
+        peekWork = nil
+        guard inside, store.resting, store.notch != nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            // With a button down something is being dragged past.
+            guard let self, self.store.resting, self.store.notch != nil, NSEvent.pressedMouseButtons == 0 else { return }
+            NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .default)
+            self.peeked = true
+            self.pointerSeen = Date()
+            self.showBar(focus: false)
+        }
+        peekWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + NotchPlace.dwell, execute: work)
+    }
+
+    /// The mark at the camera is off the screen while an app fills it. The
+    /// shortcut, the voice, a task or a question still bring the bar.
+    private var tucked = false
+
+    private func tuck() {
+        guard tucked || (bar.isVisible && store.resting && store.notch != nil) else { return }
+        let screen = NSScreen.screens.first { $0.frame.intersects(bar.frame) }
+        let away = NotchPlace.on && store.resting && screen.map { NotchPlace.notch($0) != nil && NotchPlace.filled($0) } == true
+        guard away != tucked else { return }
+        tucked = away
+        if away { bar.orderOut(nil) } else { bar.orderFrontRegardless() }
+        sendOwnRects()
     }
 
     /// The glass pieces of the bar, as the view last measured them.
@@ -937,6 +1248,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// The user's own click or shortcut; it holds for the rest of the task.
     private func userSetCompact(_ on: Bool) {
         keptOpen = !on
+        reopen?.cancel()
+        reopen = nil
         store.opened = !on
         foldAgain = false
         // The click took the keyboard; the running task needs it back.
@@ -945,9 +1258,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         planShrink()
     }
 
+    /// What the task has to click and the bar may not cover, in screen
+    /// coordinates. Until the task ends.
+    private var room: NSRect?
+    private var reopen: DispatchWorkItem?
+
+    /// The core has something to click under the bar (`make_room`): the bar
+    /// folds to its pill, the pill goes to the other corner. Not while the
+    /// user needs it: the core then leaves the click.
+    private func makeRoom(_ e: [String: Any]) {
+        let n = { (k: String) in CGFloat((e[k] as? NSNumber)?.doubleValue ?? 0) }
+        guard bar.isVisible, !bar.isKeyWindow, AppDelegate.mayShrink(store), let top = NSScreen.screens.first?.frame.height else { return }
+        room = NSRect(x: n("x"), y: top - n("y") - n("h"), width: n("w"), height: n("h"))
+        if store.compact {
+            resizeBar()
+        } else {
+            setCompact(true)
+        }
+        // Someone who keeps the bar open gets it back once the clicks there
+        // are over.
+        guard keptOpen || !UserDefaults.standard.bool(forKey: "autoShrink") || reopen != nil else { return }
+        reopen?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.reopen = nil
+            self?.setCompact(false)
+        }
+        reopen = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4, execute: work)
+    }
+
     /// How long the bar stays once there is nothing left to do in it: two
     /// seconds, and more for a sentence that takes longer to read.
-    static func shrinkDelay(heard: String, note: Bool) -> TimeInterval {
+    /// At the camera a typed task leaves nothing to read: it folds at once.
+    static func shrinkDelay(heard: String, note: Bool, hung: Bool = false) -> TimeInterval {
+        if hung && heard.isEmpty && !note { return 0.3 }
         let words = heard.split(whereSeparator: \.isWhitespace).count
         return min(5, max(2, Double(words) * 0.2)) + (note ? 1.5 : 0)
     }
@@ -970,7 +1314,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         shrinkFor = key
         shrinkWork?.cancel()
         shrinkWork = nil
-        if wanted { countDown(AppDelegate.shrinkDelay(heard: store.heardText, note: store.leftBehind > 0)) }
+        if wanted { countDown(AppDelegate.shrinkDelay(heard: store.heardText, note: store.leftBehind > 0, hung: store.notch != nil)) }
     }
 
     private func countDown(_ delay: TimeInterval) {
@@ -1064,6 +1408,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // brings the bar back (focus = the user asked for it).
         if selfHidden && !focus { return }
         selfHidden = false
+        if focus { peeked = false }
         setResting(false)
         // Under a question too: its answer can be typed.
         if focus && (!store.phase.working || store.hold != nil) { store.asking = true }
@@ -1080,14 +1425,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     /// Open the planner session while the user types or speaks, so the
-    /// task starts about a second sooner. Gemini Live only; nothing is sent
-    /// but the setup, and the session is dropped if unused for 30 s.
+    /// task starts about a second sooner. Gemini Live, which gets nothing
+    /// but the setup, and Claude Code and Codex, which are started and get
+    /// nothing at all. The session is dropped if unused for 30 s.
     private func prewarm() {
         let provider = Provider.current
-        guard provider.id == "gemini", UserDefaults.standard.bool(forKey: "privacyAccepted") else { return }
-        let env = ProcessInfo.processInfo.environment
-        guard let key = Keychain.read(provider.id) ?? env["GEMINI_API_KEY"] else { return }
-        core.send(["cmd": "prewarm", "task": "", "model": Provider.model, "planner_url": Provider.url, "key": key, "web_link": UserDefaults.standard.bool(forKey: "webLink"), "mac_sound": MacSound.on, "language": Prefs.voiceLanguage])
+        guard provider.cli || provider.id == "gemini", UserDefaults.standard.bool(forKey: "privacyAccepted") else { return }
+        var ask: [String: Any] = ["cmd": "prewarm", "task": "", "model": Provider.model, "planner_url": Provider.url, "web_link": UserDefaults.standard.bool(forKey: "webLink"), "mac_sound": MacSound.on, "language": Prefs.voiceLanguage]
+        if !provider.cli {
+            guard let key = Keychain.read(provider.id) ?? ProcessInfo.processInfo.environment["GEMINI_API_KEY"] else { return }
+            ask["key"] = key
+        }
+        core.send(ask)
     }
 
     private func toggleBar() {
@@ -1120,6 +1469,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         PhoneHand.Own.bar(bar, drawn)
     }
 
+    /// The task is over and the bar changes to what came of it. One that starts
+    /// again with corrected words goes on as it is: no blink in between.
+    static func showsItsEnd(from was: Store.Phase, to now: Store.Phase, again: Bool) -> Bool {
+        was.working && now == .done && !again
+    }
+
     private func phaseChanged(_ p: Store.Phase) {
         if p.working && !UserDefaults.standard.bool(forKey: "hasAsked") { Prefs.save(true, "hasAsked") }
         if !p.working {
@@ -1127,6 +1482,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             keptOpen = false
             foldAgain = false
             store.opened = false
+            room = nil
+            reopen?.cancel()
+            reopen = nil
         }
         setIcon(p)
         if p.working || !store.ink.isEmpty {
@@ -1144,8 +1502,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         if !p.working && store.compact {
             needsPlace = true
-            store.compact = false
-            DispatchQueue.main.async { [weak self] in self?.resizeBar() }
+            reshape {
+                store.compact = false
+                store.widened = false
+            }
+        } else if store.notch != nil && AppDelegate.showsItsEnd(from: store.phase, to: p, again: dropDone && rerun != nil) {
+            // An open bar grows to its result in the same movement. This runs
+            // just before the phase changes.
+            reshape {}
         }
         if p == .done {
             // The pill returns to idle; the receipt card stays until dismissed
@@ -2010,7 +2374,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         switch cmd {
         case .hide:
             selfHidden = true
+            tucked = false
             store.showReceipt = false
+            morph.cancel()
             bar.orderOut(nil)
             overlay.orderOut(nil)
             sendOwnRects()
@@ -2059,9 +2425,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func answerHold(_ go: Bool) {
         guard store.hold != nil else { return }
-        core.send(["cmd": "hold", "go": go])
         store.hold = nil
         releaseFocus()
+        // Told last: at the camera the lines above take about 60 ms, and the
+        // core presses an approved key at once, into whatever has the keyboard.
+        core.send(["cmd": "hold", "go": go])
     }
 
     private func undo() {
@@ -2136,6 +2504,7 @@ extension AppDelegate: PhoneDriver {
     private func startPhones() {
         PhoneLink.shared.driver = self
         PhoneLink.shared.onQuestion = { [weak self] in self?.sendOwnRects() }
+        PhoneLink.shared.$held.sink { [weak self] on in self?.heldItem?.isHidden = !on }.store(in: &subs)
         PhoneHand.Own.passesThrough(overlay)
         NSEvent.addLocalMonitorForEvents(matching: PhoneHand.kinds, handler: PhoneHand.forWindows)
         for n in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {

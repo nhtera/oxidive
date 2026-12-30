@@ -2,7 +2,7 @@
 
 import { Link } from "@tanstack/react-router";
 import type { MDXComponents } from "mdx/types";
-import { type ComponentProps, createContext, isValidElement, type ReactElement, type ReactNode, use } from "react";
+import { type ComponentProps, type CSSProperties, createContext, isValidElement, type ReactElement, type ReactNode, use } from "react";
 import { CodeBlock } from "@/components/docs/code-block";
 import { strings } from "@/content/strings";
 import { parseDocsUrl } from "@/lib/docs-toc";
@@ -70,10 +70,28 @@ function Img({ alt, ...props }: ComponentProps<"img">) {
   );
 }
 
+function textOf(node: ReactNode): string {
+  if (typeof node === "string" || typeof node === "number") return String(node);
+  if (Array.isArray(node)) return node.map(textOf).join("");
+  return isValidElement<{ children?: ReactNode }>(node) ? textOf(node.props.children) : "";
+}
+
+const childElement = (node: ReactNode): El | undefined => elementChildren(node).find((c): c is El => isValidElement(c));
+
+// On phones a table is a list of rows (docs.css). With three columns or more
+// each value then needs its column's name, handed to CSS as --col-2, --col-3…
+function columnLabels(children: ReactNode): CSSProperties | undefined {
+  const row = childElement(childElement(children)?.props.children);
+  const names = elementChildren(row?.props.children).map(textOf);
+  if (names.length < 3) return undefined;
+  return Object.fromEntries(names.slice(1).map((n, i) => [`--col-${i + 2}`, JSON.stringify(n)])) as CSSProperties;
+}
+
 function Table(props: ComponentProps<"table">) {
+  const labels = columnLabels(props.children);
   return (
     <div className="table-scroll" {...group(strings.docs.tableLabel)}>
-      <table {...props} />
+      <table {...props} className={labels ? "has-labels" : undefined} style={labels} />
     </div>
   );
 }

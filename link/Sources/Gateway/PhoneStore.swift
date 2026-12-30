@@ -21,7 +21,7 @@ public struct StateFolder {
     /// The Mac's key and the list of phones: only this user's own files are
     /// used, and nobody else may open them.
     func check() throws {
-        for name in ["identity.json", "phones.json", "code.json", "serving.json"] {
+        for name in ["identity.json", "phones.json", "code.json", "serving.json", "stopped.json"] {
             let path = url.appendingPathComponent(name).path
             var s = stat()
             guard lstat(path, &s) == 0 else { continue }
@@ -29,6 +29,8 @@ public struct StateFolder {
             if s.st_mode & 0o077 != 0, chmod(path, 0o600) != 0 { throw Unsafe(name: name) }
         }
     }
+
+    func has(_ name: String) -> Bool { FileManager.default.fileExists(atPath: url.appendingPathComponent(name).path) }
 
     func read<T: Decodable>(_ name: String) -> T? {
         (try? Data(contentsOf: url.appendingPathComponent(name))).flatMap { try? JSONDecoder().decode(T.self, from: $0) }

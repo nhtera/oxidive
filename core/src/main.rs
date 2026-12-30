@@ -228,10 +228,6 @@ fn planner_with_key(cfg: &TaskConfig, fake: bool) -> Result<(Planner, Option<Moc
 }
 
 fn runs_dir() -> PathBuf {
-    // A trial keeps its recordings apart from the user's own.
-    if let Some(d) = std::env::var_os("OXIDIVE_RUNS_DIR").filter(|d| !d.is_empty()) {
-        return d.into();
-    }
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
     PathBuf::from(home).join("Library/Application Support/Oxidive/runs")
 }
@@ -244,14 +240,6 @@ fn recorder(task: &str) -> Option<Arc<Mutex<std::fs::File>>> {
     let mut f = std::fs::File::create(dir.join(format!("{stamp}.jsonl"))).ok()?;
     let _ = writeln!(f, "{}", json!({"ev": "task", "task": task, "at": stamp}));
     Some(Arc::new(Mutex::new(f)))
-}
-
-/// Trial (OXIDIVE_AGAIN=1): the steps that did this request last time.
-fn remember(cfg: &mut TaskConfig) {
-    if oxidive_core::again::on() && cfg.planner_url.strip_prefix("replay:").is_none() {
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
-        cfg.again = oxidive_core::again::find(&runs_dir(), &cfg.task, now);
-    }
 }
 
 fn status() -> Event {
@@ -366,7 +354,6 @@ fn serve(fake: bool) -> Result<()> {
                         }
                         emit3(e);
                     };
-                    remember(&mut cfg);
                     if let Some(note) = route(&mut cfg) {
                         // The first line is the note; any lines after it are the plan.
                         let mut lines = note.lines();
@@ -634,7 +621,6 @@ fn run(args: &[String], fake: bool) -> Result<()> {
         eprintln!("LIVE: this will click and type. Move the mouse to pause, Ctrl-C to stop.");
     }
     let mut cfg = cfg;
-    remember(&mut cfg);
     if let Some(note) = route(&mut cfg) {
         eprintln!("ROUTE: {note}");
     }
@@ -951,6 +937,23 @@ fn platformer(args: &[String], fake: bool) -> Result<()> {
         println!("{}", json!({"secs": (g.secs * 10.0).round() / 10.0, "jumps": g.jumps, "looks": g.looks, "look_ms": (g.look_ms * 10.0).round() / 10.0, "lag_ms": g.lag_ms.round(),
             "speed": (g.speed * 100.0).round() / 100.0, "gravity": (g.gravity * 10.0).round() / 10.0, "takeoff": (g.takeoff * 100.0).round() / 100.0, "ended": g.ended}));
     }
+    Ok(())
+}
+
+/// Play a worm game on a board of cells with the local player alone:
+/// `oxidive-core steer --target red --count 10 --keys up,down,left,right`.
+fn steer(args: &[String], fake: bool) -> Result<()> {
+    use oxidive_core::steer::{self, Config};
+    let mut cfg = Config { target: arg(args, "--target").and_then(|c| oxidive_core::reflex::parse_color(&c)), start_key: arg(args, "--start-key"), count: arg(args, "--count").and_then(|v| v.parse().ok()).unwrap_or(0), max_secs: arg(args, "--secs").and_then(|v| v.parse().ok()).unwrap_or(300.0), ..Default::default() };
+    if let Some(k) = arg(args, "--keys") {
+        cfg.keys = k.split(',').map(|k| k.trim().to_string()).collect::<Vec<_>>().try_into().ok().context("--keys needs four: up,down,left,right")?;
+    }
+    let mut d = open_desktop(fake)?;
+    let window = game_area(args, &mut *d)?;
+    let area = oxidive_core::engine::canvas_in(&d.elements(), window).unwrap_or(window);
+    let mut host = oxidive_core::runner::DesktopHost::new(&mut *d);
+    let g = steer::run(&mut host, &cfg, area, &|| false)?;
+    println!("{}", json!({"secs": (g.secs * 10.0).round() / 10.0, "collected": g.eaten, "steps": g.steps, "turns": g.turns, "tick_ms": g.tick_ms.round(), "step_ms": g.step_ms.round(), "ended": g.ended}));
     Ok(())
 }
 
@@ -1450,13 +1453,6 @@ fn safety_short(s: &str) -> String {
 
 fn main() -> Result<()> {
     install_panic_hook();
-    let r = command();
-    // The screen watcher may be taking a picture still.
-    oxidive_core::capture::end();
-    r
-}
-
-fn command() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let fake = args.iter().any(|a| a == "--fake");
     match args.first().map(String::as_str) {
@@ -1474,6 +1470,7 @@ fn command() -> Result<()> {
         Some("flyer") => flyer(&args, fake),
         Some("platformer") => platformer(&args, fake),
         Some("tapper") => tapper(&args, fake),
+        Some("steer") => steer(&args, fake),
         Some("web") => web(&args),
         #[cfg(target_os = "macos")]
         Some("ax-bench") => ax_bench(&args),

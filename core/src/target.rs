@@ -89,35 +89,124 @@ pub fn page_field(e: &Element) -> bool {
 }
 
 /// How far (points) the aim may be outside a field's frame and still mean it.
-const FIELD_NEAR: f64 = 24.0;
+pub const FIELD_NEAR: f64 = 24.0;
 
 /// Distance from a point to a frame's edge (0 inside).
-fn gap(e: &Element, p: (f64, f64)) -> f64 {
+pub fn gap(e: &Element, p: (f64, f64)) -> f64 {
     let dx = (e.x - p.0).max(p.0 - (e.x + e.w)).max(0.0);
     let dy = (e.y - p.1).max(p.1 - (e.y + e.h)).max(0.0);
     (dx * dx + dy * dy).sqrt()
 }
 
 /// Whether a label speaks of a text field, in English or Vietnamese.
-fn field_words(label: &str) -> bool {
+pub fn field_words(label: &str) -> bool {
     let l = format!(" {} ", label.to_lowercase());
     [" field", " box", " input", "textbox", " entry", " search", " bar ", " text area", " ô ", " ô nhập", " khung", " hộp", " nhập", " tìm kiếm", " thanh tìm"].iter().any(|w| l.contains(w))
 }
 
 /// How a click was placed on a page that names nothing on it, though the
 /// label asked for something by name.
+/// Nothing at the aim, and nothing in the window, has the label's name.
+pub const BY_NOTHING: &str = "aim only, could not be confirmed";
 pub const BY_PICTURE: &str = "aim only, the page names none of its controls";
+
+/// How a click was placed by words that the picture shows at the aim and no
+/// control there has for its name.
+pub const BY_WORDS: &str = "the words are drawn there, read from the picture";
+
+/// The same for a number the user would type over.
+pub const BY_NUMBER: &str = "a number is drawn there, read from the picture";
+
+/// How a click was kept: the label is in other words than the control at the
+/// aim, and only a text elsewhere has a part of it.
+pub const BY_AIM: &str = "the control at the aim (named in other words)";
+
+/// The same for a small sign that closes a window: a cross, or the red dot of
+/// a Mac window.
+pub const BY_SIGN: &str = "the close sign drawn beside the aim";
+
+/// How far (points) a sign that closes a window may lie from the aim.
+pub const CLOSE_NEAR: f64 = 28.0;
+
+/// Which of an app's windows, the front one first, is a smaller one that lies
+/// at a point over a larger window of the app.
+pub fn window_over(windows: &[[f64; 4]], (x, y): (f64, f64)) -> Option<usize> {
+    let i = windows.iter().position(|w| x >= w[0] && y >= w[1] && x <= w[0] + w[2] && y <= w[1] + w[3])?;
+    let size = |w: &[f64; 4]| w[2] * w[3];
+    windows[i + 1..].iter().any(|w| size(w) > size(&windows[i]) * 1.5).then_some(i)
+}
+
+/// The web page in view.
+pub fn web_page(all: &[Element]) -> Option<&Element> {
+    all.iter().filter(|e| e.role == "AXWebArea" && e.w * e.h >= 40_000.0).max_by(|a, b| (a.w * a.h).total_cmp(&(b.w * b.h)))
+}
 
 /// Whether the web page in view names nothing that is on it. Some pages hide
 /// all of themselves from Accessibility while a dialog or menu is open.
 pub fn silent_page(all: &[Element]) -> bool {
-    let Some(page) = all.iter().filter(|e| e.role == "AXWebArea" && e.w * e.h >= 40_000.0).max_by(|a, b| (a.w * a.h).total_cmp(&(b.w * b.h))) else { return false };
+    let Some(page) = web_page(all) else { return false };
     // The window around it, and Chrome's group in that, carry the page's title.
     let holds = |e: &Element| e.x <= page.x && e.y <= page.y && e.x + e.w >= page.x + page.w && e.y + e.h >= page.y + page.h;
     !all.iter().any(|e| {
         let (x, y) = e.center();
         e.role != "AXWebArea" && !holds(e) && e.w > 0.0 && e.h > 0.0 && !(norm(&e.name).is_empty() && norm(&e.value).is_empty()) && x > page.x && x < page.x + page.w && y > page.y && y < page.y + page.h
     })
+}
+
+/// A large area that is no control: whatever is drawn on it has no name.
+pub fn silent_area(e: &Element) -> bool {
+    e.w * e.h >= 40_000.0 && matches!(e.role.as_str(), "AXStaticText" | "AXGroup" | "AXScrollArea" | "AXSplitGroup" | "AXImage" | "AXLayoutArea" | "AXUnknown" | "")
+}
+
+/// An area a thing is pulled along: a large one, or a long strip of one.
+pub fn lane(e: &Element) -> bool {
+    silent_area(e) || (e.w.max(e.h) >= 300.0 && e.w.min(e.h) >= 8.0 && silent_area(&Element { w: 200.0, h: 200.0, ..e.clone() }))
+}
+
+/// A large area, a page or a window, at which a click was aimed by a label
+/// that is not its name: nothing here tells what is drawn at that spot. Words
+/// in the label ("paper plane", "clipboard") do not tell it either.
+pub fn unread_area(label: &str, e: &Element) -> bool {
+    (silent_area(e) || e.w * e.h >= 40_000.0 && matches!(e.role.as_str(), "AXCanvas" | "AXWebArea" | "AXWindow")) && match_score(label, &e.name) < 2
+}
+
+/// How a click on such an area by its row or name was placed.
+pub const ON_AREA: &str = "aim on the area";
+
+/// A plain text far larger than its few words, that holds nothing: it lies
+/// behind what is drawn on it. A field, or a page to write on, has another
+/// role or holds text.
+pub fn area_text(e: &Element) -> bool {
+    e.role == "AXStaticText" && e.w * e.h >= 40_000.0 && e.h >= 100.0 && e.value.trim().is_empty() && e.name.chars().count() <= 40
+}
+
+/// Whether two names are the same words, whatever marks stand between them.
+pub fn same_words(a: &str, b: &str) -> bool {
+    !norm(a).is_empty() && norm(a) == norm(b)
+}
+
+/// Whether a plain text has only a part of the label ("Basket" for "Add to
+/// basket"), or, far from the aim, the label among other words.
+fn only_a_text(label: &str, e: &Element, far: bool) -> bool {
+    e.role == "AXStaticText" && match_score(label, &e.name) == 1 && (far || !has_words(&norm(&e.name), &norm(label)))
+}
+
+/// Whether the control at the aim is what the label speaks of, in other words:
+/// it has all of `part`, the text with a part of the label, which is two words
+/// or more, or a long number. Another number is another thing, and what may do harm or
+/// cost money is only meant by a label that says so.
+fn meant_by(label: &str, part: &str, u: &Element) -> bool {
+    const PRESSED: [&str; 11] = ["AXButton", "AXLink", "AXCheckBox", "AXRadioButton", "AXSwitch", "AXPopUpButton", "AXMenuButton", "AXMenuItem", "AXTab", "AXDisclosureTriangle", "AXComboBox"];
+    let (l, n, p) = (norm(label), norm(&u.name), norm(part));
+    let numbers = |s: &str| s.split(' ').filter(|w| w.contains(|c: char| c.is_ascii_digit())).map(String::from).collect::<Vec<_>>();
+    let (asked, there) = (numbers(&l), numbers(&n));
+    let harm = |t: &str| crate::engine::may_harm(t) || crate::pay::costs(t);
+    PRESSED.contains(&u.role.as_str())
+        && u.w * u.h < 40_000.0
+        && has_words(&n, &p)
+        && (p.contains(' ') || p.len() >= 4 && p.bytes().all(|b| b.is_ascii_digit()))
+        && (there.is_empty() || asked.iter().all(|w| there.contains(w)))
+        && (!harm(&u.name) || harm(label))
 }
 
 pub fn resolve(label: &str, aim: (f64, f64), under: Option<&Element>, all: &[Element]) -> Resolved {
@@ -136,12 +225,32 @@ pub fn resolve(label: &str, aim: (f64, f64), under: Option<&Element>, all: &[Ele
         ((cx - aim.0).powi(2) + (cy - aim.1).powi(2)).sqrt()
     };
     // Best name first, then nearest to the aim.
-    let best = all
-        .iter()
-        .filter(|e| e.w > 0.0 && e.h > 0.0)
-        .map(|e| (match_score(label, &e.name), e))
-        .filter(|(s, _)| *s > 0)
-        .min_by(|(sa, a), (sb, b)| sb.cmp(sa).then(dist(a).total_cmp(&dist(b))));
+    let named = |texts: bool| {
+        all.iter()
+            .filter(|e| e.w > 0.0 && e.h > 0.0)
+            .map(|e| (match_score(label, &e.name), e))
+            .filter(|(s, e)| *s > 0 && (texts || !only_a_text(label, e, aim.0 >= 0.0 && dist(e) > SNAP)))
+            .min_by(|(sa, a), (sb, b)| sb.cmp(sa).then(dist(a).total_cmp(&dist(b))))
+    };
+    // A text with a part of the label is not what a click is for: the control
+    // at the aim keeps it, or it goes on as if the text were not there.
+    if let Some(u) = under
+        && let Some((1, t)) = named(true)
+        && t.role == "AXStaticText"
+        && meant_by(label, &t.name, u)
+    {
+        return Resolved::Click { x: aim.0, y: aim.1, what: u.describe(), how: BY_AIM, verified: true, el: Some(u.clone()) };
+    }
+    let best = named(false);
+    // Only a text far away has a part of it, and the aim is on a large area
+    // that names nothing at that spot: the aim is all there is, as before.
+    if best.is_none()
+        && let Some((1, t)) = named(true)
+        && dist(t) > SNAP
+        && let Some(u) = under.filter(|u| u.w * u.h >= 40_000.0)
+    {
+        return Resolved::Click { x: aim.0, y: aim.1, what: u.describe(), how: "aim on the area (the name matched only part of a control elsewhere)", verified: true, el: Some(u.clone()) };
+    }
     if let Some((_, e)) = best {
         // A name that matches only a plain text far away, while the aim is
         // on a large area (a drawing canvas, a picture): the label described
@@ -199,7 +308,9 @@ pub fn resolve(label: &str, aim: (f64, f64), under: Option<&Element>, all: &[Ele
         // The page tells nothing of what is on it: the picture is all there is.
         Some(u) if !norm(&u.name).is_empty() && !norm(label).is_empty() && u.role == "AXWebArea" && silent_page(all) => Resolved::Click { x: aim.0, y: aim.1, what: "unknown".into(), how: BY_PICTURE, verified: false, el: None },
         Some(u) if !norm(&u.name).is_empty() && !norm(label).is_empty() => Resolved::Refuse { there: u.describe() },
-        _ => Resolved::Click { x: aim.0, y: aim.1, what: "unknown".into(), how: "aim only, could not be confirmed", verified: false, el: None },
+        // The hit test names nothing yet, on a page that names nothing.
+        _ if silent_page(all) && web_page(all).is_some_and(|p| gap(p, aim) <= 0.0) => Resolved::Click { x: aim.0, y: aim.1, what: "unknown".into(), how: BY_PICTURE, verified: false, el: None },
+        _ => Resolved::Click { x: aim.0, y: aim.1, what: "unknown".into(), how: BY_NOTHING, verified: false, el: None },
     }
 }
 
@@ -214,40 +325,6 @@ pub fn hit_matches(hit: &Element, el: &Element) -> bool {
     inside || (!el.name.is_empty() && match_score(&el.name, &hit.name) == 2) || !(CONTROLS.contains(&hit.role.as_str()) || hit.role == "AXSheet")
 }
 
-/// Whether the control now at a point is the chosen one under another name
-/// ("Send" became "Delete"). Only two named controls of one kind are compared,
-/// and a count in the name may change ("Inbox (3)" to "Inbox (4)").
-pub fn renamed(now: &Element, chosen: &Element) -> bool {
-    let words = |t: &str| norm(&t.chars().map(|c| if c.is_ascii_digit() { ' ' } else { c }).collect::<String>());
-    if now.role != chosen.role || editable(now) || norm(&now.name).is_empty() || norm(&chosen.name).is_empty() {
-        return false;
-    }
-    let (a, b) = (words(&now.name), words(&chosen.name));
-    if a.is_empty() && b.is_empty() {
-        return norm(&now.name) != norm(&chosen.name);
-    }
-    a != b && match_score(&now.name, &chosen.name) == 0 && match_score(&chosen.name, &now.name) == 0
-}
-
-fn letters(t: &str) -> String {
-    t.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect()
-}
-
-/// Whether `expect` is a smaller part of the typed text.
-pub fn part_of(expect: &str, typed: &str) -> bool {
-    let (e, t) = (letters(expect), letters(typed));
-    !e.is_empty() && e != t && t.contains(&e)
-}
-
-/// Whether `shown` still shows `expect` once the typed texts are taken out.
-pub fn shows_beyond(shown: &str, expect: &str, typed: &[String]) -> bool {
-    let mut rest = letters(shown);
-    for t in typed.iter().map(|t| letters(t)).filter(|t| !t.is_empty()) {
-        rest = rest.replace(&t, " ");
-    }
-    rest.contains(&letters(expect))
-}
-
 #[cfg(test)]
 mod tests {
     fn field(name: &str, x: f64, y: f64, w: f64, h: f64) -> Element {
@@ -256,12 +333,24 @@ mod tests {
     const LONG: &str = "Click a piece, then its square. Or type a move (e2e4, Nf3, O-O) and press Enter:";
 
     #[test]
-    fn a_renamed_control_is_told_from_a_changed_count() {
-        let b = |name: &str| Element { role: "AXButton".into(), name: name.into(), w: 80.0, h: 20.0, ..Default::default() };
-        for (was, now, changed) in [("Send", "Delete", true), ("Play", "Pause", true), ("Gửi", "Xóa", true), ("7", "8", true), ("Inbox (3)", "Inbox (4)", false), ("Save", "Save", false), ("Save", "Save As…", false), ("Send", "", false), ("Like 12", "Like 13", false)] {
-            assert_eq!(renamed(&b(now), &b(was)), changed, "{was} -> {now}");
+    fn only_a_smaller_window_over_another_is_one_to_close() {
+        let (big, small) = ([0.0, 30.0, 1500.0, 900.0], [500.0, 270.0, 360.0, 400.0]);
+        assert_eq!(window_over(&[small, big], (510.0, 280.0)), Some(0));
+        assert_eq!(window_over(&[small, big], (20.0, 40.0)), None, "the app's own window");
+        assert_eq!(window_over(&[small], (510.0, 280.0)), None, "the only window");
+        assert_eq!(window_over(&[big, small], (510.0, 280.0)), None);
+        assert_eq!(window_over(&[[0.0, 30.0, 1400.0, 900.0], big], (20.0, 40.0)), None, "two documents");
+    }
+
+    #[test]
+    fn the_whole_dialog_under_a_control_does_not_cover_it_and_what_lies_on_it_does() {
+        let of = |role: &str, name: &str, r: [f64; 4]| Element { role: role.into(), name: name.into(), x: r[0], y: r[1], w: r[2], h: r[3], ..Default::default() };
+        let path = of("AXStaticText", "PathInput", [860.0, 242.0, 210.0, 24.0]);
+        // The hit test names the dialog the field is drawn in.
+        assert!(hit_matches(&of("AXStaticText", "ExportDialog", [396.0, 116.0, 720.0, 662.0]), &path));
+        for (role, name) in [("AXButton", "Replace"), ("AXPopUpButton", "Format"), ("AXMenuItem", "Copy"), ("AXSheet", "Save"), ("AXTextField", "Name")] {
+            assert!(!hit_matches(&of(role, name, [700.0, 200.0, 400.0, 200.0]), &path), "{role}");
         }
-        assert!(!renamed(&Element { role: "AXGroup".into(), ..b("Delete") }, &b("Send")));
     }
 
     #[test]
@@ -321,6 +410,56 @@ mod tests {
         assert_eq!(resolve("move box", (110.0, 110.0), Some(&b), &[b.clone()]), Resolved::Refuse { there: "AXButton \"Delete\"".into() });
     }
 
+
+    fn part(role: &str, name: &str, x: f64, y: f64, w: f64, h: f64) -> Element {
+        Element { role: role.into(), name: name.into(), x, y, w, h, ..Default::default() }
+    }
+
+    #[test]
+    fn the_control_at_the_aim_keeps_a_click_that_a_part_of_the_label_would_take() {
+        // A table row: a box to tick, and its number as a text beside it.
+        let tick = part("AXCheckBox", "Select Evening class (48213-2)", 270.0, 560.0, 16.0, 16.0);
+        let number = part("AXStaticText", "48213-2", 400.0, 556.0, 60.0, 20.0);
+        for label in ["Add to basket 48213-2", "48213-2 checkbox", "select 48213-2"] {
+            match resolve(label, (277.0, 567.0), Some(&tick), &[number.clone(), tick.clone()]) {
+                Resolved::Click { x, y, how, el: Some(e), verified: true, .. } => assert_eq!(((x, y), how, e.role.as_str()), ((277.0, 567.0), BY_AIM, "AXCheckBox"), "{label}"),
+                r => panic!("{label}: {r:?}"),
+            }
+        }
+        let row = part("AXButton", "Invoice 48213 of May", 270.0, 560.0, 90.0, 20.0);
+        let r = resolve("open 48213", (277.0, 567.0), Some(&row), &[part("AXStaticText", "48213", 400.0, 556.0, 60.0, 20.0), row.clone()]);
+        assert!(matches!(r, Resolved::Click { how: BY_AIM, .. }), "{r:?}");
+        // The box of another row, one that says nothing of the label, one
+        // that may do harm the label does not speak of: named, not pressed.
+        let other = part("AXCheckBox", "Select Evening class (48213-4)", 270.0, 560.0, 16.0, 16.0);
+        let delete = part("AXButton", "Delete 48213-2", 270.0, 560.0, 90.0, 20.0);
+        let price = part("AXButton", "Get 48213-2 for $20", 270.0, 560.0, 90.0, 20.0);
+        let plain = part("AXCheckBox", "Subscribe", 270.0, 560.0, 16.0, 16.0);
+        for u in [other, delete, price, plain] {
+            let r = resolve("Add to basket 48213-2", (277.0, 567.0), Some(&u), &[number.clone(), u.clone()]);
+            assert_eq!(r, Resolved::Refuse { there: u.describe() });
+        }
+    }
+
+    #[test]
+    fn a_text_with_a_part_of_the_label_never_takes_the_click() {
+        let page = part("AXWebArea", "Classes", 0.0, 0.0, 1000.0, 600.0);
+        let basket = part("AXStaticText", "Basket", 300.0, 300.0, 60.0, 20.0);
+        // Near or far, with or without an aim.
+        for aim in [(330.0, 360.0), (700.0, 500.0), (-1.0, -1.0)] {
+            let under = (aim.0 > 0.0).then_some(&page);
+            let r = resolve("Add to basket", aim, under, &[page.clone(), basket.clone()]);
+            assert!(!matches!(&r, Resolved::Click { el: Some(e), .. } if e.role == "AXStaticText"), "{aim:?} {r:?}");
+        }
+        // Another control with a part of it is taken as before.
+        let button = part("AXButton", "Basket", 600.0, 300.0, 60.0, 20.0);
+        assert!(matches!(resolve("Open basket", (620.0, 340.0), Some(&page), &[page.clone(), basket, button]), Resolved::Click { el: Some(e), .. } if e.role == "AXButton"));
+        // A text that holds the whole label takes it nearby, not from afar.
+        let modes = part("AXStaticText", "Away, Home, Night", 860.0, 170.0, 100.0, 20.0);
+        assert!(matches!(resolve("Night", (900.0, 200.0), Some(&page), &[page.clone(), modes.clone()]), Resolved::Click { el: Some(_), .. }));
+        assert!(matches!(resolve("Night", (330.0, 560.0), Some(&page), &[page.clone(), modes.clone()]), Resolved::Click { x: 330.0, y: 560.0, .. }));
+        assert!(matches!(resolve("Night", (-1.0, -1.0), None, &[page, modes]), Resolved::Click { el: Some(_), .. }));
+    }
 
     #[test]
     fn a_hit_on_a_part_or_twin_counts_a_cover_does_not() {

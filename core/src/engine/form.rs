@@ -44,6 +44,49 @@ fn letters(t: &str) -> String {
     t.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect()
 }
 
+/// A plain number without what does not count: "20.00" and "20" are both
+/// "20", "0,50" is "0.5". None for anything else, and where a mark may stand
+/// for thousands ("1.000").
+fn plain_number(t: &str) -> Option<String> {
+    let t = t.trim().replace('−', "-");
+    let (sign, t) = t.strip_prefix('-').map_or(("", t.as_str()), |t| ("-", t));
+    let (whole, part) = t.split_once(['.', ',']).unwrap_or((t, ""));
+    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    if whole.is_empty() || !digits(whole) || !digits(part) || whole.len() > 1 && whole.starts_with('0') || part.len() == 3 && whole != "0" {
+        return None;
+    }
+    let part = part.trim_end_matches('0');
+    Some(if part.is_empty() { format!("{sign}{whole}") } else { format!("{sign}{whole}.{part}") })
+}
+
+/// Whether a field that reads `now` holds what was put into it.
+fn holds(now: &str, put: &str) -> bool {
+    match (plain_number(now), plain_number(put)) {
+        (Some(a), Some(b)) => a == b,
+        _ => letters(now) == letters(put),
+    }
+}
+
+fn words_of(e: &Element) -> &str {
+    if e.name.trim().is_empty() { &e.value } else { &e.name }
+}
+
+/// How many controls of this name are shown.
+fn standing(shown: &[Element], name: &str) -> usize {
+    shown.iter().filter(|e| e.name == name && !matches!(e.role.as_str(), "AXStaticText" | "AXHeading")).count()
+}
+
+/// The field or list that a plain text on a page stands before or right
+/// above, where the page did not tie the two together: one without a name of
+/// its own. "Topping" and then a list with no name.
+fn beside(text: &Element, all: &[Element]) -> Option<Element> {
+    let mid = text.y + text.h / 2.0;
+    let free: Vec<&Element> = all.iter().filter(|e| (editable(e) || list(e)) && e.name.trim().is_empty() && e.w > 0.0 && e.h > 0.0).collect();
+    let next = free.iter().filter(|e| e.y < mid && mid < e.y + e.h && (-4.0..=80.0).contains(&(e.x - text.x - text.w))).min_by(|a, b| a.x.total_cmp(&b.x));
+    let under = || free.iter().filter(|e| (-2.0..=20.0).contains(&(e.y - text.y - text.h)) && (e.x - text.x).abs() <= 14.0).min_by(|a, b| a.y.total_cmp(&b.y));
+    next.or_else(under).map(|e| (*e).clone())
+}
+
 /// The items a value may mean: those of that name, else those that have it
 /// as whole words ("4" for "4 guests").
 fn meant(items: &[Element], v: &str) -> Vec<Element> {
@@ -63,10 +106,22 @@ impl Run<'_> {
     /// Before typing: the answer instead of it, when what was clicked takes
     /// no text or did not get the keyboard. None: type.
     pub(super) fn not_there(&mut self, v: &str, entry: &mut Value) -> Result<Option<Next>> {
-        let Some(aim) = self.aimed.take() else { return Ok(None) };
         let nothing = |why: String| Ok(Some(Next::Failed(json!({"ok": false, "error": format!("nothing was typed: {why}")}))));
+        self.typing_for = None;
+        // The field was never clicked: the text would go wherever the
+        // keyboard is, or nowhere. Told once, in case it is there already.
+        if let Some(before) = self.field_missed.take() {
+            let moved = self.d.focused().is_some_and(|n| editable(&n) && !before.is_some_and(|b| same(&n, &b)));
+            if !moved {
+                return nothing("the click on the field before this was not made, so the keyboard may be somewhere else. Look at the picture: click the field once more, right on the text or number in it, then type. When the picture shows the cursor in that field already, send the text again".into());
+            }
+        }
+        let Some(aim) = self.aimed.take() else { return Ok(None) };
         let name = safety::short(if aim.label.trim().is_empty() { aim.el.as_ref().map_or("", |e| &e.name) } else { &aim.label }).to_string();
         let mut target = aim.el.clone();
+        if aim.for_typing {
+            self.typing_for = Some((name.clone(), aim.el.clone()));
+        }
         // The label next to a control: the control is what is meant.
         if target.as_ref().is_none_or(|e| matches!(e.role.as_str(), "AXStaticText" | "AXGroup")) {
             let names = [Some(aim.label.clone()), target.as_ref().map(|e| e.name.clone())];
@@ -74,6 +129,18 @@ impl Run<'_> {
             let all: Vec<Element> = self.d.window_elements().into_iter().filter(|e| (editable(e) || list(e) || e.role == "AXCheckBox") && named(e)).collect();
             if let [one] = all.as_slice() {
                 target = Some(one.clone());
+                if editable(one) {
+                    self.into_field(one)?;
+                }
+            } else if let Some(text) = target.clone().filter(|e| e.role == "AXStaticText" && all.is_empty()) {
+                let shown = self.d.window_elements();
+                if let Some(e) = beside(&text, &shown) {
+                    entry["field_beside_the_text"] = json!(e.describe());
+                    if editable(&e) {
+                        self.into_field(&e)?;
+                    }
+                    target = Some(e);
+                }
             }
         }
         let Some(target) = target else { return Ok(None) };
@@ -104,6 +171,10 @@ impl Run<'_> {
             return Ok(None);
         }
         if list(&target) {
+            let (x, y) = target.center();
+            if let Some(names) = self.d.list_items(x, y) {
+                return self.choose_unseen(&target, names, v, entry).map(Some);
+            }
             if opened(&now) {
                 return Ok(None);
             }
@@ -128,6 +199,119 @@ impl Run<'_> {
         Ok(None)
     }
 
+    /// The keyboard into a field whose label was clicked: a text that a page
+    /// did not tie to its field passes no focus on.
+    fn into_field(&mut self, e: &Element) -> Result<()> {
+        let (x, y) = e.center();
+        let within = |n: &Element| editable(n) && crate::target::gap(e, n.center()) <= 0.0;
+        if !self.d.focused().is_some_and(|n| within(&n)) {
+            if !self.d.focus_field(x, y).unwrap_or(false) {
+                self.d.click(x.round() as i32, y.round() as i32)?;
+            }
+            std::thread::sleep(Duration::from_millis(60));
+        }
+        Ok(())
+    }
+
+    /// Texts that came up around a list or field since `before`: the items of
+    /// a list the page draws itself.
+    fn came_up(&mut self, of: &Element, before: &[Element]) -> Vec<Element> {
+        let near = |e: &Element| e.x < of.x + of.w + 60.0 && e.x + e.w > of.x - 60.0 && e.y > of.y - 420.0 && e.y < of.y + of.h + 420.0;
+        // The text inside the field itself.
+        let own = |e: &Element| e.x >= of.x - 1.0 && e.y >= of.y - 1.0 && e.x + e.w <= of.x + of.w + 1.0 && e.y + e.h <= of.y + of.h + 1.0;
+        let mut out: Vec<Element> = Vec::new();
+        let mut all = self.d.window_elements();
+        all.extend(self.d.window_texts());
+        for e in all {
+            let text = words_of(&e).trim().to_string();
+            let item = matches!(e.role.as_str(), "AXStaticText" | "AXMenuItem" | "AXRow" | "AXCell" | "AXButton" | "AXGroup" | "AXRadioButton");
+            let old = before.iter().any(|b| words_of(b).trim() == text && (b.x - e.x).abs() < 4.0 && (b.y - e.y).abs() < 4.0);
+            let twin = |o: &Element| o.name == text && (o.center().1 - e.center().1).abs() < 8.0;
+            if item && !text.is_empty() && e.w > 0.0 && e.h > 0.0 && near(&e) && !own(&e) && !old && !out.iter().any(twin) {
+                out.push(Element { name: text, ..e });
+            }
+        }
+        out
+    }
+
+    /// An item of a list that this desktop cannot show open, and what the
+    /// list reads after it.
+    fn choose_unseen(&mut self, of: &Element, names: Vec<String>, v: &str, entry: &mut Value) -> Result<Next> {
+        let name = safety::short(&of.name).to_string();
+        let items: Vec<Element> = names.iter().enumerate().map(|(i, n)| Element { role: "AXMenuItem".into(), name: n.clone(), x: i as f64, ..Default::default() }).collect();
+        let found = meant(&items, v);
+        let [one] = found.as_slice() else {
+            return Ok(Next::Failed(json!({"ok": false, "error": format!("nothing was typed or chosen: “{name}” is a list, and not exactly one of its items is “{}”", safety::short(v)), "items": names.iter().take(30).collect::<Vec<_>>()})));
+        };
+        let ((x, y), n) = (of.center(), one.x as usize);
+        let (changed, settle) = self.act((-9999, -9999), self.policy, |d| d.choose_item(x, y, n))?;
+        entry["settle_ms"] = json!(settle.round());
+        entry["chose_in_list"] = json!(one.name);
+        self.t.undo_partial = true;
+        self.reads_chosen(of, &one.name, &name, changed)
+    }
+
+    /// Whether a list shows the item that was chosen in it.
+    fn reads_chosen(&mut self, of: &Element, one: &str, name: &str, changed: f64) -> Result<Next> {
+        let (cx, cy) = of.center();
+        let t = Instant::now();
+        let mut now = None;
+        while t.elapsed() < Duration::from_millis(900) {
+            now = self.d.field_at(cx, cy).filter(|e| e.role == of.role).map(|e| words_of(&Element { name: e.value.clone(), value: e.name.clone(), ..e }).to_string()).filter(|t| !t.trim().is_empty());
+            // A list drawn by the page may tell its choice in its name only.
+            if now.as_deref().is_some_and(|n| plain(n) == plain(one) || of.name.trim() != n.trim() && plain(n).ends_with(&plain(one))) {
+                self.typed_missing = None;
+                self.filled_in(of, now.as_deref().unwrap_or(one));
+                return Ok(Next::Ok(json!({"ok": true, "chosen": one, "screen_changed_percent": round1(changed), "note": format!("“{name}” is a list: the item was chosen, nothing was typed")})));
+            }
+            std::thread::sleep(Duration::from_millis(60));
+        }
+        match now {
+            Some(now) => {
+                self.typed_missing = Some(one.to_string());
+                Ok(Next::Failed(json!({"ok": false, "field_now_reads": safety::short(&now), "error": format!("“{name}” still does not show “{}”. Open it with click and click the item", safety::short(one))})))
+            }
+            None => Ok(Next::Ok(json!({"ok": true, "chosen": one, "note": format!("“{name}” is a list: “{}” was clicked in it. What it shows now could not be read: check the picture", safety::short(one))}))),
+        }
+    }
+
+    /// After typing into a field that offers items for what is typed: the
+    /// text alone is no choice there. Chooses the one item it names. None:
+    /// nothing was offered.
+    pub(super) fn pick_offered(&mut self, field: &Element, before: &[Element], v: &str) -> Result<Option<Next>> {
+        let t = Instant::now();
+        let mut offered;
+        let one = loop {
+            offered = self.came_up(field, before);
+            let found = self.the_one(&offered, v);
+            let waited = t.elapsed();
+            // What is offered while a page still looks for more is no answer.
+            if found.is_some() && waited > Duration::from_millis(150) {
+                break found;
+            }
+            if waited > Duration::from_millis(if offered.is_empty() { 700 } else { 2500 }) || self.ctl.stopped() {
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        };
+        let Some(one) = one else {
+            if offered.is_empty() {
+                return Ok(None);
+            }
+            self.typed_missing = Some(v.trim().to_string());
+            let mut names: Vec<String> = offered.iter().take(30).map(|e| safety::short(&e.name)).collect();
+            names.dedup();
+            return Ok(Some(Next::Failed(json!({"ok": false, "error": format!("the text was typed, and the field offers items to choose from, but not exactly one of them is “{}”. Click the right one before anything else", safety::short(v)), "items": names}))));
+        };
+        let (x, y) = (one.center().0 / self.points.0 * 1000.0, one.center().1 / self.points.1 * 1000.0);
+        let done = self.execute(&FnCall { id: String::new(), name: "click".into(), args: json!({"label": one.name, "x": x, "y": y}) }, 0.0)?;
+        self.aimed = None;
+        Ok(Some(match done {
+            Next::Ok(_) => Next::Ok(json!({"ok": true, "chosen": one.name})),
+            other => other,
+        }))
+    }
+
     /// The items of an open list. Never the menu bar's.
     fn items(&mut self, of: &Element) -> Vec<Element> {
         let near = |e: &Element| e.role == "AXMenuItem" && !e.name.trim().is_empty() && e.w > 0.0 && e.h > 0.0 && e.y > 24.0 && e.x < of.x + of.w + 60.0 && e.x + e.w > of.x - 60.0;
@@ -145,32 +329,58 @@ impl Run<'_> {
         }
     }
 
+    /// The one item a value names. Chrome lists each item twice, the second
+    /// time at a place where another one is: what a click there would reach
+    /// decides.
+    fn the_one(&mut self, items: &[Element], v: &str) -> Option<Element> {
+        let all = meant(items, v);
+        let mut there: Vec<Element> = all.iter().filter(|e| self.d.element_at(e.center().0, e.center().1).is_some_and(|h| h.role == e.role && h.name == e.name && (h.y - e.y).abs() < 4.0)).cloned().collect();
+        there.dedup_by(|a, b| same(a, b));
+        match (there.as_slice(), all.as_slice()) {
+            ([one], _) | ([], [one]) => Some(one.clone()),
+            _ => None,
+        }
+    }
+
     /// Choose the item a value names in a list.
     fn choose(&mut self, of: &Element, v: &str, entry: &mut Value) -> Result<Next> {
         let grid = |e: &Element, points: (f64, f64)| (e.center().0 / points.0 * 1000.0, e.center().1 / points.1 * 1000.0);
         let name = safety::short(&of.name).to_string();
         let mut items = self.wait_items(of);
-        if items.is_empty() {
-            let (x, y) = grid(of, self.points);
-            match self.execute(&FnCall { id: String::new(), name: "click".into(), args: json!({"label": of.name, "x": x, "y": y}) }, 0.0)? {
-                Next::Ok(_) => items = self.wait_items(of),
-                other => return Ok(other),
+        // Not a menu of the system's: texts of the page that were not there at
+        // the last look. A click may have closed such a list again.
+        let mut before = self.cached.clone();
+        for _ in 0..2 {
+            if items.is_empty() && !before.is_empty() {
+                items = self.came_up(of, &before);
+            }
+            if !items.is_empty() {
+                break;
+            }
+            before = self.d.window_elements();
+            before.extend(self.d.window_texts());
+            if of.name.trim().is_empty() {
+                // Nothing to name it by; opening a list changes nothing yet.
+                let (x, y) = of.center();
+                self.act((-9999, -9999), self.policy, |d| d.click(x.round() as i32, y.round() as i32))?;
+                self.pointer = self.d.cursor();
+                items = self.wait_items(of);
+            } else {
+                let (x, y) = grid(of, self.points);
+                match self.execute(&FnCall { id: String::new(), name: "click".into(), args: json!({"label": of.name, "x": x, "y": y}) }, 0.0)? {
+                    Next::Ok(_) => items = self.wait_items(of),
+                    other => return Ok(other),
+                }
             }
             self.aimed = None;
+            if items.is_empty() {
+                items = self.came_up(of, &before);
+            }
         }
         if items.is_empty() {
             return Ok(Next::Failed(json!({"ok": false, "error": format!("nothing was typed: “{name}” is a list and takes no text, and its items could not be read. Look at the picture, open it with click and click the item")})));
         }
-        // Chrome lists each item twice, the second time at a place where
-        // another one is: what a click there would reach decides.
-        let all = meant(&items, v);
-        let mut there: Vec<Element> = all.iter().filter(|e| self.d.element_at(e.center().0, e.center().1).is_some_and(|h| h.role == e.role && h.name == e.name && (h.y - e.y).abs() < 4.0)).cloned().collect();
-        there.dedup_by(|a, b| same(a, b));
-        let one = match (there.as_slice(), all.as_slice()) {
-            ([one], _) | ([], [one]) => Some(one.clone()),
-            _ => None,
-        };
-        let Some(one) = one else {
+        let Some(one) = self.the_one(&items, v) else {
             let _ = self.d.key("escape");
             let mut names: Vec<String> = Vec::new();
             for e in &items {
@@ -193,31 +403,18 @@ impl Run<'_> {
         }
         self.aimed = None;
         entry["chose_in_list"] = json!(one.name);
-        let (cx, cy) = of.center();
-        let t = Instant::now();
-        let mut now = None;
-        while t.elapsed() < Duration::from_millis(900) {
-            now = self.d.field_at(cx, cy).filter(|e| e.role == of.role).map(|e| e.value).filter(|t| !t.trim().is_empty());
-            if now.as_deref().is_some_and(|n| plain(n) == plain(&one.name)) {
-                self.filled_in(of, &one.name);
-                return Ok(Next::Ok(json!({"ok": true, "chosen": one.name, "note": format!("“{name}” is a list: the item was chosen, nothing was typed")})));
-            }
-            std::thread::sleep(Duration::from_millis(60));
-        }
-        match now {
-            Some(now) => Ok(Next::Failed(json!({"ok": false, "field_now_reads": safety::short(&now), "error": format!("“{name}” still does not show “{}”. Open it with click and click the item", safety::short(&one.name))}))),
-            None => Ok(Next::Ok(json!({"ok": true, "chosen": one.name, "note": format!("“{name}” is a list: “{}” was clicked in it. What it shows now could not be read: check the picture", safety::short(&one.name))}))),
-        }
+        self.reads_chosen(of, &one.name, &name, 0.0)
     }
 
     /// Remember what a field or list reads now that it is filled in.
     pub(super) fn filled_in(&mut self, el: &Element, reads: &str) {
-        // Without a name it cannot be told from its neighbours later.
-        if el.name.trim().is_empty() || el.role == "AXTextArea" || reads.len() > 2000 || el.name.to_lowercase().contains("address and search") {
+        // Without a name it cannot be told from its neighbours later. A list
+        // is told by its place.
+        if el.name.trim().is_empty() && !list(el) || el.role == "AXTextArea" || reads.len() > 2000 || el.name.to_lowercase().contains("address and search") {
             return;
         }
         let app = self.d.front_app().unwrap_or_default();
-        self.filled.retain(|f| !(f.app == app && f.el.role == el.role && f.el.name == el.name && (f.el.x - el.x).abs() < 4.0));
+        self.filled.retain(|f| !(f.app == app && f.el.role == el.role && f.el.name == el.name && (f.el.x - el.x).abs() < 4.0 && (!el.name.trim().is_empty() || (f.el.y - el.y).abs() < 4.0)));
         self.filled.push(Filled { app, el: el.clone(), reads: reads.to_string(), pressed: false });
         if self.filled.len() > 40 {
             self.filled.remove(0);
@@ -250,11 +447,11 @@ impl Run<'_> {
             }
             let twins: Vec<&Element> = shown.iter().filter(|e| e.role == f.el.role && e.name == f.el.name).collect();
             let place = match twins.as_slice() {
-                [one] => one.center(),
+                [one] if !f.el.name.trim().is_empty() => one.center(),
                 _ => f.el.center(),
             };
             let Some(now) = self.d.field_at(place.0, place.1).filter(|e| e.role == f.el.role && e.name == f.el.name) else { return true };
-            if letters(&now.value) == letters(&f.reads) {
+            if holds(&now.value, &f.reads) {
                 return true;
             }
             // A page empties its fields once it took them.
@@ -269,6 +466,48 @@ impl Run<'_> {
         wrong
     }
 
+    /// Before a button that saves, sends or books: text that is known not to
+    /// be in its field holds it back, once.
+    pub(super) fn still_missing(&mut self) -> Option<Next> {
+        let t = self.typed_missing.clone().filter(|t| self.missing_told.as_ref() != Some(t))?;
+        self.missing_told = Some(t.clone());
+        Some(Next::Failed(json!({"ok": false, "error": format!("not pressed yet: “{}” is not in its field, so this would go out without it. Put it in first and check that the field shows it. If it is as it should be, press again", safety::short(&t))})))
+    }
+
+    /// At a look, with what the open dialog says: remembers what it was
+    /// opened from, and tells when that has left the page since.
+    pub(super) fn opened_from(&mut self, dialog: &[String]) -> Option<String> {
+        if dialog.is_empty() {
+            self.behind = None;
+            return None;
+        }
+        if self.behind.is_some() {
+            return self.left_the_page();
+        }
+        // The dialog came up with this look: what was pressed before it. Its
+        // title often has the same words as the button.
+        let shown = self.d.window_elements();
+        let last = self.pressed_names.iter().rev().take(3).map(|n| (n.clone(), standing(&shown, n)));
+        self.behind = Some(last.filter(|(_, count)| *count > 0).collect());
+        None
+    }
+
+    /// An order that was filled, a job that ran, a seat that was sold while
+    /// its dialog stood open: a change to it goes nowhere. Told once.
+    fn left_the_page(&mut self) -> Option<String> {
+        let behind = self.behind.as_ref().filter(|b| !b.is_empty())?;
+        let shown = self.d.window_elements();
+        let gone = behind.iter().find(|(n, was)| standing(&shown, n) < *was)?;
+        let name = safety::short(&gone.0);
+        self.behind = Some(Vec::new());
+        Some(format!("“{name}”, which this dialog was opened from, has left the page while the dialog was open. It may be done, filled, sold or removed as it was, and a change made here now would go nowhere. Close the dialog, look what became of it, then do what is still missing of the task, such as a new one for the rest"))
+    }
+
+    /// Right before a button that saves or sends is pressed in a dialog.
+    pub(super) fn left_before_the_press(&mut self) -> Option<Next> {
+        self.left_the_page().map(|t| Next::Failed(json!({"ok": false, "error": format!("not pressed: {t}")})))
+    }
+
     /// Right before a button is pressed.
     pub(super) fn form_changed(&mut self) -> Option<Next> {
         let wrong = self.changed_fields(true);
@@ -276,5 +515,18 @@ impl Run<'_> {
             f.pressed = wrong.is_empty();
         }
         (!wrong.is_empty()).then(|| Next::Failed(json!({"ok": false, "error": format!("not pressed yet: {}. Put it right first. If it is as it should be, press again", wrong.join("; "))})))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_number_that_reads_back_equal_is_right() {
+        for (now, put) in [("20.00", "20"), ("20,0", "20"), ("0.50", "0,5"), ("-3.10", "−3.1"), ("1,000", "1000"), ("1.000", "1000"), ("090 123 4567", "0901234567"), ("Ann ", "ann")] {
+            assert!(super::holds(now, put), "{now} {put}");
+        }
+        for (now, put) in [("2.0", "20"), ("20.01", "20"), ("200", "20"), ("-20", "20"), ("1.000", "1"), ("901234567", "0901234567"), ("", "20"), ("Bob", "Ann")] {
+            assert!(!super::holds(now, put), "{now} {put}");
+        }
     }
 }

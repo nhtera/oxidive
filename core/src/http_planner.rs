@@ -39,6 +39,34 @@ pub fn tools_from(declarations: &Value) -> Value {
     )
 }
 
+/// How much of a long task a planner is sent again on every turn. Each upper
+/// limit cuts back to its lower one in one go: between cuts the start of the
+/// conversation stays the same, so the provider's prompt cache keeps working.
+#[derive(Clone, Copy)]
+struct Memory {
+    /// Screenshots: past the first number, only the second is kept.
+    pictures: (usize, usize),
+    /// User turns: the same.
+    turns: (usize, usize),
+    /// Send the model's own reasoning back with its turns.
+    reasoning: bool,
+}
+
+impl Memory {
+    /// Only the newest screenshot: every older picture made each turn slower
+    /// to send and to read (Terra took about 2.2 s a turn).
+    const SHORT: Self = Self { pictures: (1, 1), turns: (16, 12), reasoning: false };
+    /// DeepSeek forgot what it had found out and opened the same windows again
+    /// and again: it gets its reasoning and the last screens back.
+    const LONG: Self = Self { pictures: (32, 16), turns: (100, 50), reasoning: true };
+
+    /// Models on this computer have small contexts: they keep the short one.
+    fn of(base: &str, model: &str) -> Self {
+        let local = base.contains("://localhost") || base.contains("://127.0.0.1");
+        if !local && model.to_lowercase().contains("deepseek") { Self::LONG } else { Self::SHORT }
+    }
+}
+
 pub struct HttpSession {
     base: String,
     key: Option<String>,
@@ -56,6 +84,7 @@ pub struct HttpSession {
     last_calls: Vec<FnCall>,
     /// Reasoning effort to ask for, when set.
     pub reasoning: Option<String>,
+    memory: Memory,
 }
 
 impl HttpSession {
@@ -72,6 +101,7 @@ impl HttpSession {
             notebook: String::new(),
             last_calls: Vec::new(),
             reasoning: None,
+            memory: Memory::of(base, model),
         }
     }
 
@@ -83,15 +113,25 @@ impl HttpSession {
         self.messages.push(json!({"role": "user", "content": content}));
     }
 
-    /// Keep a long task's conversation small: a screenshot and the list of
-    /// controls only from the newest look, and past 16 user turns only the
-    /// system prompt, the task, the notebook and the last 12 turns. Cut at a
-    /// user turn, so every tool result keeps the assistant call it answers.
+    /// Keep a long task's conversation small (see `Memory`): the last
+    /// screenshots, the list of controls only from the newest look, and in a
+    /// long task only the system prompt, the task, the notebook and the last
+    /// turns. Cut at a user turn, so every tool result keeps the assistant
+    /// call it answers.
     fn trim(&mut self) {
         let users: Vec<usize> = self.messages.iter().enumerate().filter(|(_, m)| m["role"] == "user").map(|(i, _)| i).collect();
-        // Only the newest screenshot: every older picture made each turn
-        // slower to send and to read (Terra took about 2.2 s a turn).
-        for &i in users.iter().rev().skip(1) {
+        let Memory { pictures, turns, .. } = self.memory;
+        let shown: Vec<usize> = users.iter().copied().filter(|&i| self.messages[i]["content"].as_array().is_some_and(|a| a.iter().any(|p| p["type"] == "image_url"))).collect();
+        // The newest turn may have no picture of its own; an older one is then
+        // out of date, and a planner that keeps one gets none.
+        let old: Vec<usize> = if pictures.1 == 1 {
+            shown.into_iter().filter(|i| Some(i) != users.last()).collect()
+        } else if shown.len() > pictures.0 {
+            shown[..shown.len() - pictures.1].to_vec()
+        } else {
+            Vec::new()
+        };
+        for i in old {
             if let Some(parts) = self.messages[i]["content"].as_array_mut() {
                 for p in parts.iter_mut() {
                     if p["type"] == "image_url" {
@@ -110,9 +150,9 @@ impl HttpSession {
                 m["content"] = json!(Value::Object(r).to_string());
             }
         }
-        if users.len() > 16 {
+        if users.len() > turns.0 {
             let first_user = users[0];
-            let keep_from = users[users.len() - 12];
+            let keep_from = users[users.len() - turns.1];
             if keep_from > first_user + 1 {
                 self.messages.drain(first_user + 1..keep_from);
                 // The task's first message may hold an older notebook.
@@ -367,6 +407,14 @@ impl Session for HttpSession {
                 calls.iter().map(|c| json!({"id": c.id, "type": "function", "function": {"name": c.name, "arguments": c.args.to_string()}})).collect(),
             );
         }
+        // Its reasoning goes back in the field it came in.
+        if self.memory.reasoning {
+            for field in ["reasoning", "reasoning_content"] {
+                if let Some(t) = reply["choices"][0]["message"][field].as_str().filter(|t| !t.is_empty()) {
+                    assistant[field] = json!(t);
+                }
+            }
+        }
         // An empty reply is not kept: some servers refuse an assistant turn
         // with neither words nor calls.
         if !said.is_empty() || !calls.is_empty() {
@@ -383,6 +431,17 @@ impl Session for HttpSession {
             out.push(Event::Calls(calls));
         }
         Ok(out)
+    }
+
+    fn can_give_up(&self) -> bool {
+        true
+    }
+
+    /// The server keeps nothing between requests: the next one carries the
+    /// whole conversation, this turn's message included.
+    fn give_up(&mut self) -> Result<()> {
+        self.inflight = None;
+        Ok(())
     }
 
     fn handle(&self) -> Option<String> {
@@ -487,6 +546,61 @@ mod tests {
         let url = server(vec![429, 429, 429]);
         let e = post_with_retries(&url, None, &json!({}), &[10, 10]).unwrap_err().to_string();
         assert!(e.contains("quota"), "{e}");
+    }
+
+    /// A task of `n` looks with `model`, trimmed before every request as in a run.
+    fn after_looks(base: &str, model: &str, n: usize) -> (HttpSession, usize) {
+        let mut h = HttpSession::new(base, None, model, "sys", &json!([]));
+        h.frame = Some("AAAA".into());
+        h.user_turn("the task");
+        let mut kept_start = 0;
+        for i in 0..n {
+            h.messages.push(json!({"role": "assistant", "content": null, "tool_calls": [{"id": format!("c{i}"), "type": "function", "function": {"name": "click", "arguments": "{}"}}]}));
+            h.messages.push(json!({"role": "tool", "tool_call_id": format!("c{i}"), "content": "{}"}));
+            let before = h.messages.clone();
+            h.frame = Some("AAAA".into());
+            h.user_turn("The screen now.");
+            h.trim();
+            kept_start += usize::from(h.messages.starts_with(&before));
+        }
+        (h, kept_start)
+    }
+
+    fn pictures(h: &HttpSession) -> usize {
+        h.messages.iter().filter_map(|m| m["content"].as_array()).flatten().filter(|p| p["type"] == "image_url").count()
+    }
+
+    #[test]
+    fn deepseek_keeps_its_last_screens_and_drops_old_ones_in_batches() {
+        let (h, _) = after_looks("https://ai-gateway.vercel.sh/v1", "deepseek/deepseek-v4.1-flash-1214", 31);
+        assert_eq!(pictures(&h), 32, "all of them up to the limit");
+        let (h, kept_start) = after_looks("https://ai-gateway.vercel.sh/v1", "deepseek/deepseek-v4.1-flash-1214", 32);
+        assert_eq!(pictures(&h), 16, "then the last 16");
+        assert_eq!(kept_start, 31, "the start of the conversation changed once, for the prompt cache");
+        let (h, _) = after_looks("https://ai-gateway.vercel.sh/v1", "deepseek/deepseek-v4.1-flash-1214", 100);
+        assert_eq!(h.messages.iter().filter(|m| m["role"] == "user").count(), 51, "the task and the last 50 turns");
+        assert_eq!(h.messages[1]["content"][0]["text"], "the task");
+    }
+
+    #[test]
+    fn other_and_local_planners_get_only_the_newest_screenshot() {
+        for (base, model) in [("https://api.openai.com/v1", "gpt-5.4-mini"), ("http://localhost:11434/v1", "deepseek-r1")] {
+            assert_eq!(pictures(&after_looks(base, model, 10).0), 1, "{model}");
+        }
+    }
+
+    #[test]
+    fn only_deepseek_gets_its_reasoning_back() {
+        for (model, back) in [("deepseek/deepseek-v4.1-flash-1214", true), ("openai/gpt-5.4-mini", false)] {
+            for field in ["reasoning", "reasoning_content"] {
+                let mut h = HttpSession::new("https://ai-gateway.vercel.sh/v1", None, model, "sys", &json!([]));
+                let (tx, rx) = channel();
+                tx.send(Ok(json!({"choices": [{"message": {"content": "On it", field: "The menu is open."}}]}))).unwrap();
+                h.inflight = Some(rx);
+                h.next_events(Duration::from_secs(1), &|| false).unwrap();
+                assert_eq!(h.messages.last().unwrap()[field].as_str(), back.then_some("The menu is open."), "{model} {field}");
+            }
+        }
     }
 
     #[test]

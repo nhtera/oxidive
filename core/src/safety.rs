@@ -38,6 +38,10 @@ pub fn risky(label: &str) -> bool {
     if words.windows(2).any(|w| matches!(w[0].as_str(), "don" | "do" | "not") && w[1] == "allow") || words.windows(3).any(|w| w[0] == "don" && w[1] == "t" && w[2] == "allow") {
         return false;
     }
+    // A place on a map.
+    if has_phrase(&words, "post office") {
+        return false;
+    }
     if vi_risky(&words) {
         return true;
     }
@@ -54,10 +58,26 @@ pub fn commits(label: &str) -> bool {
     const VI: [&str; 9] = ["gửi", "xóa", "xoá", "thanh toán", "đặt hàng", "mua", "chuyển khoản", "chuyển tiền", "đăng bài"];
     let words: Vec<String> = label.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_string).collect();
     // Names of things, not of an action.
-    if ["order history", "order details", "order status", "order number", "order by", "my orders", "sort order", "post title", "mua sắm", "đã gửi", "đã mua"].iter().any(|p| has_phrase(&words, p)) {
+    if ["order history", "order details", "order status", "order number", "order by", "my orders", "sort order", "post title", "post office", "mua sắm", "đã gửi", "đã mua"].iter().any(|p| has_phrase(&words, p)) {
         return false;
     }
     words.iter().any(|w| WORDS.contains(&w.as_str())) || (words.len() == 1 && words[0] == "đăng") || VI.iter().any(|p| has_phrase(&words, p))
+}
+
+/// "deletes the note" as "delete the note": what a sign does, told in a
+/// sentence, reads like the words of a button.
+pub fn plain_verbs(said: &str) -> String {
+    const VERBS: [&str; 13] = ["send", "delete", "remove", "erase", "pay", "buy", "order", "book", "submit", "post", "confirm", "purchase", "reserve"];
+    said.split(' ').map(|w| w.strip_suffix('s').filter(|v| VERBS.contains(&v.to_lowercase().as_str())).unwrap_or(w)).collect::<Vec<_>>().join(" ")
+}
+
+/// Whether a button says yes to a question, or ends an order: what it agrees
+/// to stands elsewhere.
+pub fn says_yes(label: &str) -> bool {
+    const WORDS: [&str; 15] = ["yes", "ok", "okay", "confirm", "agree", "accept", "approve", "proceed", "continue", "checkout", "complete", "finish", "place", "transfer", "sign"];
+    const VI: [&str; 6] = ["đồng ý", "xác nhận", "chấp nhận", "hoàn tất", "tiếp tục", "chuyển"];
+    let words: Vec<String> = label.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_string).collect();
+    words.len() <= 3 && (words.first().is_some_and(|w| WORDS.contains(&w.as_str())) || VI.iter().any(|p| has_phrase(&words, p)))
 }
 
 /// What going ahead would do, by the words of the button or menu item.
@@ -68,7 +88,7 @@ pub fn deed(label: &str) -> &'static str {
         "pay"
     } else if any(&["delete", "remove", "erase", "trash", "xóa", "xoá", "thùng rác"]) {
         "delete"
-    } else if any(&["send", "submit", "post", "publish", "gửi", "đăng bài"]) || words.len() == 1 && words[0] == "đăng" {
+    } else if any(&["send", "submit", "post", "publish", "gửi", "đăng bài"]) && !any(&["post office"]) || words.len() == 1 && words[0] == "đăng" {
         "send"
     } else {
         ""
@@ -112,6 +132,73 @@ pub fn system_dialog(app: &str) -> bool {
 /// A permission of Oxidive or of Claude: always the user's own to give.
 pub fn own_permission(text: &str) -> bool {
     text.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| w == "oxidive" || w == "claude")
+}
+
+/// Words that are the user's own to answer: "I'm not a robot", "Verify you
+/// are human", in English and Vietnamese. Said of a control's name, or of the
+/// planner's words for a control that has none.
+pub fn says_not_a_robot(text: &str) -> bool {
+    const STARTS: [&str; 8] = ["i'm not a robot", "i am not a robot", "im not a robot", "tôi không phải là người máy", "tôi không phải người máy", "tôi không phải là robot", "tôi không phải robot", "hcaptcha checkbox"];
+    // These go on ("... by completing the action below").
+    const ASKS: [&str; 5] = ["verify", "confirm", "prove", "xác minh", "xác nhận"];
+    const WHAT: [&str; 14] = [
+        "you are human", "you're human", "you are a human", "you're a human", "i am human", "i'm human", "you are not a robot", "you're not a robot", "i'm not a robot", "bạn là con người", "bạn là người thật", "tôi là con người",
+        "bạn không phải là robot", "bạn không phải robot",
+    ];
+    let t = text.to_lowercase().replace('’', "'").split_whitespace().collect::<Vec<_>>().join(" ");
+    let t = t.trim_matches(|c: char| !c.is_alphanumeric());
+    if matches!(t, "i am human" | "i'm human" | "not a robot" | "tôi là con người" | "tôi là người thật") {
+        return true;
+    }
+    // "I'm not a robot T-shirt" is something else.
+    STARTS.iter().any(|p| t.strip_prefix(p).is_some_and(|rest| rest.is_empty() || rest.contains("captcha") || rest.trim_start().starts_with(|c: char| !c.is_alphanumeric()) || p.starts_with("hcaptcha")))
+        || ASKS.iter().any(|a| {
+            t.strip_prefix(a).is_some_and(|rest| {
+                let rest = rest.trim_start();
+                let rest = ["that ", "rằng ", "là "].iter().find_map(|w| rest.strip_prefix(w)).unwrap_or(rest);
+                WHAT.iter().any(|w| rest.strip_prefix(w).is_some_and(|r| !r.starts_with(char::is_alphanumeric)))
+            })
+        })
+}
+
+/// The frame of an embedded human check, by the title its maker gives it.
+fn robot_frame(name: &str) -> bool {
+    let n = name.trim().to_lowercase();
+    matches!(n.as_str(), "recaptcha" | "hcaptcha" | "captcha" | "turnstile" | "funcaptcha")
+        || ["recaptcha challenge", "hcaptcha challenge", "hcaptcha security challenge", "cloudflare security challenge", "captcha challenge", "arkose challenge"].iter().any(|p| n.contains(p))
+}
+
+const TEXT_ROLES: [&str; 4] = ["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"];
+
+/// Whether pressing here answers a "not a robot" check. `at` is what is at
+/// the point, innermost first, then what it lies in. A link there (Privacy,
+/// Terms) only opens a page.
+pub fn robot_check(at: &[crate::target::Element], screen: (f64, f64)) -> bool {
+    if at.first().is_some_and(|e| e.role == "AXLink") {
+        return false;
+    }
+    at.iter().any(|e| {
+        let other = TEXT_ROLES.contains(&e.role.as_str()) || matches!(e.role.as_str(), "AXLink" | "AXHeading" | "AXWebArea" | "AXWindow" | "AXApplication" | "AXTab" | "AXMenuItem" | "AXRow" | "AXCell");
+        // A page called "reCAPTCHA" fills the window; the check does not.
+        let part = e.w * e.h < 0.6 * screen.0 * screen.1;
+        (!other && says_not_a_robot(&e.name)) || (part && !TEXT_ROLES.contains(&e.role.as_str()) && robot_frame(&e.name))
+    })
+}
+
+/// The words beside a tick box that has no name of its own.
+pub fn robot_words_beside(b: &crate::target::Element, all: &[crate::target::Element]) -> bool {
+    all.iter().any(|e| {
+        let gap = e.x - (b.x + b.w);
+        !matches!(e.role.as_str(), "AXLink" | "AXHeading" | "AXWebArea" | "AXWindow") && says_not_a_robot(&e.name) && (-2.0..=60.0).contains(&gap) && (e.center().1 - b.center().1).abs() <= 20.0
+    })
+}
+
+/// A field for what a check's picture says.
+pub fn robot_answer(role: &str, name: &str) -> bool {
+    let n = name.trim().trim_end_matches(['*', ':', ' ']).to_lowercase();
+    TEXT_ROLES.contains(&role)
+        && (n == "captcha"
+            || ["enter captcha", "enter the captcha", "captcha code", "captcha answer", "captcha text", "captcha response", "type the characters", "enter the characters", "mã captcha", "nhập captcha"].iter().any(|p| n.contains(p)))
 }
 
 /// Whether `words` holds `phrase` (space-separated) as consecutive words.

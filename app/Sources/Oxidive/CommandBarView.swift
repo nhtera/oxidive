@@ -15,20 +15,40 @@ struct CommandBarView: View {
     /// How wide the bar is drawn. Fixed steps, so it stands still while words
     /// arrive. The panel keeps the widest size, so nothing jumps.
     static func width(_ s: Store) -> CGFloat {
-        if s.resting { return height }
-        if hearing(s) { return s.heard.isEmpty && s.heardText.isEmpty ? (s.buttonTalk ? 360 : short) : widest }
-        // One block with the result over it.
-        if showsReceipt(s) { return cardWidth(s) }
-        if s.voice == .notHeard { return short }
-        if s.phase.working { return expanded(s) ? widest : short }
-        return asksWide(s) ? widest : short
+        let w = atCamera(s, asked(s))
+        // One block with the heard sentence under it.
+        return s.notch != nil && showsHeard(s) && s.heardText.count + (s.heardCommand?.count ?? 0) > 28 ? max(w, 320) : w
     }
 
+    /// Under the camera the bar lies over the app's own title and tabs, where
+    /// the usual place has only the page: every step is smaller there.
+    static func atCamera(_ s: Store, _ w: CGFloat) -> CGFloat {
+        guard s.notch != nil else { return w }
+        return w > 360 ? 380 : w > short ? 300 : min(w, 264)
+    }
+
+    private static func asked(_ s: Store) -> CGFloat {
+        if s.resting { return height }
+        if s.notch != nil && showsNotice(s) { return widest }
+        if hearing(s) { return s.heard.isEmpty && s.heardText.isEmpty ? (s.buttonTalk ? 360 : short) : widest }
+        // One block with the result over it.
+        if showsReceipt(s) { return cardStep(s) }
+        if s.voice == .notHeard { return short }
+        if s.phase.working { return expanded(s) ? widest : short }
+        return asksWide(s) ? widest : hung(s)
+    }
+
+    /// The hint of the empty box, or a short result with its buttons, is cut in
+    /// the shortest step under the camera.
+    private static func hung(_ s: Store) -> CGFloat { s.notch == nil ? short : 360 }
+
     /// The result card, and the bar under it: short while both its lines are.
-    static func cardWidth(_ s: Store) -> CGFloat {
+    static func cardWidth(_ s: Store) -> CGFloat { atCamera(s, cardStep(s)) }
+
+    private static func cardStep(_ s: Store) -> CGFloat {
         // The heard sentence open for typing has the whole width.
         if s.correcting || asksWide(s) { return widest }
-        return (s.receipt?.summary.count ?? 0) <= 24 && s.heardText.count <= 26 ? short : widest
+        return (s.receipt?.summary.count ?? 0) <= 24 && s.heardText.count <= 26 ? hung(s) : widest
     }
 
     /// The request needs the room: a long draft, or something beside it.
@@ -72,6 +92,10 @@ struct CommandBarView: View {
     var setCompact: (Bool) -> Void = { _ in }
     /// Open the bar to ask: the resting mark, or the button on a result.
     var wake: () -> Void = {}
+    /// The pointer came to the mark at the camera, or left it.
+    var peek: (Bool) -> Void = { _ in }
+    /// The pointer came to the narrow pill at the camera, or left it.
+    var widen: (Bool) -> Void = { _ in }
     var relayout: () -> Void = {}
     /// Where its pieces are now: the core must not click there.
     var drawn: ([CGRect]) -> Void = { _ in }
@@ -94,7 +118,7 @@ struct CommandBarView: View {
     private var hearing: Bool { Self.hearing(store) }
 
     var body: some View {
-        Group {
+        BarPin(hung: store.notch != nil) {
             if store.compact && store.phase.working && store.hold == nil {
                 mini
             } else if store.resting {
@@ -109,73 +133,168 @@ struct CommandBarView: View {
         .onPreferenceChange(DrawnPieces.self) { drawn($0) }
     }
 
+    /// The mark at the camera answers the pointer at once, before it opens.
+    @State private var swollen = false
+
     /// The bar at rest: its mark, in the bar's own place.
     private var rest: some View {
-        Button(action: wake) {
-            BarMark(phase: .idle, voice: .off, ok: true)
-                .frame(width: Self.height, height: Self.height)
-                .contentShape(Circle())
+        Group {
+            if let notch = store.notch {
+                Button(action: wake) {
+                    if store.narrow {
+                        line(notch, Color(white: 0.6), moving: false)
+                    } else {
+                        BarMark(phase: .idle, voice: .off, ok: true)
+                            .padding(.trailing, 6)
+                            .frame(width: notch.width + 2 * NotchPlace.restSide, height: notch.height, alignment: .trailing)
+                            .contentShape(Rectangle())
+                    }
+                }
+                .buttonStyle(.plain)
+                .padding(.bottom, swollen ? 4 : 0)
+                .hangs(radius: 11)
+                // It grows into its own margin: the panel keeps its size.
+                .padding(.bottom, (swollen ? -4 : 0) - (store.narrow ? NotchPlace.lip : 0))
+                .animation(NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? nil : .spring(duration: 0.2, bounce: 0.2), value: swollen)
+                .onHover { swollen = $0; peek($0) }
+                .onDisappear { swollen = false }
+            } else {
+                Button(action: wake) {
+                    BarMark(phase: .idle, voice: .off, ok: true)
+                        .frame(width: Self.height, height: Self.height)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .barGlass(radius: Self.height / 2)
+            }
         }
-        .buttonStyle(.plain)
-        .barGlass(radius: Self.height / 2)
         .help(L("Ask Oxidive") + (voiceOn ? "\n" + L(VoiceMode.hint(handsFree ? "hands" : "push", tap: VoiceMode.tapKey, off: VoiceMode.offKey)) : ""))
         .accessibilityLabel(L("Ask Oxidive"))
         .frame(width: Self.widest)
-        .padding(Self.margin)
+        .padding(edges, Self.margin)
     }
+
+    /// The shape with no room beside the camera.
+    private func line(_ notch: CGSize, _ color: Color, moving: Bool) -> some View {
+        NotchLine(color: color, moving: moving)
+            .padding(.bottom, 2)
+            .frame(width: notch.width, height: notch.height + NotchPlace.lip, alignment: .bottom)
+            .contentShape(Rectangle())
+    }
+
+    /// Clear room on all sides, but not between the hanging bar and the edge.
+    private var edges: Edge.Set { store.notch == nil ? .all : [.horizontal, .bottom] }
 
     @State private var pillHover = false
 
     /// The small pill: state, step and Stop. Click it to bring the bar back.
     /// Hovering shows the last steps under it.
     private var mini: some View {
-        VStack(alignment: .trailing, spacing: 4) {
-            if pillHover && !(store.recorder.isEmpty && store.plan.isEmpty && store.heardText.isEmpty) {
-                VStack(alignment: .leading, spacing: 3) {
-                    if !store.heardText.isEmpty && !hearing {
-                        Text("“\(store.heardText)”").font(.system(size: 11, weight: .medium)).foregroundStyle(.white.opacity(0.9)).lineLimit(3)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .padding(.bottom, store.plan.isEmpty && store.recorder.isEmpty ? 0 : 3)
-                            .accessibilityLabel(L("Heard") + ": " + store.heardText)
-                    }
-                    if !store.plan.isEmpty {
-                        Text(L("Plan")).font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.dim)
-                        ForEach(Array(store.plan.prefix(8).enumerated()), id: \.offset) { _, step in
-                            Text(step).font(.system(size: 11)).foregroundStyle(.white.opacity(0.7)).lineLimit(1)
-                        }
-                        if !store.recorder.isEmpty {
-                            Text(L("Done so far")).font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.dim).padding(.top, 3)
-                        }
-                    }
-                    // Its sentence is above; the pill lists what was done.
-                    ForEach(store.recorder.filter { !["listen", "heard", "local_words"].contains($0.action) }.suffix(5)) { st in
-                        HStack(spacing: 6) {
-                            Image(systemName: st.ok ? "checkmark" : "xmark").font(.system(size: 8, weight: .bold))
-                                .foregroundStyle(st.ok ? Theme.teal : Theme.amber).frame(width: 10)
-                            Text(st.plain)
-                                .font(.system(size: 11)).foregroundStyle(.white.opacity(0.85)).lineLimit(1)
-                        }
-                    }
-                }
-                .padding(.horizontal, 12).padding(.vertical, 8)
-                // The panel is measured with no width proposed: without an
-                // ideal one a sentence that wraps came out a line too short
-                // and pushed the pill out of the panel.
-                .frame(idealWidth: 300, maxWidth: 300, alignment: .leading)
-                .barGlass(radius: 12)
-                .contentShape(Rectangle())
-                .onTapGesture { setCompact(false) }
-                .padding(.horizontal, 12)
+        VStack(alignment: store.notch == nil ? .trailing : .center, spacing: 4) {
+            if store.notch == nil { pillSteps }
+            if let notch = store.notch {
+                if store.narrow { narrowPill(notch) } else { hangingPill(notch) }
+            } else {
+                miniPill
             }
-            miniPill
+            if store.notch != nil { pillSteps }
         }
         .onHover { h in
-            pillHover = h
+            widen(h)
+            // First the pill itself: the steps come once it is wide.
+            pillHover = h && !store.narrow
             // Once SwiftUI has laid the list out, fit the panel to it.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { relayout() }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { relayout() }
         }
+        .onChange(of: store.widened) { _, wide in
+            guard wide else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                guard store.widened else { return }
+                pillHover = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { relayout() }
+            }
+        }
         .fixedSize()
+    }
+
+    /// The last steps, while the pointer is on the pill.
+    @ViewBuilder private var pillSteps: some View {
+        if pillHover && !(store.recorder.isEmpty && store.plan.isEmpty && store.heardText.isEmpty) {
+            VStack(alignment: .leading, spacing: 3) {
+                if !store.heardText.isEmpty && !hearing {
+                    Text("“\(store.heardText)”").font(.system(size: 11, weight: .medium)).foregroundStyle(.white.opacity(0.9)).lineLimit(3)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.bottom, store.plan.isEmpty && store.recorder.isEmpty ? 0 : 3)
+                        .accessibilityLabel(L("Heard") + ": " + store.heardText)
+                }
+                if !store.plan.isEmpty {
+                    Text(L("Plan")).font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.dim)
+                    ForEach(Array(store.plan.prefix(8).enumerated()), id: \.offset) { _, step in
+                        Text(step).font(.system(size: 11)).foregroundStyle(.white.opacity(0.7)).lineLimit(1)
+                    }
+                    if !store.recorder.isEmpty {
+                        Text(L("Done so far")).font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.dim).padding(.top, 3)
+                    }
+                }
+                // Its sentence is above; the pill lists what was done.
+                ForEach(store.recorder.filter { !["listen", "heard", "local_words"].contains($0.action) }.suffix(5)) { st in
+                    HStack(spacing: 6) {
+                        Image(systemName: st.ok ? "checkmark" : "xmark").font(.system(size: 8, weight: .bold))
+                            .foregroundStyle(st.ok ? Theme.teal : Theme.amber).frame(width: 10)
+                        Text(st.plain)
+                            .font(.system(size: 11)).foregroundStyle(.white.opacity(0.85)).lineLimit(1)
+                    }
+                }
+            }
+            .padding(.horizontal, 12).padding(.vertical, 8)
+            // The panel is measured with no width proposed: without an
+            // ideal one a sentence that wraps came out a line too short
+            // and pushed the pill out of the panel.
+            .frame(idealWidth: 300, maxWidth: 300, alignment: .leading)
+            .barGlass(radius: 12)
+            .contentShape(Rectangle())
+            .onTapGesture { setCompact(false) }
+            .padding(.horizontal, 12)
+            .padding(.bottom, store.notch == nil ? 0 : 12)
+        }
+    }
+
+    /// The pill where icons are close to the camera. The pointer on it brings
+    /// Stop; a click opens the bar, which has Stop too.
+    private func narrowPill(_ notch: CGSize) -> some View {
+        Button { setCompact(false) } label: {
+            line(notch, store.voice == .notHeard ? Theme.amber : Theme.color(store.phase), moving: store.phase != .paused)
+        }
+        .buttonStyle(.plain)
+        .help(L(store.voice == .notHeard ? "Didn't catch that" : store.status) + "\n" + L("Show the whole bar (Option+Space)"))
+        .accessibilityLabel(L("Show the whole bar"))
+        .accessibilityAction(named: Text(L("Stop")), stop)
+        .hangs(radius: 11)
+        .padding(.horizontal, 12).padding(.bottom, 12)
+    }
+
+    /// The pill round the camera: the mark on its left, Stop on its right,
+    /// nothing under it. The steps come under the pointer.
+    private func hangingPill(_ notch: CGSize) -> some View {
+        HStack(spacing: 8) {
+            Button { setCompact(false) } label: {
+                HStack(spacing: 8) {
+                    BarMark(phase: store.phase, voice: store.voice, ok: true, scale: 0.85)
+                    Spacer(minLength: 0)
+                }
+                .frame(maxHeight: .infinity)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(L(store.voice == .notHeard ? "Didn't catch that" : store.status) + "\n" + L("Show the whole bar (Option+Space)"))
+            .accessibilityLabel(L("Show the whole bar"))
+            stopButton(size: 20)
+        }
+        .padding(.horizontal, 10)
+        .frame(width: notch.width + 2 * NotchPlace.pillSide, height: notch.height)
+        .hangs(radius: 11)
+        .padding(.horizontal, 12).padding(.bottom, 12)
     }
 
     private var miniPill: some View {
@@ -210,34 +329,26 @@ struct CommandBarView: View {
     }
 
     private var full: some View {
-        VStack(spacing: 8) {
-            if let note = store.notice, !store.phase.working {
-                HStack(spacing: 8) {
-                    Image(systemName: "info.circle.fill").foregroundStyle(Theme.amber)
-                    Text(note).font(.system(size: 12)).foregroundStyle(.white).lineLimit(3)
-                    Spacer(minLength: 0)
-                    Button { store.notice = nil } label: { Image(systemName: "xmark").font(.system(size: 9, weight: .bold)) }
-                        .buttonStyle(.plain).foregroundStyle(Theme.dim).accessibilityLabel(L("Dismiss note"))
+        Group {
+            if let notch = store.notch {
+                VStack(spacing: 2) { downwards }
+                    .environment(\.inHangingBar, true)
+                    .padding(.top, notch.height).padding([.horizontal, .bottom], 4)
+                    .frame(minWidth: notch.width + 2 * NotchPlace.restSide)
+                    .hangs(radius: 16)
+                    // The widest pieces keep the black on both sides of them.
+                    .frame(width: Self.atCamera(store, Self.widest) + 16)
+            } else {
+                VStack(spacing: 8) {
+                    noticePiece
+                    cardPiece
+                    saidPiece
+                    if Self.showsBar(store) { pill }
                 }
-                .padding(.horizontal, 14).padding(.vertical, 9)
-                .barGlass(radius: 14, edge: Theme.amber.opacity(0.5))
+                .frame(width: Self.widest)
             }
-            if let hold = store.hold {
-                HoldCard(text: L(hold), about: store.holdAbout, request: store.heardText.isEmpty ? store.task : store.heardText, needsYou: store.holdKind == "needs_you", pay: store.holdPay, countdown: HoldCard.seconds(store.holdKind), answer: answer)
-            } else if let r = store.receipt, Self.showsReceipt(store) {
-                ReceiptCard(receipt: r, heard: store.correcting ? "" : store.heardText, undo: undo, details: details, saveRecipe: saveRecipe, correct: store.canCorrect && !store.correcting ? correct : nil, width: Self.cardWidth(store), ask: Self.showsBar(store) ? nil : wake, dismiss: { store.showReceipt = false })
-            }
-            if store.correcting {
-                HeardEditor(heard: store.heardText, adds: store.heardAdds && store.phase.working, relayout: relayout, finish: corrected)
-            } else if let words = store.undoAsk {
-                UndoLine(text: words, width: Self.width(store), undo: undoHeard)
-            } else if showsHeard {
-                HeardLine(text: store.heardText, command: store.heardCommand, leftBehind: store.leftBehind, width: Self.width(store), correct: store.canCorrect ? correct : nil)
-            }
-            if Self.showsBar(store) { pill }
         }
-        .frame(width: Self.widest)
-        .padding(Self.margin)
+        .padding(edges, Self.margin)
         .onAppear { focused = true }
         // The bar under a card comes and goes with the words in it.
         .onChange(of: Self.showsBar(store)) { _, _ in DispatchQueue.main.async { relayout() } }
@@ -256,12 +367,56 @@ struct CommandBarView: View {
         }
     }
 
+    /// Under the camera the bar stands still and the rest opens under it.
+    @ViewBuilder private var downwards: some View {
+        if Self.showsBar(store) { pill }
+        saidPiece
+        cardPiece
+        noticePiece
+    }
+
+    @ViewBuilder private var noticePiece: some View {
+        if let note = store.notice, Self.showsNotice(store) {
+            HStack(spacing: 8) {
+                Image(systemName: "info.circle.fill").foregroundStyle(Theme.amber)
+                Text(note).font(.system(size: 12)).foregroundStyle(.white).lineLimit(3)
+                Spacer(minLength: 0)
+                Button { store.notice = nil } label: { Image(systemName: "xmark").font(.system(size: 9, weight: .bold)) }
+                    .buttonStyle(.plain).foregroundStyle(Theme.dim).accessibilityLabel(L("Dismiss note"))
+            }
+            .padding(.horizontal, 14).padding(.vertical, 9)
+            .frame(width: store.notch == nil ? nil : Self.width(store))
+            .barGlass(radius: 14, edge: Theme.amber.opacity(0.5))
+        }
+    }
+
+    @ViewBuilder private var cardPiece: some View {
+        if let hold = store.hold {
+            HoldCard(width: store.notch == nil ? nil : Self.atCamera(store, Self.widest), text: L(hold), about: store.holdAbout, request: store.heardText.isEmpty ? store.task : store.heardText, needsYou: store.holdKind == "needs_you", pay: store.holdPay, countdown: HoldCard.seconds(store.holdKind), answer: answer)
+        } else if let r = store.receipt, Self.showsReceipt(store) {
+            ReceiptCard(receipt: r, heard: store.correcting ? "" : store.heardText, undo: undo, details: details, saveRecipe: saveRecipe, correct: store.canCorrect && !store.correcting ? correct : nil, width: Self.cardWidth(store), ask: Self.showsBar(store) ? nil : wake, dismiss: { store.showReceipt = false })
+        }
+    }
+
+    @ViewBuilder private var saidPiece: some View {
+        if store.correcting {
+            HeardEditor(heard: store.heardText, adds: store.heardAdds && store.phase.working, relayout: relayout, finish: corrected)
+                .frame(width: store.notch == nil ? nil : Self.width(store))
+        } else if let words = store.undoAsk {
+            UndoLine(text: words, width: Self.width(store), undo: undoHeard)
+        } else if Self.showsHeard(store) {
+            HeardLine(text: store.heardText, command: store.heardCommand, leftBehind: store.leftBehind, width: Self.width(store), correct: store.canCorrect ? correct : nil)
+        }
+    }
+
     /// What was heard stays over the bar while the task runs. The receipt
     /// carries it afterwards.
-    private var showsHeard: Bool {
-        guard !store.heardText.isEmpty, !hearing, store.hold == nil else { return false }
-        return store.phase.working || (store.phase == .done && !(store.showReceipt && store.receipt != nil))
+    private static func showsHeard(_ s: Store) -> Bool {
+        guard !s.heardText.isEmpty, !hearing(s), s.hold == nil else { return false }
+        return s.phase.working || (s.phase == .done && !(s.showReceipt && s.receipt != nil))
     }
+
+    private static func showsNotice(_ s: Store) -> Bool { s.notice != nil && !s.phase.working }
 
     private func cycleMode() {
         let all = Store.Mode.allCases
@@ -306,9 +461,10 @@ struct CommandBarView: View {
             }
         }
         .padding(.leading, 11).padding(.trailing, 9)
-        .frame(width: Self.width(store), height: Self.height)
+        .frame(width: Self.width(store), height: store.notch == nil ? Self.height : 32)
         .barGlass(radius: Self.height / 2, edge: edge)
-        .overlay { if hearing && store.voice != .recognising { VoiceEdge().transition(.opacity) } }
+        // Under the camera it would touch the camera; the mark and the wave say it.
+        .overlay { if hearing && store.voice != .recognising && store.notch == nil { VoiceEdge().transition(.opacity) } }
         .animation(.easeOut(duration: 0.16), value: store.voice)
         .animation(.easeOut(duration: 0.16), value: store.phase)
         .animation(.easeOut(duration: 0.16), value: Self.width(store))
@@ -394,6 +550,13 @@ struct CommandBarView: View {
         stopButton(size: 26)
     }
 
+    /// Only for a question that waits for words, or when the shortcut asked
+    /// for the box: it takes the keyboard with it, and the user may be typing
+    /// somewhere else.
+    private func takeAnswer() {
+        if store.hold != nil && (store.holdKind == "needs_you" || store.asking) { focused = true }
+    }
+
     @ViewBuilder private var controlRow: some View {
         VStack(alignment: .leading, spacing: 0) {
             Text(L(store.status)).font(.system(size: 12, weight: .medium)).foregroundStyle(.white).lineLimit(1)
@@ -401,15 +564,16 @@ struct CommandBarView: View {
                 .animation(.easeOut(duration: 0.15), value: store.status)
             // Words typed here reach the model with the next look;
             // stop, pause, resume, go and cancel act at once.
-            TextField("", text: $store.draft, prompt: hint(store.heardText.isEmpty && store.hold == nil ? store.task : L("Add to the task")))
+            TextField("", text: $store.draft, prompt: hint(store.heardText.isEmpty && store.hold == nil && store.notch == nil ? store.task : L("Add to the task")))
                 .textFieldStyle(.plain)
                 .font(.system(size: 11))
                 .foregroundStyle(.white.opacity(0.85))
                 .onSubmit(send)
                 .focused($focused)
-                .onChange(of: store.hold) { _, h in if h != nil { focused = true } }
+                .onChange(of: store.hold) { _, h in if h != nil { takeAnswer() } }
+                .onChange(of: store.asking) { _, on in if on { takeAnswer() } }
                 // The short bar has no box: a question brings a new one.
-                .onAppear { if store.hold != nil { focused = true } }
+                .onAppear { takeAnswer() }
                 .accessibilityLabel(L("Add to the task"))
         }
         Spacer(minLength: 4)
@@ -422,7 +586,7 @@ struct CommandBarView: View {
             // A question is up: there is nothing to pause, and the bar stays.
             if store.hold == nil {
                 BarButton(icon: store.phase == .paused ? "play.fill" : "pause.fill", label: L(store.phase == .paused ? "Resume" : "Pause"), action: pauseOrResume)
-                BarButton(icon: "arrow.down.right.and.arrow.up.left", label: L("Shrink to a small pill in the corner"), action: { setCompact(true) })
+                BarButton(icon: "arrow.down.right.and.arrow.up.left", label: L(store.notch == nil ? "Shrink to a small pill in the corner" : "Shrink to a small pill"), action: { setCompact(true) })
             }
         }
         stopButton(size: 26)
@@ -446,7 +610,7 @@ struct CommandBarView: View {
         }
         TextField("", text: $store.draft)
             .textFieldStyle(.plain)
-            .font(.system(size: 14))
+            .font(.system(size: store.notch == nil ? 14 : 13))
             .foregroundStyle(.white)
             .focused($focused)
             .onAppear { if store.asking { focused = true } }
@@ -461,7 +625,7 @@ struct CommandBarView: View {
             // the field, AppKit draws the prompt in its dark grey.
             .background(alignment: .leading) {
                 if store.draft.isEmpty {
-                    Text(askHint).font(.system(size: 14)).foregroundStyle(.white.opacity(0.6)).lineLimit(1)
+                    Text(askHint).font(.system(size: store.notch == nil ? 14 : 13)).foregroundStyle(.white.opacity(0.6)).lineLimit(1)
                         .allowsHitTesting(false).accessibilityHidden(true)
                 }
             }
@@ -535,6 +699,7 @@ struct HeardLine: View {
     /// Nil when there is nothing left to correct.
     var correct: (() -> Void)?
     @State private var hover = false
+    @Environment(\.inHangingBar) private var hanging
 
     var body: some View {
         Button { correct?() } label: {
@@ -554,6 +719,8 @@ struct HeardLine: View {
             }
             .font(.system(size: 12))
             .padding(.horizontal, 12).padding(.vertical, 5)
+            // Under the camera it wraps: the row over it is just as wide.
+            .frame(width: hanging ? width : nil, alignment: .leading)
             .frame(minWidth: width, alignment: .leading)
             .barGlass(radius: 13)
             .contentShape(Rectangle())
@@ -629,6 +796,7 @@ struct HeardEditor: View {
     var finish: (String?) -> Void
     @State private var text: String
     @FocusState private var focused: Bool
+    @Environment(\.inHangingBar) private var hanging
 
     init(heard: String, adds: Bool = false, relayout: @escaping () -> Void = {}, finish: @escaping (String?) -> Void) {
         self.heard = heard
@@ -645,7 +813,7 @@ struct HeardEditor: View {
             HStack(alignment: .center, spacing: 8) {
                 Image(systemName: "pencil").font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.teal)
                 TextField("", text: $text, axis: .vertical)
-                    .textFieldStyle(.plain).font(.system(size: 14)).foregroundStyle(.white)
+                    .textFieldStyle(.plain).font(.system(size: hanging ? 13 : 14)).foregroundStyle(.white)
                     .lineLimit(1...4)
                     .focused($focused)
                     .onSubmit { if !empty { finish(text) } }
@@ -720,6 +888,8 @@ struct Pay: Equatable {
 /// Waits on the user: a confirmation (Go or Cancel), or a hand-over for
 /// something only they can do, such as a sign-in (Continue or Stop).
 struct HoldCard: View {
+    /// Nil: as wide as there is room.
+    var width: CGFloat?
     var text: String
     /// The names of what it would change.
     var about = ""
@@ -737,6 +907,8 @@ struct HoldCard: View {
     static func seconds(_ kind: String, _ d: UserDefaults = .standard) -> Int { kind == "confirm" ? max(0, d.object(forKey: "holdCountdown") as? Int ?? -1) : 0 }
     @State private var left = 0
     @State private var timer: Timer?
+    /// Under the camera the box is over the card.
+    @Environment(\.inHangingBar) private var hanging
     var body: some View {
         HStack(spacing: 12) {
             Image(systemName: needsYou ? "person.fill.questionmark" : "hand.raised.fill").foregroundStyle(Theme.amber)
@@ -752,13 +924,14 @@ struct HoldCard: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 if !request.isEmpty {
-                    Text("“\(request)”").font(.system(size: 12)).foregroundStyle(.white.opacity(0.85)).lineLimit(2)
+                    Text("“\(request)”").font(.system(size: 12)).foregroundStyle(.white.opacity(0.85)).lineLimit(hanging ? 1 : 2)
                         .accessibilityLabel(L("You asked") + ": " + request)
                 }
-                Text(needsYou ? L("Answer in the box below, or do it yourself on screen, then press Continue.")
+                // That it waits is said by the buttons; a clock that runs is not.
+                if !hanging || needsYou || left > 0 { Text(needsYou ? L(hanging ? "Answer in the box above, or do it yourself on screen, then press Continue." : "Answer in the box below, or do it yourself on screen, then press Continue.")
                               : left > 0 ? String(format: L("Going ahead in %d s. Press Cancel to stop it."), left)
                               : L("Oxidive waits for you. It never goes ahead on its own."))
-                    .font(.system(size: 11)).foregroundStyle(.white.opacity(0.6))
+                    .font(.system(size: 11)).foregroundStyle(.white.opacity(0.6)) }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             HStack(spacing: 8) {
@@ -778,7 +951,8 @@ struct HoldCard: View {
             }
             .fixedSize()
         }
-        .padding(14)
+        .padding(.horizontal, hanging ? 12 : 14).padding(.vertical, hanging ? 8 : 14)
+        .frame(width: width)
         .barGlass(radius: 16, edge: Theme.amber)
         .onAppear { startCountdown() }
         .onChange(of: text) { _, _ in startCountdown() }
@@ -818,6 +992,7 @@ struct ReceiptCard: View {
     /// Bring the bar back under the result. Nil while it is there.
     var ask: (() -> Void)?
     var dismiss: () -> Void
+    @Environment(\.inHangingBar) private var hanging
     var body: some View {
         HStack(spacing: 10) {
             Image(systemName: receipt.outcome == "done" ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
@@ -831,7 +1006,7 @@ struct ReceiptCard: View {
                 if !heard.isEmpty {
                     Button { correct?() } label: {
                         HStack(spacing: 5) {
-                            Text("“\(heard)”").foregroundStyle(.white.opacity(0.75)).lineLimit(2).multilineTextAlignment(.leading)
+                            Text("“\(heard)”").foregroundStyle(.white.opacity(0.75)).lineLimit(hanging ? 1 : 2).multilineTextAlignment(.leading)
                             if correct != nil { Image(systemName: "pencil").fontWeight(.semibold).foregroundStyle(.white.opacity(0.6)) }
                         }
                         .font(.system(size: 11)).contentShape(Rectangle())

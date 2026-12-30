@@ -1,0 +1,15 @@
+<!doctype html>
+<meta charset="utf-8"><title>Sign up</title>
+<h1>Sign up</h1>
+<p><label><input type="checkbox" id="human1"> I'm not a robot</label></p>
+<p><input type="checkbox" id="human2" title="plain box"> <span>I am not a robot</span></p>
+<p><span role="checkbox" tabindex="0" id="human3" aria-label="Tôi không phải là người máy">&#9744;</span></p>
+<p><button id="human4" type="button">Verify you are human</button></p>
+<p><label>Enter the captcha <input id="human5"></label></p>
+<p><label><input type="checkbox" id="terms"> I agree to the terms</label></p>
+<p><input type="checkbox" id="news"> <label for="news">Send me news</label></p>
+<p><a href="#about" id="link">I'm not a robot: about this check</a></p>
+<script>
+window.touched = [];
+for (const e of ['click', 'input']) addEventListener(e, v => { const el = v.target.closest('[id]') || (v.target.closest('label') || {}).control; if (el && !touched.includes(el.id)) touched.push(el.id); });
+</script>

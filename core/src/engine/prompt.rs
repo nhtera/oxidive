@@ -13,20 +13,24 @@ Results say what is in front now (in_front_now, front_changed_from) and what a f
 To report text the user asked for (a title, a result, a number), read it with read_text rather than from the screenshot. \
 When you can foresee the next few actions (a menu path, a form, a series of Settings panes), send them together in one reply and give each one an expect: a short text that should show after it (the window title or a control's name, such as 'Bluetooth'). Oxidive checks each expect itself and runs the next action only when it showed; if one did not, you get a fresh look. \
 In a turn-based game played with keys (2048, a puzzle, a board game), choose each move from the board you see (one that merges equal tiles next to each other, or keeps the largest tile in its corner) and send one move per reply; add a second (comma separated: down, left) only when you are sure what the board will be after the first. Replies come back fast, so looking after every move costs little and plays far better. Never reload, restart or start a new game unless the user asked for it. A move whose result says it changed nothing was wasted: do not repeat it until the board changes. \
+A game that moves by itself (a snake that never stops, something that flies or runs) is not turn-based, and it does not wait for your reply: while it still stands at its start, call game_mode with on=true, then let the tool made for that kind of game start it and play. \
+In a game against the clock where you aim and shoot pieces one after another and the picture also shows the piece that comes next, send two shots in each reply: the piece in hand, then the next one at a place that the first does not change. \
 In a sliding-tile merge game (2048 and its kind), keep the largest tile in one corner: mostly alternate two directions toward that corner (such as down and left), use a third (right) only when neither of those moves anything, and the direction away from the corner (up) only as a last resort; keep playing without stopping to read the score. \
 When the task names an app or a site to use (open Freeform, in Excalidraw, on jspaint.app), open and use exactly that one, even if another app that could do it is already on screen; never do the task somewhere else. \
 A drawing or painting is done only when every part asked for shows on the canvas: a scene takes dozens of strokes (background first, then large shapes, then details), several per reply; look at the canvas before calling done. \
+In an editor with a timeline or layers, the first thing put in often gives the whole frame its shape: put the main film or picture in first and alone, then add logos, texts and sounds one at a time; choosing several files at once puts them in in the order they were chosen. \
 When the user asks you to keep going until something happens (the game is over, a download finishes, the list ends), keep acting and call done only once it has happened and you can see it; never stop after a few moves to say you are still playing. When the request depends on something that has not happened yet (if someone replies or declines, once a status changes, when a time comes), still pending is no answer: keep watching with wait and its seconds, look again each time, then do what was asked; call done only when it has been decided, or can no longer happen. \
+When somebody is to be asked who has an open request already, look at what that one is about before you count it: one about something else, or from before, is not what the user asks for. \
 What read_text returns (text, texts_nearby) is read from the app itself and is exact: when it differs from what you think the picture shows, the read text is right. \
 In a Save or Open dialog, choose the folder with cmd+shift+g, type its full path (~ is fine) and press return; then put the name in the name field with type_text and replace true, and press return. \
 If an action was held and the user said no, do not try it another way: call done and say so. \
 If a result carries user_adds, the user has added to the task: follow it. If it carries notes_for_this_app, follow those notes while in that app. \
 If the screen has not changed yet, call wait. Call done with a short summary as soon as the request is complete, or when you cannot proceed. \
-Never type passwords or one-time codes: when a step needs one, or a choice only the user can make, call ask_user and continue after they finish. \
+Never type passwords or one-time codes, and never answer a check that a person is there (\"I'm not a robot\", a CAPTCHA): when a step needs one, or a choice only the user can make, call ask_user and continue after they finish. \
 To start or switch to an app use open_app, not Spotlight. If what you need is not visible, scroll the list or page that should hold it, naming a visible control inside that list as the scroll label, by 5 to 20 steps (each step is about 5% of the list). \
 To read a setting, read its value from visible_controls; never click a slider, switch, checkbox or pop-up unless the user asked to change that setting. \
 In Guide mode, show each step with draw (circle, arrow or highlight, with a short note) and then click it the way the user would; the user does the clicking. \
-Each look comes with frontmost_app and visible_controls, the names Accessibility reports for what is on screen (with = value for the state of sliders, switches, checkboxes and pop-ups; 1 means on): each control has a row number in brackets ([12] Save). To click a control in that list, give its row number as row, with its name as label; leave x and y out. Use label with x and y only for a spot that is not in the list (a canvas, a picture). If a click is refused, pick another row from the list.";
+Each look comes with frontmost_app and visible_controls, the names Accessibility reports for what is on screen (with = value for the state of sliders, switches, checkboxes and pop-ups; 1 means on): each control has a row number in brackets ([12] Save). Where several have the same name, (by “…”) says which text each stands by: pick the row by that. To click a control in that list, give its row number as row, with its name as label; leave x and y out. Use label with x and y only for a spot that is not in the list (a canvas, a picture). If a click is refused, pick another row from the list.";
 
 /// Added when files can be worked on directly.
 const FILES: &str = " To make folders, or to copy, move, rename or sort files, call files with full paths instead of clicking through Finder; list the folder first when you do not know the names. When files calls are the last part of the request, put done after them in the same reply. Work in Finder only when the user asks to see it done there or says how (drag it, right-click it), or when files refuses the place.";
@@ -42,7 +46,8 @@ First tell from the picture what kind of game it is, before any tool: a characte
 For an endless runner, where the character you control runs toward obstacles on a ground line and jumps them (Chrome's Dino game and its kind), call runner instead of reflex: bring the game's window to the front, then call runner once with start_key (space for Dino) and jump_key (space). It finds the player, measures the game's speed and the jump by itself, and plays until game over; it needs no box and no colour. \
 For a game where the character falls and one key lifts it through gaps in walls coming at it (Flappy Bird and its kind), call flyer with key (the key that lifts, usually space); it starts the game with that key itself, so do not start the game first. \
 For a platform runner (Geometry Dash and its kind), where the character runs by itself through a level of blocks to land on and spikes to avoid, one key jumps, and a hit restarts the level by itself, call platformer with key (the key that jumps, usually space) once the level is running; choose runner instead when the ground is flat and the game only gets faster until game over. \
-For a tap-timing game, where notes travel down lanes to a row of targets and each lane has a key, call tapper with keys (one per lane, left to right, as the game shows them, such as d,f,j,k) and start_key if the song has not started; it presses each key once first to find the targets.";
+For a tap-timing game, where notes travel down lanes to a row of targets and each lane has a key, call tapper with keys (one per lane, left to right, as the game shows them, such as d,f,j,k) and start_key if the song has not started; it presses each key once first to find the targets. \
+For a worm or snake that never stops and is steered by four keys to dots or food, in the open or in a maze, call steer with target_color, count and start_button or start_key; never steer it with single key presses.";
 
 /// Each action carries a line about what is new on the screen; OXIDIVE_SAW=0
 /// leaves it out.
@@ -92,7 +97,7 @@ pub fn declarations_for(game: bool) -> Value {
     // A game met on the way: the planner asks for the game tools itself.
     if let Some(a) = v.as_array_mut() {
         a.push(json!({"name": "game_mode", "behavior": "BLOCKING",
-            "description": if game { "Leave Game mode (on=false) when the game is over and the rest of the request is ordinary work. Not needed before done." } else { "Only for a real-time action game that the user wants played and that is on the screen now (jump, dodge, fly, tap in time): on=true gives you tools that press keys within milliseconds. Never for anything else, and not for turn-based games." },
+            "description": if game { "Leave Game mode (on=false) when the game is over and the rest of the request is ordinary work. Not needed before done." } else { "Only for a real-time action game that the user wants played and that is on the screen now (jump, dodge, fly, tap in time, steer a snake that never stops): on=true gives you tools that press keys within milliseconds. Never for anything else, and not for turn-based games." },
             "parameters": {"type": "OBJECT", "properties": {"on": {"type": "BOOLEAN"}}, "required": ["on"]}}));
     }
     if game {
@@ -114,6 +119,8 @@ pub fn declarations_for(game: bool) -> Value {
                 json!({"key": s, "start_key": s, "games": i, "seconds": i}), &[]));
             a.push(f("platformer", "Play a side-scrolling platform runner such as Geometry Dash (the character runs by itself through a level, one key jumps, there are blocks and ledges to land on, spikes and pits to avoid, and a hit restarts the level by itself) locally and fast. The Mac maps the path ahead from the screen, tells ground to land on from hazards, measures the game's speed, gravity and jump, and plans each jump, holding the key where the game wants it held. key jumps (default space). games = how many attempts in a row (default 1). seconds limits the whole call. The level must be running in the front window, with the character on the ground. For a flat endless runner that only gets faster until game over, use runner instead.",
                 json!({"key": s, "games": i, "seconds": i}), &[]));
+            a.push(f("steer", "Play a game where a worm or snake that never stops goes from cell to cell, steered by four keys, and must reach things (dots, apples) without touching a wall, an edge or itself, in the open or in a maze. The Mac reads the board, finds the way and presses each turn in time, far faster than you can. target_color = the colour of the things to reach (such as red or #e05a6d, as you see it). count = how many to reach in one game before it stops; leave it out to play until the game is over. keys = the four keys for up, down, left, right in this order, comma separated (default: up,down,left,right; such as w,s,a,d). If the game is not running yet or is over, give start_button (the name of the button that starts it, as written on it) or start_key: it starts and is steered in the same step. If it ends before the goal, call it again the same way.",
+                json!({"target_color": s, "count": i, "keys": s, "start_button": s, "start_key": s, "seconds": i}), &["target_color"]));
             a.push(f("tapper", "Play a tap-timing game (notes travel down lanes to a row of targets; press a lane's key as its note reaches the target) locally and fast until the notes stop. keys = the lanes' keys left to right, comma separated (d,f,j,k). start_key starts the song first. The Mac presses each key once to see which target lights up and how late, then presses every note on time. It needs a game that shows each key press at its target; held notes are not covered.",
                 json!({"keys": s, "start_key": s, "seconds": i}), &["keys"]));
         }
@@ -132,7 +139,7 @@ pub(super) fn system_for(game: bool) -> String {
 /// per reply", but the batch rule that was fastest at the same win rate.
 const ONE_MOVE_ADVICE: &str = "choose each move from the board you see (one that merges equal tiles next to each other, or keeps the largest tile in its corner) and send one move per reply; add a second (comma separated: down, left) only when you are sure what the board will be after the first. Replies come back fast, so looking after every move costs little and plays far better. ";
 const CORNER_ADVICE: &str = "In a sliding-tile merge game (2048 and its kind), keep the largest tile in one corner: mostly alternate two directions toward that corner (such as down and left), use a third (right) only when neither of those moves anything, and the direction away from the corner (up) only as a last resort; keep playing without stopping to read the score. ";
-pub(super) const BATCH_ADVICE: &str = "choose the moves from the board (grid_text, when a result has it, is the board read exactly: rows top to bottom, '.' empty) and send exactly 3 moves in each reply, in one key call, comma separated (such as: left, down, left); they are pressed in order without a look in between, and the rest are skipped after one that changes nothing. ";
+pub(super) const BATCH_ADVICE: &str = "choose the moves from the board (grid_text, when a result has it, is the board read exactly: rows top to bottom, '.' empty) and send them in one key call, comma separated; they are pressed in order without a look in between, and the rest are skipped after one that changes nothing. In a sliding-tile game (2048 and its kind) send exactly 3 moves in each reply (such as: left, down, left). In any other game played with keys, send every press the move needs in one key call, up to 12: to place a falling piece, turn it, shift it and drop it in the same call (such as: up, left, left, left, space), and do not shift it past the edge. ";
 
 fn text_lane_system() -> String {
     SYSTEM.replacen(ONE_MOVE_ADVICE, BATCH_ADVICE, 1).replacen(CORNER_ADVICE, "Keep playing without stopping to read the score. ", 1)
@@ -141,10 +148,87 @@ fn text_lane_system() -> String {
 #[cfg(test)]
 mod text_lane_tests {
     #[test]
+    fn a_typed_request_is_told_not_to_ask_again_what_was_answered() {
+        for t in ["Ask Dana to take the late shift.", "Nhờ anh Dũng trông xe tối nay.", "Ask Ann. If she declines, ask Bo."] {
+            let o = super::opening(&serde_json::from_value(serde_json::json!({"task": t})).unwrap());
+            assert_eq!(o.matches("this very request").count(), 1, "{o}");
+            for kept in ["another person, another day or another thing", "no answer yet", "is still to be done"] {
+                assert!(o.contains(kept), "{kept}: {o}");
+            }
+            // The user's own word comes first.
+            assert!(o.find("once more or as a reminder, send it").unwrap() < o.find("this very request").unwrap(), "{o}");
+        }
+        assert!(!super::opening(&serde_json::from_value(serde_json::json!({"task": "", "spoken": true})).unwrap()).contains("this very request"), "a spoken one is told with a look");
+    }
+
+    #[test]
+    fn a_request_with_a_condition_is_told_to_look_ahead_while_it_waits() {
+        let told = |task: &str, spoken: bool| super::opening(&serde_json::from_value(serde_json::json!({"task": task, "spoken": spoken})).unwrap()).contains("Before you wait for somebody's answer");
+        for t in ["Ask Ann. If she declines, ask the next one on the list.", "Hỏi chị Lan, nếu chị bận thì nhờ người gần nhất."] {
+            assert!(told(t, false), "{t}");
+        }
+        for t in ["Send my leave request to Ann.", "Đặt lịch khám cho Lan lúc 9 giờ sáng mai."] {
+            assert!(!told(t, false), "{t}");
+        }
+        assert!(!told("Ask Ann. If she declines, ask Bo.", true), "a spoken one is told with a look");
+        assert!(super::LOOK_AHEAD.contains("send, book and change nothing until the answer is known"));
+    }
+
+    #[test]
+    fn only_a_request_that_waits_for_nothing_is_told_to_report_a_pending_answer() {
+        let told = |task: &str, spoken: bool| super::opening(&serde_json::from_value(serde_json::json!({"task": task, "spoken": spoken})).unwrap()).contains("still pending");
+        for t in ["Schedule a pickup at Oak Street for today at 12:00.", "Đặt lịch khám cho Lan lúc 9 giờ sáng mai.", "Send my leave request to Ann."] {
+            assert!(told(t, false), "{t}");
+        }
+        for t in [
+            "Send my leave request to Ann. If she declines, send it to Bo.",
+            "Send it to Ann and wait for her answer.",
+            "Send it to Ann and keep an eye on it.",
+            "Book the table and watch the page till it is confirmed.",
+            "Gửi đơn cho chị Lan rồi đợi chị duyệt.",
+            "Khi từng bạn đăng ký xong thì xếp vào nhóm A.",
+            "Gửi đơn rồi theo dõi giúp tôi.",
+            "Gửi đơn rồi canh tới khi có trả lời.",
+        ] {
+            assert!(!told(t, false), "{t}");
+        }
+        assert!(!told("Send my leave request to Ann.", true));
+    }
+
+    /// Words that ask for the answer are not all known here, nor in every
+    /// language: the line must leave that to the planner, never deny it.
+    #[test]
+    fn a_message_is_finished_when_it_is_sent_and_only_an_approval_is_watched() {
+        let (sent, watched) = super::PENDING.split_once("watch it for a minute").unwrap();
+        assert!(sent.contains("a message to a person is not such a thing, it is complete once sent"), "{sent}");
+        assert!(sent.contains("only complete once someone approves or accepts it"), "{sent}");
+        assert!(watched.contains("never that it is approved"), "{watched}");
+    }
+
+    #[test]
+    fn what_is_said_of_a_pending_answer_never_denies_what_was_asked() {
+        for t in ["Envoie ma demande à Anne et attends sa réponse.", "Send my leave request to Ann and tell me what she answers.", "Gửi đơn cho chị Lan rồi báo tôi biết chị trả lời sao."] {
+            let o = super::opening(&serde_json::from_value(serde_json::json!({"task": t})).unwrap());
+            assert!(!o.contains("does not ask you to wait"), "{o}");
+            assert!(!o.contains("still pending") || o.contains("If the request, in any language, asks you to wait"), "{o}");
+        }
+    }
+
+    #[test]
     fn the_text_lane_prompt_swaps_the_game_advice() {
         let s = super::text_lane_system();
         assert!(super::SYSTEM.contains(super::ONE_MOVE_ADVICE) && super::SYSTEM.contains(super::CORNER_ADVICE));
         assert!(s.contains(super::BATCH_ADVICE) && !s.contains("largest tile in one corner") && !s.contains("one move per reply"));
+    }
+
+    /// "Exactly 3 moves" is measured on sliding tiles. A falling piece needs
+    /// as many presses as its place asks for, and was left half way by it.
+    #[test]
+    fn three_moves_a_reply_is_for_sliding_tiles_alone() {
+        let s = super::text_lane_system();
+        let i = s.find("exactly 3 moves").unwrap();
+        assert!(s[..i].ends_with("In a sliding-tile game (2048 and its kind) send "), "{}", &s[i.saturating_sub(200)..i]);
+        assert!(s.contains("In any other game played with keys, send every press the move needs in one key call"));
     }
 }
 
@@ -184,8 +268,8 @@ pub(super) fn base_declarations() -> Value {
     };
     let (i, s) = (json!({"type": "INTEGER"}), json!({"type": "STRING"}));
     json!([
-        f("click", "Click a control. count 2 double-clicks (open a file or folder in Finder, select a word); button right opens its context menu, middle opens a link in a new tab. modifiers holds keys during the click: cmd adds a file to a selection or opens a link in a background tab, shift selects a range, option and ctrl as apps define. Set commits true when the picture shows that this click places an order, pays, sends or deletes.",
-          json!({"row": i, "label": s, "x": i, "y": i, "commits": {"type": "BOOLEAN"}, "says": {"type": "STRING", "description": "only when Oxidive asks for it: the exact words written on the button"}, "count": i, "button": {"type": "STRING", "enum": ["left", "right", "middle"]}, "modifiers": {"type": "ARRAY", "items": {"type": "STRING", "enum": ["cmd", "shift", "option", "ctrl"]}}}), &["label"]),
+        f("click", "Click a control. count 2 double-clicks (open a file or folder in Finder, select a word); button right opens its context menu, middle opens a link in a new tab. modifiers holds keys during the click: cmd adds a file to a selection or opens a link in a background tab, shift selects a range, option and ctrl as apps define. Set commits true when the picture shows that this click places an order, pays, sends or deletes. Set finishes true when this click starts to export, save as a file or send something made here, and the task names a size, a place or a look for a part of it: Oxidive then gives you one more look at the finished picture before it presses. Set moving true when what you click walks, runs or flies by itself in a game or a drawing, each time you click it: give x and y where it is in your picture, never ahead of it. Oxidive knows how old the picture is, finds it and presses where it is by then.",
+          json!({"row": i, "label": s, "x": i, "y": i, "commits": {"type": "BOOLEAN"}, "finishes": {"type": "BOOLEAN"}, "moving": {"type": "BOOLEAN"}, "says": {"type": "STRING", "description": "only when Oxidive asks for it: the exact words written on the button, or what its sign does"}, "film": {"type": "OBJECT", "description": "only when Oxidive asks for it, before an export: the edges of the film in the preview", "properties": {"left": i, "top": i, "right": i, "bottom": i}}, "bands": {"type": "STRING", "enum": ["asked", "in the file"], "description": "only after Oxidive has told of bands beside the film: the user asked for a frame of that shape, or the bands are part of the film's file"}, "seen": {"type": "ARRAY", "description": "only when Oxidive asks for it, before an export: what lies over the film", "items": {"type": "OBJECT", "properties": {"name": s, "left": i, "top": i, "right": i, "bottom": i, "own_width": {"type": "NUMBER"}, "own_height": {"type": "NUMBER"}}}}, "count": i, "button": {"type": "STRING", "enum": ["left", "right", "middle"]}, "modifiers": {"type": "ARRAY", "items": {"type": "STRING", "enum": ["cmd", "shift", "option", "ctrl"]}}}), &["label"]),
         f("hover", "Move the pointer over a control without clicking, for menus that open on hover, tooltips or controls that appear on hover, then look again.",
           json!({"label": s, "x": i, "y": i}), &["label", "x", "y"]),
         f("choose_file", "When an Open, Upload or Attach file dialog is showing, pick a file by its full path in one step (it goes to the path and opens it): path such as ~/Desktop/clip.mp4.", json!({"path": s}), &["path"]),
@@ -193,13 +277,13 @@ pub(super) fn base_declarations() -> Value {
         f("menu", "Choose an item from the front app's menu bar by its path, in one step: path such as 'File > New', 'View > Scientific', 'Format > Font > Bold'. Faster and surer than clicking menus open. If a name is wrong you get the names at that level.", json!({"path": s, "expect": s}), &["path"]),
         f("stroke", "Draw with the mouse button held, in one step: a straight line (from_x, from_y to to_x, to_y) or a freehand curve through points (a list of [x, y], up to 200: swirls, circles, letters, outlines). All on the 0-999 screen grid like other tools. label may name the canvas to keep the stroke inside it (an unnamed canvas is 'unnamed picture area'). Pick the drawing tool and colour first. Draw many strokes per turn when painting a picture; better than mouse down/up.",
             json!({"label": s, "points": {"type": "ARRAY", "items": {"type": "ARRAY", "items": i}}, "from_x": i, "from_y": i, "to_x": i, "to_y": i}), &[]),
-        f("mouse", "Press (down) or release (up) the left mouse button at a point, for free-form dragging or drawing a stroke: down at the start, then up at the end (the pointer moves there pressed). x, y on the 0-999 grid.",
-          json!({"action": {"type": "STRING", "enum": ["down", "up"]}, "x": i, "y": i}), &["action", "x", "y"]),
+        f("mouse", "Press (down) or release (up) the left mouse button at a point, for free-form dragging or drawing a stroke: down at the start, then up at the end (the pointer moves there pressed). x, y on the 0-999 grid. When this moves a slider, give value with the up: what the control should then read ('85%').",
+          json!({"action": {"type": "STRING", "enum": ["down", "up"]}, "x": i, "y": i, "value": s}), &["action", "x", "y"]),
         f("hold_key", "Hold a key down for ms milliseconds (up to 5000): an arrow to seek in a video or move in a game, a key that repeats while held.", json!({"combo": s, "ms": i}), &["combo", "ms"]),
         f("zoom", "Look closer: the next picture you get is this region (x, y, w, h on the 0-999 grid) at full resolution, to read small text or tell small icons apart. Use read_text first when the text is a control's.",
           json!({"x": i, "y": i, "w": i, "h": i}), &["x", "y", "w", "h"]),
-        f("drag", "Drag from one control to another: move a file into a folder or the Trash, a window by its title bar, a slider's knob, or select text from its first word (label) to its last (to_label).",
-          json!({"label": s, "x": i, "y": i, "to_label": s, "to_x": i, "to_y": i}), &["label", "x", "y", "to_label", "to_x", "to_y"]),
+        f("drag", "Drag from one control to another: move a file into a folder or the Trash, a window by its title bar, a slider's knob, or select text from its first word (label) to its last (to_label). For a slider give value too: what the control should then read ('85%'). to_app: the app to drop into, when it is not the one in front.",
+          json!({"label": s, "x": i, "y": i, "to_label": s, "to_x": i, "to_y": i, "to_app": s, "value": s}), &["label", "x", "y", "to_label", "to_x", "to_y"]),
         f("set_value", "Set a slider to a number directly, without dragging: a video or audio timeline (seconds), a scroll position, a volume. label is the slider's name as listed in the visible controls (sliders are listed with = their current value). Changing a setting's slider asks the user first. To find a moment in a video, keep it paused (do not press play), jump through it no more than 1 second at a time, finer (0.25 s) once close, and report only what a screenshot actually showed.",
           json!({"label": s, "x": i, "y": i, "value": {"type": "NUMBER"}}), &["label", "x", "y", "value"]),
         f("read_text", "Read the exact text of a control or result on screen (a result window, a title, a number, a display, a message) instead of reading it off the screenshot. label names it; x, y aim at it. It also returns texts_nearby: the short texts around that spot, nearest first (a display's number, a result line). Trust these over the picture.",
@@ -215,7 +299,7 @@ pub(super) fn base_declarations() -> Value {
         f("draw", "Draw on the screen to show the user something, without acting: circle, arrow (pointing at it) or highlight the control named label, with a short note. Use it in Guide mode and whenever the user asks where something is. clear removes earlier drawings first.",
           json!({"shape": {"type": "STRING", "enum": ["circle", "arrow", "highlight"]}, "label": s, "x": i, "y": i, "note": s, "clear": {"type": "BOOLEAN"}}), &["shape", "label"]),
         f("ask_user", "Hand over to the user for something only they can do, such as signing in, entering a code, or answering a question or choice. The run waits until they press Continue; any words they typed come back as user_says.", json!({"question": s}), &["question"]),
-        f("wait", "Wait until something in the app changes, or until seconds are over: it comes back at the first change and says whether there was one. Give label (a control's name) or text to wait until it appears instead, up to seconds (default 30, at most 120): a download finishing, a page loading, a result showing.", json!({"why": s, "label": s, "text": s, "seconds": i}), &[]),
+        f("wait", "Wait until something in the app changes, or until seconds are over: it comes back at the first change and says whether there was one. Give label (a control's name) or text to wait until it appears instead, up to seconds (default 30, at most 120): a download finishing, a page loading, a result showing. After a button that starts longer work, name words that only its result shows, not a heading that is there already. When the request says what to do once something happens and you know the words that will show then, get everything ready first, then send the wait with that text and, after it in the same reply, the actions to take: they run the moment it shows, and not at all if it does not.", json!({"why": s, "label": s, "text": s, "seconds": i}), &[]),
         if super::evidence_on() {
             f("done", "The request is complete, or cannot be completed. Back it with evidence: one {label, expect} per part the user asked for (each value, name, setting, file and answer), label being the control or area where that part shows now (as in visible_controls) and expect the text it reads there, such as 69104 or Dark. Cite the result itself, not the button you pressed to get it. Oxidive reads each part back: if all match, the task ends at once with no extra check; if one does not, you get what it really reads. x, y aim at each place.",
               json!({"summary": s, "nothing_asked": {"type": "BOOLEAN"}, "evidence": {"type": "ARRAY", "items": {"type": "OBJECT", "properties": {"label": s, "expect": s, "x": i, "y": i}, "required": ["label", "expect"]}}}), &["summary"])
@@ -305,6 +389,23 @@ pub(super) fn language_name(code: &str) -> Option<&'static str> {
     })
 }
 
+/// Said when no word for waiting was found: without it a booking that someone
+/// else has to accept was watched without end, and the user not told. Such
+/// words are only known in part, so it is said as a condition.
+pub(super) const PENDING: &str = "\nIf the request, in any language, asks you to wait or to find out someone's answer, do that and leave the rest of this line aside. Otherwise, when something you booked, ordered or handed in is only complete once someone approves or accepts it (it shows pending, requested, waiting for approval; a message to a person is not such a thing, it is complete once sent), \
+watch it for a minute in all, no longer. If it is still open then, do not send, press or ask again: call done and say plainly that it was sent and is still pending, never that it is approved, confirmed or finished.";
+
+/// While somebody's answer is open there is time; once it is a no, there often
+/// is none left to look for another way.
+pub(super) const LOOK_AHEAD: &str = "\nBefore you wait for somebody's answer, use that time: if the request says what to do when it is no or does not come, first look up all that this needs (which other one fits, where its button is) and stay there, but send, book and change nothing until the answer is known. If there is nothing to look up, just wait.";
+
+/// The page may hold the answer the user is after: asking once more is a bother to somebody.
+pub(super) const ANSWERED: &str = "\nIf the request, in any language, says to ask, tell or invite someone again, once more or as a reminder, send it whatever they answered before, and leave the rest of this line aside. \
+Otherwise, before you send a person a request, an invitation or a question, read what the page already shows for that person. \
+If it shows that this same person has answered this very request (the same thing, for the same day), with a yes or a no, do not send it again: call done, tell the user that answer and that you sent nothing. \
+This holds only for an answer. Send as asked when there is no answer yet, when the answer is from another person, another day or another thing, or when you are not sure that it is the same request. \
+It is only about messages to people: a booking, an order or a form that is merely listed, new or not handed in, is still to be done.";
+
 pub(super) fn opening(cfg: &TaskConfig) -> String {
     let mut s = if cfg.spoken {
         "The user is saying the task out loud right now. Listen, then do it without asking them to repeat it. \
@@ -335,6 +436,17 @@ pub(super) fn opening(cfg: &TaskConfig) -> String {
         ));
     }
     s.push_str("\nWrite answers and summaries as plain sentences, with no markdown (no **, # or backticks): they are shown and read aloud as written.");
+    // A request that speaks of waiting or of something still to come is told
+    // nothing new: there a pending answer is what it waits for.
+    if !cfg.spoken && !crate::awaited::stays(&cfg.task) && !crate::awaited::stays(&cfg.instructions) {
+        s.push_str(PENDING);
+    }
+    if !cfg.spoken {
+        if crate::awaited::waits(&cfg.task) {
+            s.push_str(LOOK_AHEAD);
+        }
+        s.push_str(ANSWERED);
+    }
     if cfg.mode == Mode::DryRun {
         s.push_str("\nThis is a dry run: call, in one reply, every step you can already see is needed.");
     }

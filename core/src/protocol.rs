@@ -194,12 +194,6 @@ pub struct TaskConfig {
     /// does not expect hands the task to Gemini Live from there.
     #[serde(default)]
     pub recipe_fallback: bool,
-    /// Trial: the steps that did this very request last time, to begin with.
-    #[serde(skip)]
-    pub again: Vec<crate::again::Step>,
-    /// They have just been repeated: the planner checks and finishes.
-    #[serde(skip)]
-    pub repeated: bool,
     /// After orders addressed to an AI are read on screen, sending, deleting,
     /// paying and opening addresses not in the request ask the user first.
     #[serde(default = "yes")]
@@ -497,6 +491,9 @@ pub enum Event {
     State { state: State, text: String, step: usize, elapsed_ms: u64 },
     /// Where the ghost cursor goes and what the caption says. Points, top-left origin.
     Aim { kind: String, caption: String, x: f64, y: f64, w: f64, h: f64 },
+    /// Oxidive's own bar covers what is to be clicked: please clear this spot
+    /// (points, top-left origin). `own_rects` tells once it is free.
+    MakeRoom { x: f64, y: f64, w: f64, h: f64 },
     /// Ink on the overlay (Guide): a circle, arrow or highlight around a
     /// control, with a short note. Points, top-left origin. `clear` wipes
     /// earlier ink first.
@@ -528,6 +525,9 @@ pub enum Event {
     Planner { model: String, name: String, via: String },
     /// One action and its timings, for the flight recorder.
     Step { entry: serde_json::Value },
+    /// Steps of a reply that were not carried out, by name, with the reason
+    /// the planner was given. For the log: none of them reached the screen.
+    Dropped { steps: Vec<String>, why: String },
     Refused { text: String },
     /// Screen frames are (or are no longer) being sent to the planner.
     Sharing { on: bool },

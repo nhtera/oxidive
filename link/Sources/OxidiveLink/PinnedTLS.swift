@@ -57,7 +57,9 @@ public final class Wire {
     private let queue: DispatchQueue
     private var reader: PacketReader
     private let lock = NSLock()
-    private var _limit: Int, closed = false, deaf = false
+    private var _limit: Int, closed = false, deaf = false, _left = false
+    /// The other side closed it in good order; it did not just drop off.
+    public var left: Bool { lock.withLock { _left } }
     /// To be set before the first `read`.
     public var onPacket: ((Packet) -> Void)?
     /// Called once, also after `close()` by this side, on the thread that closes.
@@ -97,7 +99,10 @@ public final class Wire {
                 } catch { return close(error) }
             }
             if isClosed { return }
-            if eof || err != nil { return close(err) }
+            if eof || err != nil {
+                if err == nil { lock.withLock { self._left = true } }
+                return close(err)
+            }
             read()
         }
     }
