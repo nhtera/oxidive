@@ -7972,3 +7972,31 @@ fn a_close_button_known_by_its_name_in_the_program_is_pressed_from_beside_it() {
         assert_eq!((clicks, held), (if there { vec![(670, 504)] } else { vec![] }, 0), "{name}: {steps:?}");
     }
 }
+
+/// Stop while the target is found but not pressed yet: nothing goes out.
+#[test]
+fn stop_after_the_aim_and_before_the_press_presses_nothing() {
+    let mut d = FakeDesktop::new();
+    let script = vec![calls(&[click("Appearance", at(50.0, 110.0))]), calls(&[("done", json!({"summary": "ok"}))])];
+    let (r, _, _) = run(script, Mode::Act, &mut d, |e, c| if matches!(e, Event::Aim { .. }) { c.stop() });
+    assert_eq!(r.outcome, Outcome::Stopped);
+    assert!(d.clicks.is_empty(), "{:?}", d.clicks);
+}
+
+#[test]
+fn stop_right_before_keys_or_text_sends_none() {
+    for (name, a) in [("key", json!({"combo": "return"})), ("type_text", json!({"text": "hello"}))] {
+        let mut d = FakeDesktop::new();
+        let script = vec![calls(&[click("Appearance", at(50.0, 110.0)), (name, a)]), calls(&[("done", json!({"summary": "ok"}))])];
+        let n = std::sync::atomic::AtomicUsize::new(0);
+        let (r, _, _) = run(script, Mode::Act, &mut d, |e, c| {
+            // The second action: the click before it gives the field the focus.
+            if matches!(e, Event::State { state: State::Acting, .. }) && n.fetch_add(1, Ordering::SeqCst) == 1 {
+                c.stop();
+            }
+        });
+        assert_eq!(r.outcome, Outcome::Stopped);
+        assert_eq!(d.clicks.len(), 1);
+        assert!(d.typed.is_empty() && d.keys.is_empty(), "{:?} {:?}", d.typed, d.keys);
+    }
+}

@@ -1181,6 +1181,11 @@ impl Run<'_> {
         } else {
             policy
         };
+        // Stop may come while the target is looked for or the pointer is on its
+        // way: the last moment at which nothing has been pressed yet.
+        if self.ctl.stopped() {
+            anyhow::bail!("stopped");
+        }
         let t0 = Instant::now();
         let r = f(&mut *self.d);
         self.own_input_at = Some(Instant::now());
