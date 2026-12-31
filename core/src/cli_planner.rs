@@ -143,13 +143,23 @@ fn mostly_one_piece(t: &str) -> bool {
 }
 
 /// Where to cut a reply, still being written, that has run away: Claude now
-/// and then sends the same wait, or the same call with nothing in it, dozens
-/// of times over, for up to a minute. Two of them are kept. The same key or
-/// click with its arguments may be meant (six presses of an arrow).
+/// and then sends the same call dozens of times over, for up to a minute. Two
+/// of them are kept: of a click that comes twice only the first is carried
+/// out anyway, before the next look. The same key or word may be meant many
+/// times (six presses of an arrow). Or it ends a call well and then goes on
+/// closing it, without end.
 fn runs_away(t: &str) -> Option<usize> {
     const TIMES: usize = 5;
+    const KEYS: usize = 60;
+    const CLOSED: usize = 3;
     let ends: Vec<usize> = t.match_indices("</invoke>").map(|(i, m)| i + m.len()).collect();
-    let run = ends.len().checked_sub(TIMES)?;
+    let alone = |w: &[usize]| t[w[0]..w[1]].trim() == "</invoke>";
+    if let Some(i) = ends.windows(2).enumerate().find(|(i, _)| ends[*i..].windows(2).take(CLOSED).filter(|w| alone(w)).count() == CLOSED).map(|(i, _)| i) {
+        return Some(ends[i]);
+    }
+    // A call that is closed twice is still one call.
+    let ends: Vec<usize> = ends.iter().enumerate().filter(|(i, _)| *i == 0 || !alone(&ends[i - 1..=*i])).map(|(_, e)| *e).collect();
+    ends.len().checked_sub(TIMES)?;
     let calls = parse_invokes(&t[..*ends.last()?], 0);
     let bare = |c: &FnCall| {
         let mut a = c.args.as_object().cloned().unwrap_or_default();
@@ -157,10 +167,11 @@ fn runs_away(t: &str) -> Option<usize> {
         (c.name.clone(), a)
     };
     let last = bare(calls.last()?);
-    if calls.len() != ends.len() || !(last.0 == "wait" || last.1.is_empty()) || calls[run..].iter().any(|c| bare(c) != last) {
+    let first = calls.iter().rposition(|c| bare(c) != last).map_or(0, |i| i + 1);
+    let times = if matches!(last.0.as_str(), "key" | "type_text") && !last.1.is_empty() { KEYS } else { TIMES };
+    if calls.len() != ends.len() || calls.len() - first < times {
         return None;
     }
-    let first = calls.iter().rposition(|c| bare(c) != last).map_or(0, |i| i + 1);
     Some(ends[first + 1])
 }
 
@@ -498,20 +509,23 @@ pub struct CliSession {
     so_far: Arc<Mutex<String>>,
 }
 
-/// A first answer takes 3 s in the middle and 5 s at the slow end with the
+/// A first answer takes 2 s in the middle and 6 s at the slow end with the
 /// models that `quick` stands for; one that takes this long hardly ever comes.
-const FIRST_PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 15 });
+const FIRST_PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 
-/// No silence shorter than this is taken for a lost answer.
-const LEAST_PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 12 });
+/// No silence shorter than this is taken for a lost answer. Codex is not
+/// heard while it writes, so a long answer of its own looks like silence.
+const fn least_patience(kind: Kind) -> Duration {
+    Duration::from_secs(if cfg!(test) { 1 } else if matches!(kind, Kind::Claude) { 8 } else { 10 })
+}
 
 /// How long to wait for an answer. A CLI now and then goes silent for good,
 /// in a conversation that answered within seconds until then: that shows
 /// long before `limit`. One without an answer yet gets `FIRST_PATIENCE` when
 /// it is `quick`, else all of `limit`.
-fn patience(slowest: Option<Duration>, quick: bool, limit: Duration) -> Duration {
+fn patience(kind: Kind, slowest: Option<Duration>, quick: bool, limit: Duration) -> Duration {
     match slowest {
-        Some(s) => (s * 4).max(LEAST_PATIENCE).min(limit),
+        Some(s) => (s * 3).max(least_patience(kind)).min(limit),
         None if quick => FIRST_PATIENCE.min(limit),
         None => limit,
     }
@@ -910,13 +924,16 @@ impl Session for CliSession {
             return Ok(vec![Event::Closed]);
         }
         let start = Instant::now();
-        let limit = patience(self.slowest, self.quick, limit);
-        let mut read = 0;
+        let patience = patience(self.kind, self.slowest, self.quick, limit);
+        let (mut read, mut heard) = (0, start);
         let text = loop {
             // What is still to come of a turn that was given up is not this one's.
             if self.given_up == 0 {
                 let now = self.so_far.lock().unwrap().clone();
                 let cut = (now.len() > read).then(|| runs_away(&now)).flatten();
+                if now.len() != read {
+                    heard = Instant::now();
+                }
                 read = now.len();
                 if let Some(i) = cut {
                     self.give_up()?;
@@ -926,8 +943,10 @@ impl Session for CliSession {
             if cancel() {
                 return Ok(vec![Event::Interrupted]);
             }
-            if start.elapsed() > limit {
-                bail!("{} sent nothing for {} s", label(self.kind), limit.as_secs());
+            // Still writing, but a dozen actions and no end: lost as well.
+            let endless = start.elapsed() > patience && self.so_far.lock().unwrap().matches("</invoke>").count() > 12;
+            if heard.elapsed() > patience || endless || start.elapsed() > limit {
+                bail!("{} sent nothing for {} s", label(self.kind), start.elapsed().as_secs());
             }
             match self.replies.recv_timeout(Duration::from_millis(50)) {
                 // The end of a turn that was given up, as an error or not.
@@ -1131,11 +1150,11 @@ mod tests {
     #[test]
     fn a_silence_is_cut_short_only_after_quick_answers() {
         let s = Duration::from_secs;
-        assert_eq!(patience(None, false, s(45)), s(45), "a first answer gets all the time");
-        assert_eq!(patience(None, true, s(45)), FIRST_PATIENCE, "unless the model is known to be quick");
-        assert_eq!(patience(Some(Duration::from_millis(1)), true, s(45)), LEAST_PATIENCE);
-        assert_eq!(patience(Some(s(6)), true, s(45)), s(24), "a slower model gets more");
-        assert_eq!(patience(Some(s(30)), true, s(45)), s(45));
+        assert_eq!(patience(Kind::Claude, None, false, s(45)), s(45), "a first answer gets all the time");
+        assert_eq!(patience(Kind::Claude, None, true, s(45)), FIRST_PATIENCE, "unless the model is known to be quick");
+        assert_eq!(patience(Kind::Claude, Some(Duration::from_millis(1)), true, s(45)), least_patience(Kind::Claude));
+        assert_eq!(patience(Kind::Claude, Some(s(6)), true, s(45)), s(18), "a slower model gets more");
+        assert_eq!(patience(Kind::Claude, Some(s(30)), true, s(45)), s(45));
     }
 
     #[test]
@@ -1158,19 +1177,42 @@ mod tests {
     }
 
     #[test]
+    fn a_long_answer_that_is_still_being_written_is_no_silence() {
+        let part = |t: &str| json!({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": t}}}).to_string();
+        let sh = format!(
+            r#"read a; for i in 1 2 3 4 5; do echo '{}'; sleep 0.4; done; echo '{{"type":"assistant","message":{{"content":[{{"type":"text","text":"{{\"say\":\"hello\",\"calls\":[]}}"}}]}}}}'; echo '{{"type":"result","is_error":false,"result":""}}'; sleep 5"#,
+            part("more ")
+        );
+        let mut c = CliSession::scripted(&sh);
+        c.send_turn("hi").unwrap();
+        let got = c.next_events(Duration::from_secs(45), &|| false).map(|e| format!("{e:?}")).map_err(|e| format!("{e:#}"));
+        assert!(got.as_ref().is_ok_and(|g| g.contains("hello")), "{got:?}");
+    }
+
+    #[test]
     fn a_reply_that_runs_away_is_cut_off() {
         let wait = "<invoke name=\"wait\">\n<parameter name=\"saw\">still waiting</parameter>\n<parameter name=\"seconds\">60</parameter>\n</invoke>\n\n";
         let bare = "<invoke name=\"click\">\n</invoke>\n\n";
         let key = "<invoke name=\"key\">\n<parameter name=\"combo\">right</parameter>\n</invoke>\n\n";
         let head = "Asked.\n\n<invoke name=\"click\">\n<parameter name=\"label\">Ask</parameter>\n</invoke>\n\n";
-        for one in [wait, bare] {
+        let scroll = "<invoke name=\"scroll\">\n<parameter name=\"label\">Old school</parameter>\n<parameter name=\"amount\">-8</parameter>\n</invoke>\n\n";
+        let twice = format!("{}</invoke>\n\n", scroll.trim_end());
+        for one in [wait, bare, scroll, twice.as_str()] {
             assert_eq!(runs_away(&format!("{head}{}", one.repeat(4))), None);
             let t = format!("{head}{}<invoke na", one.repeat(9));
             let (calls, said) = parse_answer(&t[..runs_away(&t).unwrap()], 1);
             assert_eq!((calls.len(), said.as_str()), (3, "Asked."), "{calls:?}");
         }
+        // A call that is closed over and over: it is carried out as it stands.
+        for gap in ["\n", "\n\n"] {
+            let t = format!("{head}{key}{}</inv", format!("</invoke>{gap}").repeat(3));
+            let (calls, said) = parse_answer(&t[..runs_away(&t).unwrap()], 1);
+            assert_eq!((calls.len(), said.as_str(), calls[1].args["combo"].as_str()), (2, "Asked.", Some("right")), "{calls:?}");
+        }
+        assert_eq!(runs_away(&format!("{head}</invoke>\n{key}")), None);
         // The same key again and again may be meant, and so may waits between keys.
         assert_eq!(runs_away(&key.repeat(12)), None);
+        assert!(runs_away(&key.repeat(60)).is_some());
         assert_eq!(runs_away(&format!("{key}{wait}").repeat(8)), None);
         // In a conversation: the turn is stopped, the next one is answered.
         let part = |t: &str| json!({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": t}}}).to_string().replace('\\', "\\\\");

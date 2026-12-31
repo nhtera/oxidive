@@ -1,6 +1,7 @@
 //! What the engine needs from the machine. `macos::MacDesktop` is the real
 //! one; `fake::FakeDesktop` lets the whole loop run in tests.
 use anyhow::Result;
+use std::time::{Duration, Instant};
 
 use crate::target::Element;
 use crate::vision::Frame;
@@ -135,6 +136,15 @@ pub trait Desktop {
         }
         let began = std::time::Instant::now();
         let r = self.receiver(to);
+        // The keys of a step stay in the window they were planned for: one
+        // that comes to the front by itself gets none of them.
+        if to == crate::guard::To::Keys
+            && r.dialog.is_none()
+            && let Some(p) = self.guard().and_then(|g| g.keys_for.clone())
+            && !p.is(&r, || self.window_title().unwrap_or_default())
+        {
+            return self.guard().map_or(Ok(()), |g| g.elsewhere(r.app));
+        }
         self.guard().map_or(Ok(()), |g| {
             let said = g.check(to, &r);
             if g.only.is_some() {
@@ -143,6 +153,31 @@ pub trait Desktop {
             }
             said
         })
+    }
+    /// The window that has the keyboard now.
+    fn place(&mut self) -> Option<crate::guard::Place> {
+        self.guard()?;
+        let r = self.receiver(crate::guard::To::Keys);
+        Some(crate::guard::Place { app: r.app, pid: r.pid, window: r.window, title: self.window_title().unwrap_or_default() })
+    }
+    /// Before each piece of a text: the same window, the same field, and the
+    /// user has not pressed Stop.
+    fn next_piece(&mut self) -> Result<()> {
+        if self.guard().and_then(|g| g.stop.as_ref()).is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed)) {
+            anyhow::bail!("stopped");
+        }
+        self.gate(crate::guard::To::Keys)?;
+        if self.field_left() { self.guard().map_or(Ok(()), |g| g.field()) } else { Ok(()) }
+    }
+    /// The field a long text began in no longer has the focus.
+    fn field_left(&mut self) -> bool {
+        false
+    }
+    /// A piece of a text has gone out.
+    fn sent_text(&mut self, part: &str) {
+        if let Some(g) = self.guard() {
+            g.sent += part.chars().count();
+        }
     }
     /// What is at a point, innermost first, then what it lies in.
     fn around(&mut self, x: f64, y: f64) -> Vec<Element> {
@@ -592,5 +627,90 @@ pub trait Desktop {
     /// user clicked, however briefly.
     fn mouse_presses(&mut self) -> u64 {
         0
+    }
+}
+
+/// Wait until a field has taken in all of a text that was sent to it: a key
+/// after it could otherwise overtake its end, and a look would miss it. True
+/// once it holds that many letters more and the end of the text; false when
+/// it stopped growing before, or at `stop`.
+pub fn taken_in(before: usize, text: &str, mut value: impl FnMut() -> Option<String>, stop: impl Fn() -> bool) -> bool {
+    let (whole, last) = (before + text.trim_end().chars().count(), text.trim_end().lines().last().unwrap_or(""));
+    let last: String = last.chars().rev().take(20).collect::<Vec<_>>().into_iter().rev().collect();
+    let (start, mut still, mut was) = (Instant::now(), Instant::now(), 0);
+    loop {
+        let Some(now) = value() else { return false };
+        let n = now.chars().count();
+        if n >= whole && now.contains(&last) {
+            return true;
+        }
+        if n != was {
+            (was, still) = (n, Instant::now());
+        }
+        if cut_short(&now) {
+            // Its end will never show: give the rest the time it takes.
+            let rest = Duration::from_micros(500 * whole.saturating_sub(n) as u64).clamp(QUIET, Duration::from_secs(10));
+            let from = Instant::now();
+            while !stop() && from.elapsed() < rest {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            return false;
+        }
+        if stop() || still.elapsed() > QUIET || start.elapsed() > Duration::from_secs(10) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+}
+/// Chrome and what is built on it tell other programs the first 10,000 bytes
+/// of what a field holds, and no more. What stands after them cannot be read.
+pub fn cut_short(value: &str) -> bool {
+    (9_997..=10_000).contains(&value.len())
+}
+
+/// A field that shows nothing new for so long has taken in what it will take.
+const QUIET: Duration = Duration::from_millis(600);
+
+/// Pieces of a text of about three words each, cut after a space.
+pub fn pieces(text: &str) -> Vec<&str> {
+    let (mut out, mut from, mut n) = (Vec::new(), 0, 0);
+    for (i, c) in text.char_indices() {
+        n += 1;
+        if n >= 16 && c == ' ' {
+            out.push(&text[from..=i]);
+            (from, n) = (i + 1, 0);
+        }
+    }
+    if from < text.len() {
+        out.push(&text[from..]);
+    }
+    out
+}
+
+#[cfg(test)]
+mod taken_in_tests {
+    use super::*;
+
+    #[test]
+    fn a_slow_field_is_waited_for_to_the_last_letter() {
+        let text = "The club meets on Sunday. ".repeat(40) + "Bring a pot.";
+        let full = format!("Old. {text}");
+        // Its letters come in bit by bit, a quarter of a second apart.
+        let t = Instant::now();
+        let grows = |n: usize| full.chars().take(5 + n * 300).collect::<String>();
+        let reads = std::cell::Cell::new(0);
+        assert!(taken_in(5, &text, || { reads.set(reads.get() + 1); Some(grows((t.elapsed().as_millis() / 250) as usize)) }, || false));
+        assert!(t.elapsed() >= Duration::from_millis(900) && reads.get() > 3, "{:?}", t.elapsed());
+    }
+
+    #[test]
+    fn a_field_that_takes_no_more_and_stop_end_the_wait() {
+        let t = Instant::now();
+        assert!(!taken_in(0, "a longer text", || Some("a lon".into()), || false));
+        assert!(t.elapsed() < Duration::from_millis(1500));
+        let t = Instant::now();
+        assert!(!taken_in(0, "a longer text", || Some("a lon".into()), || true));
+        assert!(!taken_in(0, "a longer text", || None, || false));
+        assert!(t.elapsed() < Duration::from_millis(300));
     }
 }

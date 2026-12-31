@@ -21,6 +21,23 @@ pub struct Receiver {
     pub dialog: Option<String>,
 }
 
+/// The window that has the keyboard.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Place {
+    pub app: String,
+    pub pid: i32,
+    pub window: u32,
+    pub title: String,
+}
+
+impl Place {
+    /// Still the same one? Within an app a list that opens under a field is a
+    /// window of its own at the window server: there the title decides, too.
+    pub fn is(&self, r: &Receiver, title: impl FnOnce() -> String) -> bool {
+        self.pid == r.pid && (self.window == r.window || r.window == 0 || self.title == title())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum To {
     /// Keys, and actions on the app in front.
@@ -35,6 +52,10 @@ pub enum Refused {
     Dialog(String),
     /// The game's window is no longer the one in front.
     LeftGame(String),
+    /// The field a text was typed into no longer has the focus.
+    Field,
+    /// Another window came to the front since the keys were planned.
+    Elsewhere(String),
     /// An "I'm not a robot" check: the user answers it, always.
     Robot,
     /// Outside the only window this copy may touch.
@@ -47,6 +68,12 @@ pub struct Guard {
     pub dialogs_ok: bool,
     /// While a local player runs: the window its keys belong to.
     pub game: Option<(i32, u32)>,
+    /// While one step types: the window its keys belong to.
+    pub keys_for: Option<Place>,
+    /// The user's Stop, read before each piece of a text.
+    pub stop: Option<Arc<AtomicBool>>,
+    /// How many letters of the step's text have gone out.
+    pub sent: usize,
     /// A test copy may act on this process (and window) and nothing else.
     pub only: Option<(i32, Option<u32>)>,
     /// Why the last input was not sent, until the engine reads it.
@@ -79,6 +106,8 @@ impl Guard {
             Refused::Dialog(a) => anyhow!("not sent: a macOS dialog ({a}) is on the screen, and only the user answers it"),
             Refused::Robot => anyhow!("not sent: this checks that a person is there, and only the user answers it"),
             Refused::LeftGame(a) => anyhow!("not sent: the game is no longer in front ({a} is)"),
+            Refused::Field => anyhow!("not sent: the field lost the focus"),
+            Refused::Elsewhere(a) => anyhow!("not sent: {a} came to the front"),
             Refused::Outside(a) => anyhow!("not sent: this test copy may act only on its test window, and {a} would get it"),
         };
         self.refused = Some(r);
@@ -104,6 +133,16 @@ impl Guard {
             return self.no(Refused::LeftGame(r.app.clone()));
         }
         Ok(())
+    }
+
+    /// The text was meant for another field.
+    pub fn field(&mut self) -> Result<()> {
+        self.no(Refused::Field)
+    }
+
+    /// The keys of this step were meant for another window.
+    pub fn elsewhere(&mut self, app: String) -> Result<()> {
+        self.no(Refused::Elsewhere(app))
     }
 
     /// Never sent, whatever the settings say.

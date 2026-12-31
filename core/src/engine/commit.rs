@@ -178,6 +178,8 @@ pub(super) struct Open {
     /// A "done" after it was sent back, so the planner may try it again.
     /// True once something else was done since: then it is another press.
     held: Option<bool>,
+    /// What came into view after it that may be its answer.
+    shows: Option<String>,
 }
 
 /// Between the role, the name and the value of a text; no page writes it.
@@ -261,6 +263,30 @@ fn menu_only(before: &[String], exact_before: &[String], now: &[Element], at: (f
         // A button's own words, or a line of the menu that names what it is for.
         items.iter().any(|i| x >= i.x && x <= i.x + i.w && y >= i.y && y <= i.y + i.h)
             || x >= left - 12.0 && x <= right + 12.0 && y >= top - 60.0 && y <= bottom + 12.0 && [&e.name, &e.value].iter().all(|t| words(t).iter().all(|w| known.contains(w)))
+    })
+}
+
+/// Whether what is new since `before` is an empty order form: a field to fill
+/// in, on a page that had none, a button left to order with, and no word or
+/// number that an order was made.
+fn form_only(exact_before: &[String], now: &[Element]) -> bool {
+    let field = |t: &str| ["AXTextField", "AXTextArea", "AXComboBox"].iter().any(|r| t.starts_with(r));
+    let looks_up = |t: &str| ["search", "find", "address", "filter"].iter().any(|w| t.to_lowercase().contains(w));
+    if exact_before.iter().any(|t| field(t) && !looks_up(t)) {
+        return false;
+    }
+    let orders = |n: &str| (again::commits(n) || safety::plain_commit(n) || ["transmit", "submit", "place"].iter().any(|w| n.trim().to_lowercase().starts_with(w))) && !again::opens_a_menu(n) && !again::opens_a_form(n);
+    let fresh: Vec<&Element> = now.iter().filter(|e| !exact_before.contains(&exact(e))).collect();
+    if !fresh.iter().any(|e| field(&e.role) && !looks_up(&e.name)) || !now.iter().any(|e| e.role == "AXButton" && orders(&e.name)) {
+        return false;
+    }
+    let words = |t: &str| t.to_lowercase().split(|c: char| !c.is_alphanumeric() && c != '-').filter(|w| !w.is_empty()).map(str::to_string).collect::<Vec<_>>();
+    let known: std::collections::HashSet<String> = exact_before.iter().flat_map(|t| words(t)).collect();
+    const MADE: [&str; 24] = ["placed", "confirmed", "confirmation", "thank", "thanks", "received", "accepted", "submitted", "working", "filled", "executed", "sent", "successful", "successfully", "success", "completed", "ordered", "purchased", "paid", "processing", "transmitted", "queued", "pending", "live"];
+    fresh.iter().filter(|e| e.role != "AXButton").flat_map(|e| [&e.name, &e.value]).flat_map(|t| words(t)).filter(|w| !known.contains(w)).all(|w| {
+        // "A-13": letters and digits in one are the number of something new.
+        let number = w.chars().any(char::is_alphabetic) && w.chars().filter(char::is_ascii_digit).count() >= 2;
+        !MADE.contains(&w.as_str()) && !number
     })
 }
 
@@ -407,14 +433,16 @@ impl Run<'_> {
 
     /// Whether the last press, on a button named after a thing ("Order actions
     /// for ...") or one that the page itself marks as opening a menu, opened a
-    /// menu beside it and changed nothing else. The name alone proves nothing:
+    /// menu beside it and changed nothing else, or the empty form of an order
+    /// ("Order ticket"). The name alone proves nothing:
     /// anything more on the page, or gone from it, and the press counts.
     fn only_opened_a_menu(&mut self) -> bool {
         let Some(c) = self.commit.as_ref().filter(|c| c.sure && !c.weak) else { return false };
         let Some(at) = c.at else { return false };
         let popup = |t: &String| again::same_name(name_in(t), &c.what).then(|| t.starts_with("AXPopUpButton") || t.starts_with("AXMenuButton"));
         let marked: Vec<bool> = c.before.texts.iter().filter_map(popup).collect();
-        if !again::opens_a_menu(&c.what) && (marked.is_empty() || marked.contains(&false)) {
+        let form = again::opens_a_form(&c.what);
+        if !form && !again::opens_a_menu(&c.what) && (marked.is_empty() || marked.contains(&false)) {
             return false;
         }
         let (app, title, windows) = (c.before.app.clone(), c.before.title.clone(), c.before.windows.len());
@@ -423,7 +451,7 @@ impl Run<'_> {
         }
         let els = self.d.window_texts();
         let Some(c) = &self.commit else { return false };
-        menu_only(&c.before.texts, &c.before.exact, &els, at)
+        menu_only(&c.before.texts, &c.before.exact, &els, at) || form && form_only(&c.before.exact, &els)
     }
 
     /// Give the window its time to answer, then keep the verdict: what
@@ -473,6 +501,7 @@ impl Run<'_> {
                     allowed: false,
                     against: None,
                     held: None,
+                    shows: None,
                 });
                 opened = true;
             }
@@ -552,6 +581,16 @@ impl Run<'_> {
             self.read_open();
             self.t.open.iter_mut().for_each(|o| o.acted = true);
         }
+    }
+
+    /// The page's answer to a press came into view only later. `sure`: it
+    /// speaks of what was sent; else it may have stood there before.
+    pub(super) fn answer_came(&mut self, what: &str, words: &str, sure: bool) {
+        for o in self.t.open.iter_mut().filter(|o| o.against.is_none() && !o.went && again::same_name(&o.what, what)) {
+            o.answered |= sure && o.deed != "pay";
+            o.shows = Some(words.to_string());
+        }
+        self.name_unsure();
     }
 
     /// What the user is told of at the end: a press without an answer, or one
@@ -803,7 +842,7 @@ impl Run<'_> {
             return Some(None);
         }
         let deed = safety::deed(again::shown_name(&what));
-        self.t.open.push(Open { what: what.clone(), deed, at: was_at, app, pages: vec![title], texts, weak: None, acted: true, answered: true, went: false, says: false, busy: false, refused: true, allowed: false, against: None, held: None });
+        self.t.open.push(Open { what: what.clone(), deed, at: was_at, app, pages: vec![title], texts, weak: None, acted: true, answered: true, went: false, says: false, busy: false, refused: true, allowed: false, against: None, held: None, shows: None });
         self.name_unsure();
         Some(Some(json!({"ok": false, "error": format!("not pressed: “{what}” was pressed once already, and the user said no to pressing it again. Look at what the page shows, then call done and say that")})))
     }
@@ -825,6 +864,9 @@ impl Run<'_> {
         let what = &o.what;
         if let Some(row) = &o.against {
             return Some(self.tell(&format!("Tôi đã bấm “{what}” một lần, nhưng trang vẫn hiện “{row}”, bạn kiểm tra giúp. Tôi không bấm lại."), &format!("I pressed “{what}” once, but the page still shows “{row}”. Please check it; I did not press again.")));
+        }
+        if let Some(shows) = o.shows.as_ref().filter(|_| !o.answered) {
+            return Some(self.tell(&format!("Tôi đã bấm “{what}” một lần. Trang có dòng “{shows}”, nhưng tôi không chắc đó là câu trả lời cho lần bấm này, bạn kiểm tra giúp. Tôi không bấm lại."), &format!("I pressed “{what}” once. The page shows “{shows}”, but I can't tell whether that is its answer. Please check it; I did not press again.")));
         }
         Some(if o.answered {
             self.tell(&format!("Tôi đã bấm “{what}” một lần nhưng trang không cho biết đã thành công hay chưa, bạn kiểm tra giúp. Tôi không bấm lại."), &format!("I pressed “{what}” once, but the page did not say whether it went through. Please check it; I did not press again."))
@@ -1537,7 +1579,7 @@ impl Run<'_> {
             return;
         }
         let deed = safety::deed(again::shown_name(&c.what));
-        let open = Open { what: c.what.clone(), deed, at: c.at, app: c.before.app.clone(), pages: vec![c.before.title.clone()], texts: c.before.texts.clone(), weak: None, acted: false, answered: true, went: false, says: false, busy: false, refused: false, allowed: false, against: None, held: Some(false) };
+        let open = Open { what: c.what.clone(), deed, at: c.at, app: c.before.app.clone(), pages: vec![c.before.title.clone()], texts: c.before.texts.clone(), weak: None, acted: false, answered: true, went: false, says: false, busy: false, refused: false, allowed: false, against: None, held: Some(false), shows: None };
         self.t.open.push(open);
         self.read_open();
     }
@@ -1566,7 +1608,7 @@ impl Run<'_> {
         self.t.open.retain(|o| o.against.is_none());
         if row.is_some() {
             let deed = safety::deed(again::shown_name(&what));
-            self.t.open.push(Open { what, deed, at, app, pages: vec![title], texts, weak: None, acted: true, answered: true, went: false, says: false, busy: false, refused: false, allowed: false, against: row.clone(), held: None });
+            self.t.open.push(Open { what, deed, at, app, pages: vec![title], texts, weak: None, acted: true, answered: true, went: false, says: false, busy: false, refused: false, allowed: false, against: row.clone(), held: None, shows: None });
         }
         self.name_unsure();
         row

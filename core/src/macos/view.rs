@@ -42,6 +42,19 @@ fn shown(at: Rect, seen: Rect) -> Option<Rect> {
     (c[3] >= at[3] * 0.6 && c[2] >= at[2].min(12.0) && c[2] > 0.0).then_some(c)
 }
 
+/// What an element lets through of what is in it. What opens over the window
+/// is not cut off by the list it belongs to. A menu or a list in a web page
+/// scrolls by itself, with no scroll area around its items.
+fn through(role: &str, at: Rect, seen: Rect) -> Rect {
+    let real = at[2] > 0.0 && at[3] > 0.0;
+    match role {
+        "AXScrollArea" | "AXList" if real => clip(at, seen),
+        "AXMenu" if real => at,
+        "AXSheet" | "AXPopover" | "AXWindow" | "AXMenu" => ALL,
+        _ => seen,
+    }
+}
+
 /// Where to put a scroll bar (0 to 1) so that `at` comes to the middle of
 /// `area`, when the content is `long` points high.
 fn bar_for(now: f64, at: Rect, area: Rect, long: f64) -> Option<f64> {
@@ -85,11 +98,14 @@ unsafe fn find(win: &CFType, el: &Element, place: bool) -> Option<Found> {
             }
             hit = Some(Found { el: node.clone(), at, seen, area: area.clone() });
         }
-        // What opens over the window is not cut off by the list it belongs to.
-        let (seen, area) = match role.as_str() {
-            "AXScrollArea" if at[2] > 0.0 && at[3] > 0.0 => (clip(at, seen), Some(node.clone())),
-            "AXSheet" | "AXPopover" | "AXWindow" | "AXMenu" => (ALL, None),
-            _ => (seen, area),
+        // A page's plain list (bullets, a row of links) does not scroll, and
+        // what drops down from it stands outside of it.
+        let plain = role == "AXList" && matches!(unsafe { string_attr(e, "AXSubrole") }.as_str(), "AXContentList" | "AXDefinitionList" | "AXDescriptionList");
+        let seen = if plain { seen } else { through(&role, at, seen) };
+        let area = match role.as_str() {
+            "AXScrollArea" if at[2] > 0.0 && at[3] > 0.0 => Some(node.clone()),
+            "AXSheet" | "AXPopover" | "AXWindow" | "AXMenu" => None,
+            _ => area,
         };
         if let Some(c) = v[6].as_ref().filter(|c| c.instance_of::<CFArray>()) {
             let c: CFArray<CFType> = unsafe { CFArray::wrap_under_get_rule(c.as_CFTypeRef() as CFArrayRef) };
@@ -192,7 +208,12 @@ pub(super) unsafe fn select_all(e: AXUIElementRef) -> bool {
         if string_attr(e, "AXSubrole") == "AXSecureTextField" || !matches!(role.as_str(), "AXTextField" | "AXComboBox" | "AXSearchField") {
             return false;
         }
-        let long = string_attr(e, "AXValue").encode_utf16().count() as isize;
+        let value = string_attr(e, "AXValue");
+        // It holds more than it tells: the rest would stay unselected.
+        if crate::desktop::cut_short(&value) {
+            return false;
+        }
+        let long = value.encode_utf16().count() as isize;
         let all = CFRange { location: 0, length: long };
         let v = accessibility_sys::AXValueCreate(accessibility_sys::kAXValueTypeCFRange, &all as *const CFRange as *const std::ffi::c_void);
         if v.is_null() {
@@ -208,9 +229,60 @@ pub(super) unsafe fn select_all(e: AXUIElementRef) -> bool {
     }
 }
 
+#[link(name = "ApplicationServices", kind = "framework")]
+unsafe extern "C" {
+    fn AXUIElementCopyParameterizedAttributeValue(el: AXUIElementRef, attr: CFStringRef, param: CFTypeRef, out: *mut CFTypeRef) -> i32;
+}
+
+/// What a field holds. One that tells only its first part is asked for its
+/// text up to the cursor, which stands at the end of what was typed.
+pub(super) unsafe fn whole_value(e: AXUIElementRef) -> String {
+    unsafe {
+        let told = string_attr(e, "AXValue");
+        if !crate::desktop::cut_short(&told) {
+            return told;
+        }
+        let Some(at) = copy_attr(e, "AXSelectedTextRange") else { return told };
+        let mut r = CFRange { location: 0, length: 0 };
+        if !AXValueGetValue(at.as_CFTypeRef() as AXValueRef, accessibility_sys::kAXValueTypeCFRange, &mut r as *mut CFRange as *mut std::ffi::c_void) {
+            return told;
+        }
+        let up_to = CFRange { location: 0, length: r.location + r.length };
+        let v = accessibility_sys::AXValueCreate(accessibility_sys::kAXValueTypeCFRange, &up_to as *const CFRange as *const std::ffi::c_void);
+        if up_to.length <= 0 || v.is_null() {
+            return told;
+        }
+        let v = CFType::wrap_under_create_rule(v as CFTypeRef);
+        let mut out: CFTypeRef = std::ptr::null();
+        if AXUIElementCopyParameterizedAttributeValue(e, CFString::new("AXStringForRange").as_concrete_TypeRef(), v.as_CFTypeRef(), &mut out) != kAXErrorSuccess || out.is_null() {
+            return told;
+        }
+        let got = CFType::wrap_under_create_rule(out);
+        if !got.instance_of::<CFString>() {
+            return told;
+        }
+        longer(told, CFString::wrap_under_get_rule(got.as_CFTypeRef() as CFStringRef).to_string())
+    }
+}
+
+/// The longer reading of the same text; another text is not taken for it.
+fn longer(told: String, got: String) -> String {
+    let start = |t: &str| t.chars().filter(|c| !c.is_whitespace()).take(400).collect::<String>();
+    if got.len() > told.len() && start(&got) == start(&told) { got } else { told }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_longer_reading_of_the_same_text_is_taken() {
+        let told = "Line one\nLine two ".repeat(60);
+        let more = told.replace('\n', "") + &"and the end, which only the range tells. ".repeat(3);
+        assert_eq!(longer(told.clone(), more.clone()), more);
+        assert_eq!(longer(told.clone(), "Another page. ".repeat(200)), told);
+        assert_eq!(longer(told.clone(), told[..40].to_string()), told);
+    }
 
     #[test]
     fn a_row_is_shown_cut_off_or_out_of_view() {
@@ -223,6 +295,20 @@ mod tests {
         assert_eq!(shown([100.0, 120.0, 900.0, 20.0], list), Some([100.0, 120.0, 200.0, 20.0]));
         // No scroll area around it.
         assert_eq!(shown([-50.0, 5.0, 20.0, 20.0], ALL), Some([-50.0, 5.0, 20.0, 20.0]));
+    }
+
+    #[test]
+    fn an_item_scrolled_out_of_its_menu_is_out_of_view() {
+        let (menu, item) = ([760.0, 270.0, 140.0, 240.0], [760.0, 180.0, 140.0, 27.0]);
+        for role in ["AXMenu", "AXList", "AXScrollArea"] {
+            assert_eq!(shown(item, through(role, menu, ALL)), None, "{role}");
+            assert_eq!(shown([760.0, 300.0, 140.0, 27.0], through(role, menu, ALL)), Some([760.0, 300.0, 140.0, 27.0]), "{role}");
+        }
+        // One that opens over a list is not cut off by it, nor is one that
+        // tells no size.
+        assert_eq!(through("AXMenu", menu, [0.0, 0.0, 10.0, 10.0]), menu);
+        assert_eq!(through("AXMenu", [0.0; 4], menu), ALL);
+        assert_eq!(through("AXGroup", item, menu), menu);
     }
 
     #[test]

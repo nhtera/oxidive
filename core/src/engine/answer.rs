@@ -26,6 +26,14 @@ pub(super) struct Press {
     all: Vec<String>,
     title: String,
     when: Instant,
+    /// The text typed before it: the first button pressed after typing hands
+    /// the form in, whatever its name.
+    form: Option<String>,
+    /// Known by that alone: its answer is read, but not waited for.
+    by_form: bool,
+    /// The page was scrolled since: a new text may be an old one that came
+    /// into view.
+    scrolled: bool,
 }
 
 /// The last press the page refused, until a later one is taken.
@@ -165,7 +173,58 @@ impl Run<'_> {
         let app = self.d.front_app().unwrap_or_default();
         let els = self.d.answer_texts();
         // A page that could not be read has nothing to be told from.
-        self.press = self.d.grab().ok().filter(|_| !els.is_empty()).map(|frame| Press { what: what.into(), app, lines: lines_of(&els), frame, told: None, all: all_of(&els), title: self.d.window_title().unwrap_or_default(), when: Instant::now() });
+        self.press = self.d.grab().ok().filter(|_| !els.is_empty()).map(|frame| Press { what: what.into(), app, lines: lines_of(&els), frame, told: None, all: all_of(&els), title: self.d.window_title().unwrap_or_default(), when: Instant::now(), form: self.form_text.take(), by_form: false, scrolled: false });
+        self.handed = None;
+    }
+
+    /// The first button pressed after a text was typed, when its name says
+    /// nothing of handing in ("Join the list", "Ghi tên").
+    pub(super) fn hand_in_the_form(&mut self, what: &str, role: &str) {
+        if role == "AXButton" && self.form_text.is_some() {
+            self.hand_in(what);
+            if let Some(p) = &mut self.press {
+                p.by_form = true;
+            }
+        }
+    }
+
+    /// Whether the window still holds the form as it was handed in.
+    fn form_stands(&mut self, text: &str) -> bool {
+        self.d.window_elements().iter().any(|e| crate::target::editable(e) && e.value.contains(text))
+    }
+
+    /// The same button again, with the same form still there, by a planner
+    /// that was not told what the page answered: the answer may stand below
+    /// the edge, or it went to a connection that was lost. Said once.
+    pub(super) fn handed_twice(&mut self, name: &str, role: &str) -> Option<Value> {
+        let p = self.handed.take()?;
+        if !again::same_name(&p.what, name) {
+            if role != "AXButton" {
+                self.handed = Some(p);
+            }
+            return None;
+        }
+        if self.form_text.is_some() || p.told.is_some() || !self.form_stands(p.form.as_deref()?) {
+            return None;
+        }
+        let what = &p.what;
+        let shows = match self.read_answer(&p) {
+            Some(Answer::Refused(_)) => return None,
+            Some(Answer::Taken(w) | Answer::Unclear(w)) => format!("since then the page shows “{w}”, perhaps further down than the picture goes. If that says it went through, it is done"),
+            // Nothing at all for that long: the press was lost, or its answer
+            // stands where a browser gives no texts, below the edge.
+            None if p.when.elapsed() >= SAVING && p.scrolled => return None,
+            None if p.when.elapsed() >= SAVING => "nothing new is in view: its answer may stand further down, so scroll there and look first".into(),
+            None => "the page has shown nothing new yet: wait and look first".into(),
+        };
+        Some(json!({"ok": false, "error": format!("not pressed again: “{what}” was pressed already with this same form, and {shows}. Press it again only if the page says that it did not go through, or if the request needs it more than once")}))
+    }
+
+    /// The planner is a new one: it was told nothing yet.
+    pub(super) fn answers_untold(&mut self) {
+        for p in [&mut self.press, &mut self.handed].into_iter().flatten() {
+            p.told = None;
+        }
     }
 
     pub(super) fn page_answered(&mut self) -> bool {
@@ -176,7 +235,7 @@ impl Run<'_> {
     /// moment later. Shorter than one more look of the planner.
     pub(super) fn await_answer(&mut self) {
         let t = Instant::now();
-        while self.press.is_some() && self.page_says().is_none() && t.elapsed() < PATIENCE && !self.ctl.stopped() {
+        while self.press.as_ref().is_some_and(|p| !p.by_form) && self.page_says().is_none() && t.elapsed() < PATIENCE && !self.ctl.stopped() {
             std::thread::sleep(PATIENCE / 10);
         }
         self.t.settle += ms(t.elapsed());
@@ -247,6 +306,28 @@ impl Run<'_> {
     /// After a tool: what the page answered to the last such press, once it
     /// is there, and once more when it changed.
     pub(super) fn page_answer(&mut self, call: &FnCall, result: &mut Value) {
+        if result["ok"] == true {
+            let typed = match call.name.as_str() {
+                "type_text" => call.args["text"].as_str(),
+                "fill_form" => call.args["fields"].as_array().and_then(|f| f.iter().rev().find_map(|f| f["value"].as_str())),
+                _ => None,
+            };
+            // The same text once more is the same form.
+            let old = [&self.press, &self.handed].into_iter().flatten().find_map(|p| p.form.as_deref());
+            if let Some(t) = typed.map(str::trim).filter(|t| !t.is_empty() && old != Some(*t)) {
+                self.form_text = Some(t.into());
+            }
+        }
+        if call.name == "scroll" {
+            [&mut self.press, &mut self.handed].into_iter().flatten().for_each(|p| p.scrolled = true);
+        }
+        // Another page or part of a form is there: no answer to tell. A form
+        // that was scrolled out of view may be missing for that alone.
+        if let Some(form) = self.press.as_ref().filter(|p| p.by_form && !p.scrolled).and_then(|p| p.form.clone())
+            && !self.form_stands(&form)
+        {
+            return;
+        }
         if self.press.is_none() || result["ok"] != true && call.name != "wait" {
             return;
         }
@@ -256,7 +337,13 @@ impl Run<'_> {
             return;
         }
         p.told = answer.clone();
-        let what = p.what.clone();
+        let (what, scrolled) = (p.what.clone(), p.scrolled);
+        let sent = p.form.as_deref().map(str::to_lowercase).filter(|f| f.chars().count() >= 3);
+        if let Some(Answer::Taken(w) | Answer::Unclear(w)) = &answer {
+            let task = if self.cfg.spoken { self.heard.clone() } else { self.cfg.task.clone() };
+            let sure = !scrolled || w.split(" | ").any(|t| sent.as_ref().is_some_and(|f| t.to_lowercase().contains(f)) || again::told_done(&what, &task, std::iter::once(t)));
+            self.answer_came(&what, w, sure);
+        }
         if let Some(Answer::Taken(w) | Answer::Refused(w) | Answer::Unclear(w)) = &answer {
             self.answers.push_str(&format!(" {w} "));
         }
@@ -278,7 +365,7 @@ impl Run<'_> {
             Some(Answer::Unclear(words)) => {
                 self.refusal = None;
                 self.taken = true;
-                format!("unclear: since “{what}” was pressed the page shows “{words}”. That is its answer so far: go by what those words say")
+                format!("unclear: since “{what}” was pressed the page shows “{words}”. That is its answer so far: go by what those words say{}", if scrolled { ". Some of it may have stood there before, out of view" } else { "" })
             }
             None => return,
         });
@@ -288,6 +375,9 @@ impl Run<'_> {
     pub(super) fn press_over(&mut self, tool: &str) {
         // A click may be the same button again: `saves_twice` decides.
         let again = tool == "click" && self.unsaved.is_some();
+        if tool == "click" && !again && self.press.as_ref().is_some_and(|p| p.form.is_some()) {
+            self.handed = self.press.take();
+        }
         if !again && !matches!(tool, "wait" | "read_text" | "zoom" | "scroll" | "done" | "ask_user") {
             self.press = None;
         }

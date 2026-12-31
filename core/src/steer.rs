@@ -146,7 +146,7 @@ fn lit(a: &Frame, b: &Frame, ground: &mut Vec<Rgb>) -> Vec<Lit> {
             (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
         }
         let (bw, bh) = ((x1 - x0 + 1) as f64, (y1 - y0 + 1) as f64);
-        if bw >= 5.0 && bh >= 5.0 && n as f64 >= 0.5 * bw * bh && (0.6..=1.7).contains(&(bw / bh)) {
+        if bw >= 4.0 && bh >= 4.0 && n as f64 >= 0.5 * bw * bh && (0.6..=1.7).contains(&(bw / bh)) {
             out.push(Lit { x: sx as f64 / n as f64, y: sy as f64 / n as f64, w: bw, h: bh });
         }
     }
@@ -216,9 +216,14 @@ impl Grid {
             }
         }
         let (pw, ph) = (pitch(&ex, at.0, step), pitch(&ey, at.1, step * ratio));
+        let mut g = Self { x: at.0, y: at.1, pw, ph, lo: (0, 0), hi: (0, 0) };
+        g.span(f);
+        g
+    }
+    fn span(&mut self, f: &Frame) {
         let range = |c: f64, p: f64, n: usize| (-((c - 0.45 * p) / p).floor() as i32, ((n as f64 - 1.0 - c - 0.45 * p) / p).floor() as i32);
-        let ((lx, hx), (ly, hy)) = (range(at.0, pw, f.w), range(at.1, ph, f.h));
-        Self { x: at.0, y: at.1, pw, ph, lo: (lx, ly), hi: (hx, hy) }
+        let ((lx, hx), (ly, hy)) = (range(self.x, self.pw, f.w), range(self.y, self.ph, f.h));
+        (self.lo, self.hi) = ((lx, ly), (hx, hy));
     }
     fn holds(&self, c: Cell) -> bool {
         c.0 >= self.lo.0 && c.0 <= self.hi.0 && c.1 >= self.lo.1 && c.1 <= self.hi.1
@@ -295,6 +300,17 @@ struct Pilot {
     eaten: usize,
     steps: usize,
     lost: usize,
+    /// What was eaten last, and at which step.
+    meal: (HashSet<Cell>, usize),
+    /// Half the head's width and height.
+    half: (f64, f64),
+    /// The board's ends are known from its own cells.
+    fitted: bool,
+    /// The grid as first measured, that of the fences, and for each axis the
+    /// sums of where the head was seen: n, cell, cell², off, cell × off.
+    first: [(f64, f64); 2],
+    fenced: [(f64, f64); 2],
+    seen: [[f64; 5]; 2],
 }
 
 #[derive(PartialEq, Debug)]
@@ -307,10 +323,14 @@ enum Seen {
 
 impl Pilot {
     fn new(f: &Frame, ground: Vec<Rgb>, head: &Lit, dir: Cell, step: f64, want: Option<Rgb>) -> Result<Self> {
-        let ratio = if (head.h / head.w - 1.0).abs() > 0.12 { head.h / head.w } else { 1.0 };
+        // In small cells a pixel more or less is how the worm is drawn, not
+        // the shape of a cell.
+        let ratio = if (head.h - head.w).abs() > (0.12 * head.w).max(2.5) { head.h / head.w } else { 1.0 };
         let (step, ratio) = if dir.0 == 0 { (step / ratio, ratio) } else { (step, ratio) };
         let grid = Grid::new(f, (head.x, head.y), step, ratio);
-        let mut p = Self { grid, ground, target: [0; 3], own: Vec::new(), alike: false, things: HashMap::new(), fence: HashSet::new(), worm: VecDeque::from([(0, 0)]), old: HashSet::new(), dir, pressed: None, eaten: 0, steps: 0, lost: 0 };
+        let mut p = Self { grid, ground, target: [0; 3], own: Vec::new(), alike: false, things: HashMap::new(), fence: HashSet::new(), worm: VecDeque::from([(0, 0)]), old: HashSet::new(), dir, pressed: None, eaten: 0, steps: 0, lost: 0, meal: (HashSet::new(), 0), half: (head.w / 2.0, head.h / 2.0), fitted: false, first: [(0.0, 0.0); 2], fenced: [(0.0, 0.0); 2], seen: [[0.0; 5]; 2] };
+        p.first = [(p.grid.x, p.grid.pw), (p.grid.y, p.grid.ph)];
+        p.fenced = p.first;
         p.things = p.read(f);
         p.fit_to_chequers(f);
         // The worm: what joins on to the head in the head's or the neck's colour.
@@ -382,9 +402,64 @@ impl Pilot {
                 let ends = |v: Vec<i32>| (v.iter().copied().min().unwrap_or(0), v.iter().copied().max().unwrap_or(0));
                 let (x, y) = (ends(own.iter().map(|c| c.0).collect()), ends(own.iter().map(|c| c.1).collect()));
                 (self.grid.lo, self.grid.hi) = ((x.0, y.0), (x.1, y.1));
+                self.fitted = true;
                 self.things.retain(|c, _| c.0 >= x.0 && c.0 <= x.1 && c.1 >= y.0 && c.1 <= y.1);
                 return;
             }
+        }
+    }
+    /// Two steps tell the size of a cell to a tenth of a pixel, which is half a
+    /// cell at the far end of a wide board: the way the head went tells it
+    /// better, the further it goes.
+    fn refine(&mut self, f: &Frame) {
+        let (head, dir) = (self.worm[0], self.dir);
+        let own = |p: Rgb| self.own.iter().any(|o| far(*o, p) <= 90);
+        // How far the worm's colour goes from the middle of the head.
+        let run = |from: (f64, f64), d: (f64, f64), end: f64| {
+            let at = |k: usize| (from.0 + d.0 * k as f64 * 0.5, from.1 + d.1 * k as f64 * 0.5);
+            let on = |k: &usize| {
+                let (x, y) = at(*k);
+                x >= 0.0 && y >= 0.0 && x < f.w as f64 && y < f.h as f64 && own(px(f, x as usize, y as usize))
+            };
+            Some((0..).take_while(on).last()? as f64 * 0.5).filter(|r| *r < end)
+        };
+        let mid = (self.grid.x + head.0 as f64 * self.grid.pw + 0.5, self.grid.y + head.1 as f64 * self.grid.ph + 0.5);
+        let (along, across) = if dir.0 != 0 { (0, 1) } else { (1, 0) };
+        let (p, half, sign) = ([self.grid.pw, self.grid.ph], [self.half.0, self.half.1], (dir.0 + dir.1) as f64);
+        let (d, side) = ((dir.0 as f64, dir.1 as f64), (dir.1.abs() as f64, dir.0.abs() as f64));
+        let mut off = [None; 2];
+        if let (Some(a), Some(b)) = (run(mid, side, 0.9 * p[across]), run(mid, (-side.0, -side.1), 0.9 * p[across])) {
+            off[across] = Some((a - b) / 2.0);
+        }
+        off[along] = run(mid, d, 1.2 * p[along]).map(|r| sign * (r - half[along]));
+        for (k, c) in [head.0, head.1].into_iter().enumerate() {
+            let now = [(self.grid.x, self.grid.pw), (self.grid.y, self.grid.ph)][k];
+            let Some(o) = off[k].filter(|o| o.abs() < 0.6 * now.1) else { continue };
+            let (n, o) = (c as f64, o + now.0 - self.first[k].0 + c as f64 * (now.1 - self.first[k].1));
+            for (sum, v) in self.seen[k].iter_mut().zip([1.0, n, n * n, o, n * o]) {
+                *sum += v;
+            }
+            // Least squares; the first measure counts as good to half a pixel
+            // in place and an eighth of one in size.
+            let [a, b, c, u, v] = self.seen[k];
+            let (a, c) = (a + 1.0, c + 16.0);
+            let det = a * c - b * b;
+            let (at, by) = ((c * u - b * v) / det, (a * v - b * u) / det);
+            let new = (self.first[k].0 + at, self.first[k].1 + by);
+            if k == 0 { (self.grid.x, self.grid.pw) = new } else { (self.grid.y, self.grid.ph) = new }
+        }
+        // Moved by a fifth of a cell somewhere: what lies where is read anew.
+        let now = [(self.grid.x, self.grid.pw), (self.grid.y, self.grid.ph)];
+        let ends = [(self.grid.lo.0, self.grid.hi.0), (self.grid.lo.1, self.grid.hi.1)];
+        let shift = |k: usize| [ends[k].0, ends[k].1].map(|c| ((now[k].0 - self.fenced[k].0 + c as f64 * (now[k].1 - self.fenced[k].1)) / now[k].1).abs()).into_iter().fold(0.0, f64::max);
+        if shift(0).max(shift(1)) > 0.2 {
+            if !self.fitted {
+                self.grid.span(f);
+            }
+            self.things = self.read(f);
+            self.fence.clear();
+            self.find_fences(f);
+            self.fenced = now;
         }
     }
     /// Lines between bare cells, unless every cell is drawn with one.
@@ -459,12 +534,12 @@ impl Pilot {
 
     fn see(&mut self, f: &Frame) -> Seen {
         let now = self.read(f);
-        let was = std::mem::replace(&mut self.things, now);
+        let mut was = std::mem::replace(&mut self.things, now);
         let turned = self.grid.cells().filter(|c| was.contains_key(c) != self.things.contains_key(c)).count();
         if turned as f64 > 0.25 * self.grid.cells().count() as f64 {
             return Seen::Other;
         }
-        let new: Vec<Cell> = self.things.keys().filter(|c| !was.contains_key(c)).copied().collect();
+        let mut new: Vec<Cell> = self.things.keys().filter(|c| !was.contains_key(c)).copied().collect();
         let gone = self.worm.iter().any(|c| !self.things.contains_key(c));
         let mut moved = false;
         // In one colour a new thing beside the head would pass for its next step.
@@ -485,7 +560,24 @@ impl Pilot {
                 new.contains(&n) && !self.worm.contains(&n) && worms(&n)
             };
             let Some(d) = ate.or_else(|| ahead.iter().copied().find(onto)).or_else(|| DIRS.into_iter().find(onto)) else { break };
-            self.eaten += ate.is_some() as usize;
+            if ate.is_some() {
+                // A thing that lies over the edge of two cells is one meal.
+                let n = add(head, d);
+                let again = self.meal.0.contains(&n) && self.steps - self.meal.1 <= 4;
+                self.eaten += !again as usize;
+                let (mut all, mut todo) = (HashSet::from([n]), vec![n]);
+                while let Some(c) = todo.pop() {
+                    todo.extend(DIRS.map(|d| add(c, d)).into_iter().filter(|c| was.contains_key(c) && !self.worm.contains(c) && all.len() < 16 && all.insert(*c)));
+                }
+                self.meal = (all, self.steps);
+                // All of a meal of several cells is gone with its first.
+                let mut meal = vec![add(head, d)];
+                while let Some(c) = meal.pop() {
+                    was.remove(&c);
+                    meal.extend(DIRS.map(|d| add(c, d)).iter().filter(|c| was.get(c).is_some_and(|t| far(*t, self.target) <= 90)));
+                }
+                new = self.things.keys().filter(|c| !was.contains_key(c)).copied().collect();
+            }
             self.worm.push_front(add(head, d));
             self.dir = d;
             self.pressed = None;
@@ -497,6 +589,7 @@ impl Pilot {
         self.old.retain(|c| things.contains_key(c));
         if moved {
             self.lost = 0;
+            self.refine(f);
             return Seen::Step;
         }
         if gone {
@@ -513,7 +606,7 @@ impl Pilot {
         worm.enumerate().map(|(i, c)| (*c, if self.old.contains(c) { usize::MAX } else { len + 1 - i.min(len) })).collect()
     }
     /// Every cell that can be reached, with the cell before it, in order.
-    fn reach(&self, from: Cell, heading: Cell, frees: &HashMap<Cell, usize>) -> (Vec<Cell>, HashMap<Cell, Cell>) {
+    fn reach(&self, from: Cell, heading: Cell, frees: &HashMap<Cell, usize>, shy: &HashSet<Cell>) -> (Vec<Cell>, HashMap<Cell, Cell>) {
         let (mut order, mut back) = (vec![from], HashMap::<Cell, Cell>::new());
         let mut steps = HashMap::from([(from, 0usize)]);
         let mut i = 0;
@@ -524,7 +617,7 @@ impl Pilot {
             let first = if c == from { heading } else { (c.0 - back[&c].0, c.1 - back[&c].1) };
             for d in [first].into_iter().chain(DIRS.into_iter().filter(|d| *d != first)) {
                 let n = add(c, d);
-                if steps.contains_key(&n) || !self.grid.holds(n) || self.fence.contains(&(c, n)) || (c == from && d == (-heading.0, -heading.1)) {
+                if steps.contains_key(&n) || !self.grid.holds(n) || self.fence.contains(&(c, n)) || (c == from && d == (-heading.0, -heading.1)) || (t > 2 && shy.contains(&n)) {
                     continue;
                 }
                 let free = match frees.get(&n) {
@@ -544,11 +637,32 @@ impl Pilot {
         let n = add(self.worm[0], self.dir);
         self.grid.holds(n) && !self.fence.contains(&(self.worm[0], n)) && (!self.things.contains_key(&n) || self.is_target(&self.things, n))
     }
+    /// The cells beside something to keep away from, but for those around
+    /// what it is after: a key that counts a step late ends the game there.
+    fn beside(&self) -> HashSet<Cell> {
+        let around = |c: Cell, n: i32| (-n..=n).flat_map(move |i| (-n..=n).map(move |j| (c.0 + i, c.1 + j)));
+        let mut near: HashSet<Cell> = self.things.keys().filter(|c| !self.worm.contains(c) && !self.is_target(&self.things, **c)).flat_map(|c| around(*c, 1)).collect();
+        near.extend(self.fence.iter().map(|f| f.0));
+        for c in self.things.keys().filter(|c| self.is_target(&self.things, **c)) {
+            around(*c, 2).for_each(|c| _ = near.remove(&c));
+        }
+        near
+    }
+    /// Whether a worm that lies like this can go on for two rounds of its own
+    /// length: in a ring it comes out where it went in, though `reach`, which
+    /// takes each cell once and as early as it can, finds the way shut.
+    fn lives(&self, worm: &[Cell], heading: Cell, follow: bool) -> bool {
+        let open = |a: Cell, b: Cell| self.grid.holds(b) && !self.fence.contains(&(a, b)) && (!self.things.contains_key(&b) || self.worm.contains(&b) || self.is_target(&self.things, b));
+        lives(worm, heading, follow, &open)
+    }
     /// Which way to go from here. None: nowhere is free.
     fn choose(&self) -> Option<Cell> {
+        self.choose_by(&self.beside(), false).or_else(|| self.choose_by(&HashSet::new(), true))
+    }
+    fn choose_by(&self, shy: &HashSet<Cell>, any: bool) -> Option<Cell> {
         let (head, len) = (self.worm[0], self.worm.len());
         let frees = self.frees(self.worm.iter(), len);
-        let (order, back) = self.reach(head, self.dir, &frees);
+        let (order, back) = self.reach(head, self.dir, &frees, shy);
         for goal in order.iter().filter(|c| self.is_target(&self.things, **c)) {
             let mut way = vec![*goal];
             while way[way.len() - 1] != head {
@@ -558,28 +672,114 @@ impl Pilot {
             let first = way[way.len() - 2];
             let worm: Vec<Cell> = way.iter().chain(self.worm.iter().skip(1)).take(len + 1).copied().collect();
             let on = (goal.0 - way[1].0, goal.1 - way[1].1);
-            let room = self.reach(*goal, on, &self.frees(worm.iter(), len + 1)).0.len();
-            if room > len + 3 {
+            let room = self.reach(*goal, on, &self.frees(worm.iter(), len + 1), &HashSet::new()).0.len();
+            // Long without a meal: also where it must follow its own tail closely.
+            if room > len + 3 || (self.old.is_empty() && self.lives(&worm, on, self.steps > self.meal.1 + 60)) {
                 return Some((first.0 - head.0, first.1 - head.1));
             }
+        }
+        if !any {
+            return None;
         }
         // No safe way there now: where the most room is.
         [self.dir].into_iter().chain(DIRS.into_iter().filter(|d| *d != self.dir && *d != (-self.dir.0, -self.dir.1))).filter(|d| back.get(&add(head, *d)) == Some(&head)).max_by_key(|d| {
             let n = add(head, *d);
             let worm: Vec<Cell> = [n].iter().chain(self.worm.iter()).take(len).copied().collect();
-            (self.reach(n, *d, &self.frees(worm.iter(), len)).0.len(), *d == self.dir)
+            let room = self.reach(n, *d, &self.frees(worm.iter(), len), &HashSet::new()).0.len();
+            (room > len + 3 || self.lives(&worm, *d, true), room, *d == self.dir)
         })
+    }
+}
+
+/// Looks for a way of two rounds and a little for a worm, its head first.
+/// `follow`: the head may enter the cell that the tail leaves with that step.
+fn lives(worm: &[Cell], heading: Cell, follow: bool, open: &dyn Fn(Cell, Cell) -> bool) -> bool {
+    let (len, far) = (worm.len(), 2 * worm.len() + 4);
+    // The tail first, so that a step is a push at the end.
+    let mut way: Vec<Cell> = worm.iter().rev().copied().collect();
+    let mut left = 4000;
+    fn go(way: &mut Vec<Cell>, d: Cell, more: usize, held: usize, left: &mut usize, open: &dyn Fn(Cell, Cell) -> bool) -> bool {
+        if more == 0 {
+            return true;
+        }
+        let head = way[way.len() - 1];
+        for d in [d].into_iter().chain(DIRS.into_iter().filter(|o| *o != d && *o != (-d.0, -d.1))) {
+            if *left == 0 {
+                return false;
+            }
+            *left -= 1;
+            let n = add(head, d);
+            if !open(head, n) || way[way.len() - held..].contains(&n) {
+                continue;
+            }
+            way.push(n);
+            if go(way, d, more - 1, held, left, open) {
+                return true;
+            }
+            way.pop();
+        }
+        false
+    }
+    len > 1 && go(&mut way, heading, far, len - follow as usize, &mut left, open)
+}
+
+const LOST: &str = "the worm was lost from sight";
+
+/// Follows the worm, and looks for it again when it is suddenly elsewhere: past
+/// the edge, at its start with a new life, or some steps on after a slow look.
+/// Asking the planner then would leave it without a hand for seconds.
+/// Whether a worm goes from cell to cell, from what is seen alone.
+#[derive(Default)]
+pub(crate) struct Steps {
+    ground: Vec<Rgb>,
+    last: Vec<Lit>,
+    n: usize,
+    /// It went to a side.
+    pub sideways: bool,
+}
+
+impl Steps {
+    pub(crate) fn see(&mut self, a: &Frame, b: &Frame) -> bool {
+        let now = lit(a, b, &mut self.ground);
+        if now.is_empty() {
+            return false;
+        }
+        match now.iter().find_map(|b| self.last.iter().find_map(|a| step_of(a, b))) {
+            Some((d, _)) => {
+                self.n += 1;
+                self.sideways |= d.0 != 0;
+            }
+            None => self.n = 0,
+        }
+        self.last = now;
+        self.n >= if self.sideways { 2 } else { 4 }
     }
 }
 
 pub fn run(host: &mut dyn Host, cfg: &Config, area: Rect, cancel: &dyn Fn() -> bool) -> Result<Stats> {
     let start = host.now();
     let mut s = Stats::default();
+    let mut short = 0;
+    follow(host, cfg, area, cancel, start, &mut s, false)?;
+    while s.ended == LOST && short < 6 {
+        let before = s.steps;
+        if follow(host, cfg, area, cancel, start, &mut s, true).is_err() {
+            s.ended = LOST.into();
+            break;
+        }
+        short = if s.steps < before + 4 { short + 1 } else { 0 };
+    }
+    s.secs = host.now() - start;
+    Ok(s)
+}
+
+fn follow(host: &mut dyn Host, cfg: &Config, area: Rect, cancel: &dyn Fn() -> bool, start: f64, s: &mut Stats, again: bool) -> Result<()> {
+    let (begun, had) = (host.now(), (s.eaten, s.steps));
     let mut prev = host.grab(area)?;
     if prev.w < 40 || prev.h < 40 {
         bail!("the game's picture is too small");
     }
-    if let Some(k) = &cfg.start_key {
+    if let Some(k) = cfg.start_key.as_ref().filter(|_| !again) {
         host.tap(k)?;
     }
     // 1. Two steps of the worm.
@@ -592,7 +792,7 @@ pub fn run(host: &mut dyn Host, cfg: &Config, area: Rect, cancel: &dyn Fn() -> b
         let t = host.now();
         if cancel() {
             s.ended = "stopped".into();
-            return Ok(s);
+            return Ok(());
         }
         let f = host.grab(area)?;
         if f.w != prev.w || f.h != prev.h {
@@ -650,6 +850,15 @@ pub fn run(host: &mut dyn Host, cfg: &Config, area: Rect, cancel: &dyn Fn() -> b
         prev = f;
         // Many games wait for the first key.
         if host.now() - quiet > 1.2 {
+            // It has moved before: then it is over, or waits for its next turn.
+            if again {
+                if host.now() - quiet > 3.0 {
+                    s.ended = "the worm stands still: the game is over, won or waiting".into();
+                    return Ok(());
+                }
+                host.sleep(0.02);
+                continue;
+            }
             if nudges == 4 {
                 bail!("nothing on the board moves, also after each of the four keys: start the game first");
             }
@@ -657,7 +866,7 @@ pub fn run(host: &mut dyn Host, cfg: &Config, area: Rect, cancel: &dyn Fn() -> b
             nudges += 1;
             quiet = host.now();
         }
-        if host.now() - start > 12.0 || moves > 40 {
+        if host.now() - begun > 12.0 || moves > 40 {
             bail!("no worm that moves cell by cell is found here ({moves} changes seen)");
         }
         let spent = host.now() - t;
@@ -679,12 +888,12 @@ pub fn run(host: &mut dyn Host, cfg: &Config, area: Rect, cancel: &dyn Fn() -> b
             fresh = false;
         }
         let t = host.now();
-        (s.secs, s.eaten, s.steps) = (t - start, pilot.eaten, pilot.steps);
+        (s.secs, s.eaten, s.steps) = (t - start, had.0 + pilot.eaten, had.1 + pilot.steps);
         s.step_ms = period * 1000.0;
         s.tick_ms = (t - began) * 1000.0 / looks.max(1) as f64;
         s.ended = if cancel() {
             "stopped"
-        } else if cfg.count > 0 && pilot.eaten >= cfg.count {
+        } else if cfg.count > 0 && s.eaten >= cfg.count {
             "the count is reached"
         } else if t - stepped > (5.0 * period).max(1.0) {
             "the worm stands still: the game is over, won or waiting"
@@ -695,7 +904,7 @@ pub fn run(host: &mut dyn Host, cfg: &Config, area: Rect, cancel: &dyn Fn() -> b
         }
         .into();
         if !s.ended.is_empty() {
-            return Ok(s);
+            return Ok(());
         }
         let f = host.grab(area)?;
         looks += 1;
@@ -711,9 +920,10 @@ pub fn run(host: &mut dyn Host, cfg: &Config, area: Rect, cancel: &dyn Fn() -> b
             }
             Seen::Same => {}
             seen => {
-                s.eaten = pilot.eaten;
-                s.ended = if seen == Seen::Lost { "the worm was lost from sight" } else { "the picture changed: the game is over or another screen came" }.into();
-                return Ok(s);
+                s.eaten = had.0 + pilot.eaten;
+                s.steps = had.1 + pilot.steps;
+                s.ended = if seen == Seen::Lost { LOST } else { "the picture changed: the game is over or another screen came" }.into();
+                return Ok(());
             }
         }
         let spent = host.now() - t;
@@ -766,12 +976,19 @@ mod tests {
         glow: bool,
         seed: u64,
         look: f64,
+        /// The worm is a pixel less high than wide.
+        flat: bool,
+        /// So many times it is put back to its start, soon after a meal.
+        lives: usize,
+        since: usize,
+        /// The food takes two cells each way.
+        big: bool,
     }
 
     impl Game {
         fn new(l: Look, seed: u64) -> Self {
             let y = if l.maze { 1 } else { l.size.1 / 2 };
-            let mut g = Self { t: 0.0, next: l.step, worm: VecDeque::from([(3, y), (2, y), (1, y)]), dir: (1, 0), keys: VecDeque::new(), food: (0, 0), walls: HashSet::new(), eaten: 0, over: false, waits: false, button: false, words: false, page: None, poison: None, glow: false, seed, look: 0.03, l };
+            let mut g = Self { t: 0.0, next: l.step, worm: VecDeque::from([(3, y), (2, y), (1, y)]), dir: (1, 0), keys: VecDeque::new(), food: (0, 0), walls: HashSet::new(), eaten: 0, over: false, waits: false, button: false, words: false, page: None, poison: None, glow: false, seed, look: 0.03, flat: false, lives: 0, since: 0, big: false, l };
             if g.l.maze {
                 for (x, y) in (0..g.l.size.1).flat_map(|y| (0..g.l.size.0).map(move |x| (x, y))) {
                     if x == 0 || y == 0 || x == g.l.size.0 - 1 || y == g.l.size.1 - 1 || (x % 4 == 0 && y % 2 == 0) || (y % 4 == 2 && x % 4 != 1 && x % 2 == 0) {
@@ -787,7 +1004,8 @@ mod tests {
                 self.seed = self.seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
                 let r = (self.seed >> 33) as i32;
                 self.food = (r % self.l.size.0, r / 1000 % self.l.size.1);
-                if !self.walls.contains(&self.food) && !self.worm.contains(&self.food) {
+                let near = self.big && (-2..=2).any(|i| (-2..=2).any(|j| { let c = add(self.food, (i, j)); self.walls.contains(&c) || self.worm.contains(&c) || c.0 < 0 || c.1 < 0 || c.0 >= self.l.size.0 || c.1 >= self.l.size.1 }));
+                if !near && !self.walls.contains(&self.food) && !self.worm.contains(&self.food) {
                     return;
                 }
             }
@@ -808,9 +1026,17 @@ mod tests {
                     return;
                 }
                 self.worm.push_front(n);
-                if n == self.food {
+                self.since += 1;
+                if self.since == 4 && self.lives > 0 {
+                    self.lives -= 1;
+                    (self.worm, self.dir, self.next) = (VecDeque::from([(3, 2), (2, 2), (1, 2)]), (1, 0), self.next + 0.8);
+                    self.keys.clear();
+                    return;
+                }
+                if n == self.food || self.big && (0..2).contains(&(n.0 - self.food.0)) && (0..2).contains(&(n.1 - self.food.1)) {
                     self.eaten += 1;
                     self.feed();
+                    self.since = 0;
                     if let Some(p) = &mut self.poison {
                         let side = add(n, (self.dir.1, self.dir.0));
                         p.0 = if side == self.food || self.worm.contains(&side) { (-9, -9) } else { side };
@@ -875,13 +1101,16 @@ mod tests {
                         put(x, y, [15, 70, 80]);
                     }
                     let g = self.l.gap;
-                    if ix < g || iy < g || ix >= c - g || iy >= c - g {
+                    let low = (self.flat && self.worm.contains(&at)) as usize;
+                    if ix < g || iy < g || ix >= c - g || iy >= c - g - low {
                         continue;
                     }
                     if let Some(i) = self.worm.iter().position(|p| !self.l.glides && *p == at) {
                         put(x, y, if i == 0 { self.l.head } else { self.l.body });
                     } else if self.walls.contains(&at) {
                         put(x, y, self.l.wall);
+                    } else if self.big && inside && (0..2).contains(&(at.0 - self.food.0)) && (0..2).contains(&(at.1 - self.food.1)) {
+                        put(x, y, self.l.food);
                     } else if at == self.food && inside {
                         let (a, b) = (ix as f64 - c as f64 / 2.0, iy as f64 - c as f64 / 2.0);
                         if a * a + b * b < (0.32 * c as f64).powi(2) {
@@ -923,10 +1152,9 @@ mod tests {
         (g, s)
     }
 
-    #[test]
-    fn eats_what_is_asked_on_boards_of_many_looks() {
+    fn looks() -> [(&'static str, Look, Rgb); 7] {
         let red = [210, 40, 40];
-        let looks = [
+        [
             ("plain", look(), red),
             ("chequered, no frame", Look { ground: [[170, 215, 80], [162, 209, 73]], frame: None, head: [70, 115, 230], body: [70, 115, 230], gap: 0, cell: 31, ..look() }, red),
             ("chequered, strong", Look { ground: [[235, 235, 235], [205, 205, 205]], frame: Some([40, 40, 40]), head: [20, 90, 20], body: [40, 150, 60], cell: 24, ..look() }, red),
@@ -934,8 +1162,23 @@ mod tests {
             ("small and fast", Look { cell: 14, size: (40, 26), step: 0.11, ..look() }, red),
             ("large and slow", Look { cell: 48, size: (12, 10), step: 0.4, gap: 3, ..look() }, red),
             ("wraps round", Look { wrap: true, frame: None, ..look() }, red),
-        ];
-        for (name, l, want) in looks {
+        ]
+    }
+
+    #[test]
+    fn is_known_by_what_is_seen_alone() {
+        for (name, l, _) in looks() {
+            for seed in [3, 8, 21, 34, 5, 13] {
+                let area = (0.0, 0.0, (l.size.0 as usize * l.cell + 60) as f64, (l.size.1 as usize * l.cell + 50) as f64);
+                let mut g = Game::new(l.clone(), seed);
+                assert_eq!(crate::boards::recognise(&mut g, area, &|| false), Some(crate::boards::Board::Worm), "{name} {seed}");
+            }
+        }
+    }
+
+    #[test]
+    fn eats_what_is_asked_on_boards_of_many_looks() {
+        for (name, l, want) in looks() {
             for seed in [3, 8, 21] {
                 let (g, s) = play(l.clone(), seed, 10, want);
                 let s = s.unwrap_or_else(|e| panic!("{name} {seed}: {e}"));
@@ -958,12 +1201,116 @@ mod tests {
     }
 
     #[test]
+    fn a_ring_is_no_trap_for_a_worm_that_is_shorter() {
+        // A ring of eight cells with one way in, at (3, 2).
+        let map = ["#####", "#...#", "#.#..", "#...#", "#####"];
+        let open = |_: Cell, b: Cell| map.get(b.1 as usize).and_then(|r| r.as_bytes().get(b.0 as usize)) == Some(&b'.');
+        let ring = [(1, 1), (2, 1), (3, 1), (3, 2), (3, 3), (2, 3), (1, 3), (1, 2)];
+        assert!(lives(&ring[..6], (-1, 0), false, &open));
+        // As long as the ring: only close behind its own tail.
+        assert!(!lives(&ring, (-1, 0), false, &open));
+        assert!(lives(&ring, (-1, 0), true, &open));
+        // A dead end is one.
+        let end = |_: Cell, b: Cell| b.1 == 0 && (0..=6).contains(&b.0);
+        assert!(!lives(&[(3, 0), (4, 0), (5, 0)], (-1, 0), true, &end));
+    }
+    #[test]
     fn finds_the_way_through_walls() {
         for (cell, step, seed) in [(28, 0.25, 3), (28, 0.25, 8), (22, 0.18, 21), (36, 0.3, 5)] {
             let l = Look { maze: true, size: (21, 13), cell, step, ..look() };
             let (g, s) = play(l, seed, 6, [210, 40, 40]);
             let s = s.unwrap();
             assert_eq!((g.eaten, s.eaten), (6, 6), "{cell} {seed}: {s:?}");
+        }
+    }
+
+    #[test]
+    fn keeps_to_small_cells_over_a_wide_board() {
+        // A pixel more or less in a small worm says nothing about the cells.
+        for cell in [7, 8, 9] {
+            for seed in [3, 8, 21] {
+                let mut g = Game::new(Look { cell, size: (80, 50), step: 0.09, food: [90, 230, 140], ..look() }, seed);
+                (g.flat, g.look) = (true, 0.02);
+                let area = (0.0, 0.0, (80 * cell + 40) as f64, (50 * cell + 40) as f64);
+                let s = run(&mut g, &Config { count: 6, target: Some([90, 230, 140]), max_secs: 120.0, ..Default::default() }, area, &|| false).unwrap();
+                assert_eq!((g.eaten, s.eaten), (6, 6), "{cell} {seed}: {s:?}");
+            }
+        }
+    }
+
+    /// The game as a page shows it that is drawn larger or smaller.
+    struct Zoomed(Game, f64);
+    impl Host for Zoomed {
+        fn grab(&mut self, r: Rect) -> Result<Frame> {
+            let z = self.1;
+            let a = self.0.grab((0.0, 0.0, (r.2 / z).ceil() + 2.0, (r.3 / z).ceil() + 2.0))?;
+            let mut f = Frame { w: r.2 as usize, h: r.3 as usize, data: Vec::new(), bgra: false };
+            for (y, x) in (0..f.h).flat_map(|y| (0..f.w).map(move |x| (y, x))) {
+                let (u, v) = (((x as f64 + 0.5) / z - 0.5).max(0.0), ((y as f64 + 0.5) / z - 0.5).max(0.0));
+                let (i, j, s, t) = (u as usize, v as usize, u.fract(), v.fract());
+                let p = [px(&a, i, j), px(&a, i + 1, j), px(&a, i, j + 1), px(&a, i + 1, j + 1)];
+                f.data.extend([0, 1, 2].map(|k| ((p[0][k] as f64 * (1.0 - s) + p[1][k] as f64 * s) * (1.0 - t) + (p[2][k] as f64 * (1.0 - s) + p[3][k] as f64 * s) * t) as u8));
+                f.data.push(0);
+            }
+            Ok(f)
+        }
+        fn tap(&mut self, key: &str) -> Result<()> {
+            self.0.tap(key)
+        }
+        fn key_down(&mut self, key: &str) -> Result<()> {
+            self.0.key_down(key)
+        }
+        fn key_up(&mut self, key: &str) -> Result<()> {
+            self.0.key_up(key)
+        }
+        fn now(&mut self) -> f64 {
+            self.0.now()
+        }
+        fn sleep(&mut self, secs: f64) {
+            self.0.sleep(secs)
+        }
+    }
+
+    #[test]
+    fn keeps_count_over_a_wide_board_whose_cells_are_no_whole_pixels() {
+        let mut lost = Vec::new();
+        for (cell, zoom) in [(9, 0.91), (9, 0.83), (8, 0.93), (7, 0.91), (7, 1.13), (14, 0.77)] {
+            for (seed, big) in [(3, true), (8, false), (21, true), (34, false)] {
+                let mut g = Game::new(Look { cell, size: (72, 46), step: 0.09, food: [90, 230, 140], ..look() }, seed);
+                (g.big, g.look) = (big, 0.02);
+                g.feed();
+                let area = (0.0, 0.0, ((72 * cell + 40) as f64 * zoom).floor(), ((46 * cell + 40) as f64 * zoom).floor());
+                let mut g = Zoomed(g, zoom);
+                let s = run(&mut g, &Config { count: 5, target: Some([90, 230, 140]), max_secs: 60.0, ..Default::default() }, area, &|| false);
+                if !s.as_ref().is_ok_and(|s| s.eaten == 5) || g.0.eaten != 5 {
+                    lost.push((cell, zoom, seed, big, g.0.eaten, s.map(|s| (s.eaten, s.ended)).map_err(|e| e.to_string())));
+                }
+            }
+        }
+        assert!(lost.len() <= 1, "{} {lost:#?}", lost.len());
+    }
+
+    #[test]
+    fn counts_a_large_meal_once_and_keeps_clear_of_walls_when_steps_are_fast() {
+        for (look, step) in [(0.03, 0.09), (0.06, 0.07)] {
+            for seed in [3, 8, 21, 34] {
+                let mut g = Game::new(Look { cell: 8, size: (72, 44), step, food: [90, 230, 140], ..super::tests::look() }, seed);
+                (g.big, g.look) = (true, look);
+                g.walls = (1..6).flat_map(|k: i32| (0i32..44).map(move |y| (k * 12, y, k))).filter(|(_, y, k)| (y - 8 - k * 5).abs() > 4).map(|c| (c.0, c.1)).collect();
+                g.feed();
+                let s = run(&mut g, &Config { count: 5, target: Some([90, 230, 140]), max_secs: 120.0, ..Default::default() }, (0.0, 0.0, 620.0, 400.0), &|| false).unwrap();
+                assert_eq!((g.eaten, s.eaten, g.over), (5, 5, false), "{look} {seed}: {s:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn finds_the_worm_again_when_it_is_put_elsewhere() {
+        for seed in [3, 8, 21] {
+            let mut g = Game::new(look(), seed);
+            g.lives = 3;
+            let s = run(&mut g, &Config { count: 6, target: Some([210, 40, 40]), max_secs: 100.0, ..Default::default() }, (0.0, 0.0, 640.0, 440.0), &|| false).unwrap();
+            assert_eq!((g.eaten, g.lives, s.eaten, s.ended.as_str()), (6, 0, 6, "the count is reached"), "{seed}: {s:?}");
         }
     }
 

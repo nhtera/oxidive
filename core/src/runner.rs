@@ -1055,6 +1055,37 @@ pub fn run(host: &mut dyn Host, cfg: &Config, area: Rect, cancel: &dyn Fn() -> b
     Ok(games)
 }
 
+/// How long a tap in a game stays down, and up before the same key again:
+/// many games look at the keys once per picture and miss a shorter one.
+pub const TAP: f64 = 0.06;
+const GAP: f64 = 0.035;
+
+/// Taps under way. They are let go in passing, so that a player goes on
+/// looking while a key is down.
+#[derive(Default)]
+struct Taps {
+    /// Key, since when it is down.
+    down: Vec<(String, f64)>,
+    /// Key, since when it is up.
+    up: Vec<(String, f64)>,
+}
+
+impl Taps {
+    /// The keys to let go now.
+    fn due(&mut self, now: f64) -> Vec<String> {
+        let (out, stay) = std::mem::take(&mut self.down).into_iter().partition::<Vec<_>, _>(|k| now - k.1 >= TAP);
+        self.down = stay;
+        self.up.retain(|k| now - k.1 < GAP);
+        self.up.extend(out.iter().map(|k| (k.0.clone(), now)));
+        out.into_iter().map(|k| k.0).collect()
+    }
+    /// How long to wait before this key can go down again.
+    fn wait(&self, key: &str, now: f64) -> f64 {
+        let left = |v: &[(String, f64)], long: f64| v.iter().filter(|k| k.0 == key).map(|k| k.1 + long - now).fold(0.0, f64::max);
+        left(&self.down, TAP).max(left(&self.up, GAP))
+    }
+}
+
 /// The real machine as a `Host`.
 /// Whatever ends it, no key stays down.
 pub struct DesktopHost<'a> {
@@ -1062,6 +1093,7 @@ pub struct DesktopHost<'a> {
     pub start: std::time::Instant,
     watch: crate::engine::Watch,
     down: Vec<String>,
+    taps: Taps,
 }
 
 impl<'a> DesktopHost<'a> {
@@ -1072,7 +1104,29 @@ impl<'a> DesktopHost<'a> {
         if let Some(g) = d.guard() {
             g.game = Some((r.pid, r.window));
         }
-        Self { d, start: std::time::Instant::now(), watch, down: Vec::new() }
+        Self { d, start: std::time::Instant::now(), watch, down: Vec::new(), taps: Taps::default() }
+    }
+    fn let_go(&mut self) -> Result<()> {
+        let now = self.now();
+        let mut all = Ok(());
+        for k in self.taps.due(now) {
+            let r = self.d.key_up(&k);
+            self.watch.own_key();
+            all = all.and(r);
+        }
+        all
+    }
+    /// Until this key is up, and long enough for a game to see it.
+    fn free(&mut self, key: &str) -> Result<()> {
+        loop {
+            self.let_go()?;
+            let now = self.now();
+            let left = self.taps.wait(key, now);
+            if left <= 0.0 {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_secs_f64(left + 0.0005));
+        }
     }
     /// Says when the user's own hands are at the keys or the mouse.
     pub fn hands(&self) -> std::rc::Rc<std::cell::Cell<crate::engine::Hands>> {
@@ -1082,7 +1136,12 @@ impl<'a> DesktopHost<'a> {
 
 impl Drop for DesktopHost<'_> {
     fn drop(&mut self) {
-        for k in std::mem::take(&mut self.down) {
+        // The last tap is held as long as the others.
+        let now = self.now();
+        let left = self.taps.down.iter().map(|k| k.1 + TAP - now).fold(0.0, f64::max);
+        std::thread::sleep(std::time::Duration::from_secs_f64(left));
+        let taps = std::mem::take(&mut self.taps.down).into_iter().map(|k| k.0);
+        for k in std::mem::take(&mut self.down).into_iter().chain(taps) {
             let _ = self.d.key_up(&k);
         }
         if let Some(g) = self.d.guard() {
@@ -1093,15 +1152,25 @@ impl Drop for DesktopHost<'_> {
 
 impl Host for DesktopHost<'_> {
     fn grab(&mut self, r: Rect) -> Result<Frame> {
+        self.let_go()?;
         self.watch.look(&mut *self.d);
         self.d.grab_region(r.0, r.1, r.2, r.3)
     }
     fn tap(&mut self, key: &str) -> Result<()> {
-        let r = self.d.key(key);
+        if key.contains('+') {
+            let r = self.d.key(key);
+            self.watch.own_key();
+            return r;
+        }
+        self.free(key)?;
+        let r = self.d.key_down(key);
         self.watch.own_key();
+        let now = self.now();
+        self.taps.down.push((key.to_string(), now));
         r
     }
     fn key_down(&mut self, key: &str) -> Result<()> {
+        self.free(key)?;
         self.down.push(key.to_string());
         let r = self.d.key_down(key);
         self.watch.own_key();
@@ -1117,13 +1186,38 @@ impl Host for DesktopHost<'_> {
         self.start.elapsed().as_secs_f64()
     }
     fn sleep(&mut self, secs: f64) {
-        std::thread::sleep(std::time::Duration::from_secs_f64(secs.max(0.0)));
+        let end = self.now() + secs.max(0.0);
+        loop {
+            // An error comes again with the next picture or key.
+            let _ = self.let_go();
+            let now = self.now();
+            if now >= end {
+                return;
+            }
+            let next = self.taps.down.iter().map(|k| k.1 + TAP).fold(end, f64::min);
+            std::thread::sleep(std::time::Duration::from_secs_f64((next - now).max(0.0005)));
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tap_stays_down_long_enough_to_be_seen_and_holds_up_no_other_key() {
+        let mut t = Taps::default();
+        t.down.push(("left".into(), 1.0));
+        // Another key may follow at once; the same one waits until it was up.
+        assert_eq!(t.wait("up", 1.01), 0.0);
+        assert!((t.wait("left", 1.01) - 0.05).abs() < 1e-9);
+        t.down.push(("up".into(), 1.03));
+        assert!(t.due(1.05).is_empty());
+        assert_eq!(t.due(1.065), ["left"]);
+        assert!((t.wait("left", 1.075) - 0.025).abs() < 1e-9);
+        assert_eq!(t.due(1.11), ["up"]);
+        assert_eq!((t.wait("left", 1.11), t.down.len()), (0.0, 0));
+    }
 
     /// A small runner game drawn in memory: a 40x44 player on a ground line,
     /// blocks coming faster and faster, key presses that land two frames

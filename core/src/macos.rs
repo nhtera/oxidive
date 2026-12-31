@@ -17,6 +17,7 @@ use crate::desktop::Desktop;
 mod front;
 mod nav;
 pub mod read;
+mod to_app;
 mod view;
 use crate::target::Element;
 use crate::vision::Frame;
@@ -29,6 +30,8 @@ pub struct MacDesktop {
     bar: Option<CFType>,
     heads: Vec<CFType>,
     guard: Guard,
+    /// The field that took the first piece of a long text.
+    field: Option<CFType>,
     /// The front window's picture, for `picture_texts`.
     picture: read::Picture,
 }
@@ -47,11 +50,34 @@ impl MacDesktop {
     pub fn open() -> Result<Self> {
         let monitor = xcap::Monitor::all()?.into_iter().find(|m| m.is_primary().unwrap_or(false)).context("no primary monitor")?;
         let enigo = Enigo::new(&Settings::default()).map_err(|e| anyhow!("input: {e}"))?;
-        Ok(Self { monitor, enigo, bar: None, heads: Vec::new(), guard: Guard::from_env(), picture: Default::default() })
+        Ok(Self { monitor, enigo, bar: None, heads: Vec::new(), guard: Guard::from_env(), field: None, picture: Default::default() })
     }
 }
 
+/// Texts of more pieces than this go straight to their app.
+const STRAIGHT: usize = 3;
+
 impl MacDesktop {
+    /// The process whose field took the first piece of a text, once the field
+    /// shows it. None when it does not show it soon, or the keys were planned
+    /// for another process: then the text goes the usual way.
+    fn took(&mut self, before: &str, first: &str) -> Option<i32> {
+        let pid = self.guard.keys_for.as_ref()?.pid;
+        let first = first.trim();
+        let t = std::time::Instant::now();
+        while !first.is_empty() && t.elapsed() < std::time::Duration::from_millis(250) {
+            if front_pid().ok() != Some(pid) {
+                return None;
+            }
+            if self.focused_value().is_some_and(|v| v != before && v.contains(first)) {
+                self.field = focused_element();
+                return Some(pid);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        None
+    }
+
     /// Move the pointer and wait until it has arrived: a click goes where
     /// the pointer is at that moment, and the move lands asynchronously.
     fn move_to(&mut self, x: i32, y: i32) -> Result<()> {
@@ -415,6 +441,18 @@ impl Desktop for MacDesktop {
         out
     }
 
+    fn field_left(&mut self) -> bool {
+        let Some(was) = &self.field else { return false };
+        // No answer, or the entry of a list that opened under the field:
+        // the keys still go where they went.
+        let Some(now) = focused_element().filter(|n| n != was) else { return false };
+        let place = |e: &CFType| unsafe {
+            let e = e.as_CFTypeRef() as AXUIElementRef;
+            (string_attr(e, "AXRole"), pair_attr(e, "AXPosition", kAXValueTypeCGPoint).map(|p| (p.a, p.b)))
+        };
+        other_field(&place(was), &place(&now))
+    }
+
     fn focused_value(&mut self) -> Option<String> {
         unsafe {
             let app = front_app_element().ok()?;
@@ -423,7 +461,7 @@ impl Desktop for MacDesktop {
             if string_attr(el, "AXRole") == "AXSecureTextField" || string_attr(el, "AXSubrole") == "AXSecureTextField" {
                 return None;
             }
-            Some(string_attr(el, "AXValue"))
+            Some(view::whole_value(el))
         }
     }
 
@@ -632,8 +670,27 @@ impl Desktop for MacDesktop {
         // A few words at a time, with a look before each: a dialog that opens
         // in the middle of a long text gets none of the rest.
         self.gate_text()?;
-        for part in pieces(text) {
-            self.gate(To::Keys)?;
+        let pieces = crate::desktop::pieces(text);
+        // A long text goes to its app alone once the first piece is seen
+        // there: by then the keys and clicks before it have arrived, too.
+        let mut own = None;
+        self.field = None;
+        let before = if pieces.len() > STRAIGHT { self.focused_value() } else { None };
+        for (i, part) in pieces.into_iter().enumerate() {
+            self.next_piece()?;
+            if i == 1
+                && let Some(before) = &before
+            {
+                own = self.took(before, &text[..part.as_ptr() as usize - text.as_ptr() as usize]);
+                self.next_piece()?;
+            }
+            if let Some(pid) = own {
+                if !to_app::text(pid, part) {
+                    bail!("the rest of the text could not be sent");
+                }
+                self.sent_text(part);
+                continue;
+            }
             // enigo types an invisible U+200B before a line end or tab that
             // a text begins with: press those as keys.
             let rest = part.trim_start_matches(['\n', '\t']);
@@ -643,6 +700,12 @@ impl Desktop for MacDesktop {
             if !rest.is_empty() {
                 self.enigo.text(rest).map_err(|e| anyhow!("{e}"))?;
             }
+            self.sent_text(part);
+        }
+        if own.is_some() {
+            let (held, stop) = (before.map_or(0, |b| b.chars().count()), self.guard.stop.clone());
+            crate::desktop::taken_in(held, text, || self.focused_value(), || stop.as_ref().is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed)));
+            self.next_piece()?;
         }
         Ok(())
     }
@@ -1191,7 +1254,7 @@ impl Desktop for MacDesktop {
             AXUIElementSetMessagingTimeout(a, 1.0);
             raise_window(a, window).ok()?;
             let f = text_field(a)?;
-            copy_attr(f.as_CFTypeRef() as AXUIElementRef, "AXValue").filter(|v| v.instance_of::<CFString>()).map(|v| CFString::wrap_under_get_rule(v.as_CFTypeRef() as CFStringRef).to_string())
+            copy_attr(f.as_CFTypeRef() as AXUIElementRef, "AXValue").filter(|v| v.instance_of::<CFString>()).map(|_| view::whole_value(f.as_CFTypeRef() as AXUIElementRef))
         }
     }
 
@@ -1204,6 +1267,10 @@ impl Desktop for MacDesktop {
             let f = f.as_CFTypeRef() as AXUIElementRef;
             let units = || string_attr(f, "AXValue").encode_utf16().collect::<Vec<u16>>();
             let mut want = units();
+            // Half of the words would go and the rest stay.
+            if crate::desktop::cut_short(&String::from_utf16_lossy(&want)) {
+                bail!("{app} tells only the first part of so long a field");
+            }
             if at + len > want.len() {
                 bail!("the text is shorter now");
             }
@@ -1502,22 +1569,6 @@ fn windows(front: i32) -> Vec<(u32, crate::desktop::WindowInfo, i32)> {
     out
 }
 
-/// Pieces of a text of about three words each, cut after a space.
-fn pieces(text: &str) -> Vec<&str> {
-    let (mut out, mut from, mut n) = (Vec::new(), 0, 0);
-    for (i, c) in text.char_indices() {
-        n += 1;
-        if n >= 16 && c == ' ' {
-            out.push(&text[from..=i]);
-            (from, n) = (i + 1, 0);
-        }
-    }
-    if from < text.len() {
-        out.push(&text[from..]);
-    }
-    out
-}
-
 /// Who would get an input sent now, from the window server's list (about a
 /// millisecond).
 fn receiver(to: To, screen: (f64, f64)) -> Receiver {
@@ -1627,6 +1678,21 @@ struct Pair {
 
 /// The frontmost app's element: the system-wide read, else by pid (the
 /// system-wide read can fail, seen on macOS 15 with Chrome in front).
+fn focused_element() -> Option<CFType> {
+    unsafe {
+        let app = front_app_element().ok()?;
+        copy_attr(app.as_CFTypeRef() as AXUIElementRef, "AXFocusedUIElement")
+    }
+}
+
+/// Whether the focus went on to something that would take the keys as its
+/// own. A page that draws its field anew gives it a new element at the same
+/// place.
+fn other_field(was: &(String, Option<(f64, f64)>), now: &(String, Option<(f64, f64)>)) -> bool {
+    const TAKES: [&str; 11] = ["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox", "AXSecureTextField", "AXButton", "AXLink", "AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXWebArea"];
+    TAKES.contains(&now.0.as_str()) && was != now
+}
+
 unsafe fn front_app_element() -> Result<CFType> {
     unsafe {
         let sys = CFType::wrap_under_create_rule(AXUIElementCreateSystemWide() as CFTypeRef);
@@ -2053,6 +2119,12 @@ thread_local! {
     static LONGEST: std::cell::Cell<usize> = const { std::cell::Cell::new(80) };
 }
 
+/// A text that a browser gives no size, for it is out of view: read only for
+/// a page's answer to a press.
+fn below_the_edge(e: &Element) -> bool {
+    LONGEST.get() > 80 && matches!(e.role.as_str(), "AXStaticText" | "AXHeading")
+}
+
 unsafe fn collect(el: AXUIElementRef, out: &mut Vec<Element>, budget: &mut usize, deadline: std::time::Instant) {
     unsafe {
         if *budget == 0 || std::time::Instant::now() > deadline {
@@ -2065,7 +2137,7 @@ unsafe fn collect(el: AXUIElementRef, out: &mut Vec<Element>, budget: &mut usize
         if e.name.is_empty() && e.w >= 80.0 && e.h >= 40.0 && matches!(e.role.as_str(), "AXImage" | "AXCanvas") {
             e.name = format!("unnamed {} area", if e.role == "AXImage" { "picture" } else { "canvas" });
         }
-        if !e.name.is_empty() && e.w > 0.0 && e.h > 0.0 && e.name.chars().count() <= LONGEST.get() {
+        if !e.name.is_empty() && (e.w > 0.0 && e.h > 0.0 || below_the_edge(&e)) && e.name.chars().count() <= LONGEST.get() {
             out.push(e);
         }
         let Some(children) = copy_attr(el, "AXChildren") else { return };
@@ -2239,7 +2311,7 @@ unsafe fn collect_multi_v(root: AXUIElementRef, out: &mut Vec<Element>, budget: 
                 e.name = format!("unnamed {} area", if e.role == "AXImage" { "picture" } else { "canvas" });
             }
             let e_role = e.role.clone();
-            if !e.name.is_empty() && e.w > 0.0 && e.h > 0.0 && e.name.chars().count() <= LONGEST.get() {
+            if !e.name.is_empty() && (e.w > 0.0 && e.h > 0.0 || below_the_edge(&e)) && e.name.chars().count() <= LONGEST.get() {
                 out.push(e);
             }
             let Some(children) = children.filter(|c| c.instance_of::<CFArray>()) else { continue };
@@ -2394,8 +2466,23 @@ pub fn off_corner(x: i32, y: i32, screen: (i32, i32)) -> (i32, i32) {
 }
 
 #[cfg(test)]
+mod field_tests {
+    use super::other_field;
+
+    #[test]
+    fn a_list_under_the_field_keeps_it_and_another_field_does_not() {
+        let at = |r: &str, x: f64| (r.to_string(), Some((x, 200.0)));
+        let was = at("AXTextArea", 40.0);
+        for (now, other) in [(at("AXTextArea", 40.0), false), (at("AXMenuItem", 40.0), false), (at("AXStaticText", 44.0), false), (at("AXTextArea", 400.0), true), (at("AXSecureTextField", 40.0), true), (at("AXButton", 40.0), true), (at("AXWebArea", 0.0), true)] {
+            assert_eq!(other_field(&was, &now), other, "{now:?}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod corner_tests {
-    use super::{To, pieces, receiver};
+    use super::{To, receiver};
+    use crate::desktop::pieces;
     use super::off_corner;
 
     /// Reads only: what would get a key or a click now.

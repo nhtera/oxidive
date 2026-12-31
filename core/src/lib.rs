@@ -7,6 +7,7 @@ pub mod chase;
 pub mod chrome;
 #[cfg(unix)]
 pub mod chrome_hold;
+pub mod boards;
 pub mod browser_lane;
 pub mod cli_planner;
 pub mod control_log;
@@ -44,6 +45,8 @@ pub mod runner;
 pub mod redact;
 pub mod safety;
 pub mod settle;
+pub mod shooter;
+pub mod stacker;
 pub mod steer;
 pub mod tapper;
 pub mod target;

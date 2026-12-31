@@ -957,6 +957,40 @@ fn steer(args: &[String], fake: bool) -> Result<()> {
     Ok(())
 }
 
+/// Play a bubble shooter with the local player alone:
+/// `oxidive-core aim --keys left,right,up`.
+fn aim(args: &[String], fake: bool) -> Result<()> {
+    use oxidive_core::shooter::{self, Config};
+    let mut cfg = Config { start_key: arg(args, "--start-key"), max_secs: arg(args, "--secs").and_then(|v| v.parse().ok()).unwrap_or(300.0), ..Default::default() };
+    if let Some(k) = arg(args, "--keys") {
+        cfg.keys = k.split(',').map(|k| k.trim().to_string()).collect::<Vec<_>>().try_into().ok().context("--keys needs three: left,right,shoot")?;
+    }
+    let mut d = open_desktop(fake)?;
+    let window = game_area(args, &mut *d)?;
+    let area = oxidive_core::engine::canvas_in(&d.elements(), window).unwrap_or(window);
+    let mut host = oxidive_core::runner::DesktopHost::new(&mut *d);
+    let g = shooter::run(&mut host, &cfg, area, &|| false)?;
+    println!("{}", json!({"secs": (g.secs * 10.0).round() / 10.0, "shots": g.shots, "hits": g.hits, "left": g.left, "turning": g.turning.round(), "ended": g.ended}));
+    Ok(())
+}
+
+/// Play a falling-pieces game with the local player alone:
+/// `oxidive-core stack --rows 4 --keys left,right,up,space`.
+fn stack(args: &[String], fake: bool) -> Result<()> {
+    use oxidive_core::stacker::{self, Config};
+    let mut cfg = Config { start_key: arg(args, "--start-key"), rows: arg(args, "--rows").and_then(|v| v.parse().ok()).unwrap_or(0), max_secs: arg(args, "--secs").and_then(|v| v.parse().ok()).unwrap_or(300.0), ..Default::default() };
+    if let Some(k) = arg(args, "--keys") {
+        cfg.keys = k.split(',').map(|k| k.trim().to_string()).collect::<Vec<_>>().try_into().ok().context("--keys needs four: left,right,turn,drop")?;
+    }
+    let mut d = open_desktop(fake)?;
+    let window = game_area(args, &mut *d)?;
+    let area = oxidive_core::engine::canvas_in(&d.elements(), window).unwrap_or(window);
+    let mut host = oxidive_core::runner::DesktopHost::new(&mut *d);
+    let g = stacker::run(&mut host, &cfg, area, &|| false)?;
+    println!("{}", json!({"secs": (g.secs * 10.0).round() / 10.0, "rows": g.rows, "pieces": g.pieces, "tick_ms": g.tick_ms.round(), "well": [g.well.0, g.well.1], "ended": g.ended}));
+    Ok(())
+}
+
 /// Play a tap-timing game with the tapper reflex alone:
 /// `oxidive-core tapper --keys d,f,j,k --start-key space`. `--pipe` as for `runner`.
 fn tapper(args: &[String], fake: bool) -> Result<()> {
@@ -1471,6 +1505,8 @@ fn main() -> Result<()> {
         Some("platformer") => platformer(&args, fake),
         Some("tapper") => tapper(&args, fake),
         Some("steer") => steer(&args, fake),
+        Some("aim") => aim(&args, fake),
+        Some("stack") => stack(&args, fake),
         Some("web") => web(&args),
         #[cfg(target_os = "macos")]
         Some("ax-bench") => ax_bench(&args),

@@ -31,6 +31,15 @@ fn clock(t: &str) -> bool {
     t.contains(':') && t.chars().all(|c| c.is_ascii_digit() || matches!(c, ':' | '.' | '/' | ' ' | '-'))
 }
 
+/// How long a number stands still that is no clock.
+const STAYS: Duration = Duration::from_millis(1600);
+
+/// The numbers on the page when a wait began, and what they turned into.
+pub(super) struct Numbers {
+    before: Vec<(f64, f64, String)>,
+    since: Vec<((String, String), Instant)>,
+}
+
 /// How long other words than the awaited ones must stand still to end a wait.
 const SETTLED: Duration = Duration::from_millis(if cfg!(test) { 1200 } else { 3000 });
 /// How often they end the wait for the same words.
@@ -210,6 +219,40 @@ impl Run<'_> {
             None => format!("not finished yet: what your last press started had not ended when you last looked (it read: {what}), and it has now. Look at its result in the new screenshot, then call done."),
         })
     }
+}
+
+/// A wait for a number ("101") that was guessed: one on the page changed
+/// to another and stays so. A clock or a countdown never stays.
+pub(super) fn other_number(seen: &mut Option<Numbers>, want: &str, els: &[Element]) -> Option<(String, String)> {
+    if !want.contains(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    let now: Vec<_> = els
+        .iter()
+        .filter(|e| matches!(e.role.as_str(), "AXStaticText" | "AXHeading" | "AXCell"))
+        .map(|e| (e.x, e.center().1, if e.name.trim().is_empty() { e.value.trim() } else { e.name.trim() }.to_string()))
+        .filter(|(_, _, t)| t.contains(|c: char| c.is_ascii_digit()) && !t.contains(':'))
+        .collect();
+    let Some(n) = seen else {
+        *seen = Some(Numbers { before: now, since: Vec::new() });
+        return None;
+    };
+    let same_place = |a: &(f64, f64, String), b: &(f64, f64, String)| (a.0 - b.0).abs() < 8.0 && (a.1 - b.1).abs() < 4.0;
+    let turned: Vec<(String, String)> = now
+        .iter()
+        .filter_map(|t| n.before.iter().find(|b| same_place(b, t) && b.2 != t.2 && without_digits(&b.2) == without_digits(&t.2)).map(|b| (b.2.clone(), t.2.clone())))
+        .collect();
+    // A board of prices moves all the time.
+    if turned.len() > 3 {
+        return None;
+    }
+    n.since.retain(|(t, _)| turned.contains(t));
+    for t in &turned {
+        if !n.since.iter().any(|(s, _)| s == t) {
+            n.since.push((t.clone(), Instant::now()));
+        }
+    }
+    n.since.iter().find(|(_, at)| at.elapsed() >= STAYS).map(|(t, _)| t.clone())
 }
 
 fn without_digits(t: &str) -> String {

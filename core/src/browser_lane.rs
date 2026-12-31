@@ -303,7 +303,8 @@ impl BrowserDesktop {
         Ok(())
     }
 
-    fn key_event(&mut self, key: &str, mods: u32) -> Result<()> {
+    /// Down, up, or both.
+    fn key_event(&mut self, key: &str, mods: u32, (press, release): (bool, bool)) -> Result<()> {
         let named: Option<(&str, i32, &str)> = match key.to_lowercase().as_str() {
             "return" | "enter" => Some(("Enter", 13, "\r")),
             "tab" => Some(("Tab", 9, "")),
@@ -332,8 +333,12 @@ impl BrowserDesktop {
         if !text.is_empty() {
             down["text"] = json!(text);
         }
-        self.call("Input.dispatchKeyEvent", down)?;
-        self.call("Input.dispatchKeyEvent", json!({"type": "keyUp", "key": k, "code": code, "windowsVirtualKeyCode": vk, "modifiers": mods}))?;
+        if press {
+            self.call("Input.dispatchKeyEvent", down)?;
+        }
+        if release {
+            self.call("Input.dispatchKeyEvent", json!({"type": "keyUp", "key": k, "code": code, "windowsVirtualKeyCode": vk, "modifiers": mods}))?;
+        }
         Ok(())
     }
 }
@@ -593,7 +598,25 @@ impl Desktop for BrowserDesktop {
                 return Ok(()); // no address bar: open_url is the way
             }
         }
-        self.key_event(key, m)
+        self.key_event(key, m, (true, true))
+    }
+
+    fn key_down(&mut self, key: &str) -> Result<()> {
+        if key.contains('+') {
+            return self.key(key);
+        }
+        self.gate_key(key)?;
+        self.key_event(key, 0, (true, false))
+    }
+
+    fn key_hold(&mut self, combo: &str, ms: u64) -> Result<()> {
+        self.key_down(combo)?;
+        std::thread::sleep(Duration::from_millis(ms));
+        self.key_up(combo)
+    }
+
+    fn key_up(&mut self, key: &str) -> Result<()> {
+        if key.contains('+') { Ok(()) } else { self.key_event(key, 0, (false, true)) }
     }
 
     fn cursor(&mut self) -> Option<(i32, i32)> {

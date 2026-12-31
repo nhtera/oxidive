@@ -23,6 +23,7 @@ use crate::vision;
 mod answer;
 mod commit;
 mod held;
+mod keys;
 pub mod early;
 mod form;
 mod frame;
@@ -45,7 +46,7 @@ pub use prompt::{declarations, declarations_for};
 /// What the shell can do to a running task. Shared between the command
 /// reader and the task thread.
 pub struct Control {
-    stop: AtomicBool,
+    stop: std::sync::Arc<AtomicBool>,
     /// It has told its result; only its thread is still ending.
     over: AtomicBool,
     pause: AtomicBool,
@@ -81,7 +82,7 @@ pub struct Control {
 
 impl Control {
     pub fn new(own_rects: Arc<Mutex<Vec<[f64; 4]>>>) -> Self {
-        Self { stop: AtomicBool::new(false), over: AtomicBool::new(false), pause: AtomicBool::new(false), hold: Mutex::new(None), said: Mutex::new(Vec::new()), audio: Mutex::new((Vec::new(), false)), partial: Mutex::new(String::new()), last_words: Mutex::new(None), also: Mutex::new(None), gliding: AtomicBool::new(false), talk: Mutex::new(nav::Talk::default()), talk_hold: AtomicBool::new(false), hands_free: AtomicBool::new(false), files_unasked: AtomicUsize::new(0), mac_heard: Mutex::new(None), between: Mutex::default(), own_rects }
+        Self { stop: Default::default(), over: AtomicBool::new(false), pause: AtomicBool::new(false), hold: Mutex::new(None), said: Mutex::new(Vec::new()), audio: Mutex::new((Vec::new(), false)), partial: Mutex::new(String::new()), last_words: Mutex::new(None), also: Mutex::new(None), gliding: AtomicBool::new(false), talk: Mutex::new(nav::Talk::default()), talk_hold: AtomicBool::new(false), hands_free: AtomicBool::new(false), files_unasked: AtomicUsize::new(0), mac_heard: Mutex::new(None), between: Mutex::default(), own_rects }
     }
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
@@ -409,6 +410,30 @@ fn unwrap_click(call: &mut FnCall) {
     }
 }
 
+/// A reply that holds its steps twice: after a button that saves, sends or
+/// buys, nothing but steps from before it, and then that button once more.
+/// Another step in between, and the second press is meant.
+fn written_again(calls: &[FnCall]) -> Vec<bool> {
+    let same = |a: &FnCall, b: &FnCall| a.name == b.name && a.args == b.args;
+    let deed = |c: &FnCall| {
+        let name = c.args["label"].as_str().unwrap_or("");
+        c.name == "click" && (c.args["commits"] == json!(true) || keeps(name) || may_harm(name))
+    };
+    let mut again = vec![false; calls.len()];
+    for i in (0..calls.len()).filter(|i| deed(&calls[*i])) {
+        for j in i + 1..calls.len() {
+            if same(&calls[i], &calls[j]) {
+                again[i + 1..=j].fill(true);
+                break;
+            }
+            if !calls[..i].iter().any(|c| same(c, &calls[j])) {
+                break;
+            }
+        }
+    }
+    again
+}
+
 /// Two clicks on the same words that most likely mean one control: one says
 /// where by place and the other by row, or the places are a hair apart. Two
 /// rows, or two places farther apart, are two controls.
@@ -578,6 +603,11 @@ struct Run<'a> {
     expect_app: Option<String>,
     /// "App: window title" after the last action, to report changes.
     last_front: Option<String>,
+    /// The window that had the keyboard at the last look, or after the last
+    /// step that may bring another one to the front.
+    keys_at: Option<crate::guard::Place>,
+    /// The last step may still bring a window to the front.
+    brings_front: bool,
     /// A "done" was already questioned once this run.
     done_doubted: bool,
     /// The model was asked once to check every part of the task.
@@ -676,6 +706,12 @@ struct Run<'a> {
     at_press: Option<Vec<String>>,
     work_told: bool,
     filled: Vec<form::Filled>,
+    /// A one-line field and what it read when Return was pressed in it.
+    returned: Option<(crate::target::Element, String)>,
+    /// The last button pressed, which may have opened a list of values.
+    opener: Option<crate::target::Element>,
+    /// A value clicked in such a list, until its button shows it.
+    picked: Option<form::Picked>,
     /// The label of the last click (idea H: it is no evidence of done).
     last_click: String,
     weak_done_asked: bool,
@@ -697,12 +733,20 @@ struct Run<'a> {
     /// A button that saves, pressed once without an answer of the page, as
     /// the planner was told.
     unsaved: Option<String>,
+    /// The text typed last, until a button is pressed.
+    form_text: Option<String>,
+    /// The press that handed the form in, once another click came.
+    handed: Option<answer::Press>,
     /// A press that hands something in was not refused.
     taken: bool,
     /// Told that an older request is not the one asked for.
     older_told: bool,
     /// How often a longer wait has said to look up the next step meanwhile.
     ahead_told: u8,
+    total_told: bool,
+    game_told: bool,
+    /// How often a board was watched to see which player fits it.
+    boards_seen: usize,
     /// The first long wait was put off for that.
     put_off: bool,
     /// The button whose press was refused because of such a request.
@@ -1166,6 +1210,19 @@ impl Run<'_> {
         } else {
             None
         };
+        // A game played by hand that moves by itself never stands still, nor
+        // says when a press was taken: what moved already is left out, and
+        // the wait is a game's, not the second and a half of a page.
+        let (ambient, policy) = match ambient {
+            Some(mut out) if !self.game && self.asks_to_play() => {
+                std::thread::sleep(Duration::from_millis(30));
+                let by_itself = vision::changed_tiles_masked(&before, &self.d.grab()?, Some(&out));
+                let plays = by_itself.contains(&true);
+                out.iter_mut().zip(by_itself).for_each(|(o, m)| *o |= m);
+                (Some(out), if plays { Policy::game() } else { policy })
+            }
+            other => (other, policy),
+        };
         // Between actions of one reply that only draw or type (OXIDIVE_BATCH_WAIT=0
         // turns this off, for comparison): a short wait, the last one waits
         // in full before the next look.
@@ -1181,6 +1238,9 @@ impl Run<'_> {
         } else {
             policy
         };
+        // Stop may come while the target is looked for or the pointer is on its
+        // way: the last moment at which nothing has been pressed yet.
+        self.go_on()?;
         let t0 = Instant::now();
         let r = f(&mut *self.d);
         self.own_input_at = Some(Instant::now());
@@ -1408,6 +1468,58 @@ impl Run<'_> {
         crate::target::silent_page(&self.d.elements()) || self.page_unnamed()
     }
 
+    /// Where a control of the last look stands now. A look right after a
+    /// scroll can hold places from before the page came to rest.
+    fn place_now(&mut self, e: Element) -> Place {
+        let at = e.center();
+        if !self.on_screen(at) {
+            return Place::Here(e);
+        }
+        let hit = self.d.element_at(at.0, at.1);
+        if hit.as_ref().is_none_or(|h| !h.name.trim().is_empty() && (match_score(&e.name, &h.name) > 0 || match_score(&h.name, &e.name) > 0)) {
+            return Place::Here(e);
+        }
+        let mut last: Option<Element> = None;
+        for _ in 0..20 {
+            let mut now: Vec<Element> = self.d.elements_near(at.0, at.1).into_iter().filter(|f| f.role == e.role && f.name == e.name && f.w > 0.0 && f.h > 0.0).collect();
+            if now.iter().any(|f| crate::target::gap(f, at) <= 0.0) {
+                return Place::Here(e);
+            }
+            now.retain(|f| self.on_screen(f.center()));
+            now.dedup_by(|a, b| a.center() == b.center());
+            match now.len() {
+                0 if hit.as_ref().is_some_and(|h| h.name.trim().is_empty()) => return Place::Here(e),
+                0 => return Place::Gone,
+                1 => {}
+                n => return Place::OneOf(n),
+            }
+            let n = now.remove(0);
+            if last.as_ref().is_some_and(|l| (l.x - n.x).abs() < 1.0 && (l.y - n.y).abs() < 1.0) {
+                return Place::Moved(n);
+            }
+            last = Some(n);
+            std::thread::sleep(Duration::from_millis(if cfg!(test) { 5 } else { 50 }));
+        }
+        last.map_or(Place::Gone, Place::Moved)
+    }
+
+    /// After a scroll that moved the picture: a browser tells the new places
+    /// of what is on the page a moment later, and until then the old ones.
+    fn places_after_scroll(&mut self, before: &[Element]) -> Option<f64> {
+        crate::target::web_page(before)?;
+        let t = Instant::now();
+        let mut last: Option<Vec<Element>> = None;
+        while t.elapsed() < Duration::from_millis(600) && !self.ctl.stopped() {
+            let now = self.d.elements();
+            if last.as_ref() == Some(&now) && moved(before, &now) {
+                break;
+            }
+            last = Some(now);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Some(ms(t.elapsed()))
+    }
+
     /// `locate`, for a press. A browser that has not named its page yet gets
     /// two seconds to do so. After that the picture is all there is, as on a
     /// page that hides its words, and the same questions are asked.
@@ -1589,6 +1701,13 @@ impl Run<'_> {
         x >= 0.0 && y >= 0.0 && x <= self.points.0 && y <= self.points.1
     }
 
+    /// A click made to help the typing moved the pointer: not the user's hand.
+    fn own_click(&mut self) -> bool {
+        self.own_input_at = Some(Instant::now());
+        self.pointer = self.d.cursor();
+        true
+    }
+
     /// `bring_into_view`, asked only when what is at the control's place is
     /// not plainly the control itself.
     fn into_view(&mut self, e: &crate::target::Element, at: (f64, f64)) -> View {
@@ -1626,9 +1745,18 @@ impl Run<'_> {
             if again || !self.d.select_field()? {
                 return Ok(Err(now));
             }
+            self.go_on()?;
             self.d.type_text(new)?;
         }
         Ok(Ok(true))
+    }
+
+    /// Right before input is sent: an error once the user pressed Stop.
+    fn go_on(&self) -> Result<()> {
+        if self.ctl.stopped() {
+            anyhow::bail!("stopped");
+        }
+        Ok(())
     }
 
     fn glide(&self, find_ms: f64) {
@@ -1749,6 +1877,7 @@ impl Run<'_> {
     /// instead of comparing screenshots.
     /// Returns the share of cells that changed (%) and the wait (ms).
     fn key_by_grid(&mut self, combo: &str) -> Result<(f64, f64)> {
+        self.go_on()?;
         let before = self.grid_now.clone().unwrap_or_default();
         let t0 = Instant::now();
         self.d.key(combo)?;
@@ -1994,7 +2123,10 @@ impl Run<'_> {
         if let Some(g) = self.d.guard() {
             g.dialogs_ok = false;
             g.refused = None;
+            g.sent = 0;
+            g.stop = Some(self.ctl.stop.clone());
         }
+        self.keep_keys(&call.name);
         if let Some(g) = self.d.guard() {
             let _ = g.check_tool(&call.name);
         }
@@ -2005,6 +2137,8 @@ impl Run<'_> {
         let barred = self.d.guard().is_some_and(|g| g.refused.is_some());
         let r = if barred { Ok(Next::Failed(json!({"ok": false}))) } else { self.execute_call(call, think_ms) };
         self.after_tool(call, if let Ok(Next::Ok(v)) = &r { Some(v) } else { None });
+        self.keys_went(call);
+        let sent = self.d.guard().map_or(0, |g| g.sent);
         let refused = self.d.guard().and_then(|g| {
             g.dialogs_ok = false;
             g.refused.take()
@@ -2017,6 +2151,8 @@ impl Run<'_> {
             }
             Some(crate::guard::Refused::Robot) => self.robot_card(),
             Some(crate::guard::Refused::LeftGame(who)) => Next::Failed(json!({"ok": false, "error": format!("play stopped: {who} came to the front, not the game's window. The keys are up")})),
+            Some(crate::guard::Refused::Field) => Next::Failed(self.field_left(call, sent)),
+            Some(crate::guard::Refused::Elsewhere(who)) => Next::Failed(self.came_between(call, sent, &who)),
             Some(crate::guard::Refused::Outside(who)) => Next::End(Outcome::Stopped, format!("Stopped: this test copy may act only on its test window ({who})")),
         })
     }
@@ -2250,6 +2386,12 @@ impl Run<'_> {
         let mut next = next;
         // What the last keys did to the text of the focused field.
         let (mut edited, mut shorter) = (false, false);
+        if let Next::Ok(v) = &mut next
+            && matches!(call.name.as_str(), "key" | "hold_key")
+            && let Some(tip) = self.plays_better(call.args["combo"].as_str().unwrap_or(""))
+        {
+            v["tip"] = json!(tip);
+        }
         if matches!(call.name.as_str(), "key" | "type_text") && !self.game && matches!(next, Next::Ok(_)) {
             let now = self.d.focused_value().map(|t| {
                 use std::hash::{Hash, Hasher};
@@ -2534,6 +2676,9 @@ impl Run<'_> {
             return Ok(Next::Failed(json!({"ok": false, "error": why})));
         }
         let mode = self.cfg.mode;
+        if let Some(next) = self.plays_itself(call)? {
+            return Ok(next);
+        }
         self.note_press(call, a);
         // What was clicked counts for the typing right after it.
         if !matches!(call.name.as_str(), "click" | "type_text" | "wait" | "read_text" | "zoom") {
@@ -2653,6 +2798,7 @@ impl Run<'_> {
                 // A row number from visible_controls names the control
                 // exactly: no guess at a point, no name to match.
                 let row = a["row"].as_u64().and_then(|n| self.rows.get((n as usize).checked_sub(1)?)).cloned();
+                let place = row.as_ref().map(|e| e.center()).unwrap_or(aim);
                 // A row whose name is not the label the planner gave (row
                 // numbers shift when a board or list changes: "c3" sent with
                 // the row of b3) is not trusted: the label is.
@@ -2671,14 +2817,23 @@ impl Run<'_> {
                 // The row is from the last look: if something else is at its
                 // point now (the page scrolled or grew after an earlier action
                 // of this reply), find the control again by its name.
-                let row = row.filter(|e| {
-                    let (x, y) = e.center();
-                    let still = self.d.element_at(x, y).is_none_or(|h| match_score(&e.name, &h.name) > 0 || match_score(&h.name, &e.name) > 0 || h.name.trim().is_empty());
-                    if !still {
-                        entry["row_moved"] = json!(true);
+                let row = match row.map(|e| self.place_now(e)) {
+                    Some(Place::Here(e)) => Some(e),
+                    Some(Place::Moved(e)) => {
+                        entry["row_moved_to"] = json!([e.center().0.round(), e.center().1.round()]);
+                        Some(e)
                     }
-                    still
-                });
+                    Some(Place::Gone) => {
+                        entry["row_moved"] = json!(true);
+                        None
+                    }
+                    Some(Place::OneOf(n)) => {
+                        entry["row_moved"] = json!(n);
+                        return Ok(Next::Failed(json!({"ok": false, "error": format!("not pressed: the page has moved since the last look, and {n} controls are named “{}”. Look at the rows again and give the row, or its x and y", safety::short(&label))})));
+                    }
+                    None => None,
+                };
+                let row = row.or_else(|| self.counted_on(&label, place).inspect(|e| entry["counted_on"] = json!(e.name)));
                 // What lies under the bar is read once the bar is gone.
                 let bared = row.is_some() || self.room_at(mode, &[aim], entry);
                 let (r, all) = match row {
@@ -3070,7 +3225,7 @@ impl Run<'_> {
                         // lost for the whole Chrome session); Allow goes by
                         // the permission rule below.
                         if !right && !typing && (commits || keeps(&name) || keeps(&label)) && role != "AXMenuItem"
-                            && let Some(back) = self.still_missing().or_else(|| self.left_before_the_press())
+                            && let Some(back) = self.still_missing().or_else(|| self.left_before_the_press()).or_else(|| self.total_first("pressed").map(Next::Failed))
                         {
                             return Ok(back);
                         }
@@ -3079,8 +3234,18 @@ impl Run<'_> {
                         {
                             return Ok(Next::Failed(back));
                         }
+                        if !right && !typing
+                            && let Some(back) = self.handed_twice(if name.is_empty() { &label } else { &name }, &role)
+                        {
+                            return Ok(Next::Failed(back));
+                        }
                         if !right && !typing && !self.filled.is_empty() && (role == "AXButton" || commits || blind)
                             && let Some(back) = self.form_changed()
+                        {
+                            return Ok(back);
+                        }
+                        if !right && (role == "AXButton" || commits || blind)
+                            && let Some(back) = self.not_taken(Some((x, y)))
                         {
                             return Ok(back);
                         }
@@ -3156,6 +3321,8 @@ impl Run<'_> {
                         let pressing = if commits || blind && !closes { self.before_commit(&shown, Some((x, y)), verified, !commits) } else { None };
                         if !right && !typing && !commits && self.hands_in(&name, &role) {
                             self.hand_in(&shown);
+                        } else if !right && !typing && !commits {
+                            self.hand_in_the_form(&shown, &role);
                         }
                         let fancy = button == "middle" || !mods.is_empty();
                         let plain = !right && count == 1 && !fancy;
@@ -3246,6 +3413,10 @@ impl Run<'_> {
                         self.pressed_names.push(self.last_click.clone());
                         if !el.as_ref().is_some_and(|e| e.role == "AXWindow" || crate::target::area_text(e)) {
                             self.field_missed = None;
+                        }
+                        self.returned = None;
+                        if plain && let Some(e) = &el {
+                            self.picked_in(e);
                         }
                         self.aimed = plain.then(|| form::Aimed { label: label.clone(), el: el.clone(), before: had_keys, for_typing });
                         if field && plain {
@@ -3581,7 +3752,10 @@ impl Run<'_> {
                     let its = |f: &Element| self.typing_for.as_ref().is_none_or(|(label, at)| f.name.trim().is_empty() || crate::target::match_score(label, &f.name) > 0 || at.as_ref().is_none_or(|e| crate::target::gap(f, e.center()) <= 120.0));
                     if let [f] = fields.as_slice() && its(f) {
                         let (cx, cy) = f.center();
-                        let ok = self.d.focus_field(cx, cy).unwrap_or(false) || self.d.click(cx.round() as i32, cy.round() as i32).is_ok();
+                        let ok = self.d.focus_field(cx, cy).unwrap_or(false) || {
+                            self.go_on()?;
+                            self.d.click(cx.round() as i32, cy.round() as i32).is_ok_and(|_| self.own_click())
+                        };
                         std::thread::sleep(Duration::from_millis(60));
                         focused = self.d.focused();
                         entry["focused_only_field"] = json!(if ok { f.describe() } else { "failed".into() });
@@ -3655,7 +3829,7 @@ impl Run<'_> {
                     Mode::DryRun => Ok(Next::Ok(json!({"ok": true, "dry_run": true, "would_hold": matches!(verdict, Verdict::Hold(_))}))),
                     Mode::Guide => Ok(Next::Ok(self.wait_for_user(&caption)?)),
                     Mode::Act => {
-                        if !typing && (commits || unknown) && let Some(back) = self.still_missing().or_else(|| self.left_before_the_press()) {
+                        if !typing && (commits || unknown) && let Some(back) = self.still_missing().or_else(|| self.left_before_the_press()).or_else(|| self.total_first("pressed").map(Next::Failed)) {
                             return Ok(back);
                         }
                         if !typing && !self.filled.is_empty() && (button.is_some() || matches!(v.trim().to_lowercase().as_str(), "return" | "enter"))
@@ -3679,7 +3853,25 @@ impl Run<'_> {
                         // Replace clears a one-line field only: in a document
                         // (a text area) select-all would wipe what was written.
                         let one_line = focused.as_ref().is_some_and(|e| matches!(e.role.as_str(), "AXTextField" | "AXComboBox" | "AXSearchField"));
-                        let replace = typing && a["replace"].as_bool() == Some(true) && one_line;
+                        let mut replace = typing && a["replace"].as_bool() == Some(true) && one_line;
+                        // Planned before Return, for a field that Return empties.
+                        let returned = self.returned.take().filter(|_| typing && self.queued);
+                        if let (Some((of, sent)), Some(now)) = (returned, focused.as_ref().filter(|_| one_line))
+                            && form::same(&of, now)
+                        {
+                            let t = Instant::now();
+                            let still = loop {
+                                let still = self.d.focused_value().as_deref() == Some(sent.as_str());
+                                if !still || t.elapsed() > Duration::from_millis(500) {
+                                    break still;
+                                }
+                                std::thread::sleep(Duration::from_millis(40));
+                            };
+                            entry["after_return"] = json!(if still { "what was sent still stood there: replaced" } else { "the field was empty" });
+                            replace |= still;
+                        }
+                        let sends = !typing && one_line && matches!(v.trim().to_lowercase().as_str(), "return" | "enter");
+                        let sending = if sends { focused.clone().zip(self.d.focused_value().filter(|t| !t.trim().is_empty())) } else { None };
                         if typing && a["replace"].as_bool() == Some(true) && !one_line {
                             entry["replace_ignored"] = json!("the focused element is not a one-line field");
                         }
@@ -3707,6 +3899,7 @@ impl Run<'_> {
                         } else {
                             self.policy
                         };
+                        let game = self.game;
                         let by_grid = self.text_lane && arrow && !typing && self.grid_now.is_some();
                         if by_grid {
                             entry["grid_settle"] = json!(true);
@@ -3741,7 +3934,14 @@ impl Run<'_> {
                             if typing && (background || ax_type) && !deaf && ax_insert_seen(d, &v, &mut deaf)? {
                                 return Ok(());
                             }
-                            if typing { d.type_text(&v) } else { d.key(&v) }
+                            if typing {
+                                d.type_text(&v)
+                            } else if game && !v.contains('+') {
+                                // A game may look at its keys once per picture only.
+                                d.key_hold(&v, (crate::runner::TAP * 1000.0) as u64)
+                            } else {
+                                d.key(&v)
+                            }
                             })
                         };
                         if deaf {
@@ -3757,6 +3957,7 @@ impl Run<'_> {
                             Ok(r) => r,
                             Err(e) => return Ok(Next::Failed(json!({"ok": false, "error": format!("{e:#}")}))),
                         };
+                        self.returned = sending;
                         if typing && app == "Finder" {
                             // A path or a search there is nothing to undo, and
                             // Finder's Undo would put back the user's own last
@@ -3788,6 +3989,7 @@ impl Run<'_> {
                         }
                         // Shortcuts keeps a new name only after Return.
                         if typing && replace && app == "Shortcuts" && focused.as_ref().is_some_and(|e| e.name.contains("Name")) {
+                            self.go_on()?;
                             let _ = self.d.key("return");
                             entry["pressed_return"] = json!(true);
                         }
@@ -3833,6 +4035,11 @@ impl Run<'_> {
                             if in_address {
                                 let _ = self.d.key("escape");
                             }
+                            // A page can still be taking a long text in.
+                            if field && !in_address && v.chars().count() > LONG_TEXT && self.d.focused_value().is_some_and(|t| !crate::desktop::cut_short(&t) && !norm(&t).contains(&norm(&v))) {
+                                let ctl = self.ctl;
+                                crate::desktop::taken_in(0, &v, || self.d.focused_value(), || ctl.stopped());
+                            }
                             let missing = if in_address {
                                 true
                             } else if field {
@@ -3840,7 +4047,13 @@ impl Run<'_> {
                             } else {
                                 browser && now.as_ref().map_or(true, |e| e.role == "AXWebArea")
                             };
-                            if missing && mute && !in_address {
+                            // It holds more than it tells: no word that something is missing.
+                            let unread = missing && field && !in_address && self.d.focused_value().is_some_and(|t| crate::desktop::cut_short(&t));
+                            if unread {
+                                let end: String = v.trim_end().chars().rev().take(40).collect::<Vec<_>>().into_iter().rev().collect();
+                                result["note"] = json!(format!("the text was sent whole, but {app} tells only the first part of so long a field: do not type it again; if its end matters, look in the screenshot whether it ends with “{}”", end.trim()));
+                                self.typed_missing = None;
+                            } else if missing && mute && !in_address {
                                 result["note"] = json!(format!("{app} does not report what its field holds: check in the new screenshot that the text is there, once"));
                                 self.typed_missing = None;
                             } else if missing {
@@ -3923,13 +4136,17 @@ impl Run<'_> {
                 self.state(State::Acting, caption);
                 let (px, py) = (at.0.round() as i32, at.1.round() as i32);
                 let sideways = a["direction"].as_str() == Some("horizontal");
+                let before = self.d.elements();
                 let (changed, settle) = self.act((-9999, -9999), self.policy, |d| if sideways { d.scroll_x(px, py, amount) } else { d.scroll(px, py, amount) })?;
                 // Scrolling through Accessibility leaves the pointer where it
                 // was: remember where it really is, so this is not taken for
                 // the user moving the mouse.
                 self.pointer = self.d.cursor();
                 entry["settle_ms"] = json!(settle.round());
-                        entry["reaction_ms"] = json!(self.last_reaction.map(|r| r.round()));
+                entry["reaction_ms"] = json!(self.last_reaction.map(|r| r.round()));
+                if changed >= 0.5 {
+                    entry["places_ms"] = json!(self.places_after_scroll(&before).map(f64::round));
+                }
                 let mut r = json!({"ok": true, "screen_changed_percent": round1(changed)});
                 if let Some(on) = entry.get("scrolled_on") {
                     r["scrolled_the_area_holding"] = on.clone();
@@ -4069,6 +4286,7 @@ impl Run<'_> {
                 let t = Instant::now();
                 let mut first = true;
                 let mut others: Option<work::Others> = None;
+                let mut numbers: Option<work::Numbers> = None;
                 // Steps planned for what the words bring hold only while the
                 // rest of the page stays as it was in the planner's look.
                 let mut at_first = (self.steps_follow && !self.queued).then(|| self.cached.clone());
@@ -4085,9 +4303,15 @@ impl Run<'_> {
                             return Ok(Next::Ok(json!({"ok": true, "appeared": came, "page_changed": gone, "waited_seconds": round1(t.elapsed().as_secs_f64()), "note": format!("the page changed while it waited: “{gone}” is not there as before. Look at what it shows now and put right what you had prepared{}", if came { "; the awaited words have come" } else { ", then wait again" })})));
                         }
                     }
-                    if els.iter().any(shows) {
+                    // A long message is not among the controls.
+                    let long: Vec<Element> = self.d.answer_texts().into_iter().filter(|e| e.name.chars().count() > 80).collect();
+                    let in_long = long.iter().find(|e| shows(e)).map(|e| e.name.clone());
+                    if in_long.is_some() || els.iter().any(shows) {
                         self.cached = els;
                         let mut r = json!({"ok": true, "appeared": want, "after_seconds": round1(t.elapsed().as_secs_f64())});
+                        if let Some(t) = in_long.filter(|t| !safety::injection_text(t)) {
+                            r["text"] = json!(t);
+                        }
                         if first {
                             r["note"] = json!("it showed already when the wait began: to wait for another one or for a change, call wait with seconds and no text");
                             if in_the_look {
@@ -4097,6 +4321,10 @@ impl Run<'_> {
                         return Ok(Next::Ok(r));
                     }
                     first = false;
+                    if let Some((was, is)) = work::other_number(&mut numbers, &want, &els) {
+                        self.cached = els;
+                        return Ok(Next::Ok(json!({"ok": true, "appeared": false, "changed": true, "waited_seconds": round1(t.elapsed().as_secs_f64()), "number_changed": {"from": was, "to": is}, "note": format!("{want:?} did not appear, but a number on the page changed from “{was}” to “{is}”. If that is what you wait for, go on; if not, wait again")})));
+                    }
                     // The page may answer in other words than those guessed.
                     if let Some(new) = self.other_words(&mut others, &want, &els) {
                         self.cached = els;
@@ -4252,7 +4480,8 @@ impl Run<'_> {
                 }
                 let mut r = json!({"ok": true, "changed": seen, "waited_seconds": round1(t.elapsed().as_secs_f64()), "screen_changed_percent": round1(changed)});
                 if !seen {
-                    r["note"] = json!(format!("nothing new showed in that time; if the request depends on something still to come, wait again. If {}", reask::AHEAD));
+                    let ahead = self.look_ahead(limit.max(Duration::from_secs(10))).map(|h| format!(". If {h}")).unwrap_or_default();
+                    r["note"] = json!(format!("nothing new showed in that time; if the request depends on something still to come, wait again{ahead}"));
                 } else if let Some(h) = self.look_ahead(limit) {
                     r["note"] = json!(format!("If what is new is not the answer you wait for, and {h}"));
                 }
@@ -4550,6 +4779,9 @@ impl Run<'_> {
                     return Ok(Next::Failed(json!({"ok": false, "error": "not done: your last Return changed nothing on the screen, so the search or form may not have run. Look at the page: if no result shows, press its button (Search, Add, Go) and check the result shows, then call done."})));
                 }
                 if mode == Mode::Act {
+                    if let Some(back) = self.not_taken(None) {
+                        return Ok(back);
+                    }
                     if let Some(t) = self.typed_missing.take() {
                         return Ok(Next::Failed(json!({"ok": false, "error": format!(
                             "not done: the text you typed (“{t}”) never showed in a field, so what came after it ran without it. Click the field by its name, type it again, check the field shows it, then finish the step."
@@ -4975,10 +5207,12 @@ impl Run<'_> {
                 self.remember_game(call);
                 Ok(Next::Ok(json!({"ok": true, "games": list, "note": "the score is on screen: read it from the next look"})))
             }
-            "flyer" | "tapper" | "platformer" | "steer" if self.game => {
+            "flyer" | "tapper" | "platformer" | "steer" | "stack" | "aim" if self.game => {
                 // Fly through gaps (`flyer.rs`), press notes in time (`tapper.rs`)
                 // or plan each jump over the path ahead (`platformer.rs`), or find
-                // the way over a board of cells (`steer.rs`).
+                // the way over a board of cells (`steer.rs`), or bring each
+                // falling piece to its place (`stacker.rs`), or aim a launcher
+                // turned by held keys (`shooter.rs`).
                 let text = |k: &str| a[k].as_str().filter(|v| !v.is_empty()).map(game_key);
                 let keys: Vec<String> = match &a["keys"] {
                     Value::Array(v) => v.iter().filter_map(|k| k.as_str()).map(str::to_string).collect(),
@@ -4992,9 +5226,14 @@ impl Run<'_> {
                         return Ok(Next::Failed(json!({"ok": false, "error": format!("not in game mode: {why}")})));
                     }
                 }
-                let steer = if call.name == "steer" {
-                    if !keys.is_empty() && keys.len() != 4 {
-                        return Ok(Next::Failed(json!({"ok": false, "error": "keys must be four: up, down, left, right, in this order"})));
+                let steer = if matches!(call.name.as_str(), "steer" | "stack" | "aim") {
+                    let (n, want) = match call.name.as_str() {
+                        "steer" => (4, "four: up, down, left, right"),
+                        "stack" => (4, "four: left, right, turn, drop"),
+                        _ => (3, "three: turn left, turn right, shoot"),
+                    };
+                    if !keys.is_empty() && keys.len() != n {
+                        return Ok(Next::Failed(json!({"ok": false, "error": format!("keys must be {want}, in this order")})));
                     }
                     let named = a["target_color"].as_str().filter(|c| !c.is_empty());
                     let target = named.and_then(crate::reflex::parse_color);
@@ -5008,7 +5247,7 @@ impl Run<'_> {
                         let (pw, ph) = self.points;
                         let at = self.d.elements().into_iter().find(|e| e.name.trim().eq_ignore_ascii_case(name.trim()) && e.w > 0.0);
                         let Some(e) = at else {
-                            return Ok(Next::Failed(json!({"ok": false, "error": format!("no button named “{}” is on the screen: read its name again, or click it yourself and call steer in the same reply", safety::short(name))})));
+                            return Ok(Next::Failed(json!({"ok": false, "error": format!("no button named “{}” is on the screen: read its name again, or click it yourself and call {} in the same reply", safety::short(name), call.name)})));
                         };
                         let press = FnCall { id: call.id.clone(), name: "click".into(), args: json!({"label": name, "x": (e.x + e.w / 2.0) / pw * 1000.0, "y": (e.y + e.h / 2.0) / ph * 1000.0}) };
                         match self.execute(&press, 0.0)? {
@@ -5029,7 +5268,7 @@ impl Run<'_> {
                 let area = canvas_in(&elements, window).unwrap_or(window);
                 // Its keys may be letters: never into a text field.
                 if steer.is_some() && mode == Mode::Act && !is_terminal(&front) && self.d.focused().is_some_and(|e| matches!(e.role.as_str(), "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField")) {
-                    return Ok(Next::Failed(json!({"ok": false, "error": "a text field has the keyboard, so the keys would be typed into it: click the game first, then call steer again"})));
+                    return Ok(Next::Failed(json!({"ok": false, "error": format!("a text field has the keyboard, so the keys would be typed into it: click the game first, then call {} again", call.name)})));
                 }
                 let caption = game_caption(&call.name).to_string();
                 (self.emit)(Event::Aim { kind: "guide".into(), caption: caption.clone(), x: area.0, y: area.1, w: area.2, h: area.3 });
@@ -5045,6 +5284,24 @@ impl Run<'_> {
                     let cfg = crate::flyer::Config { key, start_key: start, games: a["games"].as_u64().unwrap_or(1).clamp(1, 10) as usize, max_secs: secs, ..Default::default() };
                     match crate::flyer::run(&mut host, &cfg, area, &leave) {
                         Ok(g) => (json!(g.iter().map(|g| json!({"seconds_survived": round1(g.secs), "gates_passed": g.gates, "ended": g.ended, "looked_every_ms": round1(g.tick_ms)})).collect::<Vec<_>>()), g.last().is_some_and(|g| g.ended == "stopped")),
+                        Err(e) => return Ok(Next::Failed(json!({"ok": false, "error": format!("{e:#}")}))),
+                    }
+                } else if call.name == "aim" {
+                    let mut cfg = crate::shooter::Config { start_key: start, max_secs: secs, ..Default::default() };
+                    if let Ok(three) = keys.try_into() {
+                        cfg.keys = three;
+                    }
+                    match crate::shooter::run(&mut host, &cfg, area, &leave) {
+                        Ok(g) => (json!({"seconds": round1(g.secs), "shots": g.shots, "shots_that_took_some_away": g.hits, "still_hanging": g.left, "ended": g.ended}), g.ended == "stopped"),
+                        Err(e) => return Ok(Next::Failed(json!({"ok": false, "error": format!("{e:#}")}))),
+                    }
+                } else if call.name == "stack" {
+                    let mut cfg = crate::stacker::Config { start_key: start, rows: a["rows"].as_u64().unwrap_or(0) as usize, max_secs: secs, ..Default::default() };
+                    if let Ok(four) = keys.try_into() {
+                        cfg.keys = four;
+                    }
+                    match crate::stacker::run(&mut host, &cfg, area, &leave) {
+                        Ok(g) => (json!({"seconds": round1(g.secs), "rows_cleared": g.rows, "pieces": g.pieces, "ended": g.ended, "looked_every_ms": round1(g.tick_ms)}), g.ended == "stopped"),
                         Err(e) => return Ok(Next::Failed(json!({"ok": false, "error": format!("{e:#}")}))),
                     }
                 } else if let Some((keys, target)) = steer {
@@ -5094,6 +5351,7 @@ impl Run<'_> {
                         return Ok(Next::Failed(json!({"ok": false, "error": format!("not in game mode: {why}")})));
                     }
                     if mode == Mode::Act {
+                        self.go_on()?;
                         let _ = self.d.key(k);
                         std::thread::sleep(Duration::from_millis(250));
                     }
@@ -5347,7 +5605,9 @@ impl Run<'_> {
                 hits.extend(self.d.window_elements().into_iter().filter(|e| e.role == "AXButton" && safety::risky(&e.name)));
             }
             if !search && (!text || sends) {
-                hits.extend(self.d.return_buttons());
+                // In a web page these are only the buttons around the field:
+                // one that opens the menu of a thing sends nothing.
+                hits.extend(self.d.return_buttons().into_iter().filter(|e| !crate::again::opens_a_menu(&e.name)));
             } else if text && !line && self.hands_free() {
                 // Hands-free always asks before sending: Return in a chat box
                 // sends, though it is a text area like a document.
@@ -5913,6 +6173,7 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
         if fence_on() {
             self.look_sig = self.d.window_signature();
         }
+        self.keys_at = self.d.place();
         // zoom: this one picture is a region at full resolution.
         if let Some((x, y, w, h)) = self.zoom_next.take() {
             let s = self.scale;
@@ -6230,6 +6491,7 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
     /// the task again with the screen as it is now.
     fn reconnect(&mut self, live: &mut Box<dyn Session>, note: &str) -> Result<()> {
         self.t.reconnects += 1;
+        self.answers_untold();
         self.state(State::Thinking, "Reconnecting to the planner");
         let handle = live.handle();
         let mut fresh = self.connect(handle.as_deref())?;
@@ -6818,7 +7080,8 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
                     }
                     live::Event::Calls(mut calls) => {
                         calls.iter_mut().for_each(unwrap_click);
-                        let twice: Vec<bool> = (0..calls.len()).map(|i| i > 0 && one_click_in_two_forms(&calls[i - 1], &calls[i])).collect();
+                        let again = written_again(&calls);
+                        let twice: Vec<bool> = (0..calls.len()).map(|i| again[i] || i > 0 && one_click_in_two_forms(&calls[i - 1], &calls[i])).collect();
                         // Not part of the action: the same click with another
                         // line is still the same click.
                         for c in &mut calls {
@@ -7015,6 +7278,12 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
                                         results.extend(calls[i + 1..].iter().map(|c| (c.clone(), skipped("the previous action's expect did not show, so these did not run"))));
                                         break;
                                     }
+                                }
+                                // These keys were for a game that has gone on since.
+                                Next::Ok(v) if v["played_by"].is_string() => {
+                                    results.push((call.clone(), v));
+                                    results.extend(calls[i + 1..].iter().map(|c| (c.clone(), skipped("the Mac's own player played on instead, so these did not run: look at the new screen"))));
+                                    break;
                                 }
                                 // The game tools come with the next connection: a key
                                 // pressed now starts a round nobody plays.
@@ -7416,6 +7685,8 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         pw_running: Vec::new(),
         expect_app: None,
         last_front: None,
+        keys_at: None,
+        brings_front: false,
         done_doubted: false,
         requirements_checked: false,
         no_answer: Vec::new(),
@@ -7463,6 +7734,9 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         at_press: None,
         work_told: false,
         filled: Vec::new(),
+        returned: None,
+        opener: None,
+        picked: None,
         last_click: String::new(),
         weak_done_asked: false,
         running: Default::default(),
@@ -7475,9 +7749,14 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         refusal: None,
         refusal_told: false,
         unsaved: None,
+        form_text: None,
+        handed: None,
         taken: false,
         older_told: false,
         ahead_told: 0,
+        total_told: false,
+        game_told: false,
+        boards_seen: 0,
         put_off: false,
         older_button: None,
         gone: Vec::new(),
@@ -7670,6 +7949,22 @@ fn point_check_on() -> bool {
 /// without the part-by-part bounce or the screen check.
 pub(crate) fn evidence_on() -> bool {
     std::env::var("OXIDIVE_EVIDENCE").is_ok_and(|v| v == "1")
+}
+
+/// Where a control of the last look stands now.
+enum Place {
+    Here(Element),
+    Moved(Element),
+    Gone,
+    /// Moved, and so many have its name.
+    OneOf(usize),
+}
+
+/// Whether anything of a page stands in another place than before, came or
+/// went.
+fn moved(before: &[Element], now: &[Element]) -> bool {
+    let place = |all: &[Element]| all.iter().map(|e| (e.role.clone(), e.name.clone(), e.x.round() as i64, e.y.round() as i64)).collect::<Vec<_>>();
+    place(before) != place(now)
 }
 
 /// Whether the window on top at a click's point would take a click meant
@@ -7917,6 +8212,9 @@ fn turn_trace(v: &Value) {
 fn is_terminal(app: &str) -> bool {
     matches!(app.to_lowercase().as_str(), "terminal" | "iterm" | "iterm2" | "ghostty" | "kitty" | "wezterm" | "alacritty" | "warp" | "hyper" | "tabby" | "rio")
 }
+
+/// A text of more letters than this can take a page a while.
+const LONG_TEXT: usize = 60;
 
 /// Insert text through Accessibility and see it arrive. VS Code says yes and
 /// shows nothing: `deaf` is then set and the text still has to be typed. An

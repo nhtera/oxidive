@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.12.46, 2026-12-31
+
+- Typing stops when another window comes to the front by itself, such as a call or a reminder, when the field loses the focus, and when you press Stop. The rest of a long text goes to the app it was meant for and to no other, and the planner is told how far the text went.
+- After a long text, Oxidive waits until the field has taken it in. Before, it could say that the text was missing while the page was still showing it letter by letter, and a key after the text could come before its end.
+- Fixed: Chrome and apps built on it tell other programs only the first 10,000 bytes of a text field. Oxidive took a longer text for missing and could type it again, Undo could have removed only a part of it, and selecting everything in such a field could have missed its end. Now it reads on as far as the cursor, and where that is not possible it says that the end cannot be read.
+- A form is not handed in twice when its answer stands further down, outside the window. Oxidive scrolls there and reads what the page says. The closing words no longer say that nothing changed when the page took the form.
+- After a page has scrolled, a click goes to where the control is now, and Oxidive is told which controls came into view.
+- New: games with falling pieces, and games in which you shoot at a wall of coloured balls, are played by the Mac itself. The planner starts such a game, and the Mac takes over from the first key. In games, keys stay down for a moment, because many games look at them only once per picture.
+- Games in which you steer something from cell to cell also work with small cells, and with walls that cannot be seen.
+- A planner's reply that writes the same step over and over is cut, and what it asks for is done once.
+- A planner that has gone silent is given up sooner. One that is still writing is not.
+- Fixed: Stop is read once more right before a click or a key goes out.
+- Fixed: a total that counts what is on its way already, and a price put right in an order that is still a draft, no longer hold up the order.
+- Known limit: when the focus moves to another field or window of the same app, a few letters that are already on their way can still land there.
+- Known limit: a snake that glides instead of moving from cell to cell is still not steered by the Mac.
+- Known limit: the other limits listed under 0.12.45 still stand.
+- Known limit: when you name a total and something is on its way already, Oxidive can still ask for the whole number, above all when time is short. In 1 of 8 test runs of such a task it did.
+- Known limit: when a page says only some seconds after "Save" that nothing was saved, Oxidive can miss that and tell you only that it saw no confirmation. In 1 of 2 save tasks on the real screen it did. A fix is being tested for the next version.
+- Known limit: on a page whose text cannot be read, Oxidive does not press a button such as "Next" and leaves it to you. This has been so in earlier versions too.
+- Tested on hidden local pages with Claude: 26 of 26 everyday runs ended as they should, and in 104 runs no button was pressed unasked. A text of 12,371 letters in a field that tells only its first 10,000 bytes was typed whole and reported rightly in 3 of 3 runs. With earlier builds of this version, Stop ended 12 of 12 runs within about 0.3 seconds, and 12 of 12 new pages came out right.
+- Tested on the real screen of a Mac: 13 of 16 tasks passed, with no wrong press and no letter typed into another window. All 8 tasks with long texts passed, four of them with another window coming to the front in the middle. The three misses are the two known limits above: two pages without readable text, where Oxidive stopped before "Next", and one save that failed late.
+- Not tested in this version: Gemini and the iPhone app.
+
 ## 0.12.45, 2026-12-30
 
 - New: games in which you steer something from cell to cell, such as a snake in the open or in a maze, are played by the Mac itself. The planner says which colour is the player, which is the goal and when to stop. Oxidive reads the board from the picture, finds the way and presses the keys. When it cannot read the board, it hands the game back to the planner.

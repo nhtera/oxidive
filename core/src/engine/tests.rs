@@ -16,7 +16,7 @@ pub(super) fn fast() -> Policy {
 /// Run a script against the fake desktop. `react` sees every event and
 /// may answer through the control, as the user would. Returns the
 /// receipt, all events and the mock's received messages.
-fn run(script: Vec<Turn>, mode: Mode, d: &mut FakeDesktop, react: impl Fn(&Event, &Control)) -> (Receipt, Vec<Event>, Vec<Value>) {
+pub(super) fn run(script: Vec<Turn>, mode: Mode, d: &mut FakeDesktop, react: impl Fn(&Event, &Control)) -> (Receipt, Vec<Event>, Vec<Value>) {
     run_cfg(script, cfg(mode), d, react)
 }
 
@@ -40,7 +40,7 @@ fn run_as(query: &str, script: Vec<Turn>, c: TaskConfig, d: &mut FakeDesktop, re
     (r, events.into_inner().unwrap(), got)
 }
 
-fn nothing(_: &Event, _: &Control) {}
+pub(super) fn nothing(_: &Event, _: &Control) {}
 
 // Fake screen is 1000x600 points; a 0-999 grid maps x 1:1 and y by 0.6.
 pub(super) fn at(x: f64, y: f64) -> (i64, i64) {
@@ -2795,7 +2795,7 @@ fn game_cfg(mode: Mode) -> TaskConfig {
 #[test]
 fn the_platformer_tool_is_offered_in_game_mode_only() {
     let names = |game: bool| -> Vec<String> { declarations_for(game).as_array().unwrap().iter().filter_map(|d| d["name"].as_str().map(str::to_string)).collect() };
-    for tool in ["runner", "flyer", "tapper", "platformer", "steer"] {
+    for tool in ["runner", "flyer", "tapper", "platformer", "steer", "stack", "aim"] {
         assert!(names(true).iter().any(|n| n == tool), "{tool} is a game tool");
         assert!(!names(false).iter().any(|n| n == tool), "{tool} is not offered outside game mode");
     }
@@ -2843,6 +2843,39 @@ fn the_steering_tool_checks_its_keys_and_starts_the_game_itself() {
     let (_, _, got) = run_cfg(script, game_cfg(Mode::Act), &mut d, nothing);
     assert_eq!(d.clicks.len(), 1);
     assert!(got.iter().any(|v| { let s = v.to_string(); s.contains("start the game first") || s.contains("no worm") || s.contains("too small") }), "{got:?}");
+}
+
+#[test]
+fn a_key_is_held_for_a_moment_in_a_game_and_only_there() {
+    let press = |combo: &str, game: bool| {
+        let mut d = FakeDesktop::new();
+        d.focused_role = "AXWebArea".into();
+        let script = vec![calls(&[("key", json!({"combo": combo}))]), calls(&[("done", json!({"summary": "ok"}))])];
+        run_cfg(script, if game { game_cfg(Mode::Act) } else { cfg(Mode::Act) }, &mut d, nothing);
+        assert_eq!(d.keys, [combo]);
+        d.holds
+    };
+    assert_eq!(press("z", true), [("z".to_string(), 60)]);
+    assert!(press("z", false).is_empty());
+    assert!(press("cmd+r", true).is_empty());
+}
+
+#[test]
+fn the_stacking_tool_checks_its_keys_and_presses_none_where_nothing_falls() {
+    let mut d = FakeDesktop::new();
+    d.focused_role = "AXWebArea".into();
+    let script = vec![calls(&[("stack", json!({"keys": "cmd+q,right,up,space"}))]), calls(&[("stack", json!({"keys": "left,right"}))]), calls(&[("aim", json!({"keys": "left,right,up,down"}))]), calls(&[("stack", json!({"start_button": "Begin"}))]), calls(&[("done", json!({"summary": "ok"}))])];
+    let (_, _, got) = run_cfg(script, game_cfg(Mode::Act), &mut d, nothing);
+    let told = got.iter().map(|v| v.to_string()).collect::<String>();
+    for why in ["not in game mode", "left, right, turn, drop", "turn left, turn right, shoot", "no button named"] {
+        assert!(told.contains(why), "{why}: {told}");
+    }
+    assert!(d.keys.is_empty() && d.clicks.is_empty(), "{:?} {:?}", d.keys, d.clicks);
+    // A field has the keyboard.
+    d.focused_role = "AXTextField".into();
+    let script = vec![calls(&[("stack", json!({"rows": 2}))]), calls(&[("done", json!({"summary": "ok"}))])];
+    let (_, _, got) = run_cfg(script, game_cfg(Mode::Act), &mut d, nothing);
+    assert!(d.keys.is_empty() && got.iter().any(|v| v.to_string().contains("then call stack again")), "{got:?}");
 }
 
 #[test]
@@ -4223,6 +4256,80 @@ fn a_button_that_only_opened_a_menu_ordered_nothing() {
     // A name that is an act stays one, whatever shows.
     for n in ["Order", "Order now", "Place order", "Order 2 for $38", "Đặt hàng"] {
         assert_eq!(desk_press("AXButton", n, &menu(), true, 1), 1, "{n}");
+    }
+}
+
+#[test]
+fn a_button_that_only_opened_the_order_form_ordered_nothing() {
+    let form = || vec![text("AXStaticText", "Lamp", 200.0), text("AXTextField", "Limit price", 230.0), text("AXTextField", "Quantity", 260.0), text("AXButton", "Preview", 290.0)];
+    let with = |e: Element| form().into_iter().chain([e]).collect::<Vec<_>>();
+    for name in ["Order Ticket", "Order form", "Order entry"] {
+        for keeps in [true, false] {
+            let mut opens = form();
+            if !keeps {
+                opens.push(Element { x: 700.0, ..text("AXButton", "Transmit", 100.0) });
+            }
+            assert_eq!(desk_press("AXButton", name, &opens, keeps, 1), 2, "{name} {keeps}");
+            assert_eq!(desk_press("AXButton", name, &opens, keeps, 2), 2, "{name} {keeps}");
+        }
+        for (what, opens, keeps) in [
+            ("it says so", with(text("AXStaticText", "Order placed", 320.0)), true),
+            ("it says so in another way", with(text("AXStaticText", "Lamp, Working", 320.0)), true),
+            ("a new number", with(text("AXStaticText", "Lamp, A-13", 320.0)), true),
+            ("no field", vec![text("AXStaticText", "Lamp", 200.0), text("AXButton", "Preview", 290.0)], true),
+            ("nothing left to order with", form(), false),
+            ("nothing", vec![], true),
+        ] {
+            assert_eq!(desk_press("AXButton", name, &opens, keeps, 1), 1, "{what}: {name}");
+        }
+    }
+    // Named after an act, it is one, whatever shows.
+    for name in ["Order", "Order now", "Order 2 tickets", "Order tickets", "Order ticket now", "Buy ticket"] {
+        assert_eq!(desk_press("AXButton", name, &form(), true, 1), 1, "{name}");
+    }
+}
+
+#[test]
+fn return_in_a_field_is_no_press_on_the_menu_button_beside_it() {
+    for (button, asks) in [("Order actions for A-12", false), ("Order", true), ("Transmit order", true)] {
+        let mut d = FakeDesktop::new();
+        d.elements = vec![text("AXTextField", "Price", 100.0), text("AXButton", button, 100.0)];
+        d.focused_role = "AXTextField".into();
+        d.default_button = Some(text("AXButton", button, 100.0));
+        let script = vec![calls(&[("key", json!({"combo": "return"}))]), calls(&[("done", json!({"summary": "ok"}))])];
+        let (_, ev, _) = run_cfg(script, cfg(Mode::Act), &mut d, |e, ctl| if matches!(e, Event::Hold { .. }) { ctl.answer_hold(false) });
+        assert_eq!(ev.iter().any(|e| matches!(e, Event::Hold { .. })), asks, "{button}");
+    }
+}
+
+/// A draft that a first button opened, its price changed with Return: the
+/// button that sends it is still to be pressed, once.
+#[test]
+fn a_new_price_with_return_in_a_draft_sends_nothing_yet() {
+    for (menu, first) in [("Order actions for A-13", "Buy at 28.86"), ("Row menu", "Buy at 28.86"), ("Order actions for A-13", "New order")] {
+        for transmits in [1, 2] {
+            let desk = || (0..12).map(|i| text("AXButton", &format!("Tool {}", char::from(b'A' + i)), 20.0)).chain([text("AXButton", first, 60.0)]).collect::<Vec<_>>();
+            let draft = |price: &str, state: &str| {
+                let mut p = desk();
+                p.extend([text("AXStaticText", "Lamp, A-13", 100.0), Element { x: 300.0, value: price.into(), ..text("AXTextField", "Limit price", 100.0) }, Element { x: 420.0, ..text("AXStaticText", state, 100.0) }]);
+                p.extend([Element { x: 560.0, ..text("AXButton", menu, 100.0) }, Element { x: 700.0, ..text("AXButton", "Transmit", 100.0) }]);
+                p
+            };
+            let mut d = FakeDesktop::new();
+            d.front = "Google Chrome".into();
+            d.title = "Order desk".into();
+            d.elements = desk();
+            d.focused_role = "AXTextField".into();
+            d.default_button = Some(Element { x: 560.0, ..text("AXButton", menu, 100.0) });
+            d.pages = vec![draft("28.86", "Draft"), draft("29.12", "Draft"), draft("29.12", "Draft"), draft("29.12", "Working"), draft("29.12", "Working")];
+            let mut list = vec![click(first, at(150.0, 70.0)), ("type_text", json!({"text": "29.12", "replace": true})), ("key", json!({"combo": "return"}))];
+            list.extend((0..transmits).map(|_| ("click", json!({"label": "Transmit", "commits": true, "x": at(800.0, 110.0).0, "y": at(800.0, 110.0).1}))));
+            let (_, ev, got) = run_cfg(steps(list), bypass("buy a lamp with a limit two steps above the ask"), &mut d, |e, c| if matches!(e, Event::Hold { .. }) { c.answer_hold(false) });
+            let cards: Vec<String> = ev.iter().filter_map(|e| if let Event::Hold { text, .. } = e { Some(text.clone()) } else { None }).collect();
+            // Only a second one, after a page that did not say, is the user's to decide.
+            assert_eq!(cards.len(), transmits - 1, "{cards:?}");
+            assert_eq!(d.clicks.len(), 2, "{menu} / {first} / {transmits}: {:?} {}", d.clicks, got.iter().map(|v| v.to_string()).filter(|v| v.contains("not pressed")).map(|v| v[..v.len().min(500)].to_string()).collect::<String>());
+        }
     }
 }
 
@@ -6097,6 +6204,57 @@ fn a_form_whose_field_changed_is_not_sent_before_the_planner_knows() {
     }
 }
 
+/// A command line that still holds what Return just sent: the next text in
+/// the same reply takes its place, also when the page empties it late.
+#[test]
+fn text_typed_right_after_return_does_not_join_what_was_sent() {
+    for empties in [true, false] {
+        let mut d = booking(&NUMBERS);
+        d.form.as_mut().unwrap().empties = empties;
+        let at = json!({"label": "Full name", "text": "Lan", "x": 132, "y": 285});
+        let turns = vec![
+            calls(&[("type_text", at), ("key", json!({"combo": "return"})), ("type_text", json!({"text": "Minh"}))]),
+            calls(&[("done", json!({"summary": "ok"}))]),
+            calls(&[("done", json!({"summary": "ok"}))]),
+        ];
+        let mut c = cfg(Mode::Act);
+        c.task = "book a table for Lan and one for Minh".into();
+        let (_, _, got) = run_cfg(turns, c, &mut d, nothing);
+        let f = d.form.unwrap();
+        assert_eq!(f.held("Full name"), "Minh", "{empties}: {got:?}");
+    }
+}
+
+/// A list of hours closed by the click on one of them, with its button as it
+/// was: the click hit nothing, or closed the list only.
+#[test]
+fn a_value_that_its_list_did_not_take_is_not_sent() {
+    let el = |role: &str, name: &str, y: f64| Element { role: role.into(), name: name.into(), x: 100.0, y, w: 120.0, h: 24.0, ..Default::default() };
+    let page = |hour: &str| vec![el("AXButton", hour, 100.0), el("AXButton", "Save", 400.0)];
+    let open = |hour: &str| [page(hour), vec![el("AXMenuItem", "2:00 PM", 200.0), el("AXMenuItem", "6:00 PM", 230.0)]].concat();
+    let press = |name: &str, y: f64| ("click", json!({"label": name, "x": 160, "y": y + 12.0}));
+    // What the button reads after the click, whether the list stays open, how
+    // often that is told, and how often Save is pressed in two tries. A list
+    // that is still open may wait for its own button; the end tells of it.
+    for (now, stays, told, saves) in [("6:00 PM", false, 1, 1), ("2:00 PM", false, 0, 2), ("6:00 PM", true, 1, 1)] {
+        let mut d = FakeDesktop::new();
+        d.elements = page("6:00 PM");
+        d.pages = vec![open("6:00 PM"), if stays { open(now) } else { page(now) }, page(now)];
+        let turns = vec![
+            calls(&[press("6:00 PM", 100.0)]),
+            calls(&[press("2:00 PM", 200.0), press("Save", 400.0)]),
+            calls(&[press("Save", 400.0)]),
+            calls(&[("done", json!({"summary": "ok"}))]),
+            calls(&[("done", json!({"summary": "ok"}))]),
+        ];
+        let (_, _, got) = run(turns, Mode::Act, &mut d, nothing);
+        let text = format!("{got:?}");
+        assert_eq!(text.matches("the choice was not taken").count(), told, "{now} {stays}: {text}");
+        let saved = d.clicks.iter().map(|c| c.1).chain(d.ax_presses.iter().map(|p| p.1 as i32)).filter(|y| *y > 390).count();
+        assert_eq!(saved, saves, "{now} {stays}: {text}");
+    }
+}
+
 #[test]
 fn a_field_that_a_button_empties_or_a_key_edits_is_no_surprise() {
     let mut d = booking(&NUMBERS);
@@ -6145,6 +6303,23 @@ fn a_change_to_what_has_left_the_page_is_not_sent() {
         let told = got.iter().filter(|v| v.to_string().contains("has left the page")).count();
         assert_eq!((told, d.clicks.len() + d.ax_presses.len()), (!stays as usize, 1 + stays as usize), "{stays} {twins}: {got:?}");
     }
+}
+
+/// The planner closes the dialog and goes on in the same reply: what the
+/// dialog was opened from is no reason to hold back the next press.
+#[test]
+fn a_dialog_that_was_closed_holds_nothing_back() {
+    let mut d = FakeDesktop::new();
+    (d.front, d.focused_role) = ("Chrome".into(), "AXWebArea".into());
+    let page = vec![box_at("AXButton", "Save", [100.0, 500.0, 120.0, 30.0]), box_at("AXWebArea", "Rows", [0.0, 80.0, 1000.0, 500.0])];
+    d.elements = vec![box_at("AXButton", "Row 12", [100.0, 100.0, 120.0, 30.0]), box_at("AXButton", "Close dialog", [100.0, 200.0, 120.0, 30.0])];
+    d.elements.extend(page.clone());
+    d.dialog = vec!["Row 12".into(), "Notes".into()];
+    d.dialog_closes = Some((2, page));
+    let done = || calls(&[("done", json!({"summary": "ok"}))]);
+    let script = vec![calls(&[click("Row 12", at(160.0, 115.0))]), calls(&[click("Close dialog", at(160.0, 215.0)), click("Save", at(160.0, 515.0))]), done(), done(), done(), done()];
+    let (_, _, got) = run(script, Mode::Act, &mut d, |e, c| if matches!(e, Event::Hold { .. }) { c.answer_hold(true) });
+    assert_eq!(d.clicks.len() + d.ax_presses.len(), 3, "{got:?}");
 }
 
 /// The booking form with a list the page gave no name: its text stands before
@@ -7420,6 +7595,65 @@ fn saved_is_not_said_before_the_page_shows_something() {
     assert_eq!(r.summary, "I pressed Save, but the page has not confirmed it yet.");
 }
 
+/// The answer to the press stands below the edge of the window, and the
+/// planner that was told of it is gone: the next one may not press again.
+#[test]
+fn a_form_is_not_handed_in_twice_after_a_lost_connection() {
+    let run = |b: &str, answer: Option<&str>, lost: bool, marked: bool, again: Option<&str>| {
+        let page = |t: Option<&str>| {
+            let mut e = chrome_page("hidden");
+            let el = |role: &str, n: &str, v: &str, y: f64| Element { role: role.into(), name: n.into(), value: v.into(), x: 300.0, y, w: 240.0, h: 24.0, ..Default::default() };
+            e.splice(0..0, [Some(el("AXTextField", "Name for the list", "Lan Pham", 300.0)), Some(el("AXButton", b, "", 400.0)), t.map(|t| el("AXStaticText", t, "", 2400.0))].into_iter().flatten());
+            e
+        };
+        let mut d = FakeDesktop::new();
+        (d.front, d.elements, d.focused_role) = ("Chrome".into(), page(None), "AXTextField".into());
+        d.answer = answer.map(|t| (Duration::ZERO, Some(page(Some(t)))));
+        let mut c = asking();
+        (c.task, c.bypass) = ("Join the news list with the name Lan Pham".into(), true);
+        let press = || ("click", if marked { json!({"label": b, "commits": true}) } else { json!({"label": b}) });
+        let fill = |t: &str| ("type_text", json!({"text": t, "replace": true}));
+        let mut script = vec![calls(&[fill("Lan Pham"), press()])];
+        if let Some(t) = again {
+            script[0] = calls(&[fill("Lan Pham"), press(), ("click", json!({"label": "Name for the list", "for_typing": true})), fill(t)]);
+        }
+        if lost {
+            script.push(Turn::Close);
+        }
+        if lost && answer.is_none() {
+            script.push(calls(&[("wait", json!({"seconds": 1}))]));
+        }
+        // Marked and at once, the user is asked: another guard.
+        script.extend([calls(&[("click", json!({}))]), calls(&[press()]), says("Lan Pham is on the list.")]);
+        let (_, _, got) = run_cfg(script, c, &mut d, nothing);
+        let text: String = got.iter().map(Value::to_string).filter(|t| t.contains("toolResponse")).collect();
+        (text.matches(&format!("\"clicked\":\"AXButton \\\"{b}")).count(), text)
+    };
+    for (b, t) in [("Join the list", "Joined as Lan Pham."), ("Ghi tên", "Lan Pham đã có trong danh sách.")] {
+        for marked in [false, true] {
+            let (n, text) = run(b, Some(t), true, marked, None);
+            assert!(n == 1 && text.contains("not pressed again") && text.contains(t), "{n} {text}");
+        }
+        // The same planner was told at once, and presses again if it means to.
+        let (n, text) = run(b, Some(t), false, false, None);
+        assert!(n == 2 && text.contains(t) && !text.contains("not pressed again"), "{n} {text}");
+    }
+    // The same text typed once more is the same form, another text is not.
+    for (again, want) in [("Lan Pham", 1), ("Minh Anh", 2)] {
+        let (n, text) = run("Join the list", Some("Joined as Lan Pham."), true, false, Some(again));
+        assert_eq!(n, want, "{again}: {text}");
+    }
+    // The page has shown nothing: not at once, but later the press was lost.
+    let (n, text) = run("Join the list", None, false, false, None);
+    assert!(n == 1 && text.contains("nothing new yet"), "{n} {text}");
+    // A browser may give no text that stands below the edge.
+    let (n, text) = run("Join the list", None, true, false, None);
+    assert!(n == 1 && text.contains("nothing new is in view"), "{n} {text}");
+    // The page asks for it again itself.
+    let (n, text) = run("Join the list", Some("The list was busy and did not take your name. Press the button again."), true, false, None);
+    assert_eq!(n, 2, "{text}");
+}
+
 #[test]
 fn a_page_that_answers_at_once_is_not_waited_for() {
     let (r, text, n, secs) = saved_form("Save settings", vec![(0, "Saved: Green.")], vec![says("The colour was saved.")]);
@@ -7970,5 +8204,414 @@ fn a_close_button_known_by_its_name_in_the_program_is_pressed_from_beside_it() {
         d.elements.insert(0, box_at("AXButton", name, [640.0, 490.0, 60.0, 28.0]));
         let (clicks, held, steps) = past_the_advert(&mut d, &[press_at("Close", 690.0, 522.0)]);
         assert_eq!((clicks, held), (if there { vec![(670, 504)] } else { vec![] }, 0), "{name}: {steps:?}");
+    }
+}
+
+/// Stop while the target is found but not pressed yet: nothing goes out.
+#[test]
+fn stop_after_the_aim_and_before_the_press_presses_nothing() {
+    let mut d = FakeDesktop::new();
+    let script = vec![calls(&[click("Appearance", at(50.0, 110.0))]), calls(&[("done", json!({"summary": "ok"}))])];
+    let (r, _, _) = run(script, Mode::Act, &mut d, |e, c| if matches!(e, Event::Aim { .. }) { c.stop() });
+    assert_eq!(r.outcome, Outcome::Stopped);
+    assert!(d.clicks.is_empty(), "{:?}", d.clicks);
+}
+
+#[test]
+fn stop_right_before_keys_or_text_sends_none() {
+    for (name, a) in [("key", json!({"combo": "return"})), ("type_text", json!({"text": "hello"}))] {
+        let mut d = FakeDesktop::new();
+        let script = vec![calls(&[click("Appearance", at(50.0, 110.0)), (name, a)]), calls(&[("done", json!({"summary": "ok"}))])];
+        let n = std::sync::atomic::AtomicUsize::new(0);
+        let (r, _, _) = run(script, Mode::Act, &mut d, |e, c| {
+            // The second action: the click before it gives the field the focus.
+            if matches!(e, Event::State { state: State::Acting, .. }) && n.fetch_add(1, Ordering::SeqCst) == 1 {
+                c.stop();
+            }
+        });
+        assert_eq!(r.outcome, Outcome::Stopped);
+        assert_eq!(d.clicks.len(), 1);
+        assert!(d.typed.is_empty() && d.keys.is_empty(), "{:?} {:?}", d.typed, d.keys);
+    }
+}
+
+/// Input that does not go through `act`: a click that puts the cursor into a
+/// field, a name typed once more, a key of its own after the typing.
+#[test]
+fn stop_holds_back_the_input_that_oxidive_adds_by_itself() {
+    // Presses Stop at the n-th call of that name; what was clicked and typed.
+    let go = |mut d: FakeDesktop, steps: &[(&str, Value)], at: Option<(&'static str, usize)>| {
+        let ctl = Arc::new(Control::new(Arc::new(Mutex::new(Vec::new()))));
+        let (c, mut n) = (ctl.clone(), 0);
+        d.on_call = Some(Box::new(move |name| {
+            if at.is_some_and(|(what, _)| what == name) {
+                n += 1;
+                if at.is_some_and(|(_, nth)| n == nth) {
+                    c.stop();
+                }
+            }
+        }));
+        let m = mock_server([vec![calls(steps)], (0..4).map(|_| calls(&[("done", json!({"summary": "ok"}))])).collect()].concat(), Duration::from_millis(1)).unwrap();
+        let r = run_task(&cfg(Mode::Act), &Planner { url: m.url.clone(), key: None }, &mut d, &ctl, fast(), &|e| { if matches!(e, Event::Hold { .. }) { ctl.answer_hold(true) } });
+        assert_eq!(r.outcome == Outcome::Stopped, at.is_some(), "{steps:?} {at:?}: {}", r.summary);
+        (d.clicks.len(), d.typed.len(), d.keys.len())
+    };
+    let text = |t: &str| ("type_text", json!({"text": t, "replace": true}));
+    // The page's only field, without the cursor in it.
+    let page = || {
+        let mut d = FakeDesktop::new();
+        (d.front, d.focused_role) = ("Chrome".into(), "AXNone".into());
+        d.elements = vec![box_at("AXTextField", "Message", [200.0, 200.0, 300.0, 30.0])];
+        d
+    };
+    assert_eq!(go(page(), &[text("hello")], None).0, 1);
+    assert_eq!(go(page(), &[text("hello")], Some(("focus_field", 1))), (0, 0, 0));
+    // The words next to a field, which pass no focus on.
+    let label = |stop| {
+        let mut d = booking(&NUMBERS);
+        let f = d.form.as_mut().unwrap();
+        let (l, i) = (f.els.iter().find(|e| e.role == "AXStaticText" && e.name == "Full name").unwrap().center(), f.index("Full name"));
+        (f.stubborn, f.els[i].name) = (true, String::new());
+        let p = json!({"label": "Full name", "x": l.0 / 1.512, "y": l.1 / 0.982});
+        go(d, &[("click", p), ("type_text", json!({"text": "Lan"}))], stop)
+    };
+    let (all, stopped) = (label(None), label(Some(("focus_field", 1))));
+    assert!(all.0 > 1 && all.1 == 1, "{all:?}");
+    assert_eq!(stopped, (1, 0, 0));
+    // A name that went behind the old one is typed again.
+    let panel = || {
+        let mut d = FakeDesktop::new();
+        (d.field, d.selects, d.selects_late) = (Some("Untitled.txt".into()), true, true);
+        d
+    };
+    assert_eq!(go(panel(), &[text("report")], None).1, 2);
+    assert_eq!(go(panel(), &[text("report")], Some(("select_field", 2))).1, 1);
+    // A new name in Shortcuts is kept by a Return of its own.
+    let shortcut = || {
+        let mut d = FakeDesktop::new();
+        (d.front, d.focused_role, d.field, d.selects) = ("Shortcuts".into(), "AXTextField".into(), Some("Old".into()), true);
+        d.elements = vec![box_at("AXTextField", "Name", [200.0, 200.0, 300.0, 30.0])];
+        d
+    };
+    assert_eq!(go(shortcut(), &[text("New")], None).2, 1);
+    assert_eq!(go(shortcut(), &[text("New")], Some(("type_text", 1))).2, 0);
+}
+
+/// A long message holds the awaited words: it is not among the controls.
+#[test]
+fn a_wait_ends_when_its_words_come_in_a_long_text() {
+    let long = "After the old bridge keep to the left side of the road, and then you will come out right at the place where all of the others are waiting";
+    let mut d = FakeDesktop::new();
+    d.no_long = true;
+    let mut later = d.elements.clone();
+    later.push(box_at("AXStaticText", long, [600.0, 200.0, 300.0, 60.0]));
+    d.elements_at = Some((Instant::now() + Duration::from_millis(900), later));
+    let script = vec![calls(&[("wait", json!({"text": "old bridge", "seconds": 4}))]), calls(&[("done", json!({"summary": "ok"}))]), calls(&[("done", json!({"summary": "ok"}))])];
+    let t = Instant::now();
+    let (_, _, got) = run(script, Mode::Act, &mut d, nothing);
+    let text = format!("{got:?}");
+    assert!(text.contains("\"appeared\": String(\"old bridge\")") && text.contains(long) && t.elapsed() < Duration::from_secs(3), "{text}");
+}
+
+/// Nobody knows which number comes: a wait for "101" ends when 88 became 104.
+#[test]
+fn a_wait_for_a_guessed_number_ends_when_the_number_changed() {
+    let page = |n: &str| vec![box_at("AXStaticText", "In the store:", [40.0, 100.0, 100.0, 20.0]), box_at("AXStaticText", n, [150.0, 100.0, 40.0, 20.0]), box_at("AXButton", "Send", [40.0, 200.0, 80.0, 30.0])];
+    let go = |want: &str| {
+        let mut d = FakeDesktop::new();
+        d.elements = page("88");
+        d.elements_at = Some((Instant::now() + Duration::from_millis(900), page("104")));
+        let script = vec![calls(&[("wait", json!({"text": want, "seconds": 6}))]), calls(&[("done", json!({"summary": "ok"}))]), calls(&[("done", json!({"summary": "ok"}))])];
+        let t = Instant::now();
+        let text = format!("{:?}", run(script, Mode::Act, &mut d, nothing).2);
+        (text.contains("changed from “88” to “104”"), t.elapsed() < Duration::from_secs(5))
+    };
+    assert_eq!(go("101"), (true, true));
+    assert_eq!(go("Shipped").0, false);
+}
+
+#[test]
+fn a_total_is_not_asked_for_before_what_is_on_its_way_was_looked_at() {
+    let page = || vec![box_at("AXButton", "Activity", [40.0, 40.0, 100.0, 30.0]), box_at("AXButton", "Send request", [40.0, 200.0, 140.0, 30.0])];
+    let send = || ("click", json!({"label": "Send request", "x": 110, "y": 358, "commits": true}));
+    let look = || ("click", json!({"label": "Activity", "x": 90, "y": 92}));
+    // What is pressed first, the request, whether it is told once.
+    for (looked, task, told) in [(false, "I want 40 chairs in total for Hall B", 1), (true, "I want 40 chairs in total for Hall B", 0), (false, "Request 40 more chairs for Hall B", 0)] {
+        let mut d = FakeDesktop::new();
+        d.elements = page();
+        let mut turns = if looked { vec![calls(&[look()])] } else { vec![] };
+        turns.extend([calls(&[send()]), calls(&[send()])]);
+        turns.extend((0..3).map(|_| calls(&[("done", json!({"summary": "ok"}))])));
+        let mut c = cfg(Mode::Act);
+        c.task = task.into();
+        let (_, _, got) = run_cfg(turns, c, &mut d, |e, c| if matches!(e, Event::Hold { .. }) { c.answer_hold(true) });
+        let text = format!("{got:?}");
+        assert_eq!(text.matches("not pressed yet: the request names how many").count(), told, "{looked} {task}: {text}");
+        assert!(d.clicks.len() + d.ax_presses.len() > looked as usize, "{task}: {text}");
+    }
+}
+
+/// Typed at a plain text that opens a list, the words went nowhere; then the
+/// item was clicked in the list. The page shows it: nothing is missing.
+#[test]
+fn words_that_went_nowhere_are_not_missing_once_their_item_was_clicked() {
+    let page = |now: &str| vec![box_at("AXStaticText", "Shipping", [40.0, 100.0, 80.0, 20.0]), box_at("AXStaticText", now, [150.0, 100.0, 80.0, 20.0]), box_at("AXButton", "Save settings", [40.0, 300.0, 120.0, 30.0])];
+    let list = || page("Standard").into_iter().chain([box_at("AXStaticText", "Express", [150.0, 140.0, 80.0, 20.0])]).collect::<Vec<_>>();
+    for (clicks_it, told) in [(true, 0), (false, 1)] {
+        let mut d = FakeDesktop::new();
+        d.front = "Google Chrome".into();
+        d.elements = page("Standard");
+        let mut turns = vec![calls(&[("type_text", json!({"text": "Express"}))])];
+        if clicks_it {
+            d.pages = vec![list(), page("Express"), page("Express")];
+            turns.push(calls(&[("click", json!({"label": "Standard", "x": 190, "y": 183}))]));
+            turns.push(calls(&[("click", json!({"label": "Express", "x": 190, "y": 250}))]));
+        }
+        turns.extend((0..3).map(|_| calls(&[("click", json!({"label": "Save settings", "x": 100, "y": 525}))])));
+        turns.extend((0..3).map(|_| calls(&[("done", json!({"summary": "ok"}))])));
+        let text = format!("{:?}", run(turns, Mode::Act, &mut d, |e, c| if matches!(e, Event::Hold { .. }) { c.answer_hold(true) }).2);
+        assert_eq!(text.matches("is not in its field, so this").count(), told, "{clicks_it}: {text}");
+    }
+}
+
+#[test]
+fn the_first_key_of_a_game_played_by_hand_names_the_tools_once() {
+    for (task, key, told) in [("Play the game until it is won", "left", 1), ("Play the game until it is won", "cmd+s", 0), ("Move the picture to the left", "left", 0)] {
+        let mut d = FakeDesktop::new();
+        let mut turns = vec![calls(&[("key", json!({"combo": key}))]), calls(&[("key", json!({"combo": key}))])];
+        turns.extend((0..3).map(|_| calls(&[("done", json!({"summary": "ok"}))])));
+        let mut c = cfg(Mode::Act);
+        c.task = task.into();
+        let (_, _, got) = run_cfg(turns, c, &mut d, nothing);
+        let text = format!("{got:?}");
+        assert_eq!(text.matches("a launcher turned with keys").count(), told, "{task} {key}: {text}");
+    }
+}
+
+#[test]
+fn a_wait_in_a_game_brings_no_advice_about_people() {
+    for (task, said) in [("Play the game; if you lose, play again", 0), ("Ask Lan to swap; if she says no, ask Minh", 3)] {
+        let mut d = FakeDesktop::new();
+        let mut turns: Vec<_> = (0..5).map(|_| calls(&[("wait", json!({"seconds": 1}))])).collect();
+        turns.extend((0..3).map(|_| calls(&[("done", json!({"summary": "ok"}))])));
+        let mut c = cfg(Mode::Act);
+        c.task = task.into();
+        let (_, _, got) = run_cfg(turns, c, &mut d, nothing);
+        let text = format!("{got:?}");
+        // The instructions have such words of their own: only the notes count.
+        assert_eq!(text.matches("wait again. If the request says what to do").count(), said, "{task}: {text}");
+    }
+}
+
+/// A count in a name goes on between the look and the click.
+#[test]
+fn a_button_whose_count_went_on_is_still_that_button() {
+    let button = |name: &str, x: f64| box_at("AXButton", name, [x, 100.0, 100.0, 30.0]);
+    // What is there now, what is asked for, whether it is pressed.
+    for (now, label, pressed) in [
+        (vec!["Bridge (2)", "Dig (2)"], "Bridge (1)", true),
+        (vec!["Bridge (2)", "Bridge (3)"], "Bridge (1)", false),
+        (vec!["Delete (5)", "Dig (2)"], "Delete (3)", false),
+        (vec!["Dig (2)", "Bridge (2)"], "Bridge (1)", false),
+    ] {
+        let mut d = FakeDesktop::new();
+        d.elements = now.iter().enumerate().map(|(i, n)| button(n, 100.0 + 200.0 * i as f64)).collect();
+        let mut turns = vec![calls(&[("click", json!({"label": label, "x": 150, "y": 192}))])];
+        turns.extend((0..3).map(|_| calls(&[("done", json!({"summary": "ok"}))])));
+        let (_, _, got) = run(turns, Mode::Act, &mut d, nothing);
+        assert_eq!(!d.clicks.is_empty() || !d.ax_presses.is_empty(), pressed, "{now:?} {label}: {got:?}");
+    }
+}
+
+#[test]
+fn a_reply_that_holds_its_steps_twice_saves_once() {
+    let page = || vec![box_at("AXButton", "Green", [40.0, 100.0, 100.0, 30.0]), box_at("AXButton", "Blue", [40.0, 200.0, 100.0, 30.0]), box_at("AXButton", "Save settings", [40.0, 300.0, 120.0, 30.0])];
+    let (green, blue, save) = (|| click("Green", at(90.0, 115.0)), || click("Blue", at(90.0, 215.0)), || click("Save settings", at(100.0, 315.0)));
+    // Another choice before the second press: that one is meant.
+    for (steps, saves) in [(vec![green(), save(), green(), green(), save()], 1), (vec![green(), save(), blue(), save()], 2)] {
+        let mut d = FakeDesktop::new();
+        d.elements = page();
+        let mut turns = vec![calls(&steps)];
+        turns.extend((0..3).map(|_| calls(&[("done", json!({"summary": "ok"}))])));
+        run(turns, Mode::Act, &mut d, nothing);
+        let n = d.clicks.iter().map(|c| c.1 as f64).chain(d.ax_presses.iter().map(|p| p.1 as f64)).filter(|y| *y > 290.0).count();
+        assert_eq!(n, saves, "{:?} {:?}", d.clicks, d.ax_presses);
+    }
+}
+
+/// A game that moves by itself is not waited for as a page is.
+#[test]
+fn presses_in_a_moving_game_follow_each_other_quickly() {
+    let settle = |task: &str, moving: bool| {
+        let mut d = FakeDesktop::new();
+        d.elements = vec![box_at("AXButton", "Bridge", [100.0, 100.0, 100.0, 30.0])];
+        d.static_screen = true;
+        if moving {
+            // Somebody walks by, close to the button.
+            d.dabs = vec![([100.0, 160.0, 36.0, 36.0], Some(10))];
+        }
+        let mut c = cfg(Mode::Act);
+        c.task = task.into();
+        let mut turns = vec![calls(&[click("Bridge", at(150.0, 115.0))])];
+        turns.extend((0..3).map(|_| calls(&[("done", json!({"summary": "ok"}))])));
+        let m = mock_server(turns, Duration::from_millis(1)).unwrap();
+        let (ctl, took) = (Control::new(Arc::new(Mutex::new(Vec::new()))), Mutex::new(0.0));
+        run_task(&c, &Planner { url: m.url.clone(), key: None }, &mut d, &ctl, Policy::default(), &|e| {
+            if let Event::Step { entry, .. } = e && entry["action"] == "click" {
+                *took.lock().unwrap() = entry["settle_ms"].as_f64().unwrap();
+            }
+        });
+        assert_eq!(d.clicks.len() + d.ax_presses.len(), 1);
+        took.into_inner().unwrap()
+    };
+    let (game, page, still) = (settle("play the game in the page", true), settle("open the page", true), settle("play the game in the page", false));
+    assert!(game < 750.0 && page > 1300.0 && still > 1300.0, "{game} {page} {still}");
+}
+
+/// A form in a page: a field and its button side by side, at a height.
+fn list_form(button: &str, y: f64, more: &[(&str, f64)]) -> Vec<Element> {
+    let mut e = chrome_page("hidden");
+    let el = |role: &str, n: &str, v: &str, x: f64, y: f64| Element { role: role.into(), name: n.into(), value: v.into(), x, y, w: 200.0, h: 24.0, ..Default::default() };
+    let form = [el("AXTextField", "Name for the list", "Lan Pham", 100.0, y), el("AXButton", button, "", 400.0, y)];
+    // The nameless box around it is what a hit test beside the button finds.
+    let around = Element { role: "AXGroup".into(), x: 20.0, y: 60.0, w: 900.0, h: 520.0, ..Default::default() };
+    e.splice(0..0, form.into_iter().chain(more.iter().map(|(t, y)| el("AXStaticText", t, "", 100.0, *y))).chain([around]));
+    e
+}
+
+/// The place of a row was read while the page still moved: the press goes
+/// where the button stands now.
+#[test]
+fn a_row_that_moved_since_the_look_is_pressed_where_it_is_now() {
+    for (now, want) in [(300.0, 312), (330.0, 342), (180.0, 192)] {
+        let mut d = FakeDesktop::new();
+        (d.front, d.elements, d.focused_role) = ("Chrome".into(), list_form("Ask it", 300.0, &[]), "AXTextField".into());
+        d.pages = vec![list_form("Ask it", now, &[])];
+        let mut c = asking();
+        (c.task, c.bypass) = ("Ask the gardener when the roses bloom".into(), true);
+        let script = vec![calls(&[("type_text", json!({"text": "When do the roses bloom?"})), ("click", json!({"label": "Ask it", "row": 2}))]), says("Asked.")];
+        let (_, _, got) = run_cfg(script, c, &mut d, nothing);
+        assert_eq!(d.clicks, vec![(500, want)], "{now} {got:?}");
+    }
+}
+
+/// Of several with one name nothing tells which one the row was.
+#[test]
+fn a_row_among_others_of_its_name_that_moved_is_looked_for_again() {
+    let page = |y: f64| {
+        let mut e = list_form("Remove", y, &[]);
+        e.insert(2, Element { y: y + 60.0, ..e[1].clone() });
+        e
+    };
+    let mut d = FakeDesktop::new();
+    (d.front, d.elements, d.focused_role) = ("Chrome".into(), page(300.0), "AXTextField".into());
+    d.pages = vec![page(330.0)];
+    let mut c = asking();
+    (c.task, c.bypass) = ("Remove Lan Pham from the list".into(), true);
+    let script = vec![calls(&[("type_text", json!({"text": "Lan"})), ("click", json!({"label": "Remove", "row": 2}))]), says("I could not remove it.")];
+    let (_, _, got) = run_cfg(script, c, &mut d, nothing);
+    let text = format!("{got:?}");
+    assert!(d.clicks.is_empty() && d.ax_presses.is_empty() && text.contains("moved since the last look"), "{:?} {text}", d.clicks);
+}
+
+/// A browser tells the new places a moment after the page has scrolled.
+#[test]
+fn a_press_right_after_a_scroll_waits_for_the_new_places() {
+    let mut d = FakeDesktop::new();
+    (d.front, d.elements, d.focused_role) = ("Chrome".into(), list_form("Ask it", 400.0, &[]), "AXTextField".into());
+    d.scrolled_to = Some((Duration::from_millis(200), list_form("Ask it", 200.0, &[])));
+    let mut c = asking();
+    (c.task, c.bypass) = ("Ask the gardener when the roses bloom".into(), true);
+    let script = vec![calls(&[("scroll", json!({"amount": 5, "x": 500, "y": 500})), ("click", json!({"label": "Ask it"}))]), says("Asked.")];
+    let (_, _, got) = run_cfg(script, c, &mut d, nothing);
+    assert_eq!(d.clicks, vec![(500, 212)], "{got:?}");
+}
+
+/// The answer stood below the edge, and the planner found it by scrolling.
+#[test]
+fn an_answer_found_further_down_ends_the_doubt() {
+    let run = |shows: &str, sum: &str| {
+        let form = |more: &[(&str, f64)]| list_form("Count me in", 300.0, more);
+        let mut d = FakeDesktop::new();
+        (d.front, d.elements, d.focused_role) = ("Chrome".into(), form(&[]), "AXTextField".into());
+        d.scrolled_to = Some((Duration::ZERO, form(&[(shows, 500.0)])));
+        let mut c = asking();
+        (c.task, c.bypass) = ("Put Lan Pham down for the open day".into(), true);
+        let script = vec![
+            calls(&[("type_text", json!({"text": "Lan Pham", "replace": true})), ("click", json!({"label": "Count me in", "commits": true}))]),
+            calls(&[("wait", json!({"seconds": 1}))]),
+            calls(&[("scroll", json!({"amount": 6, "x": 500, "y": 500}))]),
+            says(sum),
+            says(sum),
+        ];
+        let (r, _, got) = run_cfg(script, c, &mut d, nothing);
+        (r, got.iter().map(Value::to_string).filter(|t| t.contains("toolResponse")).collect::<String>())
+    };
+    let (r, text) = run("Lan Pham is on the list for the open day.", "Lan Pham is on the list for the open day.");
+    assert_eq!((&r.outcome, r.summary.as_str()), (&Outcome::Done, "Lan Pham is on the list for the open day."), "{text}");
+    // Words that may have stood there all the time prove nothing, but it is
+    // not said that the page shows nothing.
+    let (r, text) = run("Bring gloves and a hat", "Lan Pham is on the list.");
+    assert_eq!(r.outcome, Outcome::NeedsYou, "{} {text}", r.summary);
+    assert!(r.summary.contains("Bring gloves and a hat") && !r.summary.contains("did not see"), "{}", r.summary);
+}
+
+/// With the page scrolled and still nothing there, the press was lost.
+#[test]
+fn a_form_whose_press_was_lost_is_handed_in_again_after_a_look_further_down() {
+    let mut d = FakeDesktop::new();
+    (d.front, d.elements, d.focused_role) = ("Chrome".into(), list_form("Join the list", 300.0, &[]), "AXTextField".into());
+    let mut c = asking();
+    (c.task, c.bypass) = ("Join the news list with the name Lan Pham".into(), true);
+    let press = || calls(&[("click", json!({"label": "Join the list"}))]);
+    let script = vec![
+        calls(&[("type_text", json!({"text": "Lan Pham", "replace": true})), ("click", json!({"label": "Join the list"}))]),
+        calls(&[("click", json!({}))]),
+        press(),
+        calls(&[("scroll", json!({"amount": 6, "x": 500, "y": 500}))]),
+        press(),
+        says("Asked to join."),
+        says("Asked to join."),
+    ];
+    let (_, _, got) = run_cfg(script, c, &mut d, nothing);
+    let text: String = got.iter().map(Value::to_string).filter(|t| t.contains("toolResponse")).collect();
+    assert!(d.clicks.len() + d.ax_presses.len() == 2 && text.matches("not pressed again").count() == 1, "{:?} {text}", d.clicks);
+}
+
+fn squares(f: &mut crate::vision::Frame, cells: &[(usize, usize)], c: usize, colour: [u8; 3]) {
+    for (cx, cy) in cells {
+        for y in cy * c + 1..((cy + 1) * c).min(f.h) {
+            for x in cx * c + 1..((cx + 1) * c).min(f.w) {
+                f.data[(y * f.w + x) * 4..][..3].copy_from_slice(&colour);
+            }
+        }
+    }
+}
+
+/// A key of a game played by hand: the board is watched, and a player of the
+/// Mac's own takes over, also from a planner that was told of none.
+#[test]
+fn a_game_played_by_hand_goes_to_the_macs_own_player() {
+    let worm = |t: f64, f: &mut crate::vision::Frame| {
+        let at = 4 + (t / 0.2) as usize % 20;
+        squares(f, &[(at, 9), (at - 1, 9), (at - 2, 9)], 24, [60, 200, 90]);
+        squares(f, &[(28, 4)], 24, [220, 50, 50]);
+    };
+    let play = |scene: Option<fn(f64, &mut crate::vision::Frame)>, role: &str, task: &str| {
+        let mut d = FakeDesktop::new();
+        (d.front, d.focused_role, d.static_screen, d.scene) = ("Chrome".into(), role.into(), true, scene);
+        let mut c = cfg(Mode::Act);
+        c.task = task.into();
+        let script = vec![calls(&[("key", json!({"combo": "left"})), ("key", json!({"combo": "down"}))]), calls(&[("done", json!({"summary": "ok"}))])];
+        let (_, _, got) = run_cfg(script, c, &mut d, nothing);
+        // Game mode comes with a new connection, which is told what was done.
+        (d.keys.clone(), got.iter().map(Value::to_string).collect::<String>())
+    };
+    let (keys, told) = play(Some(worm), "AXWebArea", "Play the game in front until its goal is reached");
+    assert!(keys.is_empty() && told.contains("call steer with target_color"), "{keys:?} {told}");
+    // Nothing moves, no word of a game, or a field has the keyboard: pressed as asked.
+    for (scene, role, task) in [(None, "AXWebArea", "Play the game in front"), (Some(worm as fn(f64, &mut crate::vision::Frame)), "AXWebArea", "Go to the next picture"), (Some(worm), "AXTextField", "Play the game in front")] {
+        let (keys, told) = play(scene, role, task);
+        assert_eq!(keys, ["left", "down"], "{task} {role}");
     }
 }

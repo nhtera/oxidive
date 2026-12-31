@@ -16,6 +16,13 @@ pub(super) struct Aimed {
     pub for_typing: bool,
 }
 
+/// A value clicked in a list, and the button that opened the list.
+pub(super) struct Picked {
+    app: String,
+    of: Element,
+    item: Element,
+}
+
 /// A field or list that was filled in, and what it read then.
 pub(super) struct Filled {
     app: String,
@@ -32,7 +39,7 @@ fn one_line(e: &Element) -> bool {
     editable(e) && e.role != "AXTextArea"
 }
 
-fn same(a: &Element, b: &Element) -> bool {
+pub(super) fn same(a: &Element, b: &Element) -> bool {
     a.role == b.role && a.name == b.name && (a.x - b.x).abs() < 4.0 && (a.y - b.y).abs() < 4.0
 }
 
@@ -206,7 +213,9 @@ impl Run<'_> {
         let within = |n: &Element| editable(n) && crate::target::gap(e, n.center()) <= 0.0;
         if !self.d.focused().is_some_and(|n| within(&n)) {
             if !self.d.focus_field(x, y).unwrap_or(false) {
+                self.go_on()?;
                 self.d.click(x.round() as i32, y.round() as i32)?;
+                self.own_click();
             }
             std::thread::sleep(Duration::from_millis(60));
         }
@@ -470,6 +479,14 @@ impl Run<'_> {
     /// be in its field holds it back, once.
     pub(super) fn still_missing(&mut self) -> Option<Next> {
         let t = self.typed_missing.clone().filter(|t| self.missing_told.as_ref() != Some(t))?;
+        // Its item was clicked in the list instead, and the page shows it.
+        let one = crate::nav::fold(&t);
+        if self.pressed_names.iter().rev().take(6).any(|n| crate::nav::fold(n) == one)
+            && self.d.window_elements().iter().any(|e| crate::nav::fold(&e.name) == one || crate::nav::fold(&e.value) == one)
+        {
+            self.typed_missing = None;
+            return None;
+        }
         self.missing_told = Some(t.clone());
         Some(Next::Failed(json!({"ok": false, "error": format!("not pressed yet: “{}” is not in its field, so this would go out without it. Put it in first and check that the field shows it. If it is as it should be, press again", safety::short(&t))})))
     }
@@ -498,7 +515,12 @@ impl Run<'_> {
         let behind = self.behind.as_ref().filter(|b| !b.is_empty())?;
         let shown = self.d.window_elements();
         let gone = behind.iter().find(|(n, was)| standing(&shown, n) < *was)?;
-        let name = safety::short(&gone.0);
+        let name = safety::short(&gone.0).to_string();
+        // Closed by a press since the last look: its opener holds nothing back.
+        if self.d.dialog_text().is_empty() {
+            self.behind = None;
+            return None;
+        }
         self.behind = Some(Vec::new());
         Some(format!("“{name}”, which this dialog was opened from, has left the page while the dialog was open. It may be done, filled, sold or removed as it was, and a change made here now would go nowhere. Close the dialog, look what became of it, then do what is still missing of the task, such as a new one for the rest"))
     }
@@ -506,6 +528,45 @@ impl Run<'_> {
     /// Right before a button that saves or sends is pressed in a dialog.
     pub(super) fn left_before_the_press(&mut self) -> Option<Next> {
         self.left_the_page().map(|t| Next::Failed(json!({"ok": false, "error": format!("not pressed: {t}")})))
+    }
+
+    /// After a click: a value picked in the list that the button pressed before
+    /// it opened. Such a button reads one of the values of its list, and has no
+    /// name besides.
+    pub(super) fn picked_in(&mut self, e: &Element) {
+        if matches!(e.role.as_str(), "AXButton" | "AXPopUpButton" | "AXMenuButton" | "AXComboBox") {
+            self.opener = Some(e.clone());
+            return;
+        }
+        let Some(of) = self.opener.clone().filter(|o| o.value.trim().is_empty() && !same_words(&o.name, &e.name) && !e.name.trim().is_empty()) else { return };
+        let apart = |i: &Element| crate::target::gap(&of, i.center()) > 0.0;
+        if apart(e) && self.cached.iter().any(|i| i.role == e.role && same_words(&i.name, &of.name) && (i.x - e.x).abs() < 4.0 && apart(i)) {
+            let app = self.d.front_app().unwrap_or_default();
+            self.picked = Some(Picked { app, of, item: e.clone() });
+        }
+    }
+
+    /// Before the next button, or the end: a value that was clicked in a list
+    /// which has closed since, while its button still reads the old one. Told
+    /// once. `at` is where the press goes: the button itself opens the list
+    /// again.
+    pub(super) fn not_taken(&mut self, at: Option<(f64, f64)>) -> Option<Next> {
+        let p = self.picked.as_ref()?;
+        if at.is_some_and(|at| crate::target::gap(&p.of, at) <= 0.0) {
+            self.picked = None;
+            return None;
+        }
+        if self.d.front_app().as_deref() != Some(&p.app) {
+            return None;
+        }
+        let shown = self.d.window_elements();
+        // Still open: it may wait for its own button (Apply).
+        if shown.iter().any(|i| i.role == p.item.role && same_words(&i.name, &p.item.name)) {
+            return None;
+        }
+        let p = self.picked.take()?;
+        let old = shown.iter().any(|e| e.role == p.of.role && same_words(&e.name, &p.of.name) && crate::target::gap(e, p.of.center()) <= 0.0);
+        old.then(|| Next::Failed(json!({"ok": false, "error": format!("not done yet: “{}” was clicked in a list, but the button that opened it still reads “{}”, so the choice was not taken. Open the list again, scroll until the item shows, choose it and check that the button reads it. If it is as it should be, do this again", safety::short(&p.item.name), safety::short(&p.of.name))})))
     }
 
     /// Right before a button is pressed.
@@ -516,6 +577,10 @@ impl Run<'_> {
         }
         (!wrong.is_empty()).then(|| Next::Failed(json!({"ok": false, "error": format!("not pressed yet: {}. Put it right first. If it is as it should be, press again", wrong.join("; "))})))
     }
+}
+
+fn same_words(a: &str, b: &str) -> bool {
+    a.trim().to_lowercase() == b.trim().to_lowercase()
 }
 
 #[cfg(test)]

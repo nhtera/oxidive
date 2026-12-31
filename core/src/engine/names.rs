@@ -128,6 +128,8 @@ pub(super) fn game_caption(tool: &str) -> &'static str {
         "flyer" => "Playing: flying through each gap",
         "platformer" => "Playing: planning each jump over the path ahead",
         "steer" => "Playing: steering from cell to cell",
+        "aim" => "Playing: aiming each shot",
+        "stack" => "Playing: bringing each piece to its place",
         _ => "Playing: pressing each note on time",
     }
 }

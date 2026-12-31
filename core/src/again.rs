@@ -556,6 +556,13 @@ pub fn opens_a_menu(name: &str) -> bool {
     matches!(w.first().map(String::as_str), Some("order" | "purchase")) && matches!(w.get(1).map(String::as_str), Some("actions" | "options" | "menu")) && (w.len() == 2 || matches!(w[2].as_str(), "for" | "of"))
 }
 
+/// Whether a button is named after the form that an order is written in, and
+/// after nothing else. Only what the page then shows tells whether it opened it.
+pub fn opens_a_form(name: &str) -> bool {
+    let w = words(shown_name(name));
+    w.len() == 2 && matches!(w[0].as_str(), "order" | "purchase") && matches!(w[1].as_str(), "ticket" | "form" | "entry")
+}
+
 /// A button that only puts something away.
 pub fn puts_away(name: &str) -> bool {
     let w = words(shown_name(name));
@@ -653,6 +660,16 @@ mod tests {
             assert!(!wants_again(t), "{t}");
         }
         assert!(retries("Try again") && retries("Thử lại") && !retries("Pay now") && busy("Processing…") && pay_page("Checkout - Shop") && pay_page("Thanh toán") && !pay_page("Memory game"));
+    }
+
+    #[test]
+    fn a_form_is_named_after_a_thing_and_not_after_an_act() {
+        for n in ["Order Ticket", "Order form", "Order entry", "Purchase form"] {
+            assert!(opens_a_form(n), "{n}");
+        }
+        for n in ["Order", "Order tickets", "Order 1 ticket", "Order ticket now", "Buy ticket", "Submit order form", "Ticket", "Order now"] {
+            assert!(!opens_a_form(n), "{n}");
+        }
     }
 
     #[test]

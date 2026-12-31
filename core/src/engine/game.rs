@@ -320,6 +320,63 @@ impl Run<'_> {
         (self.emit)(Event::GameMode { active: on, choice: self.choice, changed: false });
     }
 
+    /// A key of a game that the planner plays by hand: the board is watched
+    /// for a moment, and where one of the local players fits it, that one
+    /// plays. None: the key is pressed as asked.
+    pub(super) fn plays_itself(&mut self, call: &FnCall) -> Result<Option<Next>> {
+        use crate::boards::{Board, recognise};
+        if !matches!(call.name.as_str(), "key" | "hold_key") || self.game || self.boards_seen >= 2 || self.cfg.mode != Mode::Act || self.choice == Choice::Off || !self.asks_to_play() || self.private().is_some() {
+            return Ok(None);
+        }
+        let key = call.args["combo"].as_str().unwrap_or("").trim().to_lowercase();
+        let front = self.d.front_app().unwrap_or_default();
+        if !matches!(key.as_str(), "left" | "right" | "up" | "down" | "space" | "a" | "d" | "w" | "s") || is_terminal(&front) || self.d.focused().is_some_and(|e| crate::target::editable(&e)) {
+            return Ok(None);
+        }
+        self.boards_seen += 1;
+        let window = self.game_window(&front);
+        let area = canvas_in(&self.d.elements(), window).unwrap_or(window);
+        let ctl = self.ctl;
+        let mut host = crate::runner::DesktopHost::new(&mut *self.d);
+        let hands = host.hands();
+        let board = recognise(&mut host, area, &|| ctl.stopped() || ctl.has_said() || hands.get() != Hands::Off);
+        drop(host);
+        let Some(board) = board else { return Ok(None) };
+        // The rules on the page name the keys.
+        let rules = self.d.answer_texts().iter().map(|e| format!("{} {}", e.name, e.value)).collect::<Vec<_>>().join(" ").to_lowercase();
+        let space = rules.contains("space") || rules.contains("phím cách");
+        let letters = matches!(key.as_str(), "a" | "d" | "w" | "s");
+        let (name, args) = match board {
+            Board::Falling => {
+                let drop = if space { "space" } else if letters { "s" } else { "down" };
+                ("stack", json!({"keys": format!("{},{drop}", if letters { "a,d,w" } else { "left,right,up" }), "seconds": 150}))
+            }
+            Board::Bubbles => {
+                let shoot = if matches!(key.as_str(), "up" | "space" | "w") { key.as_str() } else if space { "space" } else if letters { "w" } else { "up" };
+                ("aim", json!({"keys": format!("{},{shoot}", if letters { "a,d" } else { "left,right" }), "seconds": 150}))
+            }
+            Board::Worm => {
+                self.game_told = true;
+                self.set_game(true);
+                return Ok(Some(Next::Failed(json!({"ok": false, "error": "not pressed: a worm that never stops goes from cell to cell here, and an answer of yours comes too late for its turns. Game mode is on now: call steer with target_color = the colour of what it must reach, count = how many if the goal says so, and start_button if the game is over. The Mac then steers it by itself"}))));
+            }
+        };
+        self.set_game(true);
+        let play = FnCall { id: call.id.clone(), name: name.into(), args };
+        match self.execute(&play, 0.0)? {
+            Next::Ok(mut v) => {
+                self.game_told = true;
+                v["played_by"] = json!(format!("the Mac's own player instead of that key: this is a game for {name}. Game mode is on now. Where the goal is not reached yet, call {name} again with start_button; press no keys by hand"));
+                Ok(Some(Next::Ok(v)))
+            }
+            Next::Failed(_) => {
+                self.set_game(false);
+                Ok(None)
+            }
+            end => Ok(Some(end)),
+        }
+    }
+
     /// Whether these words, with the screen as it is, are played in Game
     /// mode. Always on needs only the words; Auto looks at the screen too.
     pub(super) fn game_wanted(&mut self, words: &str) -> bool {
