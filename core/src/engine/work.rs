@@ -255,6 +255,152 @@ pub(super) fn other_number(seen: &mut Option<Numbers>, want: &str, els: &[Elemen
     n.since.iter().find(|(_, at)| at.elapsed() >= STAYS).map(|(t, _)| t.clone())
 }
 
+/// The numbers in a text: "1,234.50" and "27,40" as they are read.
+fn numbers_in(t: &str) -> Vec<f64> {
+    t.split(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | ',')))
+        .map(|n| n.trim_matches(['.', ',']))
+        .filter(|n| !n.is_empty())
+        .filter_map(|n| match n.rsplit_once(',') {
+            Some((a, b)) if b.len() != 3 && !b.contains('.') => format!("{}.{b}", a.replace(['.', ','], "")).parse().ok(),
+            _ => n.replace(',', "").parse().ok(),
+        })
+        .collect()
+}
+
+/// The numbers a reason names, one named twice ("below 40 (now 40)") once.
+fn limits_in(t: &str) -> Vec<f64> {
+    let mut v = numbers_in(t);
+    v.dedup();
+    v
+}
+
+/// Whether the limit itself is not enough: "below 40", and not "40 or less".
+fn is_strict(why: &str) -> bool {
+    const PAST: [&str; 17] = ["below", "under", "above", "over", "exceed", "exceeds", "past", "less", "fewer", "more", "lower", "higher", "dưới", "trên", "vượt", "quá", "hơn"];
+    const AT: [&str; 14] = ["or", "least", "most", "reach", "reaches", "reached", "hit", "hits", "equal", "equals", "đạt", "chạm", "hoặc", "không"];
+    let low = why.to_lowercase();
+    let has = |words: &[&str]| low.split(|c: char| !c.is_alphanumeric()).any(|w| words.contains(&w));
+    !has(&AT) && !low.contains(['=', '≤', '≥']) && (has(&PAST) || low.contains(['<', '>']))
+}
+
+/// "27.4" and "above 27.40" name one number.
+pub(super) fn same_number(a: &str, b: &str) -> bool {
+    matches!((&limits_in(a)[..], &limits_in(b)[..]), ([a], [b]) if a == b)
+}
+
+/// A wait for a number ("27.40") that a price or a count only passes: one that
+/// stood on one side of it at the planner's look and is on the other side, or
+/// at it, now; or one that left it, for "above 12" is not 12. The planner is
+/// told, nothing is done about it.
+pub(super) fn passed(want: &str, before: &[Element], now: &[Element]) -> Option<(String, String)> {
+    let [aim] = limits_in(want)[..] else { return None };
+    let beyond = is_strict(want);
+    if want.contains(':') {
+        return None;
+    }
+    let text = |e: &Element| if e.name.trim().is_empty() { e.value.trim().to_string() } else { e.name.trim().to_string() };
+    let shown = |e: &&Element| matches!(e.role.as_str(), "AXStaticText" | "AXHeading" | "AXCell") && !text(e).contains(':');
+    let same_place = |a: &Element, b: &Element| (a.center().1 - b.center().1).abs() < 4.0 && ((a.x - b.x).abs() < 8.0 || (a.x + a.w - b.x - b.w).abs() < 8.0);
+    now.iter().filter(shown).find_map(|n| {
+        let is = text(n);
+        let new = numbers_in(&is);
+        if new.is_empty() {
+            return None;
+        }
+        before.iter().filter(shown).filter(|b| same_place(b, n)).find_map(|b| {
+            let was = text(b);
+            let old = numbers_in(&was);
+            let over = old.len() == new.len() && old.iter().zip(&new).any(|(o, n)| if beyond { o <= &aim && n > &aim || o >= &aim && n < &aim } else { o < &aim && n >= &aim || o > &aim && n <= &aim || o == &aim && n != &aim });
+            over.then(|| (was, is.clone()))
+        })
+    })
+}
+
+/// Whether a wait is for a number to get past a limit: "OAKM below 41.00".
+/// Small moves of it are not what it waits for.
+pub(super) fn awaits_a_limit(why: &str) -> bool {
+    const WORDS: [&str; 35] = [
+        "below", "under", "above", "over", "reach", "reaches", "reached", "least", "most", "exceed", "exceeds", "drop", "drops", "fall", "falls", "rise", "rises", "hit", "hits", "less", "fewer", "more", "lower", "higher", "past", "climb", "climbs",
+        "dưới", "trên", "đạt", "vượt", "giảm", "tăng", "quá", "chạm",
+    ];
+    let low = why.to_lowercase();
+    !why.contains(':') && limits_in(why).len() == 1 && (low.contains(['<', '>', '≤', '≥']) || low.split(|c: char| !c.is_alphanumeric()).any(|w| WORDS.contains(&w)))
+}
+
+/// The one limit a request waits for: "Once OAKM is trading below 41.00, buy
+/// 60 shares". None when it names no limit, or more than one.
+pub(super) fn limit_of_request(task: &str, els: &[Element]) -> Option<String> {
+    const WHEN: [&str; 9] = ["once", "when", "until", "soon", "whenever", "wait", "khi", "chờ", "đợi"];
+    let waits = |c: &str| c.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| WHEN.contains(&w));
+    let mut limits = task.split(", ").flat_map(|c| c.split(". ")).flat_map(|c| c.split(['\n', ';'])).map(str::trim).filter(|c| waits(c) && awaits_a_limit(&without_names(c, els)));
+    match (limits.next(), limits.next()) {
+        (Some(one), None) => Some(one.to_string()),
+        _ => None,
+    }
+}
+
+/// The reason of a wait without the names on the page that have a number of
+/// their own: "Line 3 above 12" speaks of one number, not two.
+pub(super) fn without_names(why: &str, els: &[Element]) -> String {
+    let mut left = why.to_string();
+    let mut names: Vec<&str> = els.iter().map(|e| if e.name.trim().is_empty() { e.value.trim() } else { e.name.trim() }).filter(|t| t.contains(char::is_alphabetic) && t.contains(|c: char| c.is_ascii_digit())).collect();
+    names.sort_unstable_by_key(|t| std::cmp::Reverse(t.len()));
+    for name in names {
+        while let Some(at) = left.to_ascii_lowercase().find(&name.to_ascii_lowercase()) {
+            let end = at + name.len();
+            if left[..at].ends_with(char::is_alphanumeric) || left[end..].starts_with(char::is_alphanumeric) {
+                break;
+            }
+            left.replace_range(at..end, " ");
+        }
+    }
+    left
+}
+
+/// The numbers a wait speaks of, by the words of its reason: "NORD bid above
+/// 27.40" is the one in the row NORD under the heading Bid, or all of that row
+/// when no heading is named. None when the page does not say it clearly.
+pub(super) fn named_numbers(why: &str, els: &[Element]) -> Option<[f64; 4]> {
+    let low = format!(" {} ", why.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" "));
+    let text = |e: &Element| if e.name.trim().is_empty() { e.value.trim().to_lowercase() } else { e.name.trim().to_lowercase() };
+    let read = |e: &&Element| matches!(e.role.as_str(), "AXStaticText" | "AXHeading" | "AXCell") && e.w > 0.0 && e.h > 0.0;
+    let digits = |t: &str| t.contains(|c: char| c.is_ascii_digit());
+    let names = |t: &str| t.chars().count() > 1 && t.contains(char::is_alphabetic) && low.contains(&format!(" {t} "));
+    let named: Vec<&Element> = els.iter().filter(read).filter(|e| names(&text(e))).collect();
+    let numbers: Vec<&Element> = els.iter().filter(read).filter(|e| digits(&text(e)) && !text(e).contains(':') && !names(&text(e))).collect();
+    let in_row = |a: &Element, n: &Element| (a.center().1 - n.center().1).abs() < 8.0 && n.x >= a.x + a.w;
+    let under = |h: &Element, n: &Element| n.y >= h.y + h.h && n.x < h.x + h.w + 4.0 && n.x + n.w > h.x - 4.0;
+    // The cell where a named row and a named heading meet, the nearest one.
+    let cell = named.iter().flat_map(|h| named.iter().map(move |r| (h, r))).filter(|(h, r)| r.y >= h.y + h.h).flat_map(|(h, r)| numbers.iter().filter(move |n| in_row(r, n) && under(h, n)).map(move |n| (n.y - h.y, *n))).min_by(|a, b| a.0.total_cmp(&b.0));
+    if let Some((_, n)) = cell {
+        return Some([n.x - 12.0, n.y - 4.0, n.w + 24.0, n.h + 8.0]);
+    }
+    let rows: Vec<&&Element> = named.iter().filter(|r| numbers.iter().any(|n| in_row(r, n))).collect();
+    match rows[..] {
+        [r] => {
+            let right = numbers.iter().filter(|n| in_row(r, n)).map(|n| n.x + n.w).fold(0.0, f64::max);
+            Some([r.x, r.y - 4.0, right - r.x + 12.0, r.h + 8.0])
+        }
+        _ => None,
+    }
+}
+
+/// What stands in that place, or all of it when nothing does any more.
+pub(super) fn within(place: Option<[f64; 4]>, els: &[Element]) -> Vec<Element> {
+    let there: Vec<Element> = place.map_or(Vec::new(), |[x, y, w, h]| els.iter().filter(|e| { let c = e.center(); c.0 >= x && c.0 <= x + w && c.1 >= y && c.1 <= y + h }).cloned().collect());
+    if there.is_empty() { els.to_vec() } else { there }
+}
+
+/// Whether numbers on the page read otherwise than they did.
+pub(super) fn ticked(before: &[Element], now: &[Element]) -> bool {
+    let read = |els: &[Element]| {
+        let mut v: Vec<String> = els.iter().flat_map(|e| [e.name.clone(), e.value.clone()]).filter(|t| t.contains(|c: char| c.is_ascii_digit())).collect();
+        v.sort_unstable();
+        v
+    };
+    read(before) != read(now)
+}
+
 fn without_digits(t: &str) -> String {
     t.chars().filter(|c| !c.is_ascii_digit()).collect()
 }
@@ -262,6 +408,82 @@ fn without_digits(t: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_number_a_wait_names_is_found_by_its_row_and_heading() {
+        let t = |t: &str, x: f64, y: f64| Element { role: "AXStaticText".into(), name: t.into(), x, y, w: 44.0, h: 16.0, ..Default::default() };
+        let page = [
+            t("Symbol", 10.0, 20.0), t("Bid", 100.0, 20.0), t("Ask", 200.0, 20.0),
+            t("NORD", 10.0, 50.0), t("27.37", 100.0, 50.0), t("27.41", 200.0, 50.0),
+            t("PINE", 10.0, 80.0), t("14.10", 100.0, 80.0), t("14.14", 200.0, 80.0),
+            t("NORD", 10.0, 200.0), t("100", 100.0, 200.0),
+        ];
+        let read = |why: &str| within(named_numbers(why, &page), &page).iter().map(|e| e.name.clone()).collect::<Vec<_>>();
+        assert_eq!(read("wait for NORD bid to reach 27.40"), ["27.37"]);
+        assert_eq!(read("PINE must trade below 14.00"), ["PINE", "14.10", "14.14"]);
+        // Two rows of that name and no heading, or no name at all: every number.
+        assert_eq!(read("NORD above 27.40").len(), page.len());
+        assert_eq!(read("the price must drop below 14").len(), page.len());
+    }
+
+    #[test]
+    fn the_limit_of_a_request_is_the_one_it_waits_for() {
+        for (task, limit) in [
+            ("Once Oak Mills (OAKM) is trading below 41.00, buy 25 shares at 40.50, and confirm.", "Once Oak Mills (OAKM) is trading below 41.00"),
+            ("Open the board. When the level of Boiler 2 drops under 5, switch it off.", "When the level of Boiler 2 drops under 5"),
+            ("Khi giá NORD vượt 27,40, đổi lệnh thành 30 cổ phiếu.", "Khi giá NORD vượt 27,40"),
+        ] {
+            assert_eq!(limit_of_request(task, &[Element { role: "AXCell".into(), name: "Boiler 2".into(), ..Default::default() }]).as_deref(), Some(limit));
+        }
+        // None, one that is no wait, and two of them.
+        for task in ["buy 25 shares at 40.50", "Order chairs, not more than 12, for the garden", "When A falls under 5, open it, and when B rises above 9, close it", "When the video is over, press Next"] {
+            assert_eq!(limit_of_request(task, &[]), None, "{task}");
+        }
+    }
+
+    #[test]
+    fn a_name_with_a_number_is_not_the_limit() {
+        let t = |t: &str, y: f64| Element { role: "AXStaticText".into(), name: t.into(), x: 10.0, y, w: 44.0, h: 16.0, ..Default::default() };
+        let page = [t("Line 1", 20.0), t("Line 12", 50.0), t("12", 80.0)];
+        for (why, left) in [("Line 12 waiting above 12", "waiting above 12"), ("line 1 under 4", "under 4"), ("Line 125 above 3", "Line 125 above 3"), ("trên Line 1 vượt 12", "trên vượt 12")] {
+            assert_eq!(without_names(why, &page).split_whitespace().collect::<Vec<_>>().join(" "), left);
+        }
+        // "Above 12" is not 12, and "12 or more" is.
+        let at = |n: &str| [t(n, 80.0)];
+        for (why, from, to, past) in [
+            ("above 12", "12", "13", true), ("above 12", "10", "12", false), ("above 12", "10", "13", true), ("above 12", "10", "11", false),
+            ("fewer than 40", "41", "40", false), ("fewer than 40", "40", "39", true), ("below 40 (now 40, not yet fewer)", "40", "39", true),
+            ("12 or higher", "10", "12", true), ("at least 12", "10", "12", true), ("must reach 12", "10", "12", true), ("12", "10", "12", true), ("không dưới 12", "10", "12", true),
+        ] {
+            assert_eq!(passed(why, &at(from), &at(to)).is_some(), past, "{why}: {from} to {to}");
+        }
+        assert!(awaits_a_limit("below 40 (now 40, not yet fewer)") && awaits_a_limit("fewer than 40 places are left"));
+    }
+
+    #[test]
+    fn a_wait_for_a_limit_is_known_by_its_words() {
+        for t in ["OAKM below 41.00", "bid must reach 27.40", "giá xuống dưới 41,00", "price <= 41"] {
+            assert!(awaits_a_limit(t), "{t}");
+        }
+        for t in ["the video plays for 30 s", "let the page load", "below the fold", "order 41 to be ready", "over by 10:30", "between 10 and more than 5"] {
+            assert!(!awaits_a_limit(t), "{t}");
+        }
+    }
+
+    #[test]
+    fn a_number_that_passes_the_awaited_one_is_seen() {
+        let t = |t: &str, x: f64, y: f64| Element { role: "AXStaticText".into(), name: t.into(), x, y, w: 40.0, h: 16.0, ..Default::default() };
+        let (was, up, down) = ([t("26.86", 100.0, 50.0)], [t("27.55", 100.0, 50.0)], [t("26.90", 100.0, 50.0)]);
+        assert_eq!(passed("27.4", &was, &up), Some(("26.86".into(), "27.55".into())));
+        assert_eq!(passed("27.40", &up, &down), Some(("27.55".into(), "26.90".into())));
+        assert!(passed("27.4", &was, &[t("27.40", 100.0, 50.0)]).is_some());
+        assert!(passed("27.4", &was, &down).is_none());
+        // Another place, a clock, no number or two of them.
+        assert!(passed("27.4", &was, &[t("27.55", 100.0, 90.0)]).is_none());
+        assert!(passed("0:30", &[t("0:31", 100.0, 50.0)], &[t("0:29", 100.0, 50.0)]).is_none());
+        assert!(passed("Filled", &was, &up).is_none() && passed("27 of 40", &was, &up).is_none());
+        assert_eq!(numbers_in("1,234.50 | 27,40 | 3."), [1234.5, 27.4, 3.0]);
+    }
 
     #[test]
     fn words_of_running_work_are_known_and_others_are_not() {

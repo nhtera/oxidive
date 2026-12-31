@@ -68,24 +68,44 @@ impl Run<'_> {
         now.next().is_none().then(|| one.clone())
     }
 
+    /// What a wait is for: its own reason when that names a limit, else the
+    /// limit of the wait before it, else the one of the request.
+    pub(super) fn limit_waited_for(&self, why: &str, els: &[Element]) -> String {
+        let limit = |w: &str| super::work::awaits_a_limit(&super::work::without_names(w, els));
+        if limit(why) || self.limit_met {
+            return why.into();
+        }
+        let task = if self.cfg.spoken { &self.heard } else { &self.cfg.task };
+        [Some(self.limit_why.clone()), super::work::limit_of_request(task, els)].into_iter().flatten().find(|w| limit(w)).unwrap_or_else(|| why.into())
+    }
+
     /// The first long wait of a task with an "if" is put off once: told after
     /// it, planners looked the next step up only when the no had come, and the
     /// time for it was gone.
-    pub(super) fn before_waiting(&mut self, limit: Duration) -> Option<Next> {
+    pub(super) fn before_waiting(&mut self, limit: Duration, why: &str) -> Option<Next> {
         if limit >= Duration::from_secs(3)
             && let Some(first) = self.total_first("waited")
         {
             return Some(Next::Ok(first));
         }
-        if self.put_off || self.game || limit < Duration::from_secs(10) || !in_case(&self.cfg.task) {
+        if self.put_off || self.game || limit < Duration::from_secs(10) {
             return None;
         }
         let els = self.d.elements();
+        let to_a_limit = super::work::awaits_a_limit(&super::work::without_names(&self.limit_waited_for(why, &els), &els));
+        if !(in_case(&self.cfg.task) || to_a_limit) {
+            return None;
+        }
         if self.work_runs(&els).is_some() {
             return None;
         }
         self.put_off = true;
-        Some(Next::Ok(json!({"ok": true, "waited_seconds": 0, "note": format!("not waited yet, to use the time: if {AHEAD}. Then come back here and wait. If there is nothing to look up, wait again at once")})))
+        // A price or a count that must get past a limit gives little time
+        // once it has: what follows is made ready before.
+        if to_a_limit {
+            return Some(Next::Ok(json!({"ok": true, "appeared": false, "waited_seconds": 0, "note": "not waited yet, to use the time: make ready now what the request does once that number comes. Open the form for it and fill in all that the user named, also tabs, lists and boxes, but do not press the button that sends, orders, saves or confirms it. Then call wait again with the same reason. When the number has come, look that it still holds, and press on from there. If the number cannot be seen while that form is open, or there is nothing to fill in, go back and wait again at once"})));
+        }
+        Some(Next::Ok(json!({"ok": true, "appeared": false, "waited_seconds": 0, "note": format!("not waited yet, to use the time: if {AHEAD}. Then come back here and wait. If there is nothing to look up, wait again at once")})))
     }
 
     /// "100 in total": what is on its way already counts too, and it stands on
@@ -100,7 +120,7 @@ impl Run<'_> {
             return None;
         }
         let note = format!("not {what} yet: the request names how many there should be in total, and you have not looked at what is asked for or ordered already and still on its way. Open the place that lists that now (a tab or link such as Orders, Activity, Pending, History), then come back and take only what is missing, or cancel what is too many. If there is no such place, or you have seen it, do this again at once");
-        Some(if what == "waited" { json!({"ok": true, "waited_seconds": 0, "note": note}) } else { json!({"ok": false, "error": note}) })
+        Some(if what == "waited" { json!({"ok": true, "appeared": false, "waited_seconds": 0, "note": note}) } else { json!({"ok": false, "error": note}) })
     }
 
     /// Whether the request is to play something.

@@ -1634,7 +1634,9 @@ impl Run<'_> {
     /// left out. Not one the user stopped, nor one that would have been the
     /// second of its kind.
     pub(super) fn note_missed(&mut self, results: &[(crate::live::FnCall, Value)]) {
-        let missed = results.iter().rev().find(|(c, _)| c.args["commits"].as_bool() == Some(true)).filter(|(_, r)| r["ok"] != true).and_then(|(c, r)| {
+        // Written twice, by row and by place: pressed once is pressed.
+        let went = |label: &Value| results.iter().any(|(c, r)| c.name == "click" && r["ok"] == true && c.args["label"] == *label);
+        let missed = results.iter().rev().find(|(c, _)| c.args["commits"].as_bool() == Some(true)).filter(|(c, r)| r["ok"] != true && !went(&c.args["label"])).and_then(|(c, r)| {
             let why = r["error"].as_str().unwrap_or("");
             let what = c.args["label"].as_str().map(str::trim).filter(|l| !l.is_empty())?;
             (!why.contains("the user") && !why.contains("the same click ran") && !self.t.open.iter().any(|o| o.refused)).then(|| safety::short(what))

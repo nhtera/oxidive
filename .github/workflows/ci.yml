@@ -17,7 +17,10 @@ jobs:
           mkdir -p target/release/deps
           cargo build --release -p oxidive-stt
       - name: Rust tests
-        run: cargo test --release -p oxidive-core
+        run: cargo test --release -p oxidive-core -- --skip goes_to_where_it_is_now --skip follow_each_other_quickly
+      # These two measure real time: hundreds of tests beside them slow them down.
+      - name: Rust tests that measure time
+        run: cargo test --release -p oxidive-core --lib -- --test-threads=1 goes_to_where_it_is_now follow_each_other_quickly
       - name: Build the core
         run: cargo build --release -p oxidive-core
       - name: Tests of the iPhone link

@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.12.47, 2027-01-01
+
+- "Once the price is below 41, buy 25": Oxidive now fills in the form while it waits, and does not press the button that sends it until the number has come. It watches the number you name, by its row and heading, and no longer the one beside it. "Below 40" is not over at 40 itself.
+- Such a wait also works when the name has a number of its own ("Line 3 above 12"), and when the wait does not repeat the limit you gave.
+- Fixed: when Oxidive put a wait off to prepare something first, a step planned for after the wait could run at once, without waiting. Now nothing planned behind such a wait runs. 0.12.46 has this fault too.
+- When a page says only some seconds after "Save" that nothing was saved, and the planner is thinking just then, Oxidive now looks at that before it ends.
+- Text that was just typed is recognised in its field when the page moves the field or draws it anew, and what Oxidive expects to see is also found in long texts and in texts split over several lines.
+- A finished task is no longer held up by any clock the page shows. It is held up once when your request can still bring more, for example "each", "if" or "until".
+- In the drawing page jspaint, tools that only a tooltip names can be found, curves pass through all their points, and text no longer wipes what is under it.
+- Known limit: a request with "each" in it can still be checked once more at the end although all is done, which takes some seconds.
+- Known limit: when a page draws its field anew right after Return, the next text can be refused once. Oxidive then types it another way, more slowly.
+- Known limit: on a page whose text cannot be read, Oxidive does not press a button such as "Next" and leaves it to you. This has been so in earlier versions too.
+- Known limit: the other limits listed under 0.12.46 still stand, except the late message after "Save".
+- Tested on hidden local pages with Claude: in 28 of 28 runs on nine pages with a limit the right thing was done in time (0.12.46 was not measured on them). The 13 everyday tasks, two runs each, ended as before, and on 60 pages no button was pressed unasked.
+- Known limit: in a list with a search box, Oxidive can choose the right entries and then still hold back "Save settings" and leave the press to you. In 1 of 1 such tasks on the real screen it did; on the hidden pages it did not.
+- Tested on the real screen of a Mac: 19 of 20 tasks passed, with no wrong press and no letter typed into another window. Among them were two pages that wait for a number, a save that failed late, five long texts of more than 12,000 letters and two games. On two pages without readable text, stopping before "Next" counts as right. The miss is the known limit with the search box.
+- Not tested in this version: Gemini and the iPhone app.
+
 ## 0.12.46, 2026-12-31
 
 - Typing stops when another window comes to the front by itself, such as a call or a reminder, when the field loses the focus, and when you press Stop. The rest of a long text goes to the app it was meant for and to no other, and the planner is told how far the text went.

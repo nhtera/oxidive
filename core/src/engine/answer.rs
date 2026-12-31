@@ -34,6 +34,10 @@ pub(super) struct Press {
     /// The page was scrolled since: a new text may be an old one that came
     /// into view.
     scrolled: bool,
+    /// The texts of the window as the planner last looked, after a press that
+    /// saves, and whether it was sent back to look at what came later.
+    seen: Option<Vec<String>>,
+    sent_back: bool,
 }
 
 /// The last press the page refused, until a later one is taken.
@@ -71,6 +75,13 @@ fn at_work(t: &str) -> bool {
 
 fn all_of(els: &[Element]) -> Vec<String> {
     let mut v: Vec<String> = els.iter().map(|e| format!("{}\u{1f}{}\u{1f}{}", e.role, e.name, e.value)).collect();
+    v.sort();
+    v
+}
+
+/// The same without what changes by itself, sorted.
+fn plainly(texts: &[String]) -> Vec<String> {
+    let mut v: Vec<String> = texts.iter().map(|t| still(t).to_string()).collect();
     v.sort();
     v
 }
@@ -173,7 +184,7 @@ impl Run<'_> {
         let app = self.d.front_app().unwrap_or_default();
         let els = self.d.answer_texts();
         // A page that could not be read has nothing to be told from.
-        self.press = self.d.grab().ok().filter(|_| !els.is_empty()).map(|frame| Press { what: what.into(), app, lines: lines_of(&els), frame, told: None, all: all_of(&els), title: self.d.window_title().unwrap_or_default(), when: Instant::now(), form: self.form_text.take(), by_form: false, scrolled: false });
+        self.press = self.d.grab().ok().filter(|_| !els.is_empty()).map(|frame| Press { what: what.into(), app, lines: lines_of(&els), frame, told: None, all: all_of(&els), title: self.d.window_title().unwrap_or_default(), when: Instant::now(), form: self.form_text.take(), by_form: false, scrolled: false, seen: None, sent_back: false });
         self.handed = None;
     }
 
@@ -400,12 +411,7 @@ impl Run<'_> {
         if els.iter().any(|e| at_work(&e.name) && !p.all.iter().any(|t| t.split('\u{1f}').any(|w| w == e.name))) {
             return Some(false);
         }
-        let plain = |v: &[String]| v.iter().map(|t| still(t)).collect::<Vec<_>>();
-        let sorted = |mut v: Vec<String>| {
-            v.sort();
-            v
-        };
-        if sorted(plain(&now)) != sorted(plain(&p.all)) {
+        if plainly(&now) != plainly(&p.all) {
             return Some(true);
         }
         if now == p.all {
@@ -416,6 +422,26 @@ impl Run<'_> {
         Some(all_of(&self.d.answer_texts()) == now)
     }
 
+    /// Right before a picture for the planner: what the page reads by then,
+    /// after a press that saves.
+    pub(super) fn saw_the_page(&mut self) {
+        if self.private().is_some() || !self.press.as_ref().is_some_and(|p| keeps(&p.what) && !p.sent_back) {
+            return;
+        }
+        let texts = plainly(&all_of(&self.d.answer_texts()));
+        if let Some(p) = &mut self.press {
+            p.seen = Some(texts);
+        }
+    }
+
+    /// Something came on the page since the planner looked, told once.
+    fn came_unseen(&mut self, p: &mut Press) -> bool {
+        let Some(seen) = p.seen.as_ref().filter(|_| !p.sent_back && self.d.front_app().as_deref() == Some(&p.app)) else { return false };
+        let els = self.d.answer_texts();
+        p.sent_back = !els.is_empty() && plainly(&all_of(&els)).iter().any(|t| !seen.contains(t));
+        p.sent_back
+    }
+
     /// "Done" right after a press that saves: the page shows something since,
     /// or it gets a moment to. What comes only now is looked at once more. If
     /// nothing comes, the planner hears it once, and then the user does.
@@ -424,7 +450,7 @@ impl Run<'_> {
         if self.commit.as_ref().is_some_and(|c| c.last_and_strict()) {
             return None;
         }
-        let p = self.press.take_if(|p| keeps(&p.what))?;
+        let mut p = self.press.take_if(|p| keeps(&p.what))?;
         let (what, t) = (p.what.clone(), Instant::now());
         let mut moved = self.moved_since(&p);
         let at_once = moved != Some(false);
@@ -433,6 +459,7 @@ impl Run<'_> {
             moved = self.moved_since(&p);
         }
         self.t.settle += ms(t.elapsed());
+        let at_once = at_once && !(moved == Some(true) && self.came_unseen(&mut p));
         self.press = Some(p);
         if at_once || self.ctl.stopped() {
             return None;

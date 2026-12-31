@@ -1079,6 +1079,8 @@ mod tests {
         let out = |wait: &str| format!(r#"sleep {wait}; echo '{{"id":'$i',"result":{{"account":null,"requiresOpenaiAuth":true}}}}'"#);
         let (mut s, r, _, _) = codex_starts(&out("1"));
         assert!(r.is_ok(), "{r:?}");
+        // On a slow machine the silence before a first answer is cut earlier.
+        s.quick = false;
         s.send_text("open the notes").unwrap();
         let e = s.next_events(Duration::from_secs(10), &|| false).unwrap_err().to_string();
         assert!(e.contains("not logged in"), "{e}");

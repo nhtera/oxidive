@@ -77,6 +77,19 @@ fn words(t: &str) -> HashSet<String> {
     t.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().count() > 2 && !w.chars().all(|c| c.is_ascii_digit()) && !COMMON.contains(&format!(" {w} "))).map(str::to_string).collect()
 }
 
+/// Whether more may come for a request while a countdown runs: it speaks of
+/// each one, of a time that lasts, or of something that might happen. "Set
+/// this, then confirm it" is over when it is done, whatever clock the page
+/// has. In a language not read here, more may always come.
+pub fn more_may_come(request: &str) -> bool {
+    const LASTS: &str = " each every all any anyone anything whoever whenever wherever if unless otherwise until till while during keep keeps keeping stay stays leave watch monitor again ongoing rest both either whichever \
+        mỗi từng mọi tất cả bất nếu hễ trừ đến tới khi trong lúc suốt giữ canh theo dõi còn lại nào ";
+    let low = request.to_lowercase();
+    let words: Vec<&str> = low.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let known = words.iter().any(|w| matches!(*w, "the" | "and" | "to" | "my" | "with" | "in" | "for" | "rồi" | "và" | "cho" | "của" | "vào" | "đặt" | "mở"));
+    !known || words.iter().any(|w| LASTS.split_whitespace().any(|l| l == *w))
+}
+
 impl Running {
     /// At a look or while waiting: `els` is what the screen says at `now`.
     pub fn look(&mut self, now: Instant, els: &[Element]) {

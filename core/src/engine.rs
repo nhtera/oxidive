@@ -703,6 +703,8 @@ struct Run<'a> {
     dones_back: usize,
     /// The numbers read back after steps, and what showed at the last press.
     read_numbers: String,
+    /// What Oxidive typed in this task, as `bare`.
+    words_typed: Vec<String>,
     at_press: Option<Vec<String>>,
     work_told: bool,
     filled: Vec<form::Filled>,
@@ -749,6 +751,10 @@ struct Run<'a> {
     boards_seen: usize,
     /// The first long wait was put off for that.
     put_off: bool,
+    /// The reason of the last wait for a number to get past a limit.
+    limit_why: String,
+    /// That number came: a later wait is for something else.
+    limit_met: bool,
     /// The button whose press was refused because of such a request.
     older_button: Option<String>,
     /// Names of buttons that were not there when they were to be pressed.
@@ -2488,7 +2494,10 @@ impl Run<'_> {
                 // others in between) is a warning; 6 times ends the task.
                 // The same close-up of a page that has moved on since is
                 // reading, not a loop.
-                let small = little && !deleting && !answered && !fresh_page && !news;
+                // Nor is choosing what a field holds before the next value goes in:
+                // the same value again and again is counted by the typing.
+                let next_value = call.name == "key" && a["combo"].as_str().is_some_and(|c| c.eq_ignore_ascii_case("cmd+a")) && self.last_sig.as_deref().is_some_and(|s| s.starts_with("type_text"));
+                let small = little && !deleting && !answered && !fresh_page && !news && !next_value;
                 self.recent_sigs.push_back(if small { sig.clone() } else { String::new() });
                 if self.recent_sigs.len() > 12 {
                     self.recent_sigs.pop_front();
@@ -3118,6 +3127,9 @@ impl Run<'_> {
                 }
                 // Not a field, a tick box or a row that only bears such a name.
                 let holds_state = matches!(role.as_str(), "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField" | "AXCheckBox" | "AXRadioButton" | "AXSwitch" | "AXPopUpButton" | "AXRow" | "AXHeading" | "AXTab");
+                // Nor the words that stand beside a choice and are its name: a
+                // press on them only makes the choice.
+                let holds_state = holds_state || role == "AXStaticText" && a["commits"].as_bool() != Some(true) && self.commits(&[&label, &name]) && crate::target::names_a_choice(&name, (x, y), &self.d.elements_near(x, y));
                 // Placed by the picture alone, only the planner can read this
                 // button: its own words decide, not a description like "the
                 // blue button".
@@ -4023,7 +4035,11 @@ impl Run<'_> {
                         // Did the text go in? Read the focused field back: a
                         // click that missed the field leaves it empty, and the
                         // model would press Search and call it done.
-                        if typing && v.trim().chars().count() >= 2 && (!v.contains('\n') || (in_document && !v.ends_with('\n'))) && !v.contains('\t') {
+                        // One plain letter may be a shortcut typed as text (r for a
+                        // rectangle), unless nothing moved; 車 is always text.
+                        let letters = v.trim().chars().count();
+                        let counts = letters >= 2 || (letters == 1 && (!v.trim().is_ascii() || changed < 0.05));
+                        if typing && counts && (!v.contains('\n') || (in_document && !v.ends_with('\n'))) && !v.contains('\t') {
                             let now = self.d.focused();
                             let norm = |t: &str| t.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect::<String>();
                             let field = now.as_ref().is_some_and(|e| matches!(e.role.as_str(), "AXTextField" | "AXComboBox" | "AXSearchField" | "AXTextArea"));
@@ -4062,7 +4078,7 @@ impl Run<'_> {
                                 } else if field {
                                     format!("the text did not go in: the focused field does not show “{}”. Click the field itself (by its name) and type again", v.trim())
                                 } else {
-                                    "the text went nowhere: no field on the page had the focus. Click the field itself (by its name) and type again".to_string()
+                                    "the text went nowhere: no field on the page had the focus. Click the field itself (by its name) and type again. On a drawing page there is no field yet: choose its text tool, drag a box out where the text belongs (stroke from corner to corner), then type".to_string()
                                 });
                                 self.typed_missing = Some(v.trim().to_string());
                                 // What was planned after it needs the text.
@@ -4266,7 +4282,7 @@ impl Run<'_> {
                 let shows = |e: &Element| match_score(&want, &e.name) > 0 || holds(&e.name, &want) || holds(&e.value, &want);
                 let in_the_look = self.cached.iter().any(shows);
                 let limit = Duration::from_secs(a["seconds"].as_u64().unwrap_or(30).clamp(1, 120));
-                if let Some(r) = self.before_waiting(limit) {
+                if let Some(r) = self.before_waiting(limit, a["why"].as_str().unwrap_or("")) {
                     return Ok(r);
                 }
                 self.state(State::Settling, format!("Waiting for {}", safety::short(&want)));
@@ -4287,6 +4303,15 @@ impl Run<'_> {
                 let mut first = true;
                 let mut others: Option<work::Others> = None;
                 let mut numbers: Option<work::Numbers> = None;
+                let looked = self.cached.clone();
+                // "27.4" for a bid that must reach 27.40 is no other number's.
+                let limit_why = self.limit_waited_for(a["why"].as_str().unwrap_or(""), &looked);
+                let bare = work::without_names(&limit_why, &looked);
+                let limit_of = Some(bare.as_str()).filter(|w| work::awaits_a_limit(w) && !want.contains(char::is_alphabetic) && (a["why"].as_str() == Some(&limit_why) || work::same_number(w, &want)));
+                let place = limit_of.and_then(|_| work::named_numbers(&limit_why, &looked));
+                if limit_of.is_some() {
+                    self.limit_why = limit_why.clone();
+                }
                 // Steps planned for what the words bring hold only while the
                 // rest of the page stays as it was in the planner's look.
                 let mut at_first = (self.steps_follow && !self.queued).then(|| self.cached.clone());
@@ -4306,7 +4331,7 @@ impl Run<'_> {
                     // A long message is not among the controls.
                     let long: Vec<Element> = self.d.answer_texts().into_iter().filter(|e| e.name.chars().count() > 80).collect();
                     let in_long = long.iter().find(|e| shows(e)).map(|e| e.name.clone());
-                    if in_long.is_some() || els.iter().any(shows) {
+                    if in_long.is_some() || if place.is_some() { work::within(place, &els).iter().any(shows) } else { els.iter().any(shows) } {
                         self.cached = els;
                         let mut r = json!({"ok": true, "appeared": want, "after_seconds": round1(t.elapsed().as_secs_f64())});
                         if let Some(t) = in_long.filter(|t| !safety::injection_text(t)) {
@@ -4321,7 +4346,14 @@ impl Run<'_> {
                         return Ok(Next::Ok(r));
                     }
                     first = false;
-                    if let Some((was, is)) = work::other_number(&mut numbers, &want, &els) {
+                    if let Some((was, is)) = work::passed(limit_of.unwrap_or(&want), &work::within(place, &looked), &work::within(place, &els)) {
+                        self.cached = els;
+                        self.limit_met |= place.is_some();
+                        return Ok(Next::Ok(json!({"ok": true, "appeared": false, "changed": true, "waited_seconds": round1(t.elapsed().as_secs_f64()), "number_passed": {"from": was, "to": is}, "note": format!("{want:?} itself did not appear, but a number on the page changed from “{was}” to “{is}”, past it. If that is what the request waits for, go on; if not, wait again")})));
+                    }
+                    if limit_of.is_none()
+                        && let Some((was, is)) = work::other_number(&mut numbers, &want, &els)
+                    {
                         self.cached = els;
                         return Ok(Next::Ok(json!({"ok": true, "appeared": false, "changed": true, "waited_seconds": round1(t.elapsed().as_secs_f64()), "number_changed": {"from": was, "to": is}, "note": format!("{want:?} did not appear, but a number on the page changed from “{was}” to “{is}”. If that is what you wait for, go on; if not, wait again")})));
                     }
@@ -4420,13 +4452,14 @@ impl Run<'_> {
                 if mode == Mode::DryRun {
                     return Ok(Next::Ok(json!({"ok": true, "dry_run": true})));
                 }
-                if let Some(r) = self.before_waiting(Duration::from_secs(a["seconds"].as_u64().unwrap_or(0))) {
+                if let Some(r) = self.before_waiting(Duration::from_secs(a["seconds"].as_u64().unwrap_or(0)), a["why"].as_str().unwrap_or("")) {
                     return Ok(r);
                 }
                 let t = Instant::now();
                 // What the planner last saw: something that came while it
                 // was thinking ends the wait at once.
                 let known = words_shown(&self.cached);
+                let looked = self.cached.clone();
                 let (mut changed, settle) = self.act((-9999, -9999), self.policy, |_| Ok(()))?;
                 entry["settle_ms"] = json!(settle.round());
                         entry["reaction_ms"] = json!(self.last_reaction.map(|r| r.round()));
@@ -4448,12 +4481,35 @@ impl Run<'_> {
                 // the app or a good part of its window is another one.
                 let start = self.last_before.take();
                 let mut seen = false;
+                let limit_why = self.limit_waited_for(a["why"].as_str().unwrap_or(""), &looked);
+                let bare = work::without_names(&limit_why, &looked);
+                let limit_awaited = work::awaits_a_limit(&bare);
+                if limit_awaited {
+                    self.limit_why = limit_why.clone();
+                }
+                let place = limit_awaited.then(|| work::named_numbers(&limit_why, &looked)).flatten();
                 loop {
                     let els = self.d.elements();
                     self.running.look(Instant::now(), &els);
-                    if words_shown(&els) != known {
+                    if let Some((was, is)) = work::passed(&bare, &work::within(place, &looked), &work::within(place, &els)) {
+                        self.cached = els;
+                        self.limit_met = place.is_some();
+                        return Ok(Next::Ok(json!({"ok": true, "appeared": false, "changed": true, "waited_seconds": round1(t.elapsed().as_secs_f64()), "number_passed": {"from": was, "to": is}, "note": "a number on the page went past the one you wait for. If that is what the request waits for, go on; if not, wait again"})));
+                    }
+                    // "+0.12" that turns into "-0.03" is the same price moving.
+                    let same = |a: &[String], b: &[String]| {
+                        let bare = |v: &[String]| {
+                            let mut v: Vec<String> = v.iter().map(|t| t.chars().filter(|c| c.is_alphabetic()).collect::<String>()).filter(|t| !t.is_empty()).collect();
+                            v.sort_unstable();
+                            v
+                        };
+                        a == b || limit_awaited && bare(a) == bare(b)
+                    };
+                    if !same(&words_shown(&els), &known) {
                         self.cached = els;
                         seen = true;
+                    } else if limit_awaited && work::ticked(&looked, &els) {
+                        // The number still moves on this side of its limit.
                     } else if let Some(b) = &start {
                         let now = self.d.grab()?;
                         // Only the app's own windows: a video elsewhere is
@@ -4520,7 +4576,8 @@ impl Run<'_> {
                 // more can come before it ends is the planner's to say: it
                 // looks once more, and waits or ends as it sees fit.
                 // Read again now: a task done after one look has seen it once.
-                if mode == Mode::Act && !self.running_told {
+                let more_may_come = crate::running::more_may_come(&if self.cfg.spoken { format!("{} {}", self.cfg.task, self.heard) } else { self.cfg.task.clone() });
+                if mode == Mode::Act && more_may_come && !self.running_told {
                     for _ in 0..4 {
                         let els = self.d.elements();
                         self.running.look(Instant::now(), &els);
@@ -4531,12 +4588,13 @@ impl Run<'_> {
                     }
                 }
                 if mode == Mode::Act
+                    && more_may_come
                     && !self.running_told
                     && let Some((what, left)) = self.running.matters(Instant::now(), &self.cfg.task)
                 {
                     self.running_told = true;
                     entry["still_running"] = json!({"text": what, "seconds_left": left});
-                    return Ok(Next::Failed(json!({"ok": false, "error": format!("not finished yet: a countdown that seems to belong to this request still runs, with about {left} seconds left (it read: {what}). What the user asked about may still change before it ends. If so, go to where those changes show, call wait with seconds (it ends sooner when something shows or changes), deal with what came, and go on until the countdown is over. If nothing more can come, call done again and say plainly in the summary that it is still running.")})));
+                    return Ok(Next::Failed(json!({"ok": false, "error": format!("not finished yet: a countdown that seems to belong to this request still runs, with about {left} seconds left (it read: {what}). What the user asked about may still change before it ends. If so, go to where those changes show, call wait with seconds (it ends sooner when something shows or changes), deal with what came, and go on until the countdown is over. If all that was asked is done and nothing more can come for it, call done again now, without waiting for the countdown, and say plainly in the summary that it is still running.")})));
                 }
                 if mode == Mode::Act
                     && let Some(why) = self.not_ended(entry)
@@ -6169,6 +6227,7 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
     }
 
     fn look_inner(&mut self) -> Result<Vec<u8>> {
+        self.saw_the_page();
         let mut f = self.d.grab()?;
         if fence_on() {
             self.look_sig = self.d.window_signature();
@@ -6221,28 +6280,46 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
         Ok(jpeg)
     }
 
-    /// Whether `want` shows within a second: in the front window's title or
-    /// among the names and values of its controls.
-    fn expect_seen(&mut self, want: &str) -> bool {
-        let norm = |t: &str| t.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect::<String>();
-        let w = norm(want);
+    /// Whether `want` shows within a second of a step: in the front window's
+    /// title, among its controls and texts, in a field, or in what the step
+    /// itself read back.
+    fn expect_seen(&mut self, want: &str, call: &FnCall, told: &Value) -> bool {
+        let w = bare(want);
         if w.is_empty() {
             return true;
         }
+        let types = matches!(call.name.as_str(), "type_text" | "set_value");
+        if types && ["reads_now", "value_now"].iter().any(|k| told[*k].as_str().is_some_and(|t| bare(t).contains(&w))) {
+            return true;
+        }
+        // A field of one line must hold what was typed and no old words
+        // around it: Return would send both.
+        let typed = ["text", "value"].iter().find_map(|k| call.args[*k].as_str()).map(bare).unwrap_or_default();
+        // Words Oxidive typed stay in their field, whatever a later press
+        // brings: they say nothing of that.
+        let fields = !types && !self.words_typed.iter().any(|t| t.contains(&w));
         let t = Instant::now();
         loop {
             let title = self.d.window_title().unwrap_or_default();
             let app = self.d.front_app().unwrap_or_default();
-            if norm(&title).contains(&w) || norm(&app).contains(&w) {
+            if bare(&title).contains(&w) || bare(&app).contains(&w) {
+                return true;
+            }
+            if types && self.d.focused_value().map(|v| bare(&v)).is_some_and(|v| v.contains(&w) && (v == typed || self.d.focused().is_some_and(|e| e.role == "AXTextArea"))) {
                 return true;
             }
             let els = self.d.elements();
-            if els.iter().any(|e| norm(&e.name).contains(&w) || norm(&e.value).contains(&w)) {
+            if els.iter().any(|e| bare(&e.name).contains(&w) || !crate::target::editable(e) && bare(&e.value).contains(&w)) || in_pieces(&els, &w) {
                 self.cached = els;
                 return true;
             }
+            // A field is listed by its name; what it holds is asked of it.
+            if fields && els.iter().filter(|e| crate::target::page_field(e)).take(12).any(|e| bare(&e.value).contains(&w) || self.d.text_at(e.x + e.w / 2.0, e.y + e.h / 2.0).is_some_and(|v| bare(&v).contains(&w))) {
+                return true;
+            }
             if t.elapsed() > Duration::from_millis(1000) {
-                return false;
+                // The lists above leave out texts of more than a line.
+                return self.d.answer_texts().iter().any(|e| e.w > 0.0 && e.h > 0.0 && !crate::target::editable(e) && bare(&e.name).contains(&w));
             }
             std::thread::sleep(Duration::from_millis(150));
         }
@@ -7238,6 +7315,8 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
                                 return Ok((Outcome::NeedsYou, format!("Stopped at the limit of {} actions", self.cfg.max_actions)));
                             }
                             self.t.actions += 1;
+                            let given = call.args["fields"].as_array().map(|f| f.as_slice()).unwrap_or_default().iter().map(|f| &f["value"]);
+                            self.words_typed.extend(given.chain([&call.args["text"], &call.args["value"]]).filter_map(|t| t.as_str()).map(bare).filter(|t| !t.is_empty()));
                             let quick = |c: &FnCall| matches!(c.name.as_str(), "stroke" | "key" | "type_text" | "mouse") && c.args["expect"].as_str().is_none_or(|e| e.trim().is_empty());
                             self.batch_more = quick(call) && calls.get(i + 1).is_some_and(quick);
                             self.in_reply = true;
@@ -7270,7 +7349,7 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
                                 // reply runs only if it did.
                                 Next::Ok(mut v) if call.args["expect"].as_str().is_some_and(|e| !e.trim().is_empty()) && self.cfg.mode == Mode::Act => {
                                     let want = call.args["expect"].as_str().unwrap_or("").to_string();
-                                    let seen = self.expect_seen(&want);
+                                    let seen = self.expect_seen(&want, call, &v);
                                     v["expect_met"] = json!(seen);
                                     expected_change = seen;
                                     results.push((call.clone(), v));
@@ -7731,6 +7810,7 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         apart_told: Vec::new(),
         dones_back: 0,
         read_numbers: String::new(),
+        words_typed: Vec::new(),
         at_press: None,
         work_told: false,
         filled: Vec::new(),
@@ -7758,6 +7838,8 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         game_told: false,
         boards_seen: 0,
         put_off: false,
+        limit_why: String::new(),
+        limit_met: false,
         older_button: None,
         gone: Vec::new(),
         queued: false,
@@ -8318,4 +8400,30 @@ pub fn canvas_in(elements: &[crate::target::Element], window: (f64, f64, f64, f6
         })
         .filter(|r| r.2 > 0.0 && r.3 > 0.0)
         .max_by(|a, b| (a.2 * a.3).total_cmp(&(b.2 * b.3)))
+}
+
+/// A text without case, spaces and signs, to compare what is asked for with
+/// what stands there.
+fn bare(t: &str) -> String {
+    t.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect()
+}
+
+/// Whether `w` is made of whole texts that stand one after another on a line
+/// ("Limit price" and "29.12").
+fn in_pieces(els: &[Element], w: &str) -> bool {
+    let texts: Vec<_> = els.iter().filter(|e| e.role == "AXStaticText" && e.w > 0.0 && e.h > 0.0).map(|e| (e, bare(&e.name))).filter(|(_, t)| !t.is_empty()).collect();
+    (0..texts.len()).any(|i| {
+        let (mut rest, mut last) = (w, None::<&Element>);
+        for (e, t) in &texts[i..] {
+            if last.is_some_and(|l| (l.y + l.h / 2.0 - e.y - e.h / 2.0).abs() > 8.0 || e.x < l.x) {
+                return false;
+            }
+            let Some(r) = rest.strip_prefix(t.as_str()) else { return false };
+            if r.is_empty() {
+                return true;
+            }
+            (rest, last) = (r, Some(*e));
+        }
+        false
+    })
 }

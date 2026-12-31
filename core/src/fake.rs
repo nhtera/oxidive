@@ -56,6 +56,9 @@ pub struct Deck {
 }
 
 pub struct FakeDesktop {
+    /// What fields hold, where a list of controls tells only their names
+    /// (as the Mac's does).
+    pub fields_hold: Vec<([f64; 4], String)>,
     /// The texts of an open dialog, the ones scrolled away too.
     pub dialog: Vec<String>,
     /// The lines in the picture, until the screen first changes and after it.
@@ -280,6 +283,9 @@ pub struct Form {
     pub button: String,
     /// The button empties the fields once it took them.
     pub empties: bool,
+    /// Return takes the text of the field with the focus as one more entry,
+    /// and the emptied field stands behind it.
+    pub entries: Option<Vec<String>>,
     pub open: Option<usize>,
     pub selected: bool,
     /// What every press on the button sent.
@@ -472,6 +478,7 @@ impl FakeDesktop {
             pages: Vec::new(),
             page_at: 0,
             back_at: 0,
+            fields_hold: Vec::new(),
             ax_deaf: false,
             set_values: Vec::new(),
             typed: Vec::new(),
@@ -773,6 +780,10 @@ impl Desktop for FakeDesktop {
         self.selected = self.selects && !std::mem::take(&mut self.selects_late);
         Ok(self.selected)
     }
+    fn text_at(&mut self, x: f64, y: f64) -> Option<String> {
+        let held = self.fields_hold.iter().find(|(r, _)| x >= r[0] && y >= r[1] && x <= r[0] + r[2] && y <= r[1] + r[3]).map(|(_, t)| t.clone());
+        held.or_else(|| self.element_at(x, y).map(|e| e.name)).filter(|t| !t.is_empty())
+    }
     fn element_at(&mut self, x: f64, y: f64) -> Option<Element> {
         if let Some(f) = &self.form {
             let els = f.shown();
@@ -1047,6 +1058,13 @@ impl Desktop for FakeDesktop {
             match combo {
                 "escape" => f.open = None,
                 "cmd+a" => f.selected = true,
+                "return" if f.entries.is_some() => {
+                    if let Some(i) = f.focus {
+                        let took = std::mem::take(&mut f.els[i].value);
+                        f.els[i].x += 40.0;
+                        f.entries.as_mut().unwrap().push(took);
+                    }
+                }
                 _ => {}
             }
         }

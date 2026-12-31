@@ -56,10 +56,17 @@ const AROUND_JS: &str = r#"(() => {
 
 const ELEMENTS_JS: &str = r#"(() => {
   const sel = 'a,button,input,textarea,select,summary,label,[role=button],[role=link],[role=tab],[role=checkbox],[role=menuitem],[role=option],[role=textbox],[role=combobox],[aria-haspopup=listbox],[contenteditable=true],[onclick],h1,h2,h3';
+  // A tool button that is only a picture with a tooltip. These come last and
+  // are few, so a calendar of coloured days cannot crowd out the real buttons.
+  const tip = (el) => { const r = el.getBoundingClientRect(); return el.title && r.width <= 80 && r.height <= 80 && ['DIV', 'SPAN', 'LI', 'TD', 'I', 'svg'].includes(el.tagName) && !(el.innerText || '').trim() && !el.closest('a,button,[role=button],label') && !el.querySelector(sel); };
   const lab = (el) => { const l = el.labels && el.labels[0]; if (!l) return ''; const c = l.cloneNode(true); c.querySelectorAll('input,select,textarea,button').forEach(x => x.remove()); return c.innerText || c.textContent || ''; };
   const out = [];
-  for (const el of document.querySelectorAll(sel)) {
-    if (out.length >= 300) break;
+  const own = [...document.querySelectorAll(sel)];
+  let tips = 0;
+  for (const el of [...own, ...[...document.querySelectorAll('[title]')].filter(el => !el.matches(sel))]) {
+    if (out.length >= 300 || tips >= 60) break;
+    const drawn = !el.matches(sel);
+    if (drawn && !tip(el)) continue;
     const r = el.getBoundingClientRect();
     if (r.width < 2 || r.height < 2 || r.bottom < 0 || r.right < 0 || r.top > innerHeight || r.left > innerWidth) continue;
     const s = getComputedStyle(el);
@@ -73,6 +80,7 @@ const ELEMENTS_JS: &str = r#"(() => {
     let name = el.getAttribute('aria-label') || lab(el) || el.getAttribute('placeholder') || (tag === 'select' ? '' : el.innerText || el.value) || el.getAttribute('name') || el.title || '';
     name = String(name).replace(/\s+/g, ' ').trim().slice(0, 80);
     if (type === 'password') role = 'AXSecureTextField';
+    if (drawn) { role = 'AXButton'; tips++; }
     let value = '';
     if (tag === 'select') value = el.options[el.selectedIndex] ? el.options[el.selectedIndex].text : '';
     else if (pops && !types) value = String(el.innerText).replace(/\s+/g, ' ').trim().slice(0, 80);
@@ -553,6 +561,33 @@ impl Desktop for BrowserDesktop {
         Ok(())
     }
 
+    /// A freehand stroke: the button stays down through every point, as with
+    /// the real mouse. Without this a curve became one straight line.
+    fn draw_path(&mut self, pts: &[(i32, i32)]) -> Result<()> {
+        let (&from, rest) = match pts {
+            [] => return Ok(()),
+            [from, to] => return self.drag(*from, *to),
+            [from, rest @ ..] => (from, rest),
+        };
+        self.gate_press(from.0 as f64, from.1 as f64)?;
+        self.mouse("mouseMoved", from.0, from.1, "none", 0, 0)?;
+        self.mouse("mousePressed", from.0, from.1, "left", 1, 0)?;
+        let mut at = from;
+        let mut ok = Ok(());
+        for &(x, y) in rest {
+            ok = self.gate(crate::guard::To::Point(x as f64, y as f64))
+                .and_then(|_| self.call("Input.dispatchMouseEvent", json!({"type": "mouseMoved", "x": x, "y": y, "button": "left", "buttons": 1})).map(|_| ()));
+            if ok.is_err() {
+                break;
+            }
+            at = (x, y);
+        }
+        // Whatever stopped the stroke, the button never stays down.
+        let up = self.mouse("mouseReleased", at.0, at.1, "left", 1, 0);
+        self.cursor = at;
+        ok.and(up)
+    }
+
     fn type_text(&mut self, text: &str) -> Result<()> {
         self.gate_text()?;
         // A <select>'s list is a separate popup that a headless page never
@@ -743,6 +778,83 @@ mod tests {
         assert_eq!(returns_at_end("12.36\n"), ("12.36", 1));
         assert_eq!(returns_at_end("one\ntwo"), ("one\ntwo", 0));
         assert_eq!(returns_at_end("\n"), ("", 1));
+    }
+
+    /// Paint in a page: its tools are plain boxes with a tooltip. Aimed one
+    /// row too low, "Fill With Color" pressed the tool under it. Needs Chrome,
+    /// which stays hidden and has a profile of its own:
+    ///     cargo test -p oxidive-core named_by_its_tooltip -- --ignored
+    #[test]
+    #[ignore = "starts a hidden Chrome"]
+    fn a_tool_is_named_by_its_tooltip() {
+        let dir = std::env::temp_dir().join(format!("oxidive-tooltip-{}", std::process::id()));
+        let mut chrome = std::process::Command::new("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+            .args(["--headless=new", "--no-first-run", "--use-mock-keychain", "--remote-debugging-port=0", "about:blank"])
+            .arg(format!("--user-data-dir={}", dir.display()))
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let read = || std::fs::read_to_string(dir.join("DevToolsActivePort")).ok().and_then(|t| Some(format!("ws://127.0.0.1:{}{}", t.lines().next()?, t.lines().nth(1)?)));
+        let url = (0..100).find_map(|_| { std::thread::sleep(Duration::from_millis(100)); read() });
+        let seen = url.map(|url| {
+            let mut d = BrowserDesktop::attach(&url, 1280, 800).unwrap();
+            d.eval("document.body.innerHTML = '<div style=\"position:absolute;left:0;top:60px;width:25px;height:25px\" title=\"Fill With Color\"><span></span></div><div style=\"position:absolute;left:0;top:85px;width:25px;height:25px\" title=\"Pick Color\"></div><div style=\"position:absolute;left:100px;top:60px;width:600px;height:400px\" title=\"Canvas\"></div><p title=\"More\">Words</p>'").unwrap();
+            let under = d.element_at(12.0, 92.0);
+            let all = d.elements();
+            d.eval("document.body.innerHTML = '<div style=\"display:inline-block;width:9px;height:9px\" title=\"Day\"></div>'.repeat(400) + '<button>Save</button>'").unwrap();
+            let days = d.elements();
+            assert!(days.len() == 61 && days[0].name == "Save", "{} {:?}", days.len(), days.first());
+            (all.iter().map(|e| (e.role.clone(), e.name.clone())).collect::<Vec<_>>(), crate::target::resolve("Fill With Color", (12.0, 92.0), under.as_ref(), &all))
+        });
+        let _ = chrome.kill();
+        let _ = chrome.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+        let (names, press) = seen.expect("Chrome did not start");
+        assert_eq!(names, [("AXButton".to_string(), "Fill With Color".to_string()), ("AXButton".into(), "Pick Color".into())]);
+        assert!(matches!(press, crate::target::Resolved::Click { y, verified: true, .. } if (60.0..85.0).contains(&y)), "{press:?}");
+    }
+
+    /// A stand-in for Chrome that answers everything and keeps the mouse
+    /// events it got.
+    #[test]
+    fn a_curve_reaches_the_page_point_by_point() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}", l.local_addr().unwrap());
+        let chrome = std::thread::spawn(move || {
+            let mut ws = tungstenite::accept(l.accept().unwrap().0).unwrap();
+            let mut got = vec![];
+            while let Ok(m) = ws.read() {
+                let Ok(v) = serde_json::from_str::<Value>(m.to_text().unwrap_or("")) else { continue };
+                let result = match v["method"].as_str().unwrap() {
+                    "Target.getTargets" => json!({"targetInfos": [{"type": "page", "targetId": "T"}]}),
+                    "Target.attachToTarget" => json!({"sessionId": "S"}),
+                    "Runtime.evaluate" => json!({"result": {"value": []}}),
+                    "Input.dispatchMouseEvent" => {
+                        let p = &v["params"];
+                        got.push((p["type"].as_str().unwrap().to_string(), p["x"].as_i64().unwrap(), p["y"].as_i64().unwrap(), p["buttons"].as_i64().unwrap_or(0)));
+                        json!({})
+                    }
+                    _ => json!({}),
+                };
+                if ws.send(tungstenite::Message::Text(json!({"id": v["id"], "result": result}).to_string().into())).is_err() {
+                    break;
+                }
+            }
+            got
+        });
+        let mut d = BrowserDesktop::attach(&url, 1280, 800).unwrap();
+        let wave = [(100, 300), (150, 200), (200, 300), (250, 400), (300, 300)];
+        d.draw_path(&wave).unwrap();
+        assert_eq!(d.cursor(), Some((300, 300)));
+        drop(d);
+        let got = chrome.join().unwrap();
+        let down = got.iter().position(|e| e.0 == "mousePressed").unwrap();
+        assert_eq!((got[down].1, got[down].2), (100, 300));
+        let held: Vec<_> = got[down + 1..].iter().filter(|e| e.0 == "mouseMoved").map(|e| (e.1 as i32, e.2 as i32, e.3)).collect();
+        assert_eq!(held, wave[1..].iter().map(|p| (p.0, p.1, 1)).collect::<Vec<_>>());
+        assert_eq!(got.iter().filter(|e| e.0 == "mouseReleased").count(), 1);
+        let up = got.last().unwrap();
+        assert_eq!((up.0.as_str(), up.1, up.2), ("mouseReleased", 300, 300));
     }
 
     #[test]

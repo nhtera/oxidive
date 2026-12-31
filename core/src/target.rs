@@ -98,6 +98,21 @@ pub fn gap(e: &Element, p: (f64, f64)) -> f64 {
     (dx * dx + dy * dy).sqrt()
 }
 
+/// Whether a text pressed at `p` is the name of a radio button or tick box
+/// that stands right beside it on its line, and of no button there.
+pub fn names_a_choice(name: &str, p: (f64, f64), all: &[Element]) -> bool {
+    let name = norm(name);
+    let same = |e: &&Element| norm(&e.name) == name;
+    let Some(text) = all.iter().filter(same).find(|e| e.role == "AXStaticText" && gap(e, p) <= 0.0) else { return false };
+    let beside = |e: &Element| {
+        let middle = e.center().1;
+        middle >= text.y && middle <= text.y + text.h && (text.x - (e.x + e.w)).max(e.x - (text.x + text.w)) <= 16.0
+    };
+    !name.is_empty()
+        && all.iter().filter(same).any(|e| matches!(e.role.as_str(), "AXRadioButton" | "AXCheckBox" | "AXSwitch") && beside(e))
+        && !all.iter().any(|e| matches!(e.role.as_str(), "AXButton" | "AXLink") && gap(e, p) <= 0.0)
+}
+
 /// Whether a label speaks of a text field, in English or Vietnamese.
 pub fn field_words(label: &str) -> bool {
     let l = format!(" {} ", label.to_lowercase());
@@ -331,6 +346,18 @@ mod tests {
         Element { role: "AXTextField".into(), name: name.into(), x, y, w, h, ..Default::default() }
     }
     const LONG: &str = "Click a piece, then its square. Or type a move (e2e4, Nf3, O-O) and press Enter:";
+
+    #[test]
+    fn the_words_beside_a_choice_are_no_button() {
+        let el = |role: &str, name: &str, x: f64, y: f64, w: f64, h: f64| Element { role: role.into(), name: name.into(), x, y, w, h, ..Default::default() };
+        let page = |more: Vec<Element>| [vec![el("AXRadioButton", "Buy", 100.0, 100.0, 13.0, 13.0), el("AXStaticText", "Buy", 120.0, 98.0, 30.0, 16.0)], more].concat();
+        assert!(names_a_choice("Buy", (130.0, 105.0), &page(vec![])));
+        // Another place, a button under it, or no choice beside it.
+        assert!(!names_a_choice("Buy", (130.0, 305.0), &page(vec![])));
+        assert!(!names_a_choice("Buy", (130.0, 105.0), &page(vec![el("AXButton", "Buy", 110.0, 90.0, 60.0, 30.0)])));
+        assert!(!names_a_choice("Buy", (130.0, 105.0), &[el("AXRadioButton", "Buy", 100.0, 300.0, 13.0, 13.0), el("AXStaticText", "Buy", 120.0, 98.0, 30.0, 16.0)]));
+        assert!(!names_a_choice("Sell", (130.0, 105.0), &page(vec![])));
+    }
 
     #[test]
     fn only_a_smaller_window_over_another_is_one_to_close() {

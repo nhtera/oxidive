@@ -432,11 +432,23 @@ impl Run<'_> {
 
     /// The text a key left in the field with the keyboard is meant.
     pub(super) fn edited_here(&mut self) {
-        if let Some(e) = self.d.focused().filter(|e| one_line(e))
-            && let Some(f) = self.filled.iter_mut().find(|f| f.el.role == e.role && f.el.name == e.name && (f.el.x - e.x).abs() < 4.0)
-            && let Some(now) = self.d.focused_value()
+        let Some(e) = self.d.focused().filter(|e| one_line(e)) else { return };
+        let same = |f: &Filled| f.el.role == e.role && f.el.name == e.name;
+        let mut at = self.filled.iter().position(|f| same(f) && (f.el.x - e.x).abs() < 4.0);
+        // The one filled last may have moved with this key: its text is not
+        // where it was.
+        if at.is_none()
+            && let Some(f) = self.filled.last().filter(|f| same(f) && !e.name.trim().is_empty())
         {
-            f.reads = now;
+            let (x, y) = f.el.center();
+            let stays = self.d.field_at(x, y).is_some_and(|n| n.role == e.role && n.name == e.name && holds(&n.value, &f.reads));
+            at = (!stays).then_some(self.filled.len() - 1);
+        }
+        if let (Some(i), Some(now)) = (at, self.d.focused_value()) {
+            self.filled[i].reads = now;
+            if (self.filled[i].el.x - e.x).abs() >= 4.0 {
+                self.filled[i].el = e;
+            }
         }
     }
 
@@ -448,6 +460,7 @@ impl Run<'_> {
         }
         let app = self.d.front_app().unwrap_or_default();
         let shown = if moved { self.d.window_elements() } else { Vec::new() };
+        let typed_in = if moved { None } else { self.d.focused() };
         let mut wrong = Vec::new();
         let mut filled = std::mem::take(&mut self.filled);
         filled.retain_mut(|f| {
@@ -462,6 +475,12 @@ impl Run<'_> {
             let Some(now) = self.d.field_at(place.0, place.1).filter(|e| e.role == f.el.role && e.name == f.el.name) else { return true };
             if holds(&now.value, &f.reads) {
                 return true;
+            }
+            // The field just typed into, which moved since: a page puts each
+            // entry before it. It is no other field.
+            let (x, y) = now.center();
+            if typed_in.as_ref().is_some_and(|t| t.role == now.role && t.name == now.name && x >= t.x && x <= t.x + t.w && y >= t.y && y <= t.y + t.h) {
+                return false;
             }
             // A page empties its fields once it took them.
             if f.pressed && now.value.trim().is_empty() {
