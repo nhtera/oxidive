@@ -77,6 +77,19 @@ fn words(t: &str) -> HashSet<String> {
     t.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().count() > 2 && !w.chars().all(|c| c.is_ascii_digit()) && !COMMON.contains(&format!(" {w} "))).map(str::to_string).collect()
 }
 
+/// Whether the "each" at `i` shares out what is there already, and nothing
+/// that is still to come: "so that each shelf has a label", "three boxes
+/// each", "save each tab you change".
+fn settled(words: &[&str], i: usize) -> bool {
+    let at = |n: usize| words.get(n).copied().unwrap_or_default();
+    let back = |n: usize| i.checked_sub(n).map_or("", at);
+    let yours = |n: usize| at(n) == "you" && matches!(at(n + 1), "change" | "changed" | "edit" | "edited" | "fill" | "filled" | "add" | "added" | "set" | "move" | "moved" | "make" | "made" | "pick" | "picked");
+    let number = |w: &str| w.chars().all(|c| c.is_ascii_digit()) && !w.is_empty() || matches!(w, "one" | "two" | "three" | "four" | "five" | "six" | "seven" | "eight" | "nine" | "ten");
+    let shared = (number(back(1)) || number(back(2))) && matches!(at(i + 1), "" | "and" | "then" | "to" | "for" | "in" | "on") && back(3) != "at";
+    let comes = words[i..].iter().any(|w| matches!(*w, "when" | "whenever" | "as" | "new" | "comes" | "come" | "arrives" | "arrive" | "appears" | "appear"));
+    !comes && (back(1) == "that" && back(2) == "so" || yours(i + 2) || yours(i + 3) || shared)
+}
+
 /// Whether more may come for a request while a countdown runs: it speaks of
 /// each one, of a time that lasts, or of something that might happen. "Set
 /// this, then confirm it" is over when it is done, whatever clock the page
@@ -87,7 +100,8 @@ pub fn more_may_come(request: &str) -> bool {
     let low = request.to_lowercase();
     let words: Vec<&str> = low.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
     let known = words.iter().any(|w| matches!(*w, "the" | "and" | "to" | "my" | "with" | "in" | "for" | "rồi" | "và" | "cho" | "của" | "vào" | "đặt" | "mở"));
-    !known || words.iter().any(|w| LASTS.split_whitespace().any(|l| l == *w))
+    let lasts = |(i, w): (usize, &&str)| LASTS.split_whitespace().any(|l| l == *w) && !(*w == "each" && settled(&words, i));
+    !known || words.iter().enumerate().any(lasts)
 }
 
 impl Running {

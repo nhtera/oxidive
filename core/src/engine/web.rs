@@ -218,6 +218,11 @@ impl Run<'_> {
         {
             return Ok(Next::Failed(no));
         }
+        if mode == Mode::Act
+            && let Some(back) = self.saved_twice(&found.name, None)
+        {
+            return Ok(Next::Failed(back));
+        }
         // The same local checks as a click on screen, from the element's real name.
         match safety::click_verdict(&want, &found.name, if found.password { "AXSecureTextField" } else { "AXButton" }, true, false) {
             Verdict::Refuse(why) => return Ok(self.refuse(&want, format!("I won't click {want}: {why}"), format!("not clicked: {why}"))),
@@ -239,6 +244,9 @@ impl Run<'_> {
         self.state(State::Acting, caption);
         let mut res = Ok(());
         let pressing = if commits { self.before_commit(safety::short(&found.name).as_str(), None, true, false) } else { None };
+        if !commits && super::keeps(&found.name) {
+            self.hand_in(&found.name);
+        }
         let (changed, settle) = self.act((-9999, -9999), self.policy, |_| {
             let mut sent = false;
             res = chrome::with_link(app, |c| {
@@ -254,6 +262,7 @@ impl Run<'_> {
         match res {
             Ok(()) => {
                 let mut result = json!({"ok": true, "clicked": found.name, "role": found.role, "screen_changed_percent": round1(changed)});
+                self.await_answer();
                 self.after_commit(pressing, &mut result);
                 Ok(Next::Ok(result))
             }

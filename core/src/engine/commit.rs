@@ -734,6 +734,10 @@ impl Run<'_> {
     /// After a tool. A click on plain words and Escape do nothing by
     /// themselves; any other step may have, also where the page is silent.
     pub(super) fn after_tool(&mut self, call: &crate::live::FnCall, result: Option<&Value>) {
+        // A click that was not made changed nothing since the press before it.
+        if result.is_none() && self.press.is_none() && matches!(call.name.as_str(), "click" | "web_click") {
+            self.press = self.saved.take();
+        }
         if only_looks(&call.name) || call.name == "scroll" {
             return;
         }

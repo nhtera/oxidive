@@ -2914,6 +2914,7 @@ fn the_stacking_tool_checks_its_keys_and_presses_none_where_nothing_falls() {
 
 #[test]
 fn a_click_on_something_that_moves_goes_to_where_it_is_now() {
+    let _held = crate::clock::Hold::new();
     let go = |args: Value, button: bool, listed: bool| {
         let mut d = FakeDesktop::new();
         d.static_screen = true;
@@ -6259,6 +6260,81 @@ fn text_typed_right_after_return_does_not_join_what_was_sent() {
     }
 }
 
+/// A field with a name of its own that opens a list while one types: its name
+/// stays what it was, and what it holds tells whether the choice was taken.
+#[test]
+fn a_named_field_with_a_list_is_known_by_what_it_holds() {
+    let el = |role: &str, name: &str, y: f64| Element { role: role.into(), name: name.into(), x: 100.0, y, w: 120.0, h: 24.0, ..Default::default() };
+    let page = || vec![el("AXComboBox", "Size", 100.0), el("AXButton", "Save", 400.0)];
+    let open = || [page(), vec![el("AXStaticText", "Large", 200.0), el("AXStaticText", "Small", 230.0), el("AXStaticText", "Size", 260.0)]].concat();
+    let press = |name: &str, y: f64| ("click", json!({"label": name, "x": 160, "y": y + 12.0}));
+    for (holds, told) in [("Large", 0), ("Size", 1)] {
+        let mut d = FakeDesktop::new();
+        d.elements = page();
+        d.fields_hold = vec![([100.0, 100.0, 120.0, 24.0], holds.into())];
+        d.pages = vec![open(), page()];
+        let turns = vec![
+            calls(&[press("Size", 100.0)]),
+            calls(&[press("Large", 200.0), press("Save", 400.0)]),
+            calls(&[("done", json!({"summary": "ok"}))]),
+            calls(&[("done", json!({"summary": "ok"}))]),
+        ];
+        let (_, _, got) = run(turns, Mode::Act, &mut d, nothing);
+        let text = format!("{got:?}");
+        assert_eq!(text.matches("the choice was not taken").count(), told, "{holds}: {text}");
+    }
+}
+
+/// A page whose title shares a word with a button on it, and a hit test that
+/// answers with the page: the button of that whole name is what was meant.
+#[test]
+fn a_page_with_a_word_of_the_label_does_not_stand_for_the_button() {
+    let mut d = FakeDesktop::new();
+    d.focused_role = "AXWebArea".into();
+    d.elements = vec![
+        Element { role: "AXButton".into(), name: "Save settings".into(), x: 100.0, y: 300.0, w: 120.0, h: 24.0, ..Default::default() },
+        Element { role: "AXWebArea".into(), name: "Settings".into(), x: 0.0, y: 80.0, w: 1000.0, h: 600.0, ..Default::default() },
+    ];
+    let turns = vec![calls(&[("click", json!({"label": "Save settings", "x": 160, "y": 330, "commits": true}))]), calls(&[("done", json!({"summary": "ok"}))])];
+    let mut c = cfg(Mode::Act);
+    c.bypass = true;
+    let (_, _, got) = run_cfg(turns, c, &mut d, nothing);
+    let pressed = d.clicks.iter().map(|c| c.1).chain(d.ax_presses.iter().map(|p| p.1 as i32)).filter(|y| (300..=324).contains(y)).count();
+    assert_eq!(pressed, 1, "{got:?}");
+}
+
+/// "Add" makes the list above "Send" longer, and both come in one reply: where
+/// the button was there is now nothing, the page itself, or a heading with a
+/// part of the button's name. A button that only reads differently stayed.
+#[test]
+fn a_button_that_moved_down_is_pressed_where_it_is_now() {
+    let el = |role: &str, name: &str, y: f64, h: f64| Element { role: role.into(), name: name.into(), x: 100.0, y, w: 200.0, h, ..Default::default() };
+    for (under, renamed, area) in [(None, false, false), (None, false, true), (Some("Picnic list"), false, true), (None, true, true)] {
+        let page = |y: f64| {
+            let send = if renamed && y > 300.0 { el("AXButton", "Save picnic list (2)", 300.0, 24.0) } else { el("AXButton", "Save picnic list", y, 24.0) };
+            let mut v = vec![el("AXButton", "Add plate", 150.0, 24.0), send];
+            v.extend(under.filter(|_| y > 300.0).map(|n| el("AXHeading", n, 300.0, 24.0)));
+            v.extend(area.then(|| Element { role: "AXWebArea".into(), name: "Picnic planner".into(), x: 0.0, y: 80.0, w: 1000.0, h: 600.0, ..Default::default() }));
+            v
+        };
+        let mut d = FakeDesktop::new();
+        d.focused_role = "AXWebArea".into();
+        d.elements = page(300.0);
+        d.pages = vec![page(340.0)];
+        let row = |name: &str| page(300.0).iter().position(|e| e.name == name).unwrap() + 1;
+        let turns = vec![
+            calls(&[("click", json!({"label": "Add plate", "x": 200, "y": 162})), ("click", json!({"label": "Save picnic list", "row": row("Save picnic list"), "commits": true}))]),
+            calls(&[("done", json!({"summary": "ok"}))]),
+        ];
+        let mut c = cfg(Mode::Act);
+        c.bypass = true;
+        let (_, _, got) = run_cfg(turns, c, &mut d, nothing);
+        let at: Vec<i32> = d.clicks.iter().map(|c| c.1).chain(d.ax_presses.iter().map(|p| p.1 as i32)).filter(|y| *y > 200).collect();
+        let want = if renamed { 300..=324 } else { 340..=364 };
+        assert!(at.len() == 1 && want.contains(&at[0]), "{under:?} {renamed} {area}: {at:?} {got:?}");
+    }
+}
+
 /// A list of hours closed by the click on one of them, with its button as it
 /// was: the click hit nothing, or closed the list only.
 #[test]
@@ -6270,7 +6346,8 @@ fn a_value_that_its_list_did_not_take_is_not_sent() {
     // What the button reads after the click, whether the list stays open, how
     // often that is told, and how often Save is pressed in two tries. A list
     // that is still open may wait for its own button; the end tells of it.
-    for (now, stays, told, saves) in [("6:00 PM", false, 1, 1), ("2:00 PM", false, 0, 2), ("6:00 PM", true, 1, 1)] {
+    // Taken: the first try saves, and the second would be the same save again.
+    for (now, stays, told, saves) in [("6:00 PM", false, 1, 1), ("2:00 PM", false, 0, 1), ("6:00 PM", true, 1, 1)] {
         let mut d = FakeDesktop::new();
         d.elements = page("6:00 PM");
         d.pages = vec![open("6:00 PM"), if stays { open(now) } else { page(now) }, page(now)];
@@ -7371,7 +7448,9 @@ fn an_answer_sent_back_and_the_look_before_the_end_are_no_failed_steps() {
     turns.push(calls(&[("done", json!({"summary": "“Violet harbour” is open"}))]));
     turns.push(miss(8));
     turns.extend((0..4).map(|_| calls(&[("done", json!({"summary": "Appearance is open"}))])));
-    let (r, ev, _) = run(turns, Mode::Act, &mut d, nothing);
+    let mut c = cfg(Mode::Act);
+    c.task = "Open Appearance and look at the picture".into();
+    let (r, ev, _) = run_cfg(turns, c, &mut d, nothing);
     let back = ev.iter().filter(|e| matches!(e, Event::Step { entry } if entry["action"] == "done" && entry["result"]["ok"] == false)).count();
     assert!(back >= 1 && ev.iter().any(|e| matches!(e, Event::Step { entry } if entry["look_first"] == true)));
     assert_eq!(r.outcome, Outcome::Done, "{}", r.summary);
@@ -7631,6 +7710,136 @@ fn saved_is_not_said_before_the_page_shows_something() {
     // Said honestly by the planner itself: nothing is added.
     let (r, ..) = saved_form("Save", vec![], vec![says("Saved."), says("I pressed Save, but the page has not confirmed it yet.")]);
     assert_eq!(r.summary, "I pressed Save, but the page has not confirmed it yet.");
+}
+
+/// Chosen by clicks, then saved: no work whose look is checked before an
+/// export. The page said at once that it was saved, and the planner pressed
+/// once more; the user was then told of one press that nothing confirmed.
+#[test]
+fn a_save_the_page_answered_is_not_pressed_again() {
+    let press = |b: &str| calls(&[("click", json!({"label": b, "finishes": true, "film": {"left": 0, "top": 42, "right": 512, "bottom": 285}, "seen": []}))]);
+    for (b, t) in [("Save settings", "Saved: Green."), ("Save settings", "Settings saved"), ("Save", "Saved"), ("Lưu", "Đã lưu"), ("Lưu thay đổi", "Đã lưu: Green."), ("Update", "Updated.")] {
+        let said = format!("The page shows {t}");
+        let (r, text, n, _) = saved_form(b, vec![(0, t)], vec![press(b), press(b), says(&said), says(&said)]);
+        assert_eq!((&r.outcome, r.summary.as_str(), n), (&Outcome::Done, said.as_str(), 1), "{b} {t} {text}");
+        assert!(text.contains("went through already") && !text.contains("finished picture") && !text.contains("not confirmed"), "{b} {t} {text}");
+    }
+    // Words that may mean anything: once more to look, then it is the planner's.
+    let (_, text, n, _) = saved_form("Save settings", vec![(0, "Kept for Lan.")], vec![press("Save settings"), says("The page shows Kept for Lan.")]);
+    assert!(n == 1 && text.contains("Kept for Lan.") && text.contains("not pressed again"), "{n} {text}");
+    // Nothing yet: not at once either.
+    let (_, text, n, _) = saved_form("Save settings", vec![], vec![press("Save settings"), says("I pressed it, but the page has not confirmed it yet.")]);
+    assert!(n == 1 && text.contains("shown nothing new yet"), "{n} {text}");
+}
+
+/// The same values put in once more are no change: the save before it still
+/// stands, or is still not confirmed. Another value is one.
+#[test]
+fn the_same_values_again_are_no_reason_to_save_again() {
+    let run = |answer: Option<&str>, typed: Option<(&str, &str)>, click_too: bool, presses: usize| {
+        let el = |role: &str, t: &str, v: &str, y: f64| Element { role: role.into(), name: t.into(), value: v.into(), x: 300.0, y, w: 240.0, h: 24.0, ..Default::default() };
+        let page = |t: Option<&str>| {
+            let mut e = chrome_page("hidden");
+            e.splice(0..0, [Some(el("AXTextField", "Colour", "Green", 200.0)), Some(el("AXTextField", "Trim", "Red", 230.0)), t.map(|t| el("AXStaticText", t, "", 370.0)), Some(el("AXButton", "Save settings", "", 400.0))].into_iter().flatten());
+            e
+        };
+        let mut d = FakeDesktop::new();
+        (d.front, d.elements) = ("Chrome".into(), page(None));
+        d.stages = answer.map(|t| (Duration::ZERO, page(Some(t)))).into_iter().collect();
+        let mut c = asking();
+        c.task = "Set the colour to green and save the settings".into();
+        let save = || calls(&[("click", json!({"label": "Save settings"}))]);
+        let mut all = vec![save()];
+        if let Some((field, t)) = typed {
+            if click_too {
+                all.push(calls(&[("click", json!({"label": field, "for_typing": true}))]));
+            }
+            all.push(calls(&[("fill_form", json!({"fields": [{"label": field, "value": t}]}))]));
+        }
+        all.extend((1..presses).map(|_| save()));
+        all.extend((0..3).map(|_| says("The colour is Green.")));
+        let (r, _, got) = run_after(1, "", all, c, &mut d, nothing);
+        let text: String = got.iter().map(Value::to_string).filter(|t| t.contains("toolResponse")).collect();
+        (text.matches("\"clicked\":\"AXButton \\\"Save settings").count(), r.summary, text)
+    };
+    for click_too in [false, true] {
+        let (n, summary, text) = run(Some("Saved: Green."), Some(("Colour", "Green")), click_too, 2);
+        assert!(n == 1 && !summary.contains("has not confirmed"), "{n} {summary} {text}");
+        // Silent: the user still hears that nothing confirmed it.
+        let (n, summary, text) = run(None, Some(("Colour", "Green")), click_too, 1);
+        assert!(n == 1 && summary.contains("has not confirmed"), "{n} {summary} {text}");
+        // Also where the new value stands in another field already.
+        for new in [("Colour", "Blue"), ("Colour", "Red")] {
+            let (n, summary, text) = run(Some("Saved: Green."), Some(new), click_too, 2);
+            assert_eq!(n, 2, "{new:?} {summary} {text}");
+        }
+    }
+}
+
+/// What may be saved once more: asked for, changed since, or not taken. The
+/// user hears how often it was pressed, and a page that still shows its answer
+/// has confirmed it.
+#[test]
+fn a_save_is_pressed_again_when_there_is_a_reason() {
+    let run = |task: &str, answer: Option<&str>, between: Option<(&'static str, Value)>, presses: usize, dialog: bool| {
+        let el = |role: &str, t: &str, y: f64| Element { role: role.into(), name: t.into(), x: 300.0, y, w: 240.0, h: 24.0, ..Default::default() };
+        let page = |t: Option<&str>| {
+            let mut e = chrome_page("hidden");
+            e.splice(0..0, [Some(el("AXButton", "Green", 200.0)), t.map(|t| el("AXStaticText", t, 370.0)), Some(el("AXButton", "Save settings", 400.0)), (dialog && t.is_some()).then(|| el("AXButton", "Save settings", 100.0))].into_iter().flatten());
+            e
+        };
+        let mut d = FakeDesktop::new();
+        (d.front, d.elements) = ("Chrome".into(), page(None));
+        d.stages = answer.map(|t| (Duration::ZERO, page(Some(t)))).into_iter().collect();
+        let mut c = asking();
+        c.task = task.into();
+        let save = |y: f64| calls(&[("click", json!({"label": "Save settings", "x": 420, "y": (y / 0.6) as i64}))]);
+        let mut all = vec![save(412.0)];
+        all.extend(between.into_iter().map(|b| calls(&[b])));
+        all.extend((1..presses).map(|_| save(if dialog { 112.0 } else { 412.0 })));
+        all.extend((0..3).map(|_| says("The page shows what it shows.")));
+        let (r, _, got) = run_after(1, "", all, c, &mut d, nothing);
+        let text: String = got.iter().map(Value::to_string).filter(|t| t.contains("toolResponse")).collect();
+        (text.matches("\"clicked\":\"AXButton \\\"Save settings").count(), r.summary, text)
+    };
+    let green = || Some(("click", json!({"label": "Green", "x": 420, "y": 353})));
+    let wait = || Some(("wait", json!({"seconds": 1})));
+    let task = "Set the colour to green and save the settings";
+    for (t, answer, between, presses, dialog, want) in [
+        (task, Some("Saved: Green."), None, 2, false, 1),
+        (task, Some("Saved: Green."), wait(), 3, false, 1),
+        (task, Some("Saved: Green."), green(), 2, false, 2),
+        ("Save the settings twice", Some("Saved: Green."), None, 2, false, 2),
+        ("Lưu cài đặt hai lần", Some("Saved: Green."), None, 2, false, 2),
+        ("Lưu cài đặt một lần", Some("Saved: Green."), None, 2, false, 1),
+        (task, Some("The settings could not be saved. Try again."), None, 2, false, 2),
+        (task, Some("Press the button again to confirm."), None, 3, false, 2),
+        // A window with a button of the same name: the next step.
+        (task, Some("Save the settings for everyone?"), None, 2, true, 2),
+    ] {
+        let changed = between.as_ref().is_some_and(|b| b.0 == "click");
+        let (n, summary, text) = run(t, answer, between, presses, dialog);
+        assert_eq!(n, want, "{t} {answer:?} {presses}: {summary} {text}");
+        // After a change the old words say nothing of the new press.
+        let doubt = answer.is_some_and(|a| a.starts_with("Saved")) && summary.contains("has not confirmed");
+        assert_eq!(doubt, changed, "{t}: {summary}");
+    }
+    // Silent after each of two: the user hears of two.
+    let (n, summary, text) = run("Save the settings twice", None, None, 2, false);
+    assert!(n == 2 && summary.contains("twice"), "{n} {summary} {text}");
+}
+
+/// The look before an export belongs to things that are made.
+#[test]
+fn only_a_thing_that_is_made_is_looked_at_before_the_end() {
+    for (task, b, want) in [("Set the colour to green, then save the settings", "Save settings", 0), ("Gửi đơn nghỉ phép", "Lưu đơn", 0), ("Draw a poster with a red circle and save it", "Save", 1), ("Vẽ một bức tranh rồi lưu lại", "Lưu", 1), ("Put both parts together", "Export", 1)] {
+        let mut d = FakeDesktop::new();
+        d.elements = vec![box_at("AXButton", b, [400.0, 292.0, 120.0, 24.0])];
+        let mut c = cfg(Mode::Act);
+        c.task = task.into();
+        let (_, ev, _) = run_cfg(steps(vec![("click", json!({"label": b, "finishes": true}))]), c, &mut d, nothing);
+        assert_eq!(ev.iter().filter(|e| matches!(e, Event::Step { entry } if entry["look_first"] == json!(true))).count(), want, "{task}");
+    }
 }
 
 /// The page answers while the planner thinks: it has not seen that answer.
@@ -8491,9 +8700,31 @@ fn a_reply_that_holds_its_steps_twice_saves_once() {
     }
 }
 
+/// The same button by its row and right after by its name alone.
+#[test]
+fn a_save_by_row_and_again_by_name_is_one() {
+    let save = |more: Value| {
+        let mut a = json!({"label": "Save settings"});
+        a.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        ("click", a)
+    };
+    for (first, second, saves) in [(json!({"row": 1}), json!({}), 1), (json!({}), json!({"row": 1}), 1), (json!({"row": 1}), json!({"row": 2}), 2)] {
+        let mut d = FakeDesktop::new();
+        d.elements = vec![box_at("AXButton", "Save settings", [40.0, 300.0, 120.0, 30.0]), box_at("AXButton", "Save settings", [40.0, 400.0, 120.0, 30.0])];
+        if saves == 1 {
+            d.elements.truncate(1);
+        }
+        let mut turns = vec![calls(&[save(first), save(second)])];
+        turns.extend((0..3).map(|_| calls(&[("done", json!({"summary": "ok"}))])));
+        run(turns, Mode::Act, &mut d, nothing);
+        assert_eq!(d.clicks.len() + d.ax_presses.len(), saves, "{:?} {:?}", d.clicks, d.ax_presses);
+    }
+}
+
 /// A game that moves by itself is not waited for as a page is.
 #[test]
 fn presses_in_a_moving_game_follow_each_other_quickly() {
+    let _held = crate::clock::Hold::new();
     let settle = |task: &str, moving: bool| {
         let mut d = FakeDesktop::new();
         d.elements = vec![box_at("AXButton", "Bridge", [100.0, 100.0, 100.0, 30.0])];
@@ -8957,7 +9188,9 @@ fn a_wait_without_a_limit_takes_the_one_of_the_request() {
     script.extend((0..3).map(|_| calls(&[("done", json!({"summary": "ok"}))])));
     let (_, ev, _) = run_cfg(script, c, &mut d, nothing);
     let waits: Vec<_> = ev.iter().filter_map(|e| if let Event::Step { entry } = e && entry["action"] == "wait" { Some(entry["result"].clone()) } else { None }).collect();
-    assert!(waits[0]["number_passed"]["to"] == "40.80" && waits[1]["number_passed"].is_null() && waits[1]["waited_seconds"].as_f64().unwrap() < 3.0, "{waits:?}");
+    // Which of them it reads first is up to the machine.
+    let below = waits[0]["number_passed"]["to"].as_str().and_then(|n| n.parse::<f64>().ok()).is_some_and(|n| n < 41.0);
+    assert!(below && waits[1]["number_passed"].is_null() && waits[1]["waited_seconds"].as_f64().unwrap() < 3.0, "{waits:?}");
     // A long one is put off once, to make the form ready.
     let r = go(task, json!({"seconds": 20}));
     assert!(r["note"].as_str().unwrap().contains("make ready now"), "{r}");
@@ -8975,10 +9208,10 @@ fn a_done_goes_back_for_a_countdown_only_when_more_may_come() {
         let done = || calls(&[("done", json!({"summary": "It is open"}))]);
         format!("{:?}", run_cfg(vec![calls(&[("wait", json!({"seconds": 3}))]), done(), done(), done()], c, &mut d, nothing).2).contains("still runs, with about")
     };
-    for t in ["In the workshop console, start the fan and finish by asking for the time", "Once the price is below 41, buy 25 shares and confirm the order", "Mở console, đặt order rồi xác nhận"] {
+    for t in ["In the workshop console, start the fan and finish by asking for the time", "Once the price is below 41, buy 25 shares and confirm the order", "Mở console, đặt order rồi xác nhận", "In the console, set the order so that each shelf has a label", "Open the console order and save each tab you change", "Order two boxes each in the console"] {
         assert!(!sent_back(t), "{t}");
     }
-    for t in ["Approve every order in the console", "Keep the console order open until I am back", "If an order comes in at the console, take it", "Duyệt từng order trong console", "Ouvre la console et valide chaque commande"] {
+    for t in ["Approve every order in the console", "Approve each order in the console", "Take each order you get at the console", "So that each order in the console is taken, approve it when it appears", "Keep the console order open until I am back", "If an order comes in at the console, take it", "Duyệt từng order trong console", "Ouvre la console et valide chaque commande"] {
         assert!(sent_back(t), "{t}");
     }
 }

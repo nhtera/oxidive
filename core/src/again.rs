@@ -200,6 +200,28 @@ pub fn told_done<'a>(what: &str, task: &str, new: impl Iterator<Item = &'a str> 
     done_by(what, task, new.clone()) || !troubles(new.clone()) && (said_by(new.clone()) == Some(Said::Went) || new.into_iter().any(|t| has(&words(t), "all set") || thanks(t)))
 }
 
+/// Whether a line that is new since a button that saves was pressed says that
+/// it was kept: "Saved", "Saved: Green.", "Đã lưu". The verb leads it, and what
+/// follows is the user's own, or stands behind a colon or a dash.
+pub fn kept(what: &str, task: &str, line: &str) -> bool {
+    let (w, name) = (words(line), words(shown_name(what)));
+    let Some(verb) = name.first() else { return false };
+    let forms: Vec<Vec<String>> = done_forms(verb).into_iter().map(|f| vec![f]).chain([words(&format!("da {verb}")), words(&format!("da {}", name.join(" ")))]).collect();
+    let Some(n) = forms.iter().filter(|f| w.starts_with(f)).map(Vec::len).max() else { return false };
+    let marked = line.split_once([':', '–', '—']).is_some_and(|(a, _)| words(a).len() == n);
+    !line.contains('?') && !troubles(std::iter::once(line)) && (w.len() == n || marked || known(what, task, line))
+}
+
+/// Whether the user wants the same thing done more than once.
+pub fn asks_again(task: &str) -> bool {
+    let low = task.to_lowercase();
+    let w: Vec<&str> = low.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    w.iter().any(|w| matches!(*w, "twice" | "again" | "repeatedly"))
+        || w.windows(2).any(|p| matches!(p[1], "times" | "lần") && !matches!(p[0], "một" | "1" | "one" | "mỗi" | "the" | "these" | "all") || matches!(p, ["lần", "nữa"] | ["every", "time"]))
+        // "Press Update until the price is below 5", and not "wait until".
+        || w.iter().position(|w| *w == "until" || *w == "khi").is_some_and(|i| w[i.saturating_sub(5)..i].iter().any(|w| matches!(*w, "press" | "pressing" | "click" | "clicking" | "bấm" | "nhấn")) && (w[i] == "until" || matches!(w[i - 1], "đến" | "tới")))
+}
+
 /// Whether a text speaks at all of the button's deed as done, whatever else
 /// it says. Enough to ask the user, never to call it done.
 pub fn speaks_of(what: &str, text: &str) -> bool {

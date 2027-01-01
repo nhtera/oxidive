@@ -38,6 +38,35 @@ pub(super) struct Press {
     /// saves, and whether it was sent back to look at what came later.
     seen: Option<Vec<String>>,
     sent_back: bool,
+    /// How often this button was pressed with nothing done in between, and
+    /// what the page had answered before this press.
+    times: usize,
+    said: Vec<String>,
+    /// Where it was pressed, in points.
+    pub(super) at: Option<(f64, f64)>,
+    /// Another press of it was held back once.
+    held: bool,
+    /// Values that stood there already were put in once more since.
+    refilled: bool,
+}
+
+impl Press {
+    /// A step that only puts in what stood in a field at the press already, or
+    /// goes to a field to type.
+    fn puts_in_the_same(&self, call: &FnCall) -> bool {
+        let stood = |v: &Value| v.as_str().is_some_and(|v| !v.trim().is_empty() && self.all.iter().any(|t| t.rsplit('\u{1f}').next() == Some(v) || t.split('\u{1f}').nth(1) == Some(v)));
+        match call.name.as_str() {
+            "click" => call.args["for_typing"] == true,
+            "type_text" => call.args["replace"] == true && stood(&call.args["text"]),
+            "fill_form" => call.args["fields"].as_array().is_some_and(|f| !f.is_empty() && f.iter().all(|f| {
+                // The field of that name held it, where it can be told.
+                let label = f["label"].as_str().unwrap_or_default();
+                let held: Vec<&str> = self.all.iter().filter_map(|t| { let mut w = t.splitn(3, '\u{1f}'); w.next(); Some((w.next()?, w.next()?)) }).filter(|(n, v)| !v.is_empty() && again::same_name(n, label)).map(|(_, v)| v).collect();
+                if held.is_empty() { stood(&f["value"]) } else { held.iter().all(|h| Some(*h) == f["value"].as_str()) }
+            })),
+            _ => false,
+        }
+    }
 }
 
 /// The last press the page refused, until a later one is taken.
@@ -65,6 +94,14 @@ const SAVING: Duration = Duration::from_millis(if cfg!(test) { 900 } else { 8000
 
 /// A number that differs is an answer when it stays: a clock goes on.
 const TICK: Duration = Duration::from_millis(if cfg!(test) { 120 } else { 1100 });
+
+fn often(times: usize) -> String {
+    match times {
+        1 => "once".into(),
+        2 => "twice".into(),
+        n => format!("{n} times"),
+    }
+}
 
 /// "Saving…", "Đang lưu": the page is at it, which is no answer yet.
 fn at_work(t: &str) -> bool {
@@ -183,8 +220,15 @@ impl Run<'_> {
     pub(super) fn hand_in(&mut self, what: &str) {
         let app = self.d.front_app().unwrap_or_default();
         let els = self.d.answer_texts();
+        let all = all_of(&els);
+        // The same button once more: what the page said to the press before
+        // still counts while it stands there.
+        self.changed_since_saved();
+        let old = self.saved.take().filter(|p| again::same_name(&p.what, what));
+        let times = 1 + old.as_ref().map_or(0, |p| p.times);
+        let said = old.filter(|p| !matches!(p.told, Some(Answer::Refused(_)))).map_or_else(Vec::new, |p| plainly(&all).into_iter().filter(|t| !plainly(&p.all).contains(t)).chain(p.said).collect());
         // A page that could not be read has nothing to be told from.
-        self.press = self.d.grab().ok().filter(|_| !els.is_empty()).map(|frame| Press { what: what.into(), app, lines: lines_of(&els), frame, told: None, all: all_of(&els), title: self.d.window_title().unwrap_or_default(), when: Instant::now(), form: self.form_text.take(), by_form: false, scrolled: false, seen: None, sent_back: false });
+        self.press = self.d.grab().ok().filter(|_| !els.is_empty()).map(|frame| Press { what: what.into(), app, lines: lines_of(&els), frame, told: None, all, title: self.d.window_title().unwrap_or_default(), when: Instant::now(), form: self.form_text.take(), by_form: false, scrolled: false, seen: None, sent_back: false, times, said, at: None, held: false, refilled: false });
         self.handed = None;
     }
 
@@ -233,7 +277,7 @@ impl Run<'_> {
 
     /// The planner is a new one: it was told nothing yet.
     pub(super) fn answers_untold(&mut self) {
-        for p in [&mut self.press, &mut self.handed].into_iter().flatten() {
+        for p in [&mut self.press, &mut self.handed, &mut self.saved].into_iter().flatten() {
             p.told = None;
         }
     }
@@ -296,7 +340,7 @@ impl Run<'_> {
         };
         let no: Vec<_> = fresh.iter().filter(|l| l.1.is_none() && says_no(&l.0.1)).collect();
         let (red, green) = (of(Tint::Red), of(Tint::Green));
-        let told = fresh.iter().filter(|l| l.1 != Some(Tint::Red) && !long(&l.0.1) && again::told_done(&p.what, task, std::iter::once(l.0.1.as_str()))).collect::<Vec<_>>();
+        let told = fresh.iter().filter(|l| l.1 != Some(Tint::Red) && !long(&l.0.1) && (again::told_done(&p.what, task, std::iter::once(l.0.1.as_str())) || keeps(&p.what) && again::kept(&p.what, task, &l.0.1))).collect::<Vec<_>>();
         let good = if told.is_empty() { green } else { told };
         let sure_no = |l: &&(Line, Option<Tint>)| again::sentences(&l.0.1).iter().any(|s| again::said(s) == Some(again::Said::Failed) || again::says_not(s));
         let quote = |lines: &[&(Line, Option<Tint>)], no: bool| quote(&p.what, lines, no);
@@ -330,7 +374,7 @@ impl Run<'_> {
             }
         }
         if call.name == "scroll" {
-            [&mut self.press, &mut self.handed].into_iter().flatten().for_each(|p| p.scrolled = true);
+            [&mut self.press, &mut self.handed, &mut self.saved].into_iter().flatten().for_each(|p| p.scrolled = true);
         }
         // Another page or part of a form is there: no answer to tell. A form
         // that was scrolled out of view may be missing for that alone.
@@ -383,14 +427,41 @@ impl Run<'_> {
     }
 
     /// Before a tool that acts: what shows from then on is its doing.
-    pub(super) fn press_over(&mut self, tool: &str) {
-        // A click may be the same button again: `saves_twice` decides.
+    pub(super) fn press_over(&mut self, call: &FnCall) {
+        let tool = call.name.as_str();
+        let label = call.args["label"].as_str().unwrap_or_default();
+        if self.press.as_ref().or(self.saved.as_ref()).is_some_and(|p| keeps(&p.what) && (p.puts_in_the_same(call) || p.refilled && tool == "click" && again::same_name(&p.what, label))) {
+            self.saved = self.press.take().or(self.saved.take());
+            if let Some(p) = &mut self.saved {
+                p.refilled = true;
+            }
+            return;
+        }
+        // A click may be the same button again: `saves_twice` and
+        // `saved_twice` decide.
+        let clicks = matches!(tool, "click" | "web_click");
         let again = tool == "click" && self.unsaved.is_some();
+        if clicks && !again {
+            self.saved = self.press.take_if(|p| keeps(&p.what));
+        } else if !clicks && !matches!(tool, "wait" | "watch_lights" | "read_text" | "zoom" | "scroll" | "done" | "ask_user") {
+            self.saved = None;
+        }
         if tool == "click" && !again && self.press.as_ref().is_some_and(|p| p.form.is_some()) {
             self.handed = self.press.take();
         }
         if !again && !matches!(tool, "wait" | "read_text" | "zoom" | "scroll" | "done" | "ask_user") {
             self.press = None;
+        }
+    }
+
+    /// After values were put in once more: whether all that stood there at the
+    /// press still does. If not, something was changed since.
+    fn changed_since_saved(&mut self) {
+        if self.saved.as_ref().is_some_and(|p| p.refilled) {
+            let now = all_of(&self.d.answer_texts());
+            // A clock may go on; a value may not change.
+            let clock = |t: &str| t.ends_with('\u{1f}') && still(t) != t;
+            self.saved = self.saved.take_if(|p| p.all.iter().all(|t| clock(t) || now.contains(t)));
         }
     }
 
@@ -450,15 +521,28 @@ impl Run<'_> {
         if self.commit.as_ref().is_some_and(|c| c.last_and_strict()) {
             return None;
         }
+        if self.press.is_none() {
+            self.changed_since_saved();
+            self.press = self.saved.take_if(|p| p.refilled);
+        }
         let mut p = self.press.take_if(|p| keeps(&p.what))?;
         let (what, t) = (p.what.clone(), Instant::now());
         let mut moved = self.moved_since(&p);
+        // It was pressed again, and its answer to the first press stands there.
+        if moved == Some(false) && !p.said.is_empty() {
+            let now = plainly(&all_of(&self.d.answer_texts()));
+            if p.said.iter().all(|t| now.contains(t)) {
+                self.press = Some(p);
+                return None;
+            }
+        }
         let at_once = moved != Some(false);
         while moved == Some(false) && p.when.elapsed() < SAVING && !self.ctl.stopped() {
             std::thread::sleep(SAVING / 30);
             moved = self.moved_since(&p);
         }
         self.t.settle += ms(t.elapsed());
+        let times = p.times;
         let at_once = at_once && !(moved == Some(true) && self.came_unseen(&mut p));
         self.press = Some(p);
         if at_once || self.ctl.stopped() {
@@ -470,12 +554,12 @@ impl Run<'_> {
             return Some(Next::Failed(json!({"ok": false, "error": format!("not yet: the page has only now changed after “{what}” was pressed. Look at what it shows, then call done and say that. Do not press “{what}” again, unless the page names a fault and you have corrected it.")})));
         }
         if !self.unsaved.replace(what.clone()).is_some_and(|w| w == what) {
-            return Some(Next::Failed(json!({"ok": false, "error": format!("not confirmed: “{what}” was pressed once, and since then the page has shown nothing that says it took it. Do not press it again. Look at the page. If it still shows nothing, call done and say that you pressed “{what}” and that the page has not confirmed it yet; do not say that it was saved.")})));
+            return Some(Next::Failed(json!({"ok": false, "error": format!("not confirmed: “{what}” was pressed {}, and since then the page has shown nothing that says it took it. Do not press it again. Look at the page. If it still shows nothing, call done and say that you pressed “{what}” and that the page has not confirmed it yet; do not say that it was saved.", often(times))})));
         }
         if again::says_not(summary) {
             return None;
         }
-        let doubt = self.tell(&format!("Tôi đã bấm “{what}” một lần, nhưng trang chưa xác nhận là đã nhận."), &format!("I pressed “{what}” once, but the page has not confirmed it yet."));
+        let doubt = self.tell(&format!("Tôi đã bấm “{what}” {} lần, nhưng trang chưa xác nhận là đã nhận.", if times == 1 { "một".to_string() } else { times.to_string() }), &format!("I pressed “{what}” {}, but the page has not confirmed it yet.", often(times)));
         Some(Next::Done(format!("{} {doubt}", summary.trim_end())))
     }
 
@@ -487,10 +571,38 @@ impl Run<'_> {
         let answered = p.as_ref().is_none_or(|p| self.moved_since(p) != Some(false));
         if answered || !again::same_name(&what, name) {
             self.unsaved = None;
+            self.saved = p;
             return None;
         }
         self.press = p;
         Some(json!({"ok": false, "error": format!("not pressed: “{what}” was pressed already, nothing was changed since, and the page has not answered. Call done and say that you pressed it and that the page has not confirmed it yet, or correct what the page names first")}))
+    }
+
+    /// A second press of a button that saves, with nothing done in between,
+    /// that the page answered: held back, unless the user wants it more than
+    /// once, the page says that the first one failed, or this is another
+    /// button of that name, as in a window that came up. Words that may mean
+    /// anything hold it back once.
+    pub(super) fn saved_twice(&mut self, name: &str, at: Option<(f64, f64)>) -> Option<Value> {
+        self.changed_since_saved();
+        let mut p = self.saved.take_if(|p| keeps(&p.what) && again::same_name(&p.what, name))?;
+        let what = p.what.clone();
+        let asked = again::asks_again(if self.cfg.spoken { &self.heard } else { &self.cfg.task });
+        let buttons = |v: &[String]| v.iter().filter(|t| t.split('\u{1f}').any(|w| again::same_name(w, &what))).count();
+        let now = all_of(&self.d.answer_texts());
+        // One of several rows that each have their own.
+        let other = buttons(&now) > 1 && matches!((p.at, at), (Some(a), Some(b)) if (a.0 - b.0).abs() > 12.0 || (a.1 - b.1).abs() > 12.0);
+        let answer = if asked || other || buttons(&now) > buttons(&p.all) { None } else { Some(self.read_answer(&p).or(p.told.clone())) };
+        let why = match answer {
+            None | Some(Some(Answer::Refused(_))) => None,
+            Some(Some(Answer::Taken(w))) => Some(format!("“{what}” went through already: the page shows “{w}”, and nothing was changed since. Pressing now would do it twice. Call done and say what the page shows")),
+            Some(Some(Answer::Unclear(w))) if !p.held => Some(format!("not pressed again: “{what}” was pressed already, nothing was changed since, and the page shows “{w}”. If that says it went through, it is done. Press it again only if the page says that it did not go through or asks for it")),
+            Some(None) if p.when.elapsed() < SAVING => Some(format!("not pressed again: “{what}” was pressed already, nothing was changed since, and the page has shown nothing new yet. Wait and look first")),
+            _ => None,
+        };
+        p.held |= why.is_some();
+        self.saved = Some(p);
+        why.map(|w| json!({"ok": false, "error": w}))
     }
 
     /// "Done" with a refusal as the last answer: another look, once. If the
