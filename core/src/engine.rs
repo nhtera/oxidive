@@ -434,9 +434,9 @@ fn written_again(calls: &[FnCall]) -> Vec<bool> {
     again
 }
 
-/// Two clicks on the same words that most likely mean one control: one says
-/// where by place and the other by row, or the places are a hair apart. Two
-/// rows, or two places farther apart, are two controls.
+/// Two clicks on the same words that most likely mean one control: one gives
+/// its row and the other its place or its name alone, or the places are a hair
+/// apart. Two rows, or two places farther apart, are two controls.
 fn one_click_in_two_forms(a: &FnCall, b: &FnCall) -> bool {
     let read = |c: &FnCall| {
         let (a, n) = (&c.args, |k: &str| c.args[k].as_f64());
@@ -446,7 +446,6 @@ fn one_click_in_two_forms(a: &FnCall, b: &FnCall) -> bool {
     let (Some((a, at, row)), Some((b, at2, row2))) = (read(a), read(b)) else { return false };
     a == b && match (at, at2) {
         (Some(p), Some(q)) => !(row && row2) && (p.0 - q.0).abs() <= 40.0 && (p.1 - q.1).abs() <= 16.0,
-        (None, None) => false,
         _ => row != row2,
     }
 }
@@ -739,6 +738,8 @@ struct Run<'a> {
     form_text: Option<String>,
     /// The press that handed the form in, once another click came.
     handed: Option<answer::Press>,
+    /// The last press on a button that saves, once another click came.
+    saved: Option<answer::Press>,
     /// A press that hands something in was not refused.
     taken: bool,
     /// Told that an older request is not the one asked for.
@@ -1189,7 +1190,7 @@ impl Run<'_> {
         // Game mode: what moves on its own in the next 30 ms (the game's
         // world) is not the answer to this action, so it is masked.
         let ambient = if self.game {
-            std::thread::sleep(Duration::from_millis(30));
+            crate::clock::rest(Duration::from_millis(30));
             Some(vision::changed_tiles(&before, &self.d.grab()?))
         } else if !self.opening && std::env::var("OXIDIVE_SETTLE_REGION").map_or(true, |v| v != "0") {
             // After cua-driver's armed damage region: only the front app's
@@ -1221,7 +1222,7 @@ impl Run<'_> {
         // the wait is a game's, not the second and a half of a page.
         let (ambient, policy) = match ambient {
             Some(mut out) if !self.game && self.asks_to_play() => {
-                std::thread::sleep(Duration::from_millis(30));
+                crate::clock::rest(Duration::from_millis(30));
                 let by_itself = vision::changed_tiles_masked(&before, &self.d.grab()?, Some(&out));
                 let plays = by_itself.contains(&true);
                 out.iter_mut().zip(by_itself).for_each(|(o, m)| *o |= m);
@@ -1247,7 +1248,7 @@ impl Run<'_> {
         // Stop may come while the target is looked for or the pointer is on its
         // way: the last moment at which nothing has been pressed yet.
         self.go_on()?;
-        let t0 = Instant::now();
+        let t0 = crate::clock::now();
         let r = f(&mut *self.d);
         self.own_input_at = Some(Instant::now());
         r?;
@@ -1482,9 +1483,15 @@ impl Run<'_> {
             return Place::Here(e);
         }
         let hit = self.d.element_at(at.0, at.1);
-        if hit.as_ref().is_none_or(|h| !h.name.trim().is_empty() && (match_score(&e.name, &h.name) > 0 || match_score(&h.name, &e.name) > 0)) {
+        // The control itself, also when it reads a little differently now.
+        let itself = |h: &Element| h.role == e.role && (h.x - e.x).abs() < 2.0 && (h.y - e.y).abs() < 2.0;
+        let like = |h: &Element| !h.name.trim().is_empty() && (match_score(&e.name, &h.name) > 0 || match_score(&h.name, &e.name) > 0);
+        if hit.as_ref().is_some_and(|h| h.name.trim() == e.name.trim() || itself(h) && like(h)) {
             return Place::Here(e);
         }
+        // Nothing there, or something with a part of its name (its own text,
+        // or a heading that came there): it is here unless it is seen elsewhere.
+        let unsure = hit.as_ref().is_none_or(like);
         let mut last: Option<Element> = None;
         for _ in 0..20 {
             let mut now: Vec<Element> = self.d.elements_near(at.0, at.1).into_iter().filter(|f| f.role == e.role && f.name == e.name && f.w > 0.0 && f.h > 0.0).collect();
@@ -1494,7 +1501,7 @@ impl Run<'_> {
             now.retain(|f| self.on_screen(f.center()));
             now.dedup_by(|a, b| a.center() == b.center());
             match now.len() {
-                0 if hit.as_ref().is_some_and(|h| h.name.trim().is_empty()) => return Place::Here(e),
+                0 if unsure || hit.as_ref().is_some_and(|h| h.name.trim().is_empty()) => return Place::Here(e),
                 0 => return Place::Gone,
                 1 => {}
                 n => return Place::OneOf(n),
@@ -1564,7 +1571,9 @@ impl Run<'_> {
         self.off_view.clear();
         // With no point given (NO_AIM) only the name can find it.
         let under = if self.on_screen(aim) { self.d.element_at(aim.0, aim.1) } else { None };
-        let on_target = under.as_ref().is_some_and(|u| match_score(label, &u.name) > 0);
+        // A word of the label in the name of a whole page or area ("Settings"
+        // for "Save settings") does not make it the button.
+        let on_target = under.as_ref().is_some_and(|u| match_score(label, &u.name) > 0 && !crate::target::unread_area(label, u));
         // Try the controls seen at the last look first, and keep the
         // answer only if a hit test confirms the control is still there.
         let mut all = Vec::new();
@@ -2139,7 +2148,7 @@ impl Run<'_> {
         let fixed = numbers_as_numbers(call);
         let call = fixed.as_ref().unwrap_or(call);
         self.before_tool(&call.name);
-        self.press_over(&call.name);
+        self.press_over(call);
         let barred = self.d.guard().is_some_and(|g| g.refused.is_some());
         let r = if barred { Ok(Next::Failed(json!({"ok": false}))) } else { self.execute_call(call, think_ms) };
         self.after_tool(call, if let Ok(Next::Ok(v)) = &r { Some(v) } else { None });
@@ -2737,13 +2746,15 @@ impl Run<'_> {
             "click" => {
                 // The model says itself that this ends a piece of work whose
                 // look the task describes: one look at it before the press.
+                // It says so of a page of settings, too, where nothing is made.
+                let finishes = a["finishes"] == json!(true) && (exports(a["label"].as_str().unwrap_or("")) || makes(if self.cfg.spoken { &self.heard } else { &self.cfg.task }));
                 if mode == Mode::Act
                     && let Some(said) = self.other_length(a["label"].as_str().unwrap_or(""))
                 {
                     entry["other_length"] = json!(said);
                     return Ok(Next::Failed(json!({"ok": false, "error": format!("not pressed yet: {said}")})));
                 }
-                if mode == Mode::Act && !self.look_told && (a["finishes"] == json!(true) || self.worked && exports(a["label"].as_str().unwrap_or(""))) {
+                if mode == Mode::Act && !self.look_told && (finishes || self.worked && exports(a["label"].as_str().unwrap_or(""))) {
                     self.look_told = true;
                     entry["look_first"] = json!(true);
                     return Ok(Next::Failed(json!({"ok": false, "error": "not pressed yet: look at the finished picture first, in the new screenshot. For each size, place or look that the request names, say to yourself what the picture shows: how wide the thing is against the whole picture, which edges it touches, what it covers. Is the frame the shape of the film, page or picture that the work is made of? Empty or black bands beside it, or above and below it, mean that the frame took its shape from something else (often from what was put in first): unless the request asks for that shape, set the frame's ratio to that of the film. Judge places and sizes against the film itself, not against the bands. Does the whole of each logo, text and picture that lies over it show? One that its edge cuts off, or that lies partly outside it, is wrong unless the request asks for that: “at the top” means near the top edge and all of it inside; move it in until nothing of it is cut. Zoom in on the picture first when the thing is faint or small, and give two things with the next press. film: the left, top, right and bottom edge of the film in the preview, on your grid. seen: for each picture laid over the film its name, the same four edges of the part of it that shows, and own_width and own_height, the shape of its own whole picture (as in the media list, where nothing cuts it; 1 and 1 for a square); an empty list if there is none. Read the edges off the picture as they are, the faint background of a logo too and not only its letters: Oxidive measures with them whether a part is cut off, since the preview shows only what is inside. For a value you set (how see-through, how large), check which item is selected first: the panel shows the values of that item only, and one that shows for another item proves nothing. For each thing you added that has a place in time (a clip, a picture, a sound or a text on a timeline, an entry in a day plan), say also when it starts and ends there, and compare it with the time the request names or plainly means. If the request says nothing about its time, leave it as it is and tell the user in your answer when it starts and ends. Put right what differs, then press this again. If all is as asked, press it again now."})));
@@ -2758,7 +2769,7 @@ impl Run<'_> {
                 if mode == Mode::Act
                     && self.look_told
                     && self.worked
-                    && (a["finishes"] == json!(true) || exports(a["label"].as_str().unwrap_or("")))
+                    && (finishes || exports(a["label"].as_str().unwrap_or("")))
                     && !(self.frame_told > 0 && a["bands"].as_str().is_some_and(|b| !b.trim().is_empty()))
                     && let Some(b) = self.other_frame(a)
                 {
@@ -2767,7 +2778,7 @@ impl Run<'_> {
                     let more = if self.frame_told > 2 { ". If you cannot change the frame, do not export: call done and tell the user plainly that the film stands in a frame of another shape and was not exported" } else { "" };
                     return Ok(Next::Failed(json!({"ok": false, "error": format!("not pressed yet: {}{more}.", Self::frame_said(&b))})));
                 }
-                if mode == Mode::Act && self.look_told && self.cut_told < 3 && self.worked && (a["finishes"] == json!(true) || exports(a["label"].as_str().unwrap_or(""))) {
+                if mode == Mode::Act && self.look_told && self.cut_told < 3 && self.worked && (finishes || exports(a["label"].as_str().unwrap_or(""))) {
                     // Pressed again without the edges: asked for once more.
                     let given = a["seen"].is_array();
                     if !given && !self.edges_asked && exports(a["label"].as_str().unwrap_or("")) {
@@ -3247,6 +3258,11 @@ impl Run<'_> {
                             return Ok(Next::Failed(back));
                         }
                         if !right && !typing
+                            && let Some(back) = self.saved_twice(if name.is_empty() { &label } else { &name }, Some((x, y)))
+                        {
+                            return Ok(Next::Failed(back));
+                        }
+                        if !right && !typing
                             && let Some(back) = self.handed_twice(if name.is_empty() { &label } else { &name }, &role)
                         {
                             return Ok(Next::Failed(back));
@@ -3333,6 +3349,9 @@ impl Run<'_> {
                         let pressing = if commits || blind && !closes { self.before_commit(&shown, Some((x, y)), verified, !commits) } else { None };
                         if !right && !typing && !commits && self.hands_in(&name, &role) {
                             self.hand_in(&shown);
+                            if let Some(p) = &mut self.press {
+                                p.at = Some((x, y));
+                            }
                         } else if !right && !typing && !commits {
                             self.hand_in_the_form(&shown, &role);
                         }
@@ -7003,7 +7022,7 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
                 live.send_text(&format!("{}\nThe frontmost app is {}.{miss}", opening(&c), self.d.front_app().unwrap_or_default()))?;
             }
         }
-        let mut waiting_since = Instant::now();
+        let mut waiting_since = crate::clock::now();
         let mut said = String::new();
         let mut renew = false;
         let mut reconnects = 0;
@@ -7053,7 +7072,7 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
                                 first = Some(vec![live::Event::Closed]);
                             }
                         }
-                        waiting_since = Instant::now();
+                        waiting_since = crate::clock::now();
                         break;
                     }
                     live::Event::Said(t) => {
@@ -7100,7 +7119,7 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
                                 return Err(e);
                             }
                         }
-                        waiting_since = Instant::now();
+                        waiting_since = crate::clock::now();
                         break;
                     }
                     live::Event::TurnComplete if acted => {}
@@ -7112,7 +7131,7 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
                             live.close();
                             return Ok(r);
                         }
-                        waiting_since = Instant::now();
+                        waiting_since = crate::clock::now();
                         break;
                     }
                     live::Event::TurnComplete if self.ctl.stopped() => return Ok((Outcome::Stopped, "Stopped".into())),
@@ -7135,7 +7154,7 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
                                 let jpeg = self.look()?;
                                 live.send_frame(&jpeg)?;
                                 live.send_text("Continue the task from the screen as it is now. Call done only when it is complete.")?;
-                                waiting_since = Instant::now();
+                                waiting_since = crate::clock::now();
                                 break;
                             }
                             return Ok((Outcome::NeedsYou, "The planner stopped without finishing.".into()));
@@ -7147,7 +7166,7 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
                                 let jpeg = self.look()?;
                                 live.send_frame(&jpeg)?;
                                 live.send_text(&format!("Not finished: {}.", Self::OWED))?;
-                                waiting_since = Instant::now();
+                                waiting_since = crate::clock::now();
                                 break;
                             }
                             return Ok((Outcome::NeedsYou, self.not_written(&s)));
@@ -7171,7 +7190,7 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
                         reconnects = 0;
                         nudges = 0;
                         said.clear();
-                        let think = ms(waiting_since.elapsed());
+                        let think = ms(crate::clock::since(waiting_since));
                         self.t.looks += 1;
                         self.t.think += think;
                         let settle_before = self.t.settle;
@@ -7572,7 +7591,7 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
                             }
                         }
                         (self.turn_look_ms, self.turn_fast) = (ms(look_started.elapsed()), false);
-                        waiting_since = Instant::now();
+                        waiting_since = crate::clock::now();
                     }
                 }
             }
@@ -7831,6 +7850,7 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         unsaved: None,
         form_text: None,
         handed: None,
+        saved: None,
         taken: false,
         older_told: false,
         ahead_told: 0,
@@ -8250,6 +8270,16 @@ fn level_with(from: (f64, f64), to: (f64, f64), e: &crate::target::Element) -> b
     let (dx, dy) = ((to.0 - from.0).abs(), (to.1 - from.1).abs());
     let within = |v: f64, at: f64, long: f64| long >= 24.0 && v >= at - 12.0 && v <= at + long + 12.0;
     dx > 3.0 * dy && within(to.0, e.x, e.w) || dy > 3.0 * dx && within(to.1, e.y, e.h)
+}
+
+/// Whether a request is about something that is made and looked at: a film, a
+/// picture, slides.
+fn makes(task: &str) -> bool {
+    const THINGS: [&str; 32] = [
+        "video", "film", "movie", "clip", "picture", "image", "photo", "poster", "logo", "drawing", "draw", "paint", "painting", "sketch", "slide", "slides", "presentation", "banner", "thumbnail", "collage", "flyer", "animation", "phim", "ảnh", "hình", "tranh", "vẽ",
+        "chiếu", "capcut", "imovie", "canva", "figma",
+    ];
+    task.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| THINGS.contains(&w) || w.strip_suffix('s').is_some_and(|w| THINGS.contains(&w)))
 }
 
 fn exports(label: &str) -> bool {

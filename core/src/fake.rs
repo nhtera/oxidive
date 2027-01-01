@@ -434,7 +434,7 @@ impl FakeDesktop {
             tints: Vec::new(),
             close_button: None,
             acts: 0,
-            born: std::time::Instant::now(),
+            born: crate::clock::now(),
             size: (1000, 600),
             elements: vec![
                 el("AXRow", "Appearance", 40.0, 100.0),
@@ -558,11 +558,11 @@ impl FakeDesktop {
 impl FakeDesktop {
     fn answer_click(&mut self) {
         while let (Some(at), Some((after, _))) = (self.clicked_at, self.stages.first())
-            && at.elapsed() >= *after
+            && crate::clock::since(at) >= *after
         {
             self.elements = self.stages.remove(0).1;
         }
-        let due = matches!((&self.answer, self.clicked_at), (Some((after, _)), Some(at)) if at.elapsed() >= *after);
+        let due = matches!((&self.answer, self.clicked_at), (Some((after, _)), Some(at)) if crate::clock::since(at) >= *after);
         if due && let Some((_, els)) = self.answer.take() {
             self.version = self.version.wrapping_add(60);
             if let Some(e) = els {
@@ -642,6 +642,8 @@ impl Desktop for FakeDesktop {
 
     fn grab(&mut self) -> Result<Frame> {
         self.answer_click();
+        #[cfg(test)]
+        crate::clock::pass(std::time::Duration::from_millis(10));
         self.grabs += 1;
         if self.comes_at_grab.as_ref().is_some_and(|c| c.0 == self.grabs)
             && let Some((_, app, w, t)) = self.comes_at_grab.take()
@@ -666,20 +668,20 @@ impl Desktop for FakeDesktop {
         let at = self.page.as_ref().and_then(|p| p.lock().ok().map(|p| (p.pos as i64 % 251) as u8)).unwrap_or(0);
         let mut f = Frame { w, h, data: vec![self.version.wrapping_add(at).wrapping_add(if self.takes_turns && self.grabs % 2 == 1 { 60 } else { 0 }); w * h * 4], bgra: false };
         for (r, every) in &self.dabs {
-            let n = every.map_or(self.acts, |ms| (self.born.elapsed().as_millis() as u64 / ms) as usize);
+            let n = every.map_or(self.acts, |ms| (crate::clock::since(self.born).as_millis() as u64 / ms) as usize);
             let [x, y, dw, dh] = r.map(|v| v as usize * self.pixels);
             for row in y..(y + dh).min(h) {
                 f.data[(row * w + x) * 4..(row * w + (x + dw).min(w)) * 4].fill((40 + n % 5 * 40) as u8);
             }
         }
         if let Some(([x, y, dw, dh], speed)) = self.walker {
-            let x = ((x + speed * self.born.elapsed().as_secs_f64()) * self.pixels as f64) as usize;
+            let x = ((x + speed * crate::clock::since(self.born).as_secs_f64()) * self.pixels as f64) as usize;
             for row in (y as usize * self.pixels..(y + dh) as usize * self.pixels).take_while(|r| *r < h) {
                 f.data[(row * w + x.min(w)) * 4..(row * w + (x + dw as usize * self.pixels).min(w)) * 4].fill(250);
             }
         }
         if let Some(draw) = self.scene {
-            draw(self.born.elapsed().as_secs_f64(), &mut f);
+            draw(crate::clock::since(self.born).as_secs_f64(), &mut f);
         }
         for (r, colour, after) in &self.tints {
             if *after && self.clicked_at.is_none() {
@@ -915,7 +917,7 @@ impl Desktop for FakeDesktop {
     fn click(&mut self, x: i32, y: i32) -> Result<()> {
         self.gate_press(x as f64, y as f64)?;
         self.clicks.push((x, y));
-        self.clicked_at.get_or_insert_with(std::time::Instant::now);
+        self.clicked_at.get_or_insert_with(crate::clock::now);
         self.cursor = Some((x, y));
         self.deck_click(x as f64, y as f64);
         if let Some(f) = &mut self.form {
@@ -1101,7 +1103,7 @@ impl Desktop for FakeDesktop {
         }
         self.ax_presses.push((x as i32, y as i32));
         if self.ax_idle {
-            self.clicked_at.get_or_insert_with(std::time::Instant::now);
+            self.clicked_at.get_or_insert_with(crate::clock::now);
             return Ok(true);
         }
         self.deck_click(x, y);

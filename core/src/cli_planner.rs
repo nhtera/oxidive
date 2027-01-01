@@ -147,8 +147,12 @@ fn mostly_one_piece(t: &str) -> bool {
 /// of them are kept: of a click that comes twice only the first is carried
 /// out anyway, before the next look. The same key or word may be meant many
 /// times (six presses of an arrow). Or it ends a call well and then goes on
-/// closing it, without end.
+/// closing it, without end. Or it writes the results of its calls itself, over
+/// and over: nothing from the first of those on is its to say.
 fn runs_away(t: &str) -> Option<usize> {
+    if let Some(i) = own_results(t) {
+        return Some(i);
+    }
     const TIMES: usize = 5;
     const KEYS: usize = 60;
     const CLOSED: usize = 3;
@@ -173,6 +177,24 @@ fn runs_away(t: &str) -> Option<usize> {
         return None;
     }
     Some(ends[first + 1])
+}
+
+/// The end of the calls, as JSON, after which a reply goes on with results
+/// that it made up, or with long words that carry nothing out.
+fn own_results(t: &str) -> Option<usize> {
+    const WORDS: usize = 240;
+    let a = t.find('{').filter(|a| matches!(t[..*a].trim(), "" | "```json" | "```"))?;
+    let mut objects = serde_json::Deserializer::from_str(&t[a..]).into_iter::<Value>();
+    let (mut end, mut acts) = (a, false);
+    while let Some(Ok(v)) = objects.next() {
+        acts |= v["calls"].as_array().is_some_and(|c| !c.is_empty());
+        end = a + objects.byte_offset();
+    }
+    let after = t[end..].trim_start().trim_start_matches("```").trim_start();
+    let results = ["<tool_result", "<execution_result", "<function_result"].iter().any(|r| after.starts_with(r));
+    // More calls may be on their way, as another object or as markup.
+    let words = after.len() > WORDS && !after.starts_with('{') && !after.contains("<invoke") && !after.contains("<function_calls");
+    (acts && (results || words)).then_some(end)
 }
 
 /// Words that are a broken action: call markup, or the JSON of a call. Taken
@@ -1189,6 +1211,30 @@ mod tests {
         c.send_turn("hi").unwrap();
         let got = c.next_events(Duration::from_secs(45), &|| false).map(|e| format!("{e:?}")).map_err(|e| format!("{e:#}"));
         assert!(got.as_ref().is_ok_and(|g| g.contains("hello")), "{got:?}");
+    }
+
+    #[test]
+    fn a_reply_that_makes_up_its_own_results_ends_before_them() {
+        let call = |x: &str| format!(r#"{{"say":"","calls":[{{"name":"click","args":{{"label":"{x}"}}}}]}}"#);
+        for made in ["<tool_result>\nfield_now_reads: Green", "<execution_result>\nTool results:\n- click: ok", "<function_results>"] {
+            // What it plans after results that never were does not count.
+            let t = format!("{}\n{}\n\n\n{made}\n\n{}", call("Lưu"), call("Send"), call("Pay"));
+            let cut = runs_away(&t).unwrap_or_else(|| panic!("{made}"));
+            let (calls, _) = parse_answer(&t[..cut], 1);
+            assert_eq!(calls.iter().map(|c| c.args["label"].as_str().unwrap()).collect::<Vec<_>>(), ["Lưu", "Send"]);
+        }
+        // Whatever they look like, and in a fence too: long words after the
+        // calls carry nothing out.
+        let t = format!("```json\n{}\n```\n\n{}", call("Lưu"), "Result: saved. The page shows it.\n".repeat(12));
+        assert_eq!(parse_answer(&t[..runs_away(&t).expect("words without end")], 1).0.len(), 1);
+        for t in [format!("{}\nI saved it.", call("a")), format!("{}\n<function_calls>\n<invoke name=\"type_text\"><parameter name=\"text\">{}", call("a"), "word ".repeat(100))] {
+            assert_eq!(runs_away(&t), None, "{t}");
+        }
+        // Words of a page inside a call, a call still being written, and
+        // another way to write the next call are none.
+        for t in [call("<tool_result>"), format!("{}\n<tool_res", call("a")), format!("{}\n{{\"say\":\"<tool_result>", call("a")), format!("{}\n<invoke name=\"click\">", call("a")), "<tool_result>\nx".into()] {
+            assert_eq!(runs_away(&t), None, "{t}");
+        }
     }
 
     #[test]

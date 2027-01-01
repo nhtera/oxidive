@@ -43,6 +43,15 @@ pub(super) fn same(a: &Element, b: &Element) -> bool {
     a.role == b.role && a.name == b.name && (a.x - b.x).abs() < 4.0 && (a.y - b.y).abs() < 4.0
 }
 
+/// Whether the field with the keyboard is the one that was clicked, though it
+/// reads otherwise now: in its place and without a name, or under its name,
+/// which no other field has, where a page drew it anew or moved it.
+fn same_field(now: &Element, clicked: &Element, shown: &[Element]) -> bool {
+    let named = |e: &Element| !e.name.trim().is_empty() && e.name == clicked.name;
+    let in_place = (now.x - clicked.x).abs() < 4.0 && (now.y - clicked.y).abs() < 4.0;
+    editable(now) && editable(clicked) && if in_place { named(now) || now.name.trim().is_empty() } else { named(now) && shown.iter().filter(|e| editable(e) && named(e)).count() == 1 }
+}
+
 fn plain(t: &str) -> String {
     t.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
 }
@@ -169,7 +178,8 @@ impl Run<'_> {
                     }
                     std::thread::sleep(Duration::from_millis(50));
                 }
-                if stayed(&now) && !inside(&now) {
+                let shown = self.d.window_elements();
+                if stayed(&now) && !inside(&now) && !now.as_ref().is_some_and(|n| same_field(n, &target, &shown)) {
                     // A done that follows is not taken without this text.
                     self.typed_missing = Some(v.trim().to_string()).filter(|t| !t.is_empty());
                     return nothing(format!("the keyboard stayed in “{}” and did not go to “{name}”. Click “{name}” itself and look before typing", now.map(|n| n.name).unwrap_or_default()));
@@ -585,6 +595,9 @@ impl Run<'_> {
         }
         let p = self.picked.take()?;
         let old = shown.iter().any(|e| e.role == p.of.role && same_words(&e.name, &p.of.name) && crate::target::gap(e, p.of.center()) <= 0.0);
+        // A field keeps its own name whatever is chosen: what it holds tells.
+        let (x, y) = p.of.center();
+        let old = old && (!crate::target::editable(&p.of) || self.d.text_at(x, y).is_some_and(|t| same_words(&t, &p.of.name)));
         old.then(|| Next::Failed(json!({"ok": false, "error": format!("not done yet: “{}” was clicked in a list, but the button that opened it still reads “{}”, so the choice was not taken. Open the list again, scroll until the item shows, choose it and check that the button reads it. If it is as it should be, do this again", safety::short(&p.item.name), safety::short(&p.of.name))})))
     }
 
@@ -604,13 +617,33 @@ fn same_words(a: &str, b: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn a_number_that_reads_back_equal_is_right() {
         for (now, put) in [("20.00", "20"), ("20,0", "20"), ("0.50", "0,5"), ("-3.10", "−3.1"), ("1,000", "1000"), ("1.000", "1000"), ("090 123 4567", "0901234567"), ("Ann ", "ann")] {
-            assert!(super::holds(now, put), "{now} {put}");
+            assert!(holds(now, put), "{now} {put}");
         }
         for (now, put) in [("2.0", "20"), ("20.01", "20"), ("200", "20"), ("-20", "20"), ("1.000", "1"), ("901234567", "0901234567"), ("", "20"), ("Bob", "Ann")] {
-            assert!(!super::holds(now, put), "{now} {put}");
+            assert!(!holds(now, put), "{now} {put}");
+        }
+    }
+
+    #[test]
+    fn a_field_drawn_anew_is_the_one_that_was_clicked() {
+        let f = |role: &str, name: &str, y: f64| Element { role: role.into(), name: name.into(), x: 40.0, y, w: 300.0, h: 30.0, ..Default::default() };
+        let clicked = f("AXSearchField", "Find a book", 100.0);
+        let twice = [f("AXTextField", "Find a book", 130.0), f("AXTextField", "Find a book", 300.0)];
+        for (now, shown, same) in [
+            (f("AXTextField", "Find a book", 100.0), &[][..], true),
+            (f("AXTextField", "", 100.0), &[][..], true),
+            (f("AXTextField", "Find a book", 130.0), &twice[..1], true),
+            (f("AXTextField", "Find a book", 130.0), &twice[..], false),
+            (f("AXTextField", "", 130.0), &twice[..1], false),
+            (f("AXTextField", "Full name", 100.0), &[][..], false),
+            (f("AXButton", "Find a book", 100.0), &[][..], false),
+        ] {
+            assert_eq!(same_field(&now, &clicked, shown), same, "{} {} {}", now.role, now.name, now.y);
         }
     }
 }

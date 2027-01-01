@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 
+use crate::clock;
 use crate::desktop::Desktop;
 use crate::vision::{self, Diff, Frame};
 
@@ -96,9 +97,9 @@ pub fn wait_settled_masked(d: &mut dyn Desktop, before: &Frame, t0: Instant, at:
     let mut prev = d.grab()?;
     let mut last_but_one: Option<Frame> = None;
     let first = vision::tile_diff_masked(before, &prev, ignore);
-    let mut reaction = first.bbox.map(|_| t0.elapsed());
+    let mut reaction = first.bbox.map(|_| clock::since(t0));
     let mut answered = first.bbox.is_some_and(|b| !is_near(b, at, p.near));
-    let mut last_change = Instant::now();
+    let mut last_change = clock::now();
     let mut answered_at: Option<Instant> = None;
     let (tx, mut moved) = (before.w.div_ceil(vision::TILE), Vec::new());
     let mut note = |tiles: Vec<bool>| {
@@ -116,7 +117,7 @@ pub fn wait_settled_masked(d: &mut dyn Desktop, before: &Frame, t0: Instant, at:
         let by_turns = step.bbox.is_some() && last_but_one.as_ref().is_some_and(|p| vision::tile_diff_masked(p, &cur, ignore).bbox.is_none());
         if let Some(b) = step.bbox.filter(|_| !by_turns) {
             note(vision::changed_tiles_masked(&prev, &cur, ignore));
-            reaction.get_or_insert_with(|| t0.elapsed());
+            reaction.get_or_insert_with(|| clock::since(t0));
             answered |= !is_near(b, at, p.near);
             // Once the screen has answered, a change of a tile or two is a
             // blinking caret, a spinner or the clock: it does not keep the
@@ -124,31 +125,31 @@ pub fn wait_settled_masked(d: &mut dyn Desktop, before: &Frame, t0: Instant, at:
             // Small flicker is noise once the screen has answered, or once
             // patience ran out (a scroll bar fading, a caret, a hover glow
             // near the pointer kept a no-op scroll waiting the full 4 s).
-            let noise_ok = answered || t0.elapsed() >= p.patience;
+            let noise_ok = answered || clock::since(t0) >= p.patience;
             if !(noise_ok && step.changed_tiles <= NOISE_TILES) {
-                last_change = Instant::now();
+                last_change = clock::now();
             }
         }
         last_but_one = Some(std::mem::replace(&mut prev, cur));
-        let still = last_change.elapsed() >= p.quiet;
+        let still = clock::since(last_change) >= p.quiet;
         // A playing video or an animation never goes quiet: once the screen
         // has answered and patience is spent, take it as it is.
         if answered && answered_at.is_none() {
-            answered_at = Some(Instant::now());
+            answered_at = Some(clock::now());
         }
-        let first = p.first_change && answered_at.is_some_and(|t| t.elapsed() >= p.quiet);
-        let settled = first || (still && (answered || (reaction.is_some() && t0.elapsed() >= p.patience))) || (answered && t0.elapsed() >= p.patience);
-        let silent = reaction.is_none() && t0.elapsed() >= p.react;
-        if settled || silent || t0.elapsed() >= p.timeout || cancel() {
+        let first = p.first_change && answered_at.is_some_and(|t| clock::since(t) >= p.quiet);
+        let settled = first || (still && (answered || (reaction.is_some() && clock::since(t0) >= p.patience))) || (answered && clock::since(t0) >= p.patience);
+        let silent = reaction.is_none() && clock::since(t0) >= p.react;
+        if settled || silent || clock::since(t0) >= p.timeout || cancel() {
             let diff = vision::tile_diff_masked(before, &prev, ignore);
             let far = |i: usize| {
                 let mid = |n: usize| (n * vision::TILE + vision::TILE / 2) as i32;
                 (mid(i % tx) - at.0).abs() > PRESSED || (mid(i / tx) - at.1).abs() > PRESSED
             };
             let n = moved.iter().enumerate().filter(|(i, m)| **m && far(*i)).count();
-            return Ok(Settled { reaction, total: t0.elapsed(), diff, after: prev, moved: n as f64 / moved.len().max(1) as f64 });
+            return Ok(Settled { reaction, total: clock::since(t0), diff, after: prev, moved: n as f64 / moved.len().max(1) as f64 });
         }
-        std::thread::sleep(Duration::from_millis(8));
+        clock::rest(Duration::from_millis(8));
     }
 }
 

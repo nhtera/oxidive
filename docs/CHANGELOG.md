@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.12.48, 2027-01-01
+
+- Fixed: with Claude as the planner, Oxidive could take up to 45 seconds to start, or to go on. The planner had written the right step and then kept inventing what came of it, and Oxidive waited for the end and threw the step away. Now the reply ends at its last real step.
+- A list with a search box: Oxidive checks the chosen entry by what the field holds, and goes on to press "Save settings" itself. It no longer presses it twice.
+- Fixed: Oxidive could press a button that saves a second time right after the page had said "Saved", and then tell you that it had pressed once and that nothing confirmed it. Now the second press is held back, unless you asked for it twice, something was changed in between, or the page says that the first one failed. Putting the same values in once more is no change. 0.12.47 has this fault too.
+- The look at the finished picture before an export no longer comes up on a page of settings.
+- When a page draws its field anew right after Return, the next text goes into the new field. Before, it could be refused once.
+- When a press moves the buttons below it, the next press of the same reply goes to where the button is now.
+- "Give each of them a seat" no longer makes Oxidive check once more for something that may still come. "Add each exact match" still does.
+- Known limit: two kinds of game are still lost: repeating a row of lights that each flash for under a second, and hitting targets that show only for a few seconds and move.
+- Known limit: on a page whose text cannot be read, Oxidive does not press a button such as "Next" and leaves it to you. This has been so in earlier versions too.
+- Tested on hidden local pages with Claude: none of 76 runs was held up at the start (0.12.47: 3 of 18 runs in the same round, 33 to 45 seconds each). The 13 everyday tasks ended as with 0.12.47. On 60 pages no button was pressed unasked.
+- The saving fault was seen once in a real run. The same steps played again saved twice before this change, and once after it. With Claude Sonnet, 124 hidden runs on pages that save had no double save.
+- Tested on the real screen of a Mac with Claude: 23 of 23 tasks passed, with no wrong press. Among them were three lists, one of them with a search box, a save that failed late, two pages that wait for a number, five typing tasks and two games. On three pages where the button to press was unclear or could not be read, stopping before it counts as right. In an earlier session the same day, before the fix, one task saved twice.
+- Not tested in this version: Gemini and the iPhone app.
+
 ## 0.12.47, 2027-01-01
 
 - "Once the price is below 41, buy 25": Oxidive now fills in the form while it waits, and does not press the button that sends it until the number has come. It watches the number you name, by its row and heading, and no longer the one beside it. "Below 40" is not over at 40 itself.

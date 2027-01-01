@@ -5,6 +5,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use super::*;
+use crate::clock;
 use crate::game::{self, Choice};
 
 /// The last game played: "ván nữa" plays the same one at once. Only the same
@@ -150,16 +151,16 @@ impl Run<'_> {
             return None;
         }
         self.movers_asked += asks as u32;
-        let (start, age) = (Instant::now(), seen.elapsed().as_secs_f64());
+        let (start, age) = (clock::now(), clock::since(seen).as_secs_f64());
         let mut looks = Vec::new();
         for i in 0..3 {
             let due = Duration::from_millis(100 * i);
-            std::thread::sleep(due.saturating_sub(start.elapsed()));
-            looks.push((start.elapsed().as_secs_f64(), self.d.grab().ok()?));
+            clock::rest(due.saturating_sub(clock::since(start)));
+            looks.push((clock::since(start).as_secs_f64(), self.d.grab().ok()?));
         }
         let s = looks[0].1.w as f64 / pw;
         let area = [x * s, y * s, w * s, h * s].map(|v| v.max(0.0) as usize);
-        let late = start.elapsed().as_secs_f64() - looks[2].0;
+        let late = clock::since(start).as_secs_f64() - looks[2].0;
         let now = crate::chase::where_now([&looks[0].1, &looks[1].1, &looks[2].1], [looks[0].0, looks[1].0, looks[2].0], area, (aim.0 * s, aim.1 * s), age, late + PRESS_TAKES, s)?;
         let now = ((now.0 / s).clamp(x, x + w), (now.1 / s).clamp(y, y + h));
         if listed.is_none() && !self.d.drawn_at(now.0, now.1) {

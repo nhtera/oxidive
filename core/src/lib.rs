@@ -10,6 +10,7 @@ pub mod chrome_hold;
 pub mod boards;
 pub mod browser_lane;
 pub mod cli_planner;
+pub mod clock;
 pub mod control_log;
 pub mod decision;
 pub mod desktop;
