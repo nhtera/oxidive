@@ -8,8 +8,8 @@ import type { IconName } from "@/components/site/icons";
 
 export const landing = {
   hero: {
-    announceTag: "0.12.48",
-    announce: "Starts faster with Claude, and holds back a second press after the page says Saved",
+    announceTag: "0.12.49",
+    announce: "Picks from drop-down lists in one step, and hands in a refused code only once",
     announceHref: "/docs/changelog",
     title: "Talk to your Mac.",
     titleAccent: "It does the work.",
