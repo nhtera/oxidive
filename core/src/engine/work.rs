@@ -295,7 +295,7 @@ pub(super) fn same_number(a: &str, b: &str) -> bool {
 pub(super) fn passed(want: &str, before: &[Element], now: &[Element]) -> Option<(String, String)> {
     let [aim] = limits_in(want)[..] else { return None };
     let beyond = is_strict(want);
-    if want.contains(':') {
+    if has_a_time(want) {
         return None;
     }
     let text = |e: &Element| if e.name.trim().is_empty() { e.value.trim().to_string() } else { e.name.trim().to_string() };
@@ -316,15 +316,22 @@ pub(super) fn passed(want: &str, before: &[Element], now: &[Element]) -> Option<
     })
 }
 
+/// Whether a text has a time of day or a clock in it: "18:30", not "Note: 18".
+fn has_a_time(t: &str) -> bool {
+    t.as_bytes().windows(3).any(|w| w[1] == b':' && w[0].is_ascii_digit() && w[2].is_ascii_digit())
+}
+
+/// What is said of a number that gets past a limit.
+const LIMIT_WORDS: [&str; 35] = [
+    "below", "under", "above", "over", "reach", "reaches", "reached", "least", "most", "exceed", "exceeds", "drop", "drops", "fall", "falls", "rise", "rises", "hit", "hits", "less", "fewer", "more", "lower", "higher", "past", "climb", "climbs",
+    "dưới", "trên", "đạt", "vượt", "giảm", "tăng", "quá", "chạm",
+];
+
 /// Whether a wait is for a number to get past a limit: "OAKM below 41.00".
 /// Small moves of it are not what it waits for.
 pub(super) fn awaits_a_limit(why: &str) -> bool {
-    const WORDS: [&str; 35] = [
-        "below", "under", "above", "over", "reach", "reaches", "reached", "least", "most", "exceed", "exceeds", "drop", "drops", "fall", "falls", "rise", "rises", "hit", "hits", "less", "fewer", "more", "lower", "higher", "past", "climb", "climbs",
-        "dưới", "trên", "đạt", "vượt", "giảm", "tăng", "quá", "chạm",
-    ];
     let low = why.to_lowercase();
-    !why.contains(':') && limits_in(why).len() == 1 && (low.contains(['<', '>', '≤', '≥']) || low.split(|c: char| !c.is_alphanumeric()).any(|w| WORDS.contains(&w)))
+    !has_a_time(why) && limits_in(why).len() == 1 && (low.contains(['<', '>', '≤', '≥']) || low.split(|c: char| !c.is_alphanumeric()).any(|w| LIMIT_WORDS.contains(&w)))
 }
 
 /// The one limit a request waits for: "Once OAKM is trading below 41.00, buy
@@ -332,7 +339,7 @@ pub(super) fn awaits_a_limit(why: &str) -> bool {
 pub(super) fn limit_of_request(task: &str, els: &[Element]) -> Option<String> {
     const WHEN: [&str; 9] = ["once", "when", "until", "soon", "whenever", "wait", "khi", "chờ", "đợi"];
     let waits = |c: &str| c.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| WHEN.contains(&w));
-    let mut limits = task.split(", ").flat_map(|c| c.split(". ")).flat_map(|c| c.split(['\n', ';'])).map(str::trim).filter(|c| waits(c) && awaits_a_limit(&without_names(c, els)));
+    let mut limits = task.split(", ").flat_map(|c| c.split(". ")).flat_map(|c| c.split(['\n', ';'])).flat_map(|c| c.split(": ")).map(str::trim).filter(|c| waits(c) && awaits_a_limit(&without_names(c, els)));
     match (limits.next(), limits.next()) {
         (Some(one), None) => Some(one.to_string()),
         _ => None,
@@ -345,7 +352,7 @@ pub(super) fn without_names(why: &str, els: &[Element]) -> String {
     let mut left = why.to_string();
     let mut names: Vec<&str> = els.iter().map(|e| if e.name.trim().is_empty() { e.value.trim() } else { e.name.trim() }).filter(|t| t.contains(char::is_alphabetic) && t.contains(|c: char| c.is_ascii_digit())).collect();
     names.sort_unstable_by_key(|t| std::cmp::Reverse(t.len()));
-    for name in names {
+    for name in &names {
         while let Some(at) = left.to_ascii_lowercase().find(&name.to_ascii_lowercase()) {
             let end = at + name.len();
             if left[..at].ends_with(char::is_alphanumeric) || left[end..].starts_with(char::is_alphanumeric) {
@@ -354,7 +361,18 @@ pub(super) fn without_names(why: &str, els: &[Element]) -> String {
             left.replace_range(at..end, " ");
         }
     }
-    left
+    // The same name in the user's own language: "lò 2" for "Oven 2". Only its
+    // number tells, where another one is left to wait for.
+    const NO_NAME: [&str; 20] = ["at", "is", "to", "than", "of", "by", "about", "only", "now", "from", "còn", "là", "ở", "tới", "đến", "xuống", "lên", "bằng", "khoảng", "mức"];
+    let number = |w: &str| w.trim_matches(|c: char| !c.is_alphanumeric()).to_string();
+    let own: Vec<String> = names.iter().filter_map(|n| n.rsplit_once(' ')).map(|(_, n)| n.to_string()).filter(|n| n.chars().all(|c| c.is_ascii_digit())).collect();
+    let words: Vec<String> = left.split_whitespace().map(String::from).collect();
+    let named = |i: usize| {
+        let before = words[i - 1].to_lowercase();
+        own.contains(&number(&words[i])) && before.chars().all(char::is_alphabetic) && !LIMIT_WORDS.contains(&before.as_str()) && !NO_NAME.contains(&before.as_str())
+    };
+    let kept: Vec<&str> = words.iter().enumerate().filter(|(i, _)| *i == 0 || !named(*i)).map(|(_, w)| w.as_str()).collect();
+    if kept.len() < words.len() && !limits_in(&kept.join(" ")).is_empty() { kept.join(" ") } else { left }
 }
 
 /// The numbers a wait speaks of, by the words of its reason: "NORD bid above
@@ -408,6 +426,24 @@ fn without_digits(t: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_colon_before_the_words_is_no_time_of_day() {
+        for task in ["In the window in front: Once tank 2 is at 180 degrees or more, open the valve.", "Chrome: khi bồn đạt 180 độ thì mở van", "Do this: when it is above 180, open the valve"] {
+            let tank = [Element { role: "AXStaticText".into(), name: "tank 2".into(), ..Default::default() }];
+            let l = limit_of_request(task, &tank);
+            assert!(l.as_deref().is_some_and(|l| limits_in(&without_names(l, &tank)) == [180.0]), "{task}: {l:?}");
+        }
+        assert!(awaits_a_limit("waiting: above 12"));
+        // The page says it in another language than the user.
+        let tank = [Element { role: "AXStaticText".into(), name: "Tank 2".into(), ..Default::default() }];
+        for (why, n) in [("chờ bồn 2 đạt 180°", 180.0), ("khi nào bồn 2 (Tank 2) đạt 180 độ trở lên", 180.0), ("until it is above 2", 2.0), ("chờ nó xuống dưới 2", 2.0)] {
+            assert!(awaits_a_limit(&without_names(why, &tank)) && limits_in(&without_names(why, &tank)) == [n], "{why}: {}", without_names(why, &tank));
+        }
+        for clock in ["when it reaches 18:30, open the valve", "once it is past 9:05"] {
+            assert_eq!(limit_of_request(clock, &[]), None, "{clock}");
+        }
+    }
 
     #[test]
     fn the_number_a_wait_names_is_found_by_its_row_and_heading() {

@@ -48,6 +48,14 @@ pub(super) struct Press {
     held: bool,
     /// Values that stood there already were put in once more since.
     refilled: bool,
+    /// Pressed by Return, which may have taken an entry of a list instead:
+    /// only what the page says counts.
+    by_key: bool,
+}
+
+/// Nothing but Return, once or more.
+fn returns_only(call: &FnCall) -> bool {
+    call.name == "key" && call.args["combo"].as_str().is_some_and(|c| c.split(',').all(|k| matches!(k.trim().to_lowercase().as_str(), "return" | "enter")))
 }
 
 impl Press {
@@ -57,7 +65,7 @@ impl Press {
         let stood = |v: &Value| v.as_str().is_some_and(|v| !v.trim().is_empty() && self.all.iter().any(|t| t.rsplit('\u{1f}').next() == Some(v) || t.split('\u{1f}').nth(1) == Some(v)));
         match call.name.as_str() {
             "click" => call.args["for_typing"] == true,
-            "type_text" => call.args["replace"] == true && stood(&call.args["text"]),
+            "type_text" => call.args["replace"] == true && call.args["text"].as_str().is_some_and(|t| stood(&json!(t.trim_end_matches('\n')))),
             "fill_form" => call.args["fields"].as_array().is_some_and(|f| !f.is_empty() && f.iter().all(|f| {
                 // The field of that name held it, where it can be told.
                 let label = f["label"].as_str().unwrap_or_default();
@@ -225,10 +233,10 @@ impl Run<'_> {
         // still counts while it stands there.
         self.changed_since_saved();
         let old = self.saved.take().filter(|p| again::same_name(&p.what, what));
-        let times = 1 + old.as_ref().map_or(0, |p| p.times);
+        let times = 1 + old.as_ref().filter(|p| !p.by_key).map_or(0, |p| p.times);
         let said = old.filter(|p| !matches!(p.told, Some(Answer::Refused(_)))).map_or_else(Vec::new, |p| plainly(&all).into_iter().filter(|t| !plainly(&p.all).contains(t)).chain(p.said).collect());
         // A page that could not be read has nothing to be told from.
-        self.press = self.d.grab().ok().filter(|_| !els.is_empty()).map(|frame| Press { what: what.into(), app, lines: lines_of(&els), frame, told: None, all, title: self.d.window_title().unwrap_or_default(), when: Instant::now(), form: self.form_text.take(), by_form: false, scrolled: false, seen: None, sent_back: false, times, said, at: None, held: false, refilled: false });
+        self.press = self.d.grab().ok().filter(|_| !els.is_empty()).map(|frame| Press { what: what.into(), app, lines: lines_of(&els), frame, told: None, all, title: self.d.window_title().unwrap_or_default(), when: Instant::now(), form: self.form_text.take(), by_form: false, scrolled: false, seen: None, sent_back: false, times, said, at: None, held: false, refilled: false, by_key: false });
         self.handed = None;
     }
 
@@ -339,6 +347,9 @@ impl Run<'_> {
             again::said(t) == Some(again::Said::Failed) || again::try_again(t) || again::says_not(t) && !t.contains('?') && t.split_whitespace().count() > 2
         };
         let no: Vec<_> = fresh.iter().filter(|l| l.1.is_none() && says_no(&l.0.1)).collect();
+        // "Cancel" in red on a button that came with the order is no answer.
+        let button = |t: &str| els.iter().any(|e| matches!(e.role.as_str(), "AXButton" | "AXLink") && again::same_name(&e.name, t));
+        let of = |t: Tint| of(t).into_iter().filter(|l| t != Tint::Red || !button(&l.0.1)).collect::<Vec<_>>();
         let (red, green) = (of(Tint::Red), of(Tint::Green));
         let told = fresh.iter().filter(|l| l.1 != Some(Tint::Red) && !long(&l.0.1) && (again::told_done(&p.what, task, std::iter::once(l.0.1.as_str())) || keeps(&p.what) && again::kept(&p.what, task, &l.0.1))).collect::<Vec<_>>();
         let good = if told.is_empty() { green } else { told };
@@ -415,6 +426,7 @@ impl Run<'_> {
             Some(Answer::Taken(words)) => {
                 self.refusal = None;
                 self.taken = true;
+                self.t.yes.extend(words.split(" | ").map(str::to_string));
                 format!("accepted: the page shows “{words}”")
             }
             Some(Answer::Unclear(words)) => {
@@ -430,7 +442,7 @@ impl Run<'_> {
     pub(super) fn press_over(&mut self, call: &FnCall) {
         let tool = call.name.as_str();
         let label = call.args["label"].as_str().unwrap_or_default();
-        if self.press.as_ref().or(self.saved.as_ref()).is_some_and(|p| keeps(&p.what) && (p.puts_in_the_same(call) || p.refilled && tool == "click" && again::same_name(&p.what, label))) {
+        if self.press.as_ref().or(self.saved.as_ref()).is_some_and(|p| keeps(&p.what) && (p.puts_in_the_same(call) || p.refilled && (tool == "click" && again::same_name(&p.what, label) || returns_only(call)))) {
             self.saved = self.press.take().or(self.saved.take());
             if let Some(p) = &mut self.saved {
                 p.refilled = true;
@@ -439,8 +451,8 @@ impl Run<'_> {
         }
         // A click may be the same button again: `saves_twice` and
         // `saved_twice` decide.
-        let clicks = matches!(tool, "click" | "web_click");
-        let again = tool == "click" && self.unsaved.is_some();
+        let clicks = matches!(tool, "click" | "web_click") || returns_only(call);
+        let again = (tool == "click" || returns_only(call)) && self.unsaved.is_some();
         if clicks && !again {
             self.saved = self.press.take_if(|p| keeps(&p.what));
         } else if !clicks && !matches!(tool, "wait" | "watch_lights" | "read_text" | "zoom" | "scroll" | "done" | "ask_user") {
@@ -449,7 +461,7 @@ impl Run<'_> {
         if tool == "click" && !again && self.press.as_ref().is_some_and(|p| p.form.is_some()) {
             self.handed = self.press.take();
         }
-        if !again && !matches!(tool, "wait" | "read_text" | "zoom" | "scroll" | "done" | "ask_user") {
+        if !again && !matches!(tool, "wait" | "watch_lights" | "read_text" | "zoom" | "scroll" | "done" | "ask_user") {
             self.press = None;
         }
     }
@@ -525,7 +537,7 @@ impl Run<'_> {
             self.changed_since_saved();
             self.press = self.saved.take_if(|p| p.refilled);
         }
-        let mut p = self.press.take_if(|p| keeps(&p.what))?;
+        let mut p = self.press.take_if(|p| keeps(&p.what) && !p.by_key)?;
         let (what, t) = (p.what.clone(), Instant::now());
         let mut moved = self.moved_since(&p);
         // It was pressed again, and its answer to the first press stands there.
@@ -596,6 +608,7 @@ impl Run<'_> {
         let why = match answer {
             None | Some(Some(Answer::Refused(_))) => None,
             Some(Some(Answer::Taken(w))) => Some(format!("“{what}” went through already: the page shows “{w}”, and nothing was changed since. Pressing now would do it twice. Call done and say what the page shows")),
+            _ if p.by_key => None,
             Some(Some(Answer::Unclear(w))) if !p.held => Some(format!("not pressed again: “{what}” was pressed already, nothing was changed since, and the page shows “{w}”. If that says it went through, it is done. Press it again only if the page says that it did not go through or asks for it")),
             Some(None) if p.when.elapsed() < SAVING => Some(format!("not pressed again: “{what}” was pressed already, nothing was changed since, and the page has shown nothing new yet. Wait and look first")),
             _ => None,
@@ -603,6 +616,26 @@ impl Run<'_> {
         p.held |= why.is_some();
         self.saved = Some(p);
         why.map(|w| json!({"ok": false, "error": w}))
+    }
+
+    /// Return in a field stands for the button that saves its form: held back
+    /// as a second press of that button is, and remembered as one.
+    pub(super) fn saves_by_return(&mut self, button: Option<&Element>, press: bool) -> Option<Value> {
+        let b = button.cloned().into_iter().chain(self.d.return_buttons()).find(|b| b.role == "AXButton" && keeps(&b.name))?;
+        if let Some(back) = self.saves_twice(&b.name).or_else(|| self.saved_twice(&b.name, Some(b.center()))) {
+            return Some(back);
+        }
+        if press {
+            // The text stays what was typed: a button named otherwise may
+            // still hand it in.
+            let text = self.form_text.clone();
+            self.hand_in(&b.name);
+            self.form_text = text;
+            if let Some(p) = &mut self.press {
+                (p.at, p.form, p.by_key) = (Some(b.center()), None, true);
+            }
+        }
+        None
     }
 
     /// "Done" with a refusal as the last answer: another look, once. If the

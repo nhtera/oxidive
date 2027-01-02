@@ -73,6 +73,8 @@ pub struct FakeDesktop {
     pub alone_tall: f64,
     /// What the page shows from so long after the first click on.
     pub stages: Vec<(std::time::Duration, Vec<Element>)>,
+    /// A stage waits for a press between these two heights, if given.
+    pub stage_of: Option<(i32, i32)>,
     /// Other windows over the page (None: one that must not be read).
     pub over: Option<Vec<[f64; 4]>>,
     /// Windows of apps that must not be read, wherever they are.
@@ -274,11 +276,22 @@ pub struct Form {
     /// The page draws its list itself: the items are plain texts under it,
     /// each listed once, and a second press on the list closes it.
     pub drawn_list: bool,
+    /// Chrome's second telling of the items lies on the list itself, and the
+    /// chosen one is told there while the list is closed too.
+    pub slivers: bool,
+    /// A number above the first list that is another one at every look.
+    pub ticks: Option<u32>,
+    /// A page that draws its list puts this behind what was chosen.
+    pub arrow: String,
+    /// A field that has the keyboard and takes no text.
+    pub deaf: String,
     /// A field that offers items for what is typed holds only one of them:
     /// text alone is no choice. What was chosen in it.
     pub picked: Option<String>,
     /// The page writes this into a field by itself after the first typing.
     pub rewrites: Option<(usize, String)>,
+    /// A field that holds this many letters hands the focus to the next one.
+    pub jumps: Option<usize>,
     /// The name of the button that sends the form.
     pub button: String,
     /// The button empties the fields once it took them.
@@ -321,6 +334,12 @@ impl Form {
         if self.drawn_list {
             return Vec::new();
         }
+        if self.slivers {
+            let on = |l: &Element, name: &String| Element { role: "AXMenuItem".into(), name: name.clone(), value: String::new(), h: 5.0, ..l.clone() };
+            let open = self.open.map(|i| &self.els[i]);
+            let lists = self.els.iter().filter(|e| e.role == "AXPopUpButton" && !e.value.is_empty());
+            return lists.flat_map(|l| if open == Some(l) { self.options.iter().map(|o| on(l, o)).collect() } else { vec![on(l, &l.value)] }).collect();
+        }
         self.items().into_iter().map(|e| Element { y: e.y - 56.0, ..e }).collect()
     }
     /// The controls as a look reads them: a text field does not tell its text.
@@ -332,7 +351,7 @@ impl Form {
         let items = self.items();
         if let Some(l) = self.open.take() {
             if let Some(k) = Self::at(&items, x, y) {
-                self.els[l].value = items[k].name.clone();
+                self.els[l].value = format!("{}{}", items[k].name, self.arrow);
                 self.picked = Some(items[k].name.clone());
             }
             return;
@@ -377,11 +396,17 @@ impl Form {
             return;
         }
         let Some(e) = self.focus.map(|i| &mut self.els[i]).filter(|e| crate::target::editable(e)) else { return };
+        if e.name == self.deaf {
+            return;
+        }
         if std::mem::take(&mut self.selected) {
             e.value.clear();
         }
         e.value.push_str(text);
         self.history.push((e.name.clone(), e.value.clone()));
+        if self.jumps.is_some_and(|n| e.value.chars().count() >= n) {
+            self.focus = self.focus.map(|i| i + 1).filter(|i| self.els.get(*i).is_some_and(crate::target::editable)).or(self.focus);
+        }
     }
 }
 
@@ -402,6 +427,7 @@ impl FakeDesktop {
             alone: String::new(),
             alone_tall: 0.0,
             stages: Vec::new(),
+            stage_of: None,
             over: Some(Vec::new()),
             private_over: Vec::new(),
             parts_read: Vec::new(),
@@ -557,7 +583,7 @@ impl FakeDesktop {
 
 impl FakeDesktop {
     fn answer_click(&mut self) {
-        while let (Some(at), Some((after, _))) = (self.clicked_at, self.stages.first())
+        while let (Some(at), Some((after, _))) = (self.clicked_at.filter(|_| self.stage_of.is_none_or(|(a, b)| self.clicks.last().is_some_and(|c| (a..b).contains(&c.1)))), self.stages.first())
             && crate::clock::since(at) >= *after
         {
             self.elements = self.stages.remove(0).1;
@@ -587,7 +613,15 @@ impl FakeDesktop {
             if !f.history.is_empty() && let Some((i, t)) = f.rewrites.take() {
                 f.els[i].value = t;
             }
-            return f.ghosts().into_iter().chain(f.shown()).collect();
+            let mut all: Vec<Element> = f.ghosts().into_iter().chain(f.shown()).collect();
+            crate::target::drop_slivers(&mut all);
+            if let Some(n) = &mut f.ticks
+                && let Some(l) = f.els.iter().find(|e| e.role == "AXPopUpButton" && !e.value.is_empty())
+            {
+                *n += 1;
+                all.push(Element { role: "AXStaticText".into(), name: format!("{n}°"), x: l.x, y: l.y - 90.0, w: 30.0, h: 15.0, ..Default::default() });
+            }
+            return all;
         }
         self.answer_click();
         self.close_dialog();
@@ -698,6 +732,14 @@ impl Desktop for FakeDesktop {
     }
     fn points(&self) -> (f64, f64) {
         (self.size.0 as f64, self.size.1 as f64)
+    }
+    fn eyes(&mut self, _excluded: Vec<String>) -> Option<crate::flash::Eyes> {
+        let (draw, born, (w, h)) = (self.scene?, self.born, (self.size.0 * self.pixels, self.size.1 * self.pixels));
+        Some(Box::new(move || {
+            let mut f = Frame { w, h, data: vec![0; w * h * 4], bgra: false };
+            draw(born.elapsed().as_secs_f64(), &mut f);
+            Some(f)
+        }))
     }
     fn watcher(&mut self, _excluded: Vec<String>) -> Option<crate::watch::Reader> {
         let passing = self.passing.clone()?;
@@ -1080,6 +1122,10 @@ impl Desktop for FakeDesktop {
             for t in [self.field.as_mut(), self.document.as_mut()].into_iter().flatten() {
                 t.pop();
             }
+        }
+        // Return presses the button it stands for.
+        if combo == "return" && self.default_button.is_some() && !self.stages.is_empty() {
+            self.clicked_at.get_or_insert_with(crate::clock::now);
         }
         if combo == "cmd+f"
             && let Some(r) = self.find_role.clone()

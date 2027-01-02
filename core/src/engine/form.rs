@@ -56,6 +56,9 @@ fn plain(t: &str) -> String {
     t.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
 }
 
+/// What a page draws on a list to show that it opens.
+const ARROWS: &str = "▾▼▿▽⌄⏷🔽▴▲△⌃⏶";
+
 fn letters(t: &str) -> String {
     t.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect()
 }
@@ -278,7 +281,9 @@ impl Run<'_> {
         while t.elapsed() < Duration::from_millis(900) {
             now = self.d.field_at(cx, cy).filter(|e| e.role == of.role).map(|e| words_of(&Element { name: e.value.clone(), value: e.name.clone(), ..e }).to_string()).filter(|t| !t.trim().is_empty());
             // A list drawn by the page may tell its choice in its name only.
-            if now.as_deref().is_some_and(|n| plain(n) == plain(one) || of.name.trim() != n.trim() && plain(n).ends_with(&plain(one))) {
+            // So may the arrow of the list stand with it: "Express ▾".
+            let bare = |t: &str| plain(t.trim_matches(|c: char| c.is_whitespace() || ARROWS.contains(c)));
+            if now.as_deref().is_some_and(|n| plain(n) == plain(one) || !bare(n).is_empty() && bare(n) == bare(one) || of.name.trim() != n.trim() && plain(n).ends_with(&plain(one))) {
                 self.typed_missing = None;
                 self.filled_in(of, now.as_deref().unwrap_or(one));
                 return Ok(Next::Ok(json!({"ok": true, "chosen": one, "screen_changed_percent": round1(changed), "note": format!("“{name}” is a list: the item was chosen, nothing was typed")})));
@@ -372,6 +377,10 @@ impl Run<'_> {
         for _ in 0..2 {
             if items.is_empty() && !before.is_empty() {
                 items = self.came_up(of, &before);
+                // A number that went on is no item: the list is closed.
+                if self.the_one(&items, v).is_none() {
+                    items.clear();
+                }
             }
             if !items.is_empty() {
                 break;

@@ -20,10 +20,14 @@ use crate::settle::{Policy, ms, wait_settled_masked};
 use crate::target::{Element, Resolved, match_score, resolve};
 use crate::vision;
 
+mod another;
 mod answer;
+mod catching;
 mod commit;
 mod held;
 mod keys;
+mod entered;
+mod lights;
 pub mod early;
 mod form;
 mod frame;
@@ -198,6 +202,10 @@ pub(crate) struct Extras {
     web: bool,
     /// The Mac's own sound.
     sound: bool,
+    /// What records lights that go on and off (`engine/lights.rs`).
+    lights: bool,
+    /// What presses things that show for a moment (`engine/catching.rs`).
+    catches: bool,
 }
 static PREWARMED: Mutex<Option<Prewarmed>> = Mutex::new(None);
 
@@ -273,6 +281,8 @@ fn numbers_as_numbers(call: &FnCall) -> Option<FnCall> {
         let mut all = tools_with(true, Extras::default()).1;
         if let Some(a) = all.as_array_mut() {
             a.push(sound_declaration());
+            a.push(lights::declaration());
+            a.push(catching::declaration());
         }
         all
     });
@@ -299,6 +309,12 @@ fn tools_with(game: bool, x: Extras) -> (String, Value) {
             a.push(sound_declaration());
         }
     }
+    if x.lights && !game && let Some(a) = decls.as_array_mut() {
+        a.push(lights::declaration());
+    }
+    if x.catches && !game && let Some(a) = decls.as_array_mut() {
+        a.push(catching::declaration());
+    }
     (system, decls)
 }
 
@@ -310,7 +326,7 @@ pub fn prewarm(planner: &Planner, model: &str, web_link: bool, sound: bool, lang
     if !cli && !planner.url.starts_with("ws") {
         return;
     }
-    let extras = Extras { web: web_ready(web_link), sound };
+    let extras = Extras { web: web_ready(web_link), sound, lights: false, catches: false };
     if let Ok(g) = PREWARMED.lock() {
         if g.as_ref().is_some_and(|(at, u, m, w, l, _)| at.within(Duration::from_secs(25)) && *u == planner.url && m == model && *w == extras && l == language) {
             return;
@@ -397,15 +413,22 @@ fn drop_cancelled(events: &mut Vec<live::Event>) {
     events.retain(|e| !matches!(e, live::Event::Cancelled(_)) && !matches!(e, live::Event::Calls(c) if c.is_empty()));
 }
 
-/// A click whose arguments came one level too deep, `{"args": {…}}`, is the
-/// click inside. Only when nothing stands beside them but the name "click",
-/// and all of them are a click's: anything else goes on as it came. This is
-/// before every check, so the click is judged as if it had come right.
-fn unwrap_click(call: &mut FnCall) {
+/// A click, a text or a key whose arguments came one level too deep,
+/// `{"args": {…}}`, is the one inside. Only when nothing stands beside them
+/// but the same name, and all of them are its own: anything else goes on as
+/// it came. This is before every check, so it is judged as if it had come
+/// right.
+fn unwrap_args(call: &mut FnCall) {
     const OF_A_CLICK: [&str; 11] = ["row", "label", "x", "y", "commits", "says", "count", "button", "modifiers", "for_typing", "saw"];
-    let Some(o) = call.args.as_object().filter(|o| call.name == "click" && (o.len() == 1 || (o.len() == 2 && o.get("name").is_some_and(|n| n == "click")))) else { return };
+    let (needs, own): (&str, &[&str]) = match call.name.as_str() {
+        "click" => ("label", &OF_A_CLICK),
+        "type_text" => ("text", &["text", "replace", "saw"]),
+        "key" => ("combo", &["combo", "saw"]),
+        _ => return,
+    };
+    let Some(o) = call.args.as_object().filter(|o| o.len() == 1 || (o.len() == 2 && o.get("name").is_some_and(|n| *n == call.name))) else { return };
     let Some(inner) = o.get("args").and_then(Value::as_object) else { return };
-    if inner.contains_key("label") && inner.keys().all(|k| OF_A_CLICK.contains(&k.as_str())) {
+    if inner.contains_key(needs) && inner.keys().all(|k| own.contains(&k.as_str())) {
         call.args = Value::Object(inner.clone());
     }
 }
@@ -483,6 +506,10 @@ struct Totals {
     unsure: Option<String>,
     /// Presses that may not be repeated yet.
     open: Vec<commit::Open>,
+    /// What went through under a button that was then pressed for another.
+    had: Vec<String>,
+    /// Lines with which the page said a plain yes to a press.
+    yes: Vec<String>,
     /// One was pressed by its place only, and the screen changed.
     unread: bool,
     undo: Vec<UndoStep>,
@@ -631,6 +658,24 @@ struct Run<'a> {
     earlier: Vec<String>,
     /// Reads the screen between two looks.
     watcher: Option<crate::watch::Watcher>,
+    /// Records what lights up after a press.
+    flashes: Option<crate::flash::Flashes>,
+    /// The tool that runs now presses something.
+    presses: bool,
+    /// The kinds of things seen to come and go, and their sheet, which takes
+    /// the place of the next picture.
+    sight: Option<crate::catcher::Sight>,
+    /// Presses by hand on what stands on no button, since the catcher was used.
+    one_each: u32,
+    /// Rounds of the catcher that ended with presses the page did not count.
+    uncounted: u8,
+    /// Its presses that a count on the page went up for, and those, once it
+    /// had, for which none did.
+    hits: usize,
+    tally: Option<catching::Tally>,
+    lost_told: bool,
+    strays: usize,
+    sheet_next: Option<Vec<u8>>,
     quotes_checked: bool,
     /// A done was sent back once because the page has no text to check it by.
     unconfirmed: bool,
@@ -794,6 +839,26 @@ struct Run<'a> {
     /// Width and JPEG quality of the next look, when not the usual ones.
     look_override: Option<(usize, u8)>,
     repeats: u32,
+    /// Presses still due for lights that were told (`lights.rs`): the same
+    /// place may come again and again in an order.
+    to_repeat: usize,
+    /// The places of the order of lights last told, in points.
+    shown_lit: Vec<[f64; 4]>,
+    /// What the page said to a wrong press while an order was repeated.
+    order_over: Option<String>,
+    /// Where was pressed so far in a game, in points.
+    spots: Vec<(f64, f64)>,
+    /// What the page said of wrong presses in a game, and its short texts
+    /// when they were last read for that.
+    scolds: Vec<String>,
+    scolds_told: bool,
+    scolds_sent: u8,
+    /// Presses on things that show for a moment.
+    caught: usize,
+    game_texts: Vec<String>,
+    /// The buttons pressed so far.
+    tried: Vec<commit::Tried>,
+    entries: entered::Entries,
     /// Whether the action being carried out is one of a reply's list, and
     /// whether `last_sig` is an earlier one of that same reply.
     in_reply: bool,
@@ -1248,6 +1313,9 @@ impl Run<'_> {
         // Stop may come while the target is looked for or the pointer is on its
         // way: the last moment at which nothing has been pressed yet.
         self.go_on()?;
+        if self.presses {
+            self.lights_from_here(&before, at);
+        }
         let t0 = crate::clock::now();
         let r = f(&mut *self.d);
         self.own_input_at = Some(Instant::now());
@@ -2436,7 +2504,13 @@ impl Run<'_> {
             // Arrow keys in a key-played game (2048) repeat on purpose; a move
             // that did nothing gets a hint instead of ending the game.
             let arrow = call.name == "key" && is_move_key(a["combo"].as_str().unwrap_or(""));
-            if !self.game && !arrow && !matches!(call.name.as_str(), "wait" | "read_text" | "recall" | "hear_mac" | "draw" | "ask_user" | "files") {
+            let due = call.name == "click" && self.to_repeat > 0;
+            self.to_repeat -= usize::from(due);
+            if due {
+                // What comes after it does not follow on what came before.
+                (self.last_sig, self.repeats, self.same_in_a_row) = (None, 0, 0);
+            }
+            if !self.game && !arrow && !due && !matches!(call.name.as_str(), "wait" | "watch_lights" | "read_text" | "recall" | "hear_mac" | "draw" | "ask_user" | "files") {
                 let sig = format!("{}{}", call.name, a);
                 // "Nothing changed" is judged inside the app's own windows:
                 // another app animating (a video, a chat streaming) must not
@@ -2450,7 +2524,10 @@ impl Run<'_> {
                 // flashes at the end of a page too.
                 let answered = call.name.contains("click") && self.last_moved >= 0.005;
                 // A close-up changes nothing itself: what it shows tells.
-                let news = call.name == "zoom" && self.shows_new(&sig);
+                // Nor does the player of a game that goes on stand still: it
+                // pressed something, or it shows what is new.
+                let plays = call.name == "catch_things" && matches!(&next, Next::Ok(v) if catching::went_on(v));
+                let news = plays || call.name == "zoom" && self.shows_new(&sig);
                 let still = !edited && !answered && !news && (v["screen_changed_percent"].as_f64().is_some_and(|c| c < 0.5) || self.window_unchanged());
                 // Backspace that takes letters away is working, however often
                 // it is pressed. It ends by itself when the text is gone.
@@ -2589,7 +2666,7 @@ impl Run<'_> {
         } else if let Next::Ok(v) = &next {
             // A look, a wait or a step that did nothing is no headway: it
             // must not push the failures out of sight.
-            let idle = matches!(call.name.as_str(), "wait" | "zoom" | "read_text" | "recall" | "hear_mac" | "screenshot" | "save_screenshot" | "hover" | "ask_user")
+            let idle = matches!(call.name.as_str(), "wait" | "watch_lights" | "zoom" | "read_text" | "recall" | "hear_mac" | "screenshot" | "save_screenshot" | "hover" | "ask_user")
                 || (!edited && v["screen_changed_percent"].as_f64().is_some_and(|c| c < 0.5) && self.last_moved < 0.005);
             if !idle || self.small_step(&call.name, &mut entry) {
                 self.tried(false);
@@ -2645,6 +2722,9 @@ impl Run<'_> {
                 }
             }
         }
+        if let Next::Ok(v) = &mut next && call.name != "done" {
+            self.hear_code(v);
+        }
         if let Next::Ok(v) | Next::Failed(v) = &mut next && call.name != "done" {
             self.page_answer(call, v);
         }
@@ -2698,8 +2778,9 @@ impl Run<'_> {
             return Ok(next);
         }
         self.note_press(call, a);
+        self.presses = matches!(call.name.as_str(), "click" | "mouse" | "key" | "hold_key");
         // What was clicked counts for the typing right after it.
-        if !matches!(call.name.as_str(), "click" | "type_text" | "wait" | "read_text" | "zoom") {
+        if !matches!(call.name.as_str(), "click" | "type_text" | "wait" | "watch_lights" | "read_text" | "zoom") {
             self.aimed = None;
         }
         // Another app came forward without any action of ours (a closing
@@ -2872,6 +2953,18 @@ impl Run<'_> {
                         }
                         found => found,
                     },
+                };
+                // Text is for a field or a list: a heading of the same name
+                // elsewhere on the page (a column's) gives way to the one that is.
+                let r = match r {
+                    Resolved::Click { how, el: Some(e), .. } if a["for_typing"].as_bool() == Some(true) && how != "on target" && e.role == "AXStaticText"
+                        && let [f] = crate::target::takes_text(&label, if all.is_empty() { &self.cached } else { &all }).as_slice() =>
+                    {
+                        let (x, y) = f.center();
+                        entry["field_of_the_name"] = json!(true);
+                        Resolved::Click { x, y, what: f.describe(), how: "the field of that name", verified: true, el: Some((*f).clone()) }
+                    }
+                    r => r,
                 };
                 // Two or three clicks choose the text of a field, and a label may
                 // say that it is one: that is to type too.
@@ -3120,7 +3213,7 @@ impl Run<'_> {
                 let bare = mode == Mode::Act && !verified && !right && !typing && !agreed && el.is_none() && how != crate::target::BY_PICTURE && !matches!(verdict, Verdict::Refuse(_));
                 // Nothing is written on it: a sign the planner cannot tell is
                 // the user's.
-                let untold = bare && read.is_empty() && !self.game && a["says"].is_string() && (words.trim().is_empty() || words.trim().to_lowercase().starts_with("unknown"));
+                let untold = bare && read.is_empty() && !self.game && a["says"].is_string() && (words.trim().is_empty() || words.trim().to_lowercase().starts_with("unknown")) && !(a["commits"] == json!(false) && self.lit_up(x, y));
                 if bare
                     && (untold || a["commits"].as_bool() == Some(true) || [label.as_str(), words, on_it].iter().any(|w| may_harm(w) || crate::pay::books(w) || safety::says_yes(w)))
                     && !(if on_it.is_empty() { self.asked_for_all(&[label.as_str(), words]) } else { self.asked_for(on_it) })
@@ -3161,6 +3254,30 @@ impl Run<'_> {
                 let words: &[&str] = if typing { &[] } else { &[&label, says.unwrap_or_default()] };
                 if mode == Mode::Act && !right && !ticks && let Some(no) = self.somebody_else(&label) {
                     entry["older_request"] = json!(true);
+                    return Ok(Next::Failed(no));
+                }
+                if mode == Mode::Act && !right && matches!(role.as_str(), "AXCheckBox" | "AXRadioButton" | "AXSwitch" | "AXMenuItem" | "AXStaticText")
+                    && let Some(no) = self.unasked_option(if name.trim().is_empty() { &label } else { &name })
+                {
+                    return Ok(Next::Failed(no));
+                }
+                // A list that opens has changed nothing yet; its item does.
+                if ticks && !matches!(role.as_str(), "AXTextField" | "AXTextArea" | "AXSearchField" | "AXPopUpButton") {
+                    self.entries.touch();
+                }
+                if self.one_each >= 5 && a["moving"] == json!(true) && self.catches() && self.playing() && !self.lit_up(x, y) {
+                    self.one_each = 0;
+                    return Ok(Next::Failed(json!({"ok": false, "error": "not pressed: five presses by hand went to things that move, and by the time each is made they are elsewhere. Call catch_things now, without press, then with the numbers to press: it follows them"})));
+                }
+                if mode == Mode::Act && !right && let Some(no) = self.hand_is_lost() {
+                    return Ok(Next::Failed(no));
+                }
+                if mode == Mode::Act && !right && let Some(no) = self.order_is_over(x, y) {
+                    return Ok(Next::Failed(no));
+                }
+                // A button with one sign on it is a key of a pad.
+                let key = [name.as_str(), &label].into_iter().map(str::trim).find(|n| !n.is_empty()).filter(|n| !typing && n.chars().count() == 1).unwrap_or_default().to_string();
+                if mode == Mode::Act && !right && !ticks && let Some(no) = self.entered(&key, if name.trim().is_empty() { &label } else { &name }) {
                     return Ok(Next::Failed(no));
                 }
                 if mode == Mode::Act && !right && !ticks
@@ -3470,6 +3587,13 @@ impl Run<'_> {
                         let mut result = json!({"ok": true, "clicked": what, "how": how, "verified": verified, "screen_changed_percent": round1(changed)});
                         if missed_it {
                             result["note"] = json!("the window is still there: this press closed nothing. Look at the new picture, find the small close sign itself and press its middle once more, or try Escape");
+                        }
+                        // What comes and goes is gone before the next reply.
+                        if self.catches() && self.playing() && !holds_state && (a["moving"] == json!(true) || role.is_empty() || matches!(role.as_str(), "unknown" | "AXStaticText" | "AXGroup" | "AXWebArea" | "AXImage")) {
+                            self.one_each += 1;
+                            if matches!(self.one_each, 2 | 5 | 9) && !missed_it {
+                                result["note"] = json!("if these things come and go or move by themselves, one press in each reply is too slow: call catch_things without press now, then with the numbers to press. It presses each as soon as it comes, and can tell words, figures and shapes apart");
+                            }
                         }
                         self.await_answer();
                         self.after_commit(pressing, &mut result);
@@ -3837,6 +3961,11 @@ impl Run<'_> {
                 if mode == Mode::Act && (commits || unknown && self.waits_for_word()) && returns_in > 1 {
                     return Ok(Next::Failed(json!({"ok": false, "error": "not pressed: these keys would press a button that orders, pays, sends or deletes more than once. Press it once"})));
                 }
+                // Keys by themselves type too; the others (Tab, cmd+a) don't.
+                let goes_in: String = if typing { v.clone() } else { v.split(',').map(str::trim).filter(|k| k.chars().count() == 1).collect() };
+                if mode == Mode::Act && let Some(no) = self.entered(&goes_in, if returns { "return" } else { "" }) {
+                    return Ok(Next::Failed(no));
+                }
                 let real = button.as_ref().filter(|b| b.role != UNSEEN).map(|b| b.name.clone()).unwrap_or_default();
                 if mode == Mode::Act && (button.is_some() || unknown)
                     && let Some(no) = self.again(&real, &[], None, commits || unknown)
@@ -3862,6 +3991,11 @@ impl Run<'_> {
                     Mode::Act => {
                         if !typing && (commits || unknown) && let Some(back) = self.still_missing().or_else(|| self.left_before_the_press()).or_else(|| self.total_first("pressed").map(Next::Failed)) {
                             return Ok(back);
+                        }
+                        if returns && !commits
+                            && let Some(back) = self.saves_by_return(button.as_ref(), !typing)
+                        {
+                            return Ok(Next::Failed(back));
                         }
                         if !typing && !self.filled.is_empty() && (button.is_some() || matches!(v.trim().to_lowercase().as_str(), "return" | "enter"))
                             && let Some(back) = self.form_changed()
@@ -4082,6 +4216,18 @@ impl Run<'_> {
                             } else {
                                 browser && now.as_ref().map_or(true, |e| e.role == "AXWebArea")
                             };
+                            // The page went on to its next field by itself.
+                            let went_on = missing && field && !in_address && focused.as_ref().zip(now.as_ref()).is_some_and(|(f, n)| {
+                                let (x, y) = f.center();
+                                (f.x - n.x).abs() + (f.y - n.y).abs() > 4.0 && self.d.field_at(x, y).is_some_and(|e| norm(&e.value).contains(&norm(&v)))
+                            });
+                            let missing = missing && !went_on;
+                            // The page took it, said no and emptied the field.
+                            let turned_down = if missing && !in_address { self.code_refused() } else { None };
+                            let missing = missing && turned_down.is_none();
+                            if let Some(no) = turned_down {
+                                result["note"] = json!(format!("the code went in and the page handed it in by itself; it says “{}” and has emptied the field. Don't enter it again: call done and say that it was not accepted", safety::short(&no)));
+                            }
                             // It holds more than it tells: no word that something is missing.
                             let unread = missing && field && !in_address && self.d.focused_value().is_some_and(|t| crate::desktop::cut_short(&t));
                             if unread {
@@ -4785,6 +4931,25 @@ impl Run<'_> {
                 {
                     return Ok(Next::Failed(json!({"ok": false, "error": why})));
                 }
+                // The page said that presses were wrong: the user is told, also
+                // when the game was won in the end.
+                let (n, m) = (self.scolds.len(), self.strays);
+                let owns = crate::again::admits(&summary) && crate::again::names_count(&summary, n) || m > 0 && crate::again::names_count(&summary, n + m);
+                if n + usize::from(m > 1) > 0 && self.scolds_sent < 2 && !(owns && (m == 0 || crate::again::names_count(&summary, m) || crate::again::names_count(&summary, n + m))) {
+                    let wrong = self.scolds.first().map(|said| format!("{n} of your presses {} wrong, the page said “{}”. ", if n == 1 { "was" } else { "were" }, safety::short(said))).unwrap_or_default();
+                    let more = if m > 0 { format!("{m} more brought no count on the page up: they missed or were wrong too, {} in all. Name this number, and say that they did not count. ", n + m) } else { String::new() };
+                    let why = format!("not finished yet: {wrong}{more}That count is from the record of what was really pressed: give exactly this number, not one from memory. Call done again at once with the whole summary and this in it");
+                    self.scolds_sent += 1;
+                    self.scolds_told = true;
+                    return Ok(Next::Failed(json!({"ok": false, "error": why})));
+                }
+                // More presses than hits: some missed or were wrong, and the
+                // page need not have said so in words that are known here.
+                if !self.scolds_told && crate::again::leaves_out(&summary, self.caught) {
+                    self.scolds_told = true;
+                    let why = format!("not finished yet: {} presses were made on things that came and went, and the summary tells of fewer. The others missed or were wrong. Call done again at once with a summary that says how many presses there were and that some did not count, and don't say that nothing wrong was pressed unless the page shows it", self.caught);
+                    return Ok(Next::Failed(json!({"ok": false, "error": why})));
+                }
                 // Skipped when the model already read the result back after
                 // its last change: the check would only repeat that (and on a
                 // rename once argued for a minute over a name it had read).
@@ -4823,7 +4988,8 @@ impl Run<'_> {
                     if !quoted.is_empty() {
                         let shown: String = self.d.elements().iter().map(|e| e.name.as_str()).collect::<Vec<_>>().join(" ");
                         let norm = |t: &str| t.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect::<String>();
-                        let hay = norm(&format!("{shown} {} {}", self.seen_text, self.answers));
+                        let heard: String = self.entries.refusals().cloned().collect::<Vec<_>>().join(" ");
+                        let hay = norm(&format!("{shown} {} {} {heard}", self.seen_text, self.answers));
                         let missing: Vec<&String> = quoted.iter().filter(|q| !hay.contains(&norm(q))).collect();
                         if !missing.is_empty() {
                             self.quotes_checked = true;
@@ -5035,6 +5201,10 @@ impl Run<'_> {
                     }
                 }
                 self.typed_missing = missing;
+                // A button planned behind the form would take it as it is.
+                if let Some(t) = &self.typed_missing {
+                    return Ok(Next::Failed(json!({"ok": false, "error": format!("“{}” is not in its field: what you planned after this form was not done. Fill that field again, check that it shows it, then go on", safety::short(t)), "fields": done})));
+                }
                 Ok(Next::Ok(json!({"ok": true, "fields": done})))
             }
             "menu" => {
@@ -5192,6 +5362,19 @@ impl Run<'_> {
                 }
                 Ok(Next::Ok(r))
             }
+            "catch_things" => {
+                if mode != Mode::Act {
+                    return Ok(Next::Ok(json!({"ok": true, "dry_run": true})));
+                }
+                self.one_each = 0;
+                self.catch_things(a)
+            }
+            "watch_lights" => {
+                if mode != Mode::Act {
+                    return Ok(Next::Ok(json!({"ok": true, "dry_run": true})));
+                }
+                self.watch_lights(a)
+            }
             "zoom" => {
                 let g = |k: &str, d: f64| a[k].as_f64().unwrap_or(d).clamp(0.0, 1000.0) / 1000.0;
                 let (pw, ph) = self.points;
@@ -5235,7 +5418,7 @@ impl Run<'_> {
                 if mode == Mode::Act {
                     self.set_game(on);
                 }
-                Ok(Next::Ok(json!({"ok": true, "game_mode": on, "note": if on { "you have the game tools now: they start the game themselves, so press no key first" } else { "back to ordinary work" }})))
+                Ok(Next::Ok(json!({"ok": true, "game_mode": on, "note": if on && self.catches() { "you have the game tools now, for a figure that you steer with keys. Where things come, go or drift and some are to be pressed, use catch_things, not click: it starts nothing itself" } else if on { "you have the game tools now: they start the game themselves, so press no key first" } else { "back to ordinary work" }})))
             }
             "runner" if self.game => {
                 // An endless runner (Chrome's Dino): track each obstacle and
@@ -5932,6 +6115,9 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
             ctx["notes_for_this_app"] = json!(notes.join(" "));
         }
         self.web_context(&mut ctx);
+        if let Some(l) = self.lights_told() {
+            ctx["lit_up_since_the_press"] = l;
+        }
         let recalls = crate::record::on("tool") || crate::record::on("auto");
         let mut texts = Vec::new();
         if private.is_none() && (recalls || crate::watch::on()) {
@@ -6252,6 +6438,9 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
             self.look_sig = self.d.window_signature();
         }
         self.keys_at = self.d.place();
+        if let Some(sheet) = self.sheet_next.take() {
+            return Ok(sheet);
+        }
         // zoom: this one picture is a region at full resolution.
         if let Some((x, y, w, h)) = self.zoom_next.take() {
             let s = self.scale;
@@ -6355,7 +6544,7 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
 
     fn extras(&self) -> Extras {
         // Private mode shares one app only; the sound is everybody's.
-        Extras { web: self.web_on, sound: self.cfg.mac_sound && self.private().is_none() }
+        Extras { web: self.web_on, sound: self.cfg.mac_sound && self.private().is_none(), lights: self.records_lights(), catches: self.catches() }
     }
 
     fn system(&self) -> String {
@@ -7142,7 +7331,7 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
                         // The command-line planners judge the whole reply:
                         // their words may quote such text.
                         let mut s = said.trim().to_string();
-                        if crate::cli_planner::parse(&self.planner.url).is_none() && crate::cli_planner::broken_action(&s) {
+                        if (crate::cli_planner::parse(&self.planner.url).is_none() || s.starts_with('<')) && crate::cli_planner::broken_action(&s) {
                             s.clear();
                             said.clear();
                         }
@@ -7175,7 +7364,7 @@ The assistant reports: {summary}{}", self.cfg.task.trim(), files_note(&self.t.fi
                         return Ok((outcome, s));
                     }
                     live::Event::Calls(mut calls) => {
-                        calls.iter_mut().for_each(unwrap_click);
+                        calls.iter_mut().for_each(unwrap_args);
                         let again = written_again(&calls);
                         let twice: Vec<bool> = (0..calls.len()).map(|i| again[i] || i > 0 && one_click_in_two_forms(&calls[i - 1], &calls[i])).collect();
                         // Not part of the action: the same click with another
@@ -7796,6 +7985,16 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         record: Default::default(),
         earlier: Vec::new(),
         watcher: None,
+        flashes: None,
+        presses: false,
+        sight: None,
+        one_each: 0,
+        uncounted: 0,
+        hits: 0,
+        tally: None,
+        lost_told: false,
+        strays: 0,
+        sheet_next: None,
         quotes_checked: false,
         unconfirmed: false,
         typed_missing: None,
@@ -7880,6 +8079,17 @@ fn run_once(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &Cont
         reflex_box: None,
         look_override: None,
         repeats: 0,
+        to_repeat: 0,
+        shown_lit: Vec::new(),
+        order_over: None,
+        spots: Vec::new(),
+        tried: Vec::new(),
+        entries: Default::default(),
+        scolds: Vec::new(),
+        scolds_told: false,
+        scolds_sent: 0,
+        caught: 0,
+        game_texts: Vec::new(),
         in_reply: false,
         steps_follow: false,
         sig_of_this_reply: false,

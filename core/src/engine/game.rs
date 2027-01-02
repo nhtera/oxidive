@@ -60,6 +60,12 @@ impl Watch {
         self.own = Instant::now();
     }
 
+    /// Oxidive clicked now: where the pointer is and what was pressed is its own.
+    pub fn own_click(&mut self, d: &mut dyn Desktop) {
+        self.own = Instant::now();
+        (self.cursor, self.presses) = (d.cursor(), d.mouse_presses());
+    }
+
     /// Cheap, and asked 20 times a second at most.
     pub fn look(&mut self, d: &mut dyn Desktop) {
         if self.looked.elapsed() < Duration::from_millis(50) {

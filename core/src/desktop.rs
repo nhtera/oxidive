@@ -339,6 +339,12 @@ pub trait Desktop {
     fn lying_over(&mut self, _part: [f64; 4], _excluded: &[String]) -> Option<Vec<[f64; 4]>> {
         Some(Vec::new())
     }
+    /// Takes pictures from a thread of its own (`flash.rs`), none while one of
+    /// the `excluded` apps is in front. None: this desktop can't do that.
+    fn eyes(&mut self, _excluded: Vec<String>) -> Option<crate::flash::Eyes> {
+        None
+    }
+
     /// Reads the front window's texts from a thread of its own (`watch.rs`).
     /// `excluded` apps are not read. None: this desktop can't be watched.
     fn watcher(&mut self, _excluded: Vec<String>) -> Option<crate::watch::Reader> {

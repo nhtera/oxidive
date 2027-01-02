@@ -198,6 +198,20 @@ impl Desktop for MacDesktop {
         Some(over.into_iter().map(|(_, w, _)| w.rect).collect())
     }
 
+    fn eyes(&mut self, excluded: Vec<String>) -> Option<crate::flash::Eyes> {
+        Some(Box::new(move || {
+            let app = unsafe { CFType::wrap_under_create_rule(AXUIElementCreateApplication(front_pid().ok()?) as CFTypeRef) };
+            let name = unsafe { string_attr(app.as_CFTypeRef() as AXUIElementRef, "AXTitle") };
+            if crate::safety::is_excluded(&name, &excluded) {
+                return None;
+            }
+            let monitor = xcap::Monitor::all().ok()?.into_iter().find(|m| m.is_primary().unwrap_or(false))?;
+            let img = monitor.capture_image().ok()?;
+            let (w, h) = (img.width() as usize, img.height() as usize);
+            Some(Frame { w, h, data: img.into_raw(), bgra: false })
+        }))
+    }
+
     fn watcher(&mut self, excluded: Vec<String>) -> Option<crate::watch::Reader> {
         let screen = self.points();
         let mut picture = read::Picture::default();
@@ -230,6 +244,7 @@ impl Desktop for MacDesktop {
             let mut budget = 1500usize;
             collect(w.as_CFTypeRef() as AXUIElementRef, &mut out, &mut budget, std::time::Instant::now() + std::time::Duration::from_millis(200));
         }
+        crate::target::drop_slivers(&mut out);
         out
     }
 
@@ -1970,6 +1985,7 @@ unsafe fn walk_app(app: AXUIElementRef, out: &mut Vec<Element>) {
                 walk_into(menu.as_CFTypeRef() as AXUIElementRef, out, &mut menu_budget, menu_deadline, mode);
             }
         }
+        crate::target::drop_slivers(out);
     }
 }
 
@@ -2029,6 +2045,7 @@ pub fn ax_snapshot_limits(pid: i32, mode: Walk, slack: u32) -> (AxSnap, usize) {
             }
         }
     }
+    crate::target::drop_slivers(&mut out);
     (AxSnap { elements: out, truncated, ms: t.elapsed().as_secs_f64() * 1000.0, window: window_el }, visited)
 }
 

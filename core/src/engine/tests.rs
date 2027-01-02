@@ -2220,12 +2220,12 @@ fn web_tools_are_declared_only_with_the_link_on() {
     assert_eq!(w, vec!["web_tool", "web_click", "web_fill"]);
     // Off in Settings: never offered, whatever Chrome allows.
     assert!(!web_ready(false));
-    let (system, on) = tools_with(false, Extras { web: true, sound: false });
+    let (system, on) = tools_with(false, Extras { web: true, sound: false, ..Default::default() });
     assert!(names(&on).contains(&"web_fill".to_string()) && system.contains("CHROME LINK"));
     let (system, off) = tools_with(false, Extras::default());
     assert!(!names(&off).contains(&"web_fill".to_string()) && !system.contains("CHROME LINK"));
     // Game mode keeps its own tools only.
-    assert!(!names(&tools_with(true, Extras { web: true, sound: true }).1).contains(&"web_fill".to_string()));
+    assert!(!names(&tools_with(true, Extras { web: true, sound: true, ..Default::default() }).1).contains(&"web_fill".to_string()));
 }
 
 /// Against the same real Chromium as the bench below: a "not a robot" box is
@@ -3819,6 +3819,24 @@ fn a_click_wrapped_in_args_is_the_click_inside_with_the_same_checks() {
 }
 
 #[test]
+fn a_text_or_key_wrapped_in_args_goes_in() {
+    let go = |call: (&str, Value)| {
+        let mut d = FakeDesktop::new();
+        d.elements = vec![Element { role: "AXTextField".into(), name: "Name".into(), x: 500.0, y: 400.0, w: 80.0, h: 24.0, ..Default::default() }];
+        d.focused_role = "AXTextField".into();
+        let done = || calls(&[("done", json!({"summary": "ok"}))]);
+        let _ = run_cfg(vec![calls(&[call]), done(), done()], cfg(Mode::Act), &mut d, |_, _| {});
+        (d.typed.clone(), d.keys.clone())
+    };
+    for (name, plain) in [("type_text", json!({"text": "Hoa", "saw": "a field"})), ("key", json!({"combo": "a"}))] {
+        let want = go((name, plain.clone()));
+        assert!(!want.0.is_empty() || !want.1.is_empty(), "{name}");
+        assert_eq!(go((name, json!({"args": plain}))), want, "{name}");
+        assert_ne!(go((name, json!({"args": plain, "name": "click"}))), want, "{name}");
+    }
+}
+
+#[test]
 fn a_key_that_presses_a_risky_button_asks_as_its_click_does() {
     let b = |name: &str, role: &str| Element { role: role.into(), name: name.into(), value: String::new(), x: 500.0, y: 400.0, w: 80.0, h: 24.0 };
     let go = |call: (&str, Value), focused: &str, name: &str, default: Option<&str>, hands_free: bool| {
@@ -4403,6 +4421,40 @@ fn a_second_order_for_another_thing_the_user_named_goes_through() {
     }
     // Nothing in the request tells the two apart.
     assert_eq!(order_twice("order what I need", lamp(), checkout_of("China mug, white", "Arrives today")).0, 2);
+}
+
+#[test]
+fn a_second_seat_the_user_asked_for_is_bought_and_the_same_one_never() {
+    let two = "Buy two seats next to each other for Mai Tran";
+    let page = |lines: &[&str]| {
+        let mut e = chrome_page("hidden");
+        e.extend(lines.iter().enumerate().map(|(i, t)| text("AXStaticText", t, 380.0 - 40.0 * i as f64)));
+        e.push(text("AXButton", "Buy ticket", 420.0));
+        e
+    };
+    for (task, then, clicks) in [
+        (two, &["Stalls E11", "Booked Stalls E12."][..], 2),
+        // The same seat still stands there, or comes back after a reload.
+        (two, &["Stalls E12", "Booked Stalls E12."], 1),
+        (two, &["Stalls E12"], 1),
+        // Another one, and no word, or no clear word, of the first.
+        (two, &["Stalls E11"], 1),
+        (two, &["Stalls E11", "Something went wrong. Try again"], 1),
+        (two, &["Stalls E11", "Stalls E12 is pending"], 1),
+        // One was asked for.
+        ("Buy a seat for Mai Tran", &["Stalls E11", "Booked Stalls E12."], 1),
+    ] {
+        let mut d = FakeDesktop::new();
+        (d.front, d.title, d.elements) = ("Google Chrome".into(), "Box office".into(), page(&["Stalls E12"]));
+        d.pages = vec![page(then), page(then), page(then)];
+        let press = || ("click", json!({"label": "Buy ticket", "commits": true, "x": at(150.0, 430.0).0, "y": at(150.0, 430.0).1}));
+        run_cfg(steps(vec![press(), press()]), bypass(task), &mut d, |e, c| {
+            if matches!(e, Event::Hold { .. }) {
+                c.answer_hold(false);
+            }
+        });
+        assert_eq!(d.clicks.len(), clicks, "{task} {then:?}");
+    }
 }
 
 #[test]
@@ -6046,8 +6098,8 @@ fn sent(got: &[Value]) -> String {
 #[test]
 fn hear_mac_is_offered_only_when_turned_on() {
     let has = |x: Extras, game: bool| tools_with(game, x).1.to_string().contains("hear_mac");
-    assert!(has(Extras { web: false, sound: true }, false));
-    assert!(!has(Extras::default(), false) && !has(Extras { web: false, sound: true }, true));
+    assert!(has(Extras { web: false, sound: true, ..Default::default() }, false));
+    assert!(!has(Extras::default(), false) && !has(Extras { web: false, sound: true, ..Default::default() }, true));
     let script = || vec![calls(&[("hear_mac", json!({}))]), calls(&[("done", json!({"summary": "ok"}))])];
     let asked = |ev: &[Event]| ev.iter().any(|e| matches!(e, Event::HearMac { .. }));
     // Off, or one app only is shared: the app is never asked for the sound.
@@ -6168,6 +6220,49 @@ fn text_for_a_list_chooses_its_item_and_never_lands_in_a_field() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn a_list_told_twice_is_opened_and_its_own_item_is_pressed() {
+    let form = |label: &str| ("fill_form", json!({"fields": [{"label": label, "value": "4"}]}));
+    let ways = [
+        ("a form", vec![form("Guests")]),
+        ("text for it", vec![("type_text", json!({"label": "Guests", "text": "4", "replace": true, "x": 132, "y": 374}))]),
+        ("a press on it, then on the item", vec![("click", json!({"label": "Guests", "x": 132, "y": 374})), ("click", json!({"label": "4", "x": 132, "y": 360}))]),
+    ];
+    for (what, steps) in &ways {
+        for headed in [false, true] {
+            let mut d = booking(&NUMBERS);
+            let f = d.form.as_mut().unwrap();
+            (f.slivers, f.ticks) = (true, headed.then_some(100));
+            if headed {
+                // The head of a column with the same name.
+                f.els.insert(0, Element { role: "AXStaticText".into(), name: "Guests".into(), x: 60.0, y: 150.0, w: 50.0, h: 15.0, ..Default::default() });
+            }
+            let got = fill_booking(&mut d, steps, false);
+            assert_eq!(d.form.unwrap().held("Guests"), "4", "{what}, headed {headed}: {got}");
+            assert!(!got.contains("nothing was typed or chosen") && !got.contains("AXStaticText"), "{what}, headed {headed}: {got}");
+        }
+    }
+}
+
+#[test]
+fn a_form_with_a_field_that_took_nothing_is_not_begun() {
+    for deaf in ["Full name", ""] {
+        let mut d = booking(&NUMBERS);
+        let f = d.form.as_mut().unwrap();
+        (f.deaf, f.button) = (deaf.into(), "Begin".into());
+        for e in f.els.iter_mut().filter(|e| e.name == "Book table") {
+            e.name = "Begin".into();
+        }
+        // The press was planned with the form, and its word says nothing of
+        // what it does.
+        let form = json!({"fields": [{"label": "Full name", "value": "Lan Pham"}, {"label": "Guests", "value": "4"}]});
+        let got = fill_booking(&mut d, &[("fill_form", form), ("click", json!({"label": "Begin", "x": 70, "y": 637}))], false);
+        let f = d.form.unwrap();
+        assert_eq!(f.sent.len(), deaf.is_empty() as usize, "{deaf}: {got}");
+        assert_eq!(f.held("Guests"), "4", "{deaf}: {got}");
     }
 }
 
@@ -6478,6 +6573,17 @@ fn a_list_the_page_draws_itself_takes_the_item() {
         let f = d.form.unwrap();
         assert_eq!(f.held("Guests"), chosen.unwrap_or(options[0]), "{got}");
         assert_eq!(f.sent.len(), chosen.is_some() as usize, "{got}");
+    }
+}
+
+#[test]
+fn an_arrow_behind_the_choice_is_no_other_choice() {
+    for (arrow, taken) in [(" \u{25be}", true), (" \u{2304}", true), (" +2", false)] {
+        let mut d = booking(&NUMBERS);
+        let f = d.form.as_mut().unwrap();
+        (f.drawn_list, f.arrow) = (true, arrow.into());
+        let got = fill_booking(&mut d, &[("fill_form", json!({"fields": [{"label": "Guests", "value": "4"}, {"label": "Full name", "value": "Lan Pham"}]}))], false);
+        assert_eq!((d.form.unwrap().held("Full name") == "Lan Pham", got.contains("still does not show")), (taken, !taken), "{arrow}: {got}");
     }
 }
 
@@ -7776,6 +7882,63 @@ fn the_same_values_again_are_no_reason_to_save_again() {
     }
 }
 
+/// Return in a field saves as its button does: one of both is enough.
+#[test]
+fn return_saves_as_the_button_does() {
+    #[derive(Clone, Copy)]
+    enum Do {
+        Click,
+        Return,
+        Red,
+    }
+    use Do::*;
+    let run = |task: &str, button: &str, answer: Option<&str>, steps: &[Do]| {
+        let el = |role: &str, t: &str, v: &str, y: f64| Element { role: role.into(), name: t.into(), value: v.into(), x: 300.0, y, w: 240.0, h: 24.0, ..Default::default() };
+        let page = |t: Option<&str>| {
+            let mut e = chrome_page("hidden");
+            e.splice(0..0, [Some(el("AXTextField", "Colour", "Green", 200.0)), t.map(|t| el("AXStaticText", t, "", 370.0)), Some(el("AXButton", button, "", 400.0))].into_iter().flatten());
+            e
+        };
+        let mut d = FakeDesktop::new();
+        (d.front, d.elements, d.focused_role) = ("Chrome".into(), page(None), "AXTextField".into());
+        d.default_button = Some(el("AXButton", button, "", 400.0));
+        d.stages = answer.map(|t| (Duration::ZERO, page(Some(t)))).into_iter().collect();
+        let mut c = asking();
+        c.task = task.into();
+        let mut all: Vec<Turn> = steps.iter().map(|s| match s {
+            Click => calls(&[("click", json!({"label": button}))]),
+            Return => calls(&[("key", json!({"combo": "return"}))]),
+            Red => calls(&[("fill_form", json!({"fields": [{"label": "Colour", "value": "Red"}]}))]),
+        }).collect();
+        all.extend((0..3).map(|_| says("The colour is Green.")));
+        let (r, _, got) = run_after(1, "", all, c, &mut d, nothing);
+        let text: String = got.iter().map(Value::to_string).filter(|t| t.contains("toolResponse")).collect();
+        (text.matches(&format!("\"clicked\":\"AXButton \\\"{button}")).count() + d.keys.iter().filter(|k| *k == "return").count(), r.summary, text)
+    };
+    let task = "Set the colour to green and save the settings";
+    let (save, saved) = ("Save settings", Some("Saved: Green."));
+    for (t, button, answer, steps, want) in [
+        (task, save, saved, vec![Click, Return], 1),
+        (task, save, saved, vec![Return, Click], 1),
+        (task, save, saved, vec![Return, Return, Click], 1),
+        (task, save, None, vec![Click, Return], 1),
+        // The first Return may have taken an entry of a list.
+        (task, save, None, vec![Return, Return], 2),
+        (task, save, None, vec![Return, Click], 2),
+        ("Save the settings twice", save, saved, vec![Return, Return], 2),
+        (task, save, Some("The settings could not be saved. Try again."), vec![Click, Return], 2),
+        (task, save, saved, vec![Click, Red, Return], 2),
+        (task, "Search", Some("3 found"), vec![Return, Return], 2),
+    ] {
+        let shown: Vec<&str> = steps.iter().map(|s| match s { Click => "click", Return => "return", Red => "red" }).collect();
+        let (n, summary, text) = run(t, button, answer, &steps);
+        assert_eq!(n, want, "{t} {button} {answer:?} {shown:?}: {summary} {text}");
+        if answer == saved && !steps.iter().any(|s| matches!(s, Red)) {
+            assert!(!summary.contains("has not confirmed"), "{t} {shown:?}: {summary}");
+        }
+    }
+}
+
 /// What may be saved once more: asked for, changed since, or not taken. The
 /// user hears how often it was pressed, and a page that still shows its answer
 /// has confirmed it.
@@ -8977,6 +9140,21 @@ fn a_field_that_moves_behind_its_entries_is_the_same_field() {
 }
 
 #[test]
+fn a_field_that_hands_the_focus_on_is_filled() {
+    for jumps in [Some(2), None] {
+        let mut d = FakeDesktop::new();
+        (d.front, d.focused_role) = ("Google Chrome".into(), "AXTextField".into());
+        let els = vec![box_at("AXTextField", "Prefix", [100.0, 140.0, 60.0, 30.0]), box_at("AXTextField", "Number", [200.0, 140.0, 200.0, 30.0]), box_at("AXButton", "Track", [100.0, 300.0, 60.0, 24.0])];
+        d.form = Some(crate::fake::Form { els, button: "Track".into(), jumps, ..Default::default() });
+        let steps = [("type_text", json!({"label": "Prefix", "text": "BW", "replace": true, "x": 130, "y": 258})), ("type_text", json!({"label": "Number", "text": "90314827", "replace": true, "x": 300, "y": 258})), ("click", json!({"label": "Track", "x": 130, "y": 520}))];
+        let got = fill_booking(&mut d, &steps, false);
+        assert!(!got.contains("did not go in") && !got.contains("never showed") && !got.contains("is not in its field"), "{jumps:?} {got}");
+        let f = d.form.unwrap();
+        assert_eq!((f.held("Prefix"), f.held("Number"), f.sent.len()), ("BW", "90314827", 1), "{jumps:?} {got}");
+    }
+}
+
+#[test]
 fn a_row_of_new_values_is_no_loop() {
     let fill = |values: &[&str]| {
         let mut d = FakeDesktop::new();
@@ -9214,4 +9392,418 @@ fn a_done_goes_back_for_a_countdown_only_when_more_may_come() {
     for t in ["Approve every order in the console", "Approve each order in the console", "Take each order you get at the console", "So that each order in the console is taken, approve it when it appears", "Keep the console order open until I am back", "If an order comes in at the console, take it", "Duyệt từng order trong console", "Ouvre la console et valide chaque commande"] {
         assert!(sent_back(t), "{t}");
     }
+}
+
+/// Three lamps in a row. The first and the third light up by themselves, the
+/// third twice, from 1.5 seconds on.
+fn lamps(t: f64, f: &mut crate::vision::Frame) {
+    f.data.fill(235);
+    let lit = [(0, 1.5, 2.0), (2, 2.4, 2.9), (2, 3.3, 3.8)];
+    for i in 0..3usize {
+        let on = lit.iter().any(|l| l.0 == i && l.1 <= t && t < l.2);
+        for row in 100..220 {
+            let a = (row * f.w + 200 + 250 * i) * 4;
+            f.data[a..a + 160 * 4].fill(if on { 250 } else { 70 });
+        }
+    }
+}
+
+#[test]
+fn an_order_of_lights_is_told_whole() {
+    let go = |late: u64, url: &str| {
+        let mut d = FakeDesktop::new();
+        d.static_screen = true;
+        d.scene = Some(lamps);
+        let (pw, ph) = (d.size.0 as f64, d.size.1 as f64);
+        d.elements = (0..3).map(|i| Element { role: "AXButton".into(), name: format!("Lamp {}", ["A", "B", "C"][i]), x: 200.0 + 250.0 * i as f64, y: 100.0, w: 160.0, h: 120.0, ..Default::default() }).collect();
+        d.elements.push(Element { role: "AXButton".into(), name: "Show".into(), x: 200.0, y: 400.0, w: 100.0, h: 40.0, ..Default::default() });
+        // Claude sees the screen on a square picture.
+        let high = if url.is_empty() { ph } else { pw };
+        let press = ("click", json!({"label": "Show", "x": 250.0 / pw * 1000.0, "y": 420.0 / high * 1000.0}));
+        let first = [press, ("watch_lights", json!({}))];
+        let out = Mutex::new(Vec::new());
+        let c = TaskConfig { bypass: true, task: "Play the lamp game: repeat the order".into(), ..cfg(Mode::Act) };
+        let c = TaskConfig { square_look: !url.is_empty(), ..c };
+        run_as(url, vec![calls(&first), calls(&[("done", json!({"summary": "ok"}))])], c, &mut d, |e, _| {
+            if let Event::Step { entry } = e {
+                match entry["action"].as_str() {
+                    Some("click") => std::thread::sleep(Duration::from_millis(late)),
+                    Some("watch_lights") => out.lock().unwrap().push(entry["result"].clone()),
+                    _ => {}
+                }
+            }
+        });
+        out.into_inner().unwrap()
+    };
+    // Also where the first ones were over before the tool was called.
+    for (late, url) in [(0, ""), (2300, ""), (0, super::AS_CLAUDE)] {
+        let got = go(late, url);
+        let names: Vec<&str> = got[0]["lit"].as_array().unwrap().iter().filter_map(|l| l["name"].as_str()).collect();
+        assert_eq!(names, ["Lamp A", "Lamp C", "Lamp C"], "{late} {got:?}");
+        let (x, y) = (got[0]["lit"][0]["x"].as_f64().unwrap(), got[0]["lit"][0]["y"].as_f64().unwrap());
+        assert!((x - 280.0).abs() < 10.0 && (y - if url.is_empty() { 266.0 } else { 160.0 }).abs() < 10.0, "{url} {x} {y}");
+    }
+}
+
+/// Four pictures one after another in one frame, a button that turns grey and
+/// a line of words that changes with it.
+fn frame_of_pictures(t: f64, f: &mut crate::vision::Frame) {
+    f.data.fill(235);
+    let w = f.w;
+    let mut fill = |x: usize, y: usize, bw: usize, bh: usize, c: u8| (y..y + bh).for_each(|r| f.data[(r * w + x) * 4..(r * w + x + bw) * 4].fill(c));
+    fill(200, 400, 100, 40, if t > 0.9 { 190 } else { 60 });
+    fill(200, 500, if t > 0.9 { 120 } else { 260 }, 14, 30);
+    // A clock that shows its last seconds larger for a moment.
+    if (3.0..3.1).contains(&t) {
+        fill(800, 10, 60, 24, 30);
+    }
+    let at = [(0, 1.9), (1, 3.35), (2, 4.8), (1, 6.25)].into_iter().find(|p| p.1 <= t && t < p.1 + 0.85);
+    match at.map(|p| p.0) {
+        // Drawn stroke by stroke.
+        Some(0) => (0..((t - 1.9) * 16.0) as usize % 99).take(10).for_each(|i| fill(430 + i * 12, 90 + (i % 2) * 50, 8, 50, 20)),
+        Some(1) => (0..8).for_each(|i| fill(450 + i * 10, 170 - i * 10, 12, 12 + i * 10, 60)),
+        Some(_) => (fill(450, 130, 80, 20, 20), fill(480, 100, 20, 80, 20)).0,
+        None => {}
+    }
+}
+
+#[test]
+fn a_showing_of_pictures_is_told_whole_while_other_things_change() {
+    let mut d = FakeDesktop::new();
+    d.static_screen = true;
+    d.scene = Some(frame_of_pictures);
+    d.elements = vec![Element { role: "AXButton".into(), name: "Show".into(), x: 200.0, y: 400.0, w: 100.0, h: 40.0, ..Default::default() }];
+    let c = TaskConfig { bypass: true, task: "Play the picture game: repeat the order".into(), ..cfg(Mode::Act) };
+    let got = Mutex::new(Value::Null);
+    run_cfg(vec![calls(&[click("Show", at(250.0, 420.0)), ("watch_lights", json!({}))]), calls(&[("done", json!({"summary": "ok"}))])], c, &mut d, |e, _| {
+        if let Event::Step { entry } = e
+            && entry["action"] == "watch_lights"
+        {
+            *got.lock().unwrap() = entry["result"].clone();
+        }
+    });
+    let got = got.into_inner().unwrap();
+    assert_eq!(got["seconds"].as_array().map(Vec::len), Some(4), "{got}");
+}
+
+#[test]
+fn a_button_is_pressed_anew_after_a_wrong_code_only_in_a_game() {
+    let run_to = |task: &str, sign: &str, says: &str, keys: &[&str]| {
+        let el = |role: &str, t: &str, x: f64, y: f64| Element { role: role.into(), name: t.into(), x, y, w: 60.0, h: 40.0, ..Default::default() };
+        let page = |t: Option<&str>| {
+            let mut e = chrome_page("hidden");
+            e.splice(0..0, [Some(el("AXStaticText", sign, 300.0, 120.0)), Some(el("AXButton", "1", 300.0, 200.0)), Some(el("AXButton", "2", 400.0, 200.0)), t.map(|t| el("AXStaticText", t, 300.0, 300.0)), Some(el("AXButton", "OK", 300.0, 400.0))].into_iter().flatten());
+            e
+        };
+        let mut d = FakeDesktop::new();
+        (d.front, d.elements) = ("Chrome".into(), page(None));
+        d.stages = vec![(Duration::ZERO, page(Some(says)))];
+        d.stage_of = Some((400, 440));
+        let c = TaskConfig { task: task.into(), ..asking() };
+        // The first press of OK is the one that is answered.
+        let mut all: Vec<Turn> = keys.iter().map(|k| calls(&[("click", json!({"label": k, "commits": *k == "OK"}))])).collect();
+        all.extend((0..3).map(|_| calls(&[("done", json!({"summary": "ok"}))])));
+        let _ = run_cfg(all, c, &mut d, |_, _| {});
+        d.clicks.iter().filter(|c| (400..440).contains(&c.1)).count()
+    };
+    let run = |task: &str, sign: &str, keys: &[&str]| run_to(task, sign, "Denied", keys);
+    let game = "Play the vault game: enter the code that is shown";
+    // However the page puts it, and with a notice that stood there before.
+    for says in ["That PIN is not right. 2 tries left before the lock.", "PIN rejected", "Code not accepted", "Card number not recognised. 4 tries left.", "2 attempts remaining", "Mã PIN không hợp lệ", "Còn 2 lần thử"] {
+        let n = run_to("Open the locker with the PIN 12", "Three wrong PINs lock this locker. 3 tries left.", says, &["1", "2", "OK", "C", "1", "2", "OK"]);
+        assert_eq!(n, 1, "{says}");
+    }
+    let (other, same) = (["1", "OK", "2", "OK"], ["1", "OK", "1", "OK"]);
+    assert_eq!(run(game, "Vault", &other), 2);
+    assert_eq!(run(game, "Vault", &same), 1, "the same code again");
+    assert_eq!(run("Open the office door with the code", "Door", &other), 1, "no game");
+    for sign in ["Enter your PIN", "Password", "One-time code", "Coupon code", "Card number", "Nhập mã PIN", "Mã giảm giá", "2 attempts left"] {
+        assert_eq!(run(game, sign, &other), 1, "{sign}");
+    }
+    // A pad that hands the code in by itself, with its last key.
+    let pad = |sign: &str| {
+        let el = |role: &str, t: &str, x: f64, y: f64| Element { role: role.into(), name: t.into(), x, y, w: 60.0, h: 40.0, ..Default::default() };
+        let page = |t: Option<&str>| {
+            let mut e = chrome_page("hidden");
+            e.splice(0..0, [Some(el("AXStaticText", sign, 300.0, 120.0)), Some(el("AXButton", "1", 300.0, 200.0)), Some(el("AXButton", "2", 400.0, 400.0)), t.map(|t| el("AXStaticText", t, 300.0, 300.0))].into_iter().flatten());
+            e
+        };
+        let mut d = FakeDesktop::new();
+        (d.front, d.elements) = ("Chrome".into(), page(None));
+        (d.stages, d.stage_of) = (vec![(Duration::ZERO, page(Some("Wrong code")))], Some((400, 440)));
+        let mut all: Vec<Turn> = ["1", "2", "1", "1"].iter().map(|k| calls(&[("click", json!({"label": k, "commits": false}))])).collect();
+        all.extend((0..3).map(|_| calls(&[("done", json!({"summary": "ok"}))])));
+        let _ = run_cfg(all, TaskConfig { task: game.into(), ..asking() }, &mut d, |_, _| {});
+        d.clicks.len()
+    };
+    assert_eq!((pad("Vault"), pad("Enter your PIN")), (4, 2));
+    let many = ["1", "OK", "2", "OK", "1", "OK", "2", "OK", "1", "OK", "2", "OK"];
+    assert!(run(game, "Vault", &many) <= 4);
+}
+
+#[test]
+fn a_code_that_was_turned_down_is_not_keyed_in_again() {
+    // A pad; what it is told shows nowhere, and the tick hands it in.
+    let go = |says: &str, keys: &[&str]| {
+        let el = |role: &str, t: &str, x: f64, y: f64| Element { role: role.into(), name: t.into(), x, y, w: 60.0, h: 40.0, ..Default::default() };
+        let page = |t: Option<&str>| {
+            let mut e = chrome_page("hidden");
+            e.push(el("AXStaticText", "Key in the door code", 300.0, 120.0));
+            e.extend(["1", "2", "3", "4"].iter().enumerate().map(|(i, k)| el("AXButton", k, 300.0 + 80.0 * i as f64, 200.0)));
+            e.push(el("AXButton", "✓", 300.0, 400.0));
+            e.extend(t.map(|t| el("AXStaticText", t, 300.0, 300.0)));
+            e
+        };
+        let mut d = FakeDesktop::new();
+        (d.front, d.elements) = ("Chrome".into(), page(None));
+        (d.stages, d.stage_of) = (vec![(Duration::ZERO, page(Some(says)))], Some((400, 440)));
+        let mut all: Vec<Turn> = keys.iter().map(|k| calls(&[("click", json!({"label": k}))])).collect();
+        all.extend((0..3).map(|_| calls(&[("done", json!({"summary": "ok"}))])));
+        let _ = run_cfg(all, TaskConfig { task: "Open the door with code 1234".into(), ..asking() }, &mut d, |_, _| {});
+        d.clicks.len()
+    };
+    let twice = ["1", "2", "3", "4", "✓", "1", "2", "3", "4", "✓"];
+    assert_eq!(go("This door code has not been taken up by the system.", &twice), 5);
+    assert_eq!(go("Key it in once more to confirm.", &twice), 10);
+}
+
+#[test]
+fn pressing_by_hand_what_comes_and_goes_is_told_of_the_catcher() {
+    let go = |task: &str, role: &str| {
+        let mut d = FakeDesktop::new();
+        d.elements = ["Cat", "Duck", "Hen"].iter().enumerate().map(|(i, n)| Element { role: role.into(), name: n.to_string(), x: 100.0 + 200.0 * i as f64, y: 300.0, w: 90.0, h: 40.0, ..Default::default() }).collect();
+        let mut script: Vec<Turn> = ["Cat", "Duck", "Hen"].iter().map(|n| calls(&[("click", json!({"label": n}))])).collect();
+        script.extend((0..3).map(|_| calls(&[("done", json!({"summary": "ok"}))])));
+        let (_, ev, _) = run_cfg(script, TaskConfig { bypass: true, task: task.into(), ..cfg(Mode::Act) }, &mut d, |_, _| {});
+        ev.iter().filter(|e| matches!(e, Event::Step { entry } if entry["result"]["note"].as_str().is_some_and(|n| n.contains("catch_things")))).count()
+    };
+    assert_eq!(go("Play the zoo game: press the cards with an animal", "AXStaticText"), 1);
+    assert_eq!(go("Play the zoo game: press the cards with an animal", "AXButton"), 0);
+    assert_eq!(go("Open the page about the zoo", "AXStaticText"), 0);
+}
+
+#[test]
+fn a_drawn_place_that_lit_up_in_an_order_is_pressed() {
+    let go_for = |task: &str, watch: bool, commits: bool, x: f64| {
+        let mut d = FakeDesktop::new();
+        d.static_screen = true;
+        d.only_drawn = true;
+        d.scene = Some(lamps);
+        let (pw, ph) = (d.size.0 as f64, d.size.1 as f64);
+        d.elements = vec![Element { role: "AXHeading".into(), name: "Lamps".into(), x: 20.0, y: 10.0, w: 200.0, h: 30.0, ..Default::default() }];
+        let press = json!({"label": "red lamp", "x": x / pw * 1000.0, "y": 160.0 / ph * 1000.0, "says": "unknown", "commits": commits});
+        let mut script = if watch { vec![calls(&[("watch_lights", json!({}))])] } else { vec![] };
+        script.push(calls(&[("click", press)]));
+        script.extend((0..3).map(|_| calls(&[("done", json!({"summary": "ok"}))])));
+        let c = TaskConfig { bypass: true, task: task.into(), ..cfg(Mode::Act) };
+        let (r, _, _) = run_cfg(script, c, &mut d, |_, _| {});
+        (d.clicks.len(), r.outcome)
+    };
+    let go = |watch, commits, x| go_for("Play the lamp game: repeat the order", watch, commits, x);
+    assert_eq!(go(true, false, 280.0).0, 1);
+    // An ordinary page with pictures that blink, whatever the words.
+    for task in ["Press the picture when its light flashes", "Play the game, then send the result", "Gửi báo cáo khi đèn sáng", "Xem đèn nháy rồi mua vé", "Play the video with the flashing lights"] {
+        assert_eq!(go_for(task, true, false, 280.0), (0, Outcome::NeedsYou), "{task}");
+    }
+    // One that never lit up, one that may commit, and no order shown.
+    for (watch, commits, x) in [(true, false, 530.0), (true, true, 280.0), (false, false, 280.0)] {
+        assert_eq!(go(watch, commits, x), (0, Outcome::NeedsYou), "{watch} {commits} {x}");
+    }
+}
+
+#[test]
+fn the_rest_of_an_order_that_was_wrong_is_not_pressed() {
+    let go = |says: &str| {
+        let mut d = FakeDesktop::new();
+        d.static_screen = true;
+        d.scene = Some(lamps);
+        let button = |n: &str, x: f64| Element { role: "AXButton".into(), name: n.into(), x, y: 100.0, w: 160.0, h: 120.0, ..Default::default() };
+        let word = |t: &str| Element { role: "AXStaticText".into(), name: t.into(), x: 20.0, y: 10.0, w: 300.0, h: 30.0, ..Default::default() };
+        let page = |t: &str| vec![button("Red", 200.0), button("Blue", 700.0), word(t)];
+        d.elements = page("Your turn");
+        (d.stages, d.stage_of) = (vec![(Duration::ZERO, page(says))], Some((0, 2000)));
+        let (pw, ph) = (d.size.0 as f64, d.size.1 as f64);
+        let press = |n: &str, x: f64| ("click", json!({"label": n, "x": x / pw * 1000.0, "y": 145.0 / ph * 1000.0}));
+        let mut script = vec![calls(&[("watch_lights", json!({}))]), calls(&[press("Red", 280.0), press("Blue", 780.0), press("Red", 280.0)])];
+        script.extend((0..4).map(|_| calls(&[("done", json!({"summary": "One press was wrong."}))])));
+        let c = TaskConfig { bypass: true, task: "Play the lamp game: repeat the order".into(), ..cfg(Mode::Act) };
+        let (_, steps, _) = run_cfg(script, c, &mut d, |_, _| {});
+        (d.clicks.len(), format!("{steps:?}").contains("the rest of that order is wrong too"))
+    };
+    assert_eq!(go("Wrong shape. The show replays."), (1, true));
+    assert_eq!(go("1 of 3"), (3, false));
+}
+
+#[test]
+fn a_place_that_lit_up_again_and_again_may_be_pressed_as_often() {
+    // Presses on the lamp show nothing, and each goes out in a reply of its own.
+    let go = |watch: bool| {
+        let mut d = FakeDesktop::new();
+        d.static_screen = true;
+        d.scene = Some(|t, f| {
+            f.data.fill(235);
+            let on = (0..5).any(|i| (0.5 + 0.6 * i as f64..0.8 + 0.6 * i as f64).contains(&t));
+            for row in 100..220 {
+                let a = (row * f.w + 200) * 4;
+                f.data[a..a + 160 * 4].fill(if on { 250 } else { 70 });
+            }
+        });
+        d.elements = vec![Element { role: "AXButton".into(), name: "Lamp A".into(), x: 200.0, y: 100.0, w: 160.0, h: 120.0, ..Default::default() }];
+        let press = || calls(&[("click", json!({"label": "Lamp A", "x": 280, "y": 266}))]);
+        let mut script = if watch { vec![calls(&[("watch_lights", json!({}))])] } else { vec![] };
+        script.extend((0..5).map(|_| press()));
+        script.extend((0..3).map(|_| calls(&[("done", json!({"summary": "ok"}))])));
+        let c = TaskConfig { bypass: true, task: "Play the lamp game: repeat the order".into(), ..cfg(Mode::Act) };
+        let (r, _, _) = run_cfg(script, c, &mut d, |_, _| {});
+        (r.outcome, d.clicks.len(), r.summary)
+    };
+    let (o, n, says) = go(true);
+    assert!(o == Outcome::Done && n == 5, "{n} {says}");
+    assert_eq!(go(false).0, Outcome::NeedsYou);
+}
+
+#[test]
+fn the_button_pressed_between_the_lights_is_no_loop() {
+    // Each round: Show, the lamp lights up, it is pressed. The lamp is
+    // small, and the screen looks the same after every press on Show.
+    let mut d = FakeDesktop::new();
+    d.static_screen = true;
+    d.scene = Some(|t, f| {
+        f.data.fill(235);
+        let on = (1.0..1.3).contains(&(t % 4.0));
+        for row in 100..130 {
+            let a = (row * f.w + 200) * 4;
+            f.data[a..a + 30 * 4].fill(if on { 250 } else { 70 });
+        }
+    });
+    d.elements = vec![
+        Element { role: "AXButton".into(), name: "Lamp A".into(), x: 200.0, y: 100.0, w: 30.0, h: 30.0, ..Default::default() },
+        Element { role: "AXButton".into(), name: "Show".into(), x: 200.0, y: 400.0, w: 100.0, h: 40.0, ..Default::default() },
+    ];
+    let lamp = ("click", json!({"label": "Lamp A", "x": 215, "y": 191}));
+    let mut script = Vec::new();
+    for _ in 0..4 {
+        script.push(calls(&[("click", json!({"label": "Show", "x": 250, "y": 700})), ("watch_lights", json!({}))]));
+        script.push(calls(&[lamp.clone()]));
+    }
+    script.extend((0..3).map(|_| calls(&[("done", json!({"summary": "ok"}))])));
+    let c = TaskConfig { bypass: true, task: "Play the lamp game: repeat the order".into(), ..cfg(Mode::Act) };
+    let (r, _, _) = run_cfg(script, c, &mut d, |_, _| {});
+    assert!(r.outcome == Outcome::Done && d.clicks.len() == 8, "{} {}", d.clicks.len(), r.summary);
+}
+
+#[test]
+fn the_light_recorder_is_offered_only_where_it_may_be_needed() {
+    let has = |lights| tools_with(false, Extras { lights, ..Default::default() }).1.as_array().unwrap().iter().any(|d| d["name"] == "watch_lights");
+    assert!(has(true) && !has(false));
+}
+
+/// A red square and a blue one come by turns, each for 0.9 seconds.
+fn comers(t: f64, f: &mut crate::vision::Frame) {
+    f.data.fill(225);
+    let i = (t / 0.55) as usize;
+    for n in [i.wrapping_sub(1), i] {
+        let from = n as f64 * 0.55;
+        if n > i || t - from > 0.9 {
+            continue;
+        }
+        let (x, y) = (150 + n * 7 % 5 * 140, 120 + n * 3 % 3 * 130);
+        for row in y..y + 50 {
+            for p in f.data[(row * f.w + x) * 4..(row * f.w + x + 50) * 4].chunks_exact_mut(4) {
+                p[..3].copy_from_slice(if n % 2 == 0 { &[215, 30, 30] } else { &[30, 60, 215] });
+            }
+        }
+    }
+}
+
+#[test]
+fn a_game_that_is_played_on_is_no_standstill() {
+    assert!(catching::went_on(&json!({"ok": true, "presses": 1})));
+    assert!(catching::went_on(&json!({"ok": true, "presses": 0, "new_numbers": [9]})));
+    assert!(!catching::went_on(&json!({"ok": true, "presses": 0, "ended": "none of them came any more"})));
+    assert!(!catching::went_on(&json!({"ok": false, "error": "nothing was looked at yet"})));
+}
+
+#[test]
+fn things_that_show_for_a_moment_are_pressed_as_they_come() {
+    let go = |button: Option<&str>| {
+        let mut d = FakeDesktop::new();
+        d.static_screen = true;
+        d.scene = Some(comers);
+        d.elements = button.map(|n| Element { role: "AXButton".into(), name: n.into(), x: 0.0, y: 0.0, w: 1000.0, h: 600.0, ..Default::default() }).into_iter().collect();
+        let out = Mutex::new(Vec::new());
+        let c = TaskConfig { bypass: true, task: "Play: press the squares of one colour".into(), ..cfg(Mode::Act) };
+        let script = vec![calls(&[("catch_things", json!({}))]), calls(&[("catch_things", json!({"press": [1], "seconds": 6}))]), calls(&[("done", json!({"summary": "ok"}))])];
+        run_cfg(script, c, &mut d, |e, _| {
+            if let Event::Step { entry } = e && entry["action"] == "catch_things" {
+                out.lock().unwrap().push(entry["result"].clone());
+            }
+        });
+        (out.into_inner().unwrap(), d.clicks.len(), d.born)
+    };
+    let (told, clicks, _) = go(None);
+    assert_eq!(told[0]["kinds"].as_array().map(Vec::len), Some(2), "{told:?}");
+    // One of the two colours comes every 1.1 seconds.
+    assert!((4..=7).contains(&clicks) && told[1]["presses"] == json!(clicks), "{clicks} {told:?}");
+    // The page says that a press was wrong: no more of them, and it is told.
+    let scolded = |summary: &str| {
+        let mut d = FakeDesktop::new();
+        d.static_screen = true;
+        d.scene = Some(comers);
+        let text = |t: &str| vec![Element { role: "AXStaticText".into(), name: t.into(), x: 10.0, y: 560.0, w: 200.0, h: 20.0, ..Default::default() }];
+        (d.elements, d.stages) = (text("Go"), vec![(Duration::ZERO, text("A wrong one. 3 points lost"))]);
+        let c = TaskConfig { bypass: true, task: "Play: press the squares of one colour".into(), ..cfg(Mode::Act) };
+        let mut script = vec![calls(&[("catch_things", json!({}))]), calls(&[("catch_things", json!({"press": [1], "seconds": 6}))])];
+        script.extend((0..3).map(|_| calls(&[("done", json!({"summary": summary}))])));
+        let seen = Mutex::new(Vec::new());
+        run_cfg(script, c, &mut d, |e, _| {
+            if let Event::Step { entry } = e {
+                seen.lock().unwrap().push(entry["result"].to_string());
+            }
+        });
+        (d.clicks.len(), seen.into_inner().unwrap().join(" "))
+    };
+    let (n, all) = scolded("Won");
+    assert!(n == 1 && all.contains("page_says") && all.contains("of your presses was wrong"), "{n} {all}");
+    assert!(!scolded("Won, with one wrong press").1.contains("of your presses was wrong"));
+    // Also when they are pressed one by one and the request names no game.
+    let one_by_one = |first: &str| {
+        let mut d = FakeDesktop::new();
+        d.static_screen = true;
+        d.scene = Some(comers);
+        let text = |t: &str| vec![Element { role: "AXStaticText".into(), name: t.into(), x: 10.0, y: 560.0, w: 200.0, h: 20.0, ..Default::default() }];
+        (d.elements, d.stages) = (text("Go"), vec![(Duration::ZERO, text("A wrong one. 3 points lost"))]);
+        let c = TaskConfig { bypass: true, task: "Press the squares of one colour".into(), ..cfg(Mode::Act) };
+        let mut script = vec![calls(&[(first, json!({}))]), calls(&[("click", json!({"x": 300, "y": 300, "label": "square"}))])];
+        script.extend((0..4).map(|_| calls(&[("done", json!({"summary": "All pressed"}))])));
+        let seen = Mutex::new(String::new());
+        run_cfg(script, c, &mut d, |e, _| {
+            if let Event::Step { entry } = e {
+                seen.lock().unwrap().push_str(&entry["result"].to_string());
+            }
+        });
+        seen.into_inner().unwrap().matches("of your presses was wrong").count()
+    };
+    // Sent back twice at most, also when the report never says it.
+    assert_eq!((one_by_one("catch_things"), one_by_one("look")), (2, 0));
+    // The page says nothing, and the report tells of fewer than were pressed.
+    let silent = |summary: &str| {
+        let mut d = FakeDesktop::new();
+        d.static_screen = true;
+        d.scene = Some(comers);
+        let c = TaskConfig { bypass: true, task: "Play: press the squares of one colour".into(), ..cfg(Mode::Act) };
+        let mut script = vec![calls(&[("catch_things", json!({}))]), calls(&[("catch_things", json!({"press": [1], "seconds": 6}))])];
+        script.extend((0..3).map(|_| calls(&[("done", json!({"summary": summary}))])));
+        let seen = Mutex::new(String::new());
+        run_cfg(script, c, &mut d, |e, _| {
+            if let Event::Step { entry } = e {
+                seen.lock().unwrap().push_str(&entry["result"].to_string());
+            }
+        });
+        seen.into_inner().unwrap().matches("the summary tells of fewer").count()
+    };
+    assert_eq!((silent("All 2 squares pressed, none of them wrong"), silent("Won")), (1, 0));
+    // Never on something that pays, sends or deletes.
+    let (told, clicks, _) = go(Some("Delete account"));
+    assert!(clicks == 0 && told[1]["ok"] == false, "{told:?}");
 }

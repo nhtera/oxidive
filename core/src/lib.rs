@@ -3,6 +3,7 @@
 //! screen to settle. The app shell drives it over JSON lines (`serve`).
 pub mod again;
 pub mod between;
+pub mod catcher;
 pub mod chase;
 pub mod chrome;
 #[cfg(unix)]
@@ -17,6 +18,8 @@ pub mod desktop;
 pub mod engine;
 pub mod fake;
 pub mod files;
+pub mod flash;
+pub mod slides;
 pub mod flyer;
 pub mod game;
 pub mod guard;

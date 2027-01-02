@@ -156,8 +156,8 @@ impl Guard {
     /// only in a copy built for one temporary folder (`files::BUILT_FOR`),
     /// which is as narrow a limit of its own.
     pub fn check_tool(&mut self, name: &str) -> Result<()> {
-        const WITHIN: [&str; 24] = [
-            "click", "drag", "draw", "stroke", "mouse", "hover", "scroll", "key", "hold_key", "type_text", "fill_form", "set_value", "menu", "read_text", "zoom", "wait", "ask_user", "done", "game_mode", "runner", "flyer", "tapper", "platformer", "reflex",
+        const WITHIN: [&str; 26] = [
+            "click", "drag", "draw", "stroke", "mouse", "hover", "scroll", "key", "hold_key", "type_text", "fill_form", "set_value", "menu", "read_text", "zoom", "wait", "watch_lights", "catch_things", "ask_user", "done", "game_mode", "runner", "flyer", "tapper", "platformer", "reflex",
         ];
         let own_folder = name == "files" && crate::files::BUILT_FOR.is_some();
         if self.only.is_some() && !own_folder && !WITHIN.contains(&name) { self.outside(name.to_string()) } else { Ok(()) }

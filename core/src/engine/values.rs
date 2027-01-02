@@ -303,7 +303,7 @@ impl Run<'_> {
     /// After a scroll or a step that brings another page, the same place is
     /// another control's; so it is where the name beside it changed.
     fn rows_gone(&mut self, tool: &str) {
-        let looks = matches!(tool, "wait" | "zoom" | "read_text" | "recall" | "files" | "hover" | "screenshot" | "save_screenshot");
+        let looks = matches!(tool, "wait" | "watch_lights" | "zoom" | "read_text" | "recall" | "files" | "hover" | "screenshot" | "save_screenshot");
         let same = matches!(tool, "click" | "drag" | "mouse" | "type_text" | "key" | "set_value" | "stroke") || looks;
         for i in 0..self.settings.len() {
             if self.settings[i].here && (!same || !looks && self.changed_at(&self.settings[i].name_at.clone())) {
@@ -453,7 +453,7 @@ impl Run<'_> {
                 let at = at("x").zip(at("y")).or_else(|| self.pointer.map(|p| (p.0 as f64, p.1 as f64)));
                 !at.is_some_and(|(x, y)| beside(&[x, y, 1.0, 1.0], &t.field))
             }
-            "scroll" | "wait" | "zoom" | "read_text" => false,
+            "scroll" | "wait" | "watch_lights" | "zoom" | "read_text" => false,
             _ => true,
         };
         if left {

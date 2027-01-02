@@ -34,7 +34,17 @@ pub struct BrowserDesktop {
     h: f64,
     cursor: (i32, i32),
     link_app: Option<String>,
+    /// The address of the browser, for a second connection to the page.
+    endpoint: Option<String>,
     guard: crate::guard::Guard,
+}
+
+/// The picture in the answer to `Page.captureScreenshot`.
+fn picture(r: &Value) -> Result<Frame> {
+    use base64::Engine;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(r["data"].as_str().context("no screenshot")?)?;
+    let img = image::load_from_memory(&bytes)?.to_rgba8();
+    Ok(Frame { w: img.width() as usize, h: img.height() as usize, data: img.into_raw(), bgra: false })
 }
 
 /// What lies at a point or has the focus, innermost first, with the frames of
@@ -197,7 +207,9 @@ impl BrowserDesktop {
             .context("no page in the background browser")?
             .to_string();
         let session = cdp.session(&target)?;
-        Self::ready(Link::Ws { cdp, session }, target, w, h)
+        let mut me = Self::ready(Link::Ws { cdp, session }, target, w, h)?;
+        me.endpoint = Some(endpoint.to_string());
+        Ok(me)
     }
 
     /// A new window of its own, behind the user's work, in a Chrome that is
@@ -208,7 +220,9 @@ impl BrowserDesktop {
         let r = cdp.send("Target.createTarget", json!({"url": "about:blank", "newWindow": true, "background": true, "width": w, "height": h}), None, T)?;
         let target = r["targetId"].as_str().context("no new window")?.to_string();
         let session = cdp.session(&target)?;
-        Self::ready(Link::Ws { cdp, session }, target, w, h)
+        let mut me = Self::ready(Link::Ws { cdp, session }, target, w, h)?;
+        me.endpoint = Some(endpoint.to_string());
+        Ok(me)
     }
 
     /// Like `space`, in the user's Chrome through the Chrome link (the
@@ -271,9 +285,9 @@ impl BrowserDesktop {
     }
 
     fn ready(link: Link, target: String, w: u32, h: u32) -> Result<Self> {
-        let mut me = Self { link, target, w: w as f64, h: h as f64, cursor: (0, 0), link_app: None, guard: Default::default() };
+        let mut me = Self { link, target, w: w as f64, h: h as f64, cursor: (0, 0), link_app: None, endpoint: None, guard: Default::default() };
         me.call("Page.enable", json!({}))?;
-        me.call("Emulation.setDeviceMetricsOverride", json!({"width": w, "height": h, "deviceScaleFactor": 1, "mobile": false}))?;
+        me.at_scale()?;
         // A window behind others (or a headless page) still acts focused, so
         // pages that pause when they lose focus keep running.
         let _ = me.call("Emulation.setFocusEmulationEnabled", json!({"enabled": true}));
@@ -304,6 +318,14 @@ impl BrowserDesktop {
             return Err(anyhow!("page error: {e}"));
         }
         Ok(r["result"]["value"].clone())
+    }
+
+    /// Said again before the mouse acts: on a screen that draws two points for
+    /// one, Chrome forgets it for the mouse when a picture is taken while the
+    /// page changes, and a press then lands at twice its place.
+    fn at_scale(&mut self) -> Result<()> {
+        self.call("Emulation.setDeviceMetricsOverride", json!({"width": self.w as u32, "height": self.h as u32, "deviceScaleFactor": 1, "mobile": false}))?;
+        Ok(())
     }
 
     fn mouse(&mut self, ty: &str, x: i32, y: i32, button: &str, count: u32, mods: u32) -> Result<()> {
@@ -401,11 +423,20 @@ impl Desktop for BrowserDesktop {
                 self.call("Page.captureScreenshot", p)?
             }
         };
-        let b64 = r["data"].as_str().context("no screenshot")?;
-        use base64::Engine;
-        let bytes = base64::engine::general_purpose::STANDARD.decode(b64)?;
-        let img = image::load_from_memory(&bytes)?.to_rgba8();
-        Ok(Frame { w: img.width() as usize, h: img.height() as usize, data: img.into_raw(), bgra: false })
+        picture(&r)
+    }
+
+    fn eyes(&mut self, _excluded: Vec<String>) -> Option<crate::flash::Eyes> {
+        let mut cdp = match (&self.link_app, &self.endpoint) {
+            (Some(app), _) => crate::chrome::open_link(&crate::chrome::endpoint_for(app).ok()?).ok()?,
+            (None, Some(e)) => Cdp::connect(&Self::ws_endpoint(e).ok()?).ok()?,
+            _ => return None,
+        };
+        let session = cdp.session(&self.target).ok()?;
+        Some(Box::new(move || {
+            let p = json!({"format": "jpeg", "quality": 60, "optimizeForSpeed": true});
+            picture(&cdp.send("Page.captureScreenshot", p, Some(&session), Duration::from_secs(1)).ok()?).ok()
+        }))
     }
 
     fn points(&self) -> (f64, f64) {
@@ -522,6 +553,7 @@ impl Desktop for BrowserDesktop {
 
     fn click_full(&mut self, x: i32, y: i32, button: &str, count: u32, mods: &[String]) -> Result<()> {
         self.gate_press(x as f64, y as f64)?;
+        self.at_scale()?;
         let m = mods_of(&mods.iter().map(String::as_str).collect::<Vec<_>>());
         // A <select> would open a native popup that a background page never
         // draws (and Return would then pick the highlighted row): focus it
@@ -543,6 +575,7 @@ impl Desktop for BrowserDesktop {
     }
 
     fn hover(&mut self, x: i32, y: i32) -> Result<()> {
+        self.at_scale()?;
         self.mouse("mouseMoved", x, y, "none", 0, 0)?;
         self.cursor = (x, y);
         Ok(())
@@ -550,6 +583,7 @@ impl Desktop for BrowserDesktop {
 
     fn drag(&mut self, from: (i32, i32), to: (i32, i32)) -> Result<()> {
         self.gate_press(from.0 as f64, from.1 as f64)?;
+        self.at_scale()?;
         self.mouse("mousePressed", from.0, from.1, "left", 1, 0)?;
         for i in 1..=10 {
             let f = i as f64 / 10.0;
@@ -570,6 +604,7 @@ impl Desktop for BrowserDesktop {
             [from, rest @ ..] => (from, rest),
         };
         self.gate_press(from.0 as f64, from.1 as f64)?;
+        self.at_scale()?;
         self.mouse("mouseMoved", from.0, from.1, "none", 0, 0)?;
         self.mouse("mousePressed", from.0, from.1, "left", 1, 0)?;
         let mut at = from;
@@ -660,11 +695,13 @@ impl Desktop for BrowserDesktop {
 
     fn scroll(&mut self, x: i32, y: i32, dy: i32) -> Result<()> {
         // The engine's dy is in notches, positive = down (enigo on the Mac).
+        self.at_scale()?;
         self.call("Input.dispatchMouseEvent", json!({"type": "mouseWheel", "x": x, "y": y, "deltaX": 0, "deltaY": dy * 100}))?;
         Ok(())
     }
 
     fn scroll_x(&mut self, x: i32, y: i32, dx: i32) -> Result<()> {
+        self.at_scale()?;
         self.call("Input.dispatchMouseEvent", json!({"type": "mouseWheel", "x": x, "y": y, "deltaX": dx * 100, "deltaY": 0}))?;
         Ok(())
     }
@@ -855,6 +892,46 @@ mod tests {
         assert_eq!(got.iter().filter(|e| e.0 == "mouseReleased").count(), 1);
         let up = got.last().unwrap();
         assert_eq!((up.0.as_str(), up.1, up.2), ("mouseReleased", 300, 300));
+    }
+
+    /// On a screen that draws two points for one, a picture taken while the
+    /// page changes left every later press at twice its place.
+    #[test]
+    #[ignore = "starts a Chrome without a window"]
+    fn a_press_lands_where_it_was_aimed_after_the_page_has_changed() {
+        let dir = std::env::temp_dir().join(format!("oxidive-two-points-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let page = |next: &str| format!("<title>{next}</title><body style='margin:0'><a href='{next}.html' style='position:absolute;left:400px;top:400px;width:150px;height:140px'>go</a><script>at=[];addEventListener('mousedown',e=>at=[e.clientX,e.clientY],true)</script>");
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, next) in [("a", "b"), ("b", "c"), ("c", "d"), ("d", "e")] {
+            std::fs::write(dir.join(format!("{name}.html")), page(next)).unwrap();
+        }
+        let mut chrome = std::process::Command::new("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+            .args(["--headless=new", "--no-first-run", "--use-mock-keychain", "--remote-debugging-port=0", "--force-device-scale-factor=2"])
+            .arg(format!("--user-data-dir={}", dir.display()))
+            .arg(format!("file://{}/a.html", dir.display()))
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let read = || std::fs::read_to_string(dir.join("DevToolsActivePort")).ok().and_then(|t| Some(format!("ws://127.0.0.1:{}{}", t.lines().next()?, t.lines().nth(1)?)));
+        let url = (0..100).find_map(|_| { std::thread::sleep(Duration::from_millis(100)); read() });
+        let got = url.map(|url| {
+            std::thread::sleep(Duration::from_millis(500));
+            let mut d = BrowserDesktop::attach(&url, 1280, 800).unwrap();
+            (0..3).map(|_| {
+                let _ = d.grab();
+                d.click_full(100, 90, "left", 1, &[]).unwrap();
+                let at = (d.eval("document.title").unwrap(), d.eval("at").unwrap());
+                d.click_full(470, 470, "left", 1, &[]).unwrap();
+                let _ = d.grab();
+                std::thread::sleep(Duration::from_millis(400));
+                at
+            }).collect::<Vec<_>>()
+        });
+        let _ = chrome.kill();
+        let _ = chrome.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(got.expect("Chrome did not start"), ["b", "c", "d"].map(|t| (json!(t), json!([100, 90]))));
     }
 
     #[test]

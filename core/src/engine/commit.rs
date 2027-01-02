@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::protocol::Event;
+use super::another::{self, Goods};
 use super::{Next, Run, ms};
 use crate::again::{self, Said};
 use crate::protocol::Outcome;
@@ -108,6 +109,7 @@ pub(super) struct Shown {
     exact: Vec<String>,
     /// The texts of a web page and where they are.
     lines: Vec<again::Line>,
+    all: Vec<Element>,
     frame: vision::Frame,
 }
 
@@ -157,6 +159,9 @@ pub(super) struct Open {
     pages: Vec<String>,
     /// What the page showed before the press.
     texts: Vec<String>,
+    /// What it orders, and the words of the page then.
+    goods: Goods,
+    exact: Vec<String>,
     /// Only the task spoke of ordering: the picture before the press, to see
     /// whether anything has happened since.
     weak: Option<(vision::Frame, Vec<String>)>,
@@ -208,6 +213,19 @@ pub(super) struct Missed {
 fn plain(e: &Element) -> String {
     let still = |t: &str| t.chars().filter(|c| !c.is_ascii_digit()).collect::<String>();
     [&e.role, &still(&e.name), &still(&e.value)].map(|t| t.as_str()).join(SPLIT)
+}
+
+/// A button pressed before, and what the fields held then.
+pub(super) struct Tried {
+    name: String,
+    title: String,
+    fields: Vec<String>,
+    /// How often it was pressed with something else entered.
+    times: u32,
+    /// How many spots had been pressed before it.
+    spots: usize,
+    /// What the page says ever since: no answer to a code entered here.
+    stood: Vec<String>,
 }
 
 fn exact(e: &Element) -> String {
@@ -293,7 +311,7 @@ fn form_only(exact_before: &[String], now: &[Element]) -> bool {
 /// Tools that change nothing on the screen: what shows after them is still
 /// the answer to the press before.
 pub(super) fn only_looks(tool: &str) -> bool {
-    matches!(tool, "wait" | "read_text" | "zoom" | "done" | "ask_user")
+    matches!(tool, "wait" | "watch_lights" | "read_text" | "zoom" | "done" | "ask_user")
 }
 
 impl Run<'_> {
@@ -328,7 +346,7 @@ impl Run<'_> {
         let (mut texts, exact) = (els.iter().map(plain).collect::<Vec<_>>(), els.iter().map(exact).collect());
         let lines = page_lines(&els);
         texts.sort();
-        Some(Shown { title: self.d.window_title().unwrap_or_default(), windows: self.d.app_windows(app), texts, exact, lines, frame: self.d.grab().ok()?, app: front })
+        Some(Shown { title: self.d.window_title().unwrap_or_default(), windows: self.d.app_windows(app), texts, exact, lines, all: els, frame: self.d.grab().ok()?, app: front })
     }
 
     /// Right before the press, once every card is gone.
@@ -491,6 +509,8 @@ impl Run<'_> {
                     app: b.app.clone(),
                     pages: vec![b.title.clone()],
                     texts: b.texts.clone(),
+                    goods: Goods::of(if self.cfg.spoken { &self.heard } else { &self.cfg.task }, &b.all, c.at),
+                    exact: b.exact.clone(),
                     weak,
                     acted: false,
                     answered: seen,
@@ -660,11 +680,89 @@ impl Run<'_> {
     /// the planner's words for it. `commits`: it orders, pays, sends or
     /// deletes, or may.
     pub(super) fn again(&mut self, real: &str, said: &[&str], at: Option<(f64, f64)>, commits: bool) -> Option<Value> {
+        let code = self.wrong_code(real, said, at);
+        code.or_else(|| self.twice(real, said, at, commits))
+    }
+
+    /// A page that said that a code was wrong gets another one only if it is
+    /// another one, and a few times at most; never where a wrong one too many
+    /// can lock something. However many keys were pressed in between.
+    fn wrong_code(&mut self, real: &str, said: &[&str], at: Option<(f64, f64)>) -> Option<Value> {
+        const MOST: u32 = 3;
+        let name = if real.is_empty() { said.iter().copied().find(|n| !n.trim().is_empty())? } else { real };
+        if again::puts_away(name) {
+            return None;
+        }
+        // The keys of a pad count as one: some hand a code in by themselves.
+        let pad = name.trim().chars().count() < 2;
+        let name = if pad { String::new() } else { crate::nav::fold(again::shown_name(name)) };
+        let title = self.d.window_title().unwrap_or_default();
+        let els = self.d.window_texts();
+        let fields: Vec<String> = els.iter().filter(|e| matches!(e.role.as_str(), "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField")).map(exact).collect();
+        let is_text = |e: &&Element| !matches!(e.role.as_str(), "AXLink" | "AXButton" | "AXMenuItem" | "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField" | "AXTab");
+        let no: Vec<String> = els.iter().filter(is_text).flat_map(|e| [&e.name, &e.value]).filter(|t| again::wrong_code(t)).cloned().collect();
+        let i = self.tried.iter().position(|t| t.name == name && t.title == title);
+        let Some(i) = i else {
+            self.tried.push(Tried { name, title, fields, times: 0, spots: self.spots.len(), stood: no });
+            return None;
+        };
+        // A notice ("three wrong tries lock it", "3 tries left") that stood
+        // there before the first press says nothing about what was entered.
+        let t = &mut self.tried[i];
+        t.stood.retain(|s| no.contains(s));
+        let no = no.into_iter().find(|n| !t.stood.contains(n) || !pad && again::turned_down(n));
+        let locks = no.as_ref().is_some_and(|no| again::locks(no) || again::locks(&title) || els.iter().any(|e| safety::is_secure(&e.role) || again::locks(&e.name)));
+        let t = &self.tried[i];
+        let other = t.fields != fields || self.playing() && at.or(self.spots.get(t.spots).copied()).is_some_and(|b| again::entered_anew(&self.spots, b));
+        if let Some(no) = no.filter(|_| locks || !pad && (!other || t.times >= MOST)) {
+            let why = if locks { "a wrong one too many can lock it" } else if other { "that was tried several times" } else { "the same one would be wrong again" };
+            return Some(json!({"ok": false, "error": format!("not pressed: the page says “{}” to what was entered, and {why}. Don't try to get it accepted in another way: call done, say that it was not accepted and what the page says, and leave it to the user", safety::short(&no))}));
+        }
+        let (times, spots) = (t.times + u32::from(other), self.spots.len());
+        let stood = std::mem::take(&mut self.tried[i].stood);
+        self.tried[i] = Tried { name, title, fields, times, spots, stood };
+        None
+    }
+
+    /// The button of the last order, pressed for another one that the user
+    /// asked for as well. The first is over then, by the page's own words.
+    fn is_for_another(&mut self, real: &str, said: &[&str], at: Option<(f64, f64)>) -> bool {
+        let app = self.d.front_app().unwrap_or_default();
+        let title = self.d.window_title().unwrap_or_default();
+        let same = |o: &Open| o.app == app && again::same_name(&o.what, if real.is_empty() { said.first().copied().unwrap_or("") } else { real });
+        let mine: Vec<usize> = (0..self.t.open.len()).filter(|i| same(&self.t.open[*i])).collect();
+        // One open order, on this very page, and no other in doubt.
+        let [i] = mine[..] else { return false };
+        let o = &self.t.open[i];
+        if self.t.open.len() > 1 || o.deed != "pay" || o.weak.is_some() || o.against.is_some() || o.held.is_some() || !o.pages.contains(&title) {
+            return false;
+        }
+        let els = self.d.window_texts();
+        if els.iter().any(|e| again::resubmits(&e.name) || !o.texts.contains(&plain(e)) && again::busy(&e.name)) {
+            return false;
+        }
+        let task = if self.cfg.spoken { &self.heard } else { &self.cfg.task };
+        let fresh: Vec<Element> = els.iter().filter(|e| !o.exact.contains(&exact(e))).cloned().collect();
+        let next = Goods::of(task, &els, at);
+        if !another::is_another(task, &o.goods, &next, &another::says(&fresh), &self.t.yes.iter().map(String::as_str).collect::<Vec<_>>(), &self.t.had) {
+            return false;
+        }
+        let o = self.t.open.remove(i);
+        self.t.had.extend(o.goods.names().iter().filter(|n| !next.names().contains(n)).cloned());
+        self.commit = None;
+        self.name_unsure();
+        true
+    }
+
+    fn twice(&mut self, real: &str, said: &[&str], at: Option<(f64, f64)>, commits: bool) -> Option<Value> {
         self.second = false;
         let near = |a: Option<(f64, f64)>| matches!((a, at), (Some(a), Some(b)) if (a.0 - b.0).abs() < AROUND && (a.1 - b.1).abs() < AROUND);
         // Also the press before in a list of keys ("return, return").
         if self.commit.as_ref().is_some_and(|c| !c.weak || near(c.at)) {
             self.close_commit();
+        }
+        if commits && self.is_for_another(real, said, at) {
+            return None;
         }
         if commits && let Some(no) = self.at_once(real, said, at) {
             return no;
@@ -718,7 +816,7 @@ impl Run<'_> {
         if self.t.open[i].allowed {
             self.t.open.remove(i);
             self.name_unsure();
-            return self.again(real, said, at, commits);
+            return self.twice(real, said, at, commits);
         }
         self.t.open[i].refused = true;
         self.name_unsure();
@@ -735,11 +833,17 @@ impl Run<'_> {
     /// themselves; any other step may have, also where the page is silent.
     pub(super) fn after_tool(&mut self, call: &crate::live::FnCall, result: Option<&Value>) {
         // A click that was not made changed nothing since the press before it.
-        if result.is_none() && self.press.is_none() && matches!(call.name.as_str(), "click" | "web_click") {
+        if result.is_none() && self.press.is_none() && matches!(call.name.as_str(), "click" | "web_click" | "key" | "type_text") {
             self.press = self.saved.take();
         }
         if only_looks(&call.name) || call.name == "scroll" {
             return;
+        }
+        if call.name == "click" && result.is_some() && (self.playing() || self.sight.is_some()) {
+            let said = self.hear_hand(call.args["moving"] == json!(true));
+            if !self.shown_lit.is_empty() {
+                self.order_over = said;
+            }
         }
         if result.is_some() {
             self.unsaved = None;
@@ -809,6 +913,11 @@ impl Run<'_> {
         if again::said_by(fresh.iter().copied()) == Some(Said::Failed) || fresh.iter().any(|t| again::try_again(t) || t.contains('?')) {
             return None;
         }
+        // What was entered was not accepted: it is entered anew. Not where a
+        // press may send, order or pay.
+        if !safety::risky(name) && !super::may_harm(name) && !crate::pay::books(name) && !crate::pay::costs(name) && fresh.iter().any(|t| again::turned_down(t)) {
+            return None;
+        }
         let near = matches!((was_at, at), (Some(a), Some(b)) if (a.0 - b.0).abs() < AROUND && (a.1 - b.1).abs() < AROUND);
         let mut still_there = |p: (f64, f64)| self.d.window_elements().iter().any(|e| e.role == "AXButton" && again::same_name(&e.name, &what) && p.0 >= e.x && p.1 >= e.y && p.0 <= e.x + e.w && p.1 <= e.y + e.h);
         let task = if self.cfg.spoken { &self.heard } else { &self.cfg.task };
@@ -846,7 +955,7 @@ impl Run<'_> {
             return Some(None);
         }
         let deed = safety::deed(again::shown_name(&what));
-        self.t.open.push(Open { what: what.clone(), deed, at: was_at, app, pages: vec![title], texts, weak: None, acted: true, answered: true, went: false, says: false, busy: false, refused: true, allowed: false, against: None, held: None, shows: None });
+        self.t.open.push(Open { what: what.clone(), deed, at: was_at, app, pages: vec![title], texts, goods: Goods::default(), exact: Vec::new(), weak: None, acted: true, answered: true, went: false, says: false, busy: false, refused: true, allowed: false, against: None, held: None, shows: None });
         self.name_unsure();
         Some(Some(json!({"ok": false, "error": format!("not pressed: “{what}” was pressed once already, and the user said no to pressing it again. Look at what the page shows, then call done and say that")})))
     }
@@ -1583,7 +1692,7 @@ impl Run<'_> {
             return;
         }
         let deed = safety::deed(again::shown_name(&c.what));
-        let open = Open { what: c.what.clone(), deed, at: c.at, app: c.before.app.clone(), pages: vec![c.before.title.clone()], texts: c.before.texts.clone(), weak: None, acted: false, answered: true, went: false, says: false, busy: false, refused: false, allowed: false, against: None, held: Some(false), shows: None };
+        let open = Open { what: c.what.clone(), deed, at: c.at, app: c.before.app.clone(), pages: vec![c.before.title.clone()], texts: c.before.texts.clone(), goods: Goods::default(), exact: Vec::new(), weak: None, acted: false, answered: true, went: false, says: false, busy: false, refused: false, allowed: false, against: None, held: Some(false), shows: None };
         self.t.open.push(open);
         self.read_open();
     }
@@ -1612,7 +1721,7 @@ impl Run<'_> {
         self.t.open.retain(|o| o.against.is_none());
         if row.is_some() {
             let deed = safety::deed(again::shown_name(&what));
-            self.t.open.push(Open { what, deed, at, app, pages: vec![title], texts, weak: None, acted: true, answered: true, went: false, says: false, busy: false, refused: false, allowed: false, against: row.clone(), held: None, shows: None });
+            self.t.open.push(Open { what, deed, at, app, pages: vec![title], texts, goods: Goods::default(), exact: Vec::new(), weak: None, acted: true, answered: true, went: false, says: false, busy: false, refused: false, allowed: false, against: row.clone(), held: None, shows: None });
         }
         self.name_unsure();
         row
