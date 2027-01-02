@@ -29,6 +29,22 @@ impl Element {
     }
 }
 
+/// Chrome tells of the items of a list a second time, as slivers on the head
+/// of the closed list itself: the chosen one always, all of them while the
+/// list is open. A press there reaches another item, and a closed list looks
+/// open. A sliver has the list's own left, top and width and a small part of
+/// its height. Anything else stays: an open list may lie over the next one.
+pub fn drop_slivers(all: &mut Vec<Element>) {
+    let lists: Vec<[f64; 4]> = all.iter().filter(|e| e.role == "AXPopUpButton" && e.w > 0.0 && e.h > 0.0).map(|e| [e.x, e.y, e.w, e.h]).collect();
+    let same = |a: f64, b: f64| (a - b).abs() <= 1.0;
+    all.retain(|e| e.role != "AXMenuItem" || !lists.iter().any(|[x, y, w, h]| same(e.x, *x) && same(e.y, *y) && same(e.w, *w) && e.h * 2.0 < *h));
+}
+
+/// The fields and lists whose whole name is the label.
+pub fn takes_text<'a>(label: &str, all: &'a [Element]) -> Vec<&'a Element> {
+    all.iter().filter(|e| (editable(e) || matches!(e.role.as_str(), "AXPopUpButton" | "AXMenuButton")) && e.w > 0.0 && e.h > 0.0 && match_score(label, &e.name) == 2).collect()
+}
+
 /// A named element this close to the aim is the one that was meant.
 pub const SNAP: f64 = 160.0;
 
@@ -346,6 +362,29 @@ mod tests {
         Element { role: "AXTextField".into(), name: name.into(), x, y, w, h, ..Default::default() }
     }
     const LONG: &str = "Click a piece, then its square. Or type a move (e2e4, Nf3, O-O) and press Enter:";
+
+    #[test]
+    fn the_second_telling_of_a_list_is_dropped_and_its_items_stay() {
+        let e = |role: &str, name: &str, r: [f64; 4]| Element { role: role.into(), name: name.into(), x: r[0], y: r[1], w: r[2], h: r[3], ..Default::default() };
+        // Places as Chrome told them.
+        let (oven, tray) = (e("AXPopUpButton", "Oven", [77.0, 412.0, 83.0, 34.0]), e("AXPopUpButton", "Tray", [207.0, 412.0, 75.0, 34.0]));
+        let real = [e("AXMenuItem", "Oven 1", [69.0, 416.0, 90.0, 25.0]), e("AXMenuItem", "Oven 2", [69.0, 441.0, 90.0, 25.0])];
+        let second = [e("AXMenuItem", "Oven 1", [77.0, 412.0, 83.0, 5.0]), e("AXMenuItem", "Oven 2", [77.0, 412.0, 83.0, 5.0]), e("AXMenuItem", "White", [207.0, 412.0, 75.0, 5.0])];
+        let mut all = [&[oven.clone()][..], &second, &[tray.clone()], &real].concat();
+        drop_slivers(&mut all);
+        assert_eq!(all, [&[oven, tray][..], &real].concat());
+        // An open list lies over the next one: its item falls wholly inside it.
+        let (ship, colour) = (e("AXPopUpButton", "Shipping", [101.0, 217.0, 112.0, 35.0]), e("AXPopUpButton", "Colour", [86.0, 274.0, 122.0, 35.0]));
+        let open = [e("AXMenuItem", "Standard", [93.0, 221.0, 114.0, 26.0]), e("AXMenuItem", "Express", [93.0, 273.0, 114.0, 26.0])];
+        let second = [e("AXMenuItem", "Express", [101.0, 217.0, 112.0, 5.0]), e("AXMenuItem", "Blue", [86.0, 274.0, 122.0, 5.0])];
+        let mut all = [&[ship.clone(), colour.clone()][..], &second, &open].concat();
+        drop_slivers(&mut all);
+        assert_eq!(all, [&[ship, colour][..], &open].concat());
+        // A menu of an app, and an item without a list, stay.
+        let mut menu = vec![e("AXMenuItem", "Copy", [20.0, 30.0, 200.0, 22.0]), e("AXButton", "Go", [77.0, 412.0, 20.0, 5.0])];
+        drop_slivers(&mut menu);
+        assert_eq!(menu.len(), 2);
+    }
 
     #[test]
     fn the_words_beside_a_choice_are_no_button() {

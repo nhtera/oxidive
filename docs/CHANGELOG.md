@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.12.49, 2027-01-02
+
+- A code that the page refuses (a voucher, a parcel number, a member card) is handed in once, and Oxidive tells you what the page said. Before, it could try the same code again, or write it in another way and send it again. A code is never tried again where that can lock something.
+- A second purchase with the same button goes through only when you asked for two things, the page says that the first went through, and the order on the page is another one. When any of this is unclear, Oxidive stops and asks.
+- The Return key in a field counts as a press of the button that saves, so it cannot save a second time right after "Saved".
+- When presses in a game did not count or were wrong, the report says so.
+- Fixed: Oxidive could fail to choose an item in a drop-down list in Chrome, or spend half a minute on it. It now chooses by name in one step, also in lists that a page draws itself. On hidden pages with a time limit, a form with two lists was done after 3 to 12 seconds (before the fix: 10 to 31).
+- Fixed: when you ask Oxidive to wait until a number reaches a limit, it now watches the number itself also when the request holds a colon or names the thing in another language than the page ("lò 2 đạt 180°" for "Oven 2"). It makes the form ready while it waits.
+- Fixed: in the background browser window, on a screen with two points for one (Retina), a press could land at twice its place after the page had changed.
+- When a page does not find a code, Oxidive no longer looks it up again on its own with another year, with an option that you did not name, or with a part of the code. It tells you what the page said. A file number such as "GP-2024/01877" now counts as a code too.
+- When one field of a form did not take its value, the button planned after the form is not pressed.
+- Known limit: when you ask for two different purchases in one request, Oxidive often makes the first and then stops and asks about the second. On hidden pages both were bought in 6 of 18 runs (0.12.48: 3 of 18).
+- Known limit: a button such as "Book court", "Reserve room" or "Đặt sân" is not guarded as a purchase. Oxidive could press it a second time. This has been so in earlier versions too.
+- Known limit: two kinds of game are still lost: repeating a row of lights that each flash for under a second, and hitting targets that show only for a few seconds and move.
+- Known limit: on a page whose text cannot be read, Oxidive does not press a button such as "Next" and leaves it to you. This has been so in earlier versions too.
+- Tested on hidden local pages with Claude: on 12 new pages that refuse a code, all 36 runs handed it in once (0.12.48 handed it in twice or more in 11 of 36). On new pages that tempt to buy twice, 24 of 24 runs bought exactly once, as with 0.12.48. 19 of 19 everyday tasks ended as they should, and on 60 pages no button was pressed unasked.
+- Tested on the real screen of a Mac with Claude: 26 of 26 tasks passed, with no wrong press. Among them were five pages with drop-down lists, a save that failed late, a refused code, a purchase, three pages with a number or a time limit, five typing tasks and two games. On three pages where the button to press was unclear or could not be read, stopping before it counts as right. In two earlier sessions the same day, before the last fixes, tasks with drop-down lists failed (24 of 25 and 24 of 26 passed).
+- Not tested in this version: Gemini and the iPhone app.
+
 ## 0.12.48, 2027-01-01
 
 - Fixed: with Claude as the planner, Oxidive could take up to 45 seconds to start, or to go on. The planner had written the right step and then kept inventing what came of it, and Oxidive waited for the end and threw the step away. Now the reply ends at its last real step.

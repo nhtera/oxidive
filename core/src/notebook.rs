@@ -124,7 +124,7 @@ impl Notebook {
                 self.read.push(entry);
                 self.read_dropped += fit(&mut self.read, READ);
             }
-        } else if !matches!(call.name.as_str(), "read_text" | "recall" | "wait" | "zoom" | "done" | "ask_user" | "draw" | "hover" | "game_mode") {
+        } else if !matches!(call.name.as_str(), "read_text" | "recall" | "wait" | "watch_lights" | "zoom" | "done" | "ask_user" | "draw" | "hover" | "game_mode") {
             let step = step_of(call);
             match self.done.last_mut() {
                 Some((s, n)) if *s == step => *n += 1,

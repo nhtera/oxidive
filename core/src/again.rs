@@ -89,6 +89,128 @@ pub fn try_again(text: &str) -> bool {
         && !any(&w, &["if", "neu", "do not", "dont", "dung", "khong nen"])
 }
 
+/// Whether a short text says that what was entered is not accepted.
+pub fn turned_down(text: &str) -> bool {
+    let w = words(text);
+    w.len() <= 12 && any(&w, &["denied", "wrong", "incorrect", "not correct", "invalid", "khong dung", "sai ma", "bi sai", "chua dung", "bi tu choi"]) && !any(&w, &["if", "neu", "not wrong", "khong sai", "nothing wrong"])
+}
+
+/// Whether a short text says that a code, a password or the like is wrong.
+/// Not what it says of any other field, or of an answer in a quiz.
+pub fn wrong_code(text: &str) -> bool {
+    (turned_down(text) || not_taken(text)) && (locks(text) || any(&words(text), &["code", "combination", "key", "denied", "ma", "mat ma", "truy cap"]) && !any(&words(text), &["zip", "postal", "postcode", "area code", "country code", "buu chinh", "ma vung"]))
+}
+
+/// Other ways to say that an entry was not taken, a count of the tries that
+/// are left among them. Only for what has just come, and only about a code,
+/// a password or the like.
+fn not_taken(text: &str) -> bool {
+    let w = words(text);
+    let left = w.iter().any(|w| ["left", "remaining", "remain", "con"].contains(&w.as_str())) && any(&w, &["try", "tries", "attempt", "attempts", "chance", "chances", "lan thu", "lan nhap"]);
+    let no = any(&w, &[
+        "not right", "isnt right", "not accepted", "wasnt accepted", "not recognised", "not recognized", "not valid", "isnt valid", "not match", "doesnt match", "didnt match", "no match", "not found", "rejected", "declined", "refused", "failed", "mismatch", "cannot be used", "cant be used", "not be used", "couldnt verify",
+        "could not verify", "unable to verify", "not known", "unknown", "khong hop le", "khong khop", "khong duoc chap nhan", "khong chap nhan", "tu choi", "that bai", "khong ton tai", "khong the dung", "khong ap dung duoc", "khong nhan", "sai",
+    ]);
+    w.len() <= 30 && (left || no) && !any(&w, &["if", "neu", "not failed", "khong sai"])
+}
+
+/// Whether a text has one of these words as they are written: without its
+/// marks "mạng" is "mang", and "đủ" the "dữ" of "dữ liệu".
+pub fn with_marks(text: &str, of: &[&str]) -> bool {
+    text.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| of.contains(&w))
+}
+
+/// Whether a new text speaks against a code that has just gone in, in
+/// whatever words: it says no to something. Not when the code is only not
+/// whole yet.
+pub fn says_no(text: &str) -> bool {
+    let w = words(text);
+    turned_down(text) || not_taken(text)
+        || w.len() <= 30
+            && any(&w, &["no", "not", "never", "cannot", "cant", "dont", "doesnt", "didnt", "isnt", "wasnt", "couldnt", "unable", "expired", "error", "bad", "khong", "chua", "sai", "het han", "loi", "hong"])
+            && !any(&w, &["if", "neu", "digits", "characters", "complete", "missing", "empty", "required", "thieu", "ky tu", "con trong", "do not share", "dont share", "khong chia se", "not failed", "khong sai", "connection", "network", "internet", "offline", "timed out", "ket noi"])
+            && !with_marks(text, &["đủ", "mạng"])
+}
+
+/// Whether a text asks for what opens an account or is worth money: a wrong
+/// one too many locks it.
+pub fn locks(text: &str) -> bool {
+    any(&words(text), &[
+        "password", "passcode", "passphrase", "pin", "sign in", "signin", "log in", "login", "otp", "one time", "verification", "verify", "authenticator", "authentication", "2fa", "two factor", "security code", "card number", "credit card", "debit card", "gift card", "cvv", "cvc", "coupon", "voucher", "promo", "promotion",
+        "discount code", "redeem", "attempts", "tries left", "locked", "mat khau", "dang nhap", "ma pin", "xac minh", "xac thuc", "mot lan", "so the", "the tin dung", "the ghi no", "the qua tang", "ma giam gia", "khuyen mai", "ma uu dai", "so lan thu", "bi khoa",
+    ])
+}
+
+/// Whether what was pressed since the last press of a button, at `button`,
+/// differs from what was pressed before that one.
+pub fn entered_anew(pressed: &[(f64, f64)], button: (f64, f64)) -> bool {
+    let near = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).hypot(a.1 - b.1) < 16.0;
+    let mut parts = pressed.rsplit(|p| near(*p, button));
+    let (Some(new), Some(old)) = (parts.next(), parts.next()) else { return false };
+    let same = old.len() >= new.len() && new.iter().rev().zip(old.iter().rev()).all(|(a, b)| near(*a, *b));
+    !new.is_empty() && !same
+}
+
+/// Whether a short text that has just come says that a press was wrong or
+/// cost something.
+pub fn scolds(text: &str) -> bool {
+    let w = words(text);
+    let plain = turned_down(text) || any(&w, &["lost", "lose", "penalty", "mistake", "minus", "oops", "missed", "frozen", "jammed", "stunned", "game over", "you lose", "ban thua", "not that", "not this", "nham", "bi tru", "tru diem", "mat mot", "mat mang", "dong bang"]);
+    w.len() <= 14 && plain && !any(&w, &["if", "neu", "do not", "dont", "dung bam", "khong nham", "nothing lost"]) && !none_yet(text)
+}
+
+/// Whether a summary owns up to wrong presses: one that says that there were
+/// none ("none of them wrong", "không bấm nhầm") does not.
+pub fn admits(summary: &str) -> bool {
+    const OWN: [&str; 18] = ["wrong", "wrongly", "mistake", "mistakes", "mistakenly", "missed", "lost", "incorrect", "penalty", "error", "errors", "nham", "sai", "bi tru", "tru diem", "mat mot", "mat mang", "loi"];
+    const NONE: [&str; 10] = ["no", "not", "none", "nothing", "never", "without", "zero", "0", "khong", "chua"];
+    summary.split(['.', ',', ';', ':', '!', '\n', '(', ')']).map(words).any(|w| {
+        OWN.iter().any(|o| {
+            let n = o.split(' ').count();
+            w.windows(n).enumerate().any(|(i, x)| x.join(" ") == *o && !w[i.saturating_sub(5)..i].iter().any(|v| NONE.contains(&v.as_str())))
+        })
+    })
+}
+
+/// Whether the page speaks of something that got away, not of a wrong press.
+pub fn slipped(text: &str) -> bool {
+    any(&words(text), &["missed", "got away", "escaped", "too late", "too slow", "bo lo", "lo mat", "thoat"])
+}
+
+/// Whether a count on the page, other than a clock, is lower than before by
+/// as much as `said` tells, or by one where it tells no number. Numbers that
+/// are themselves what moves about in a game change by anything.
+pub fn went_down(old: &[String], new: &[String], said: &str) -> bool {
+    let told: Vec<i64> = said.split(|c: char| !c.is_ascii_digit()).filter_map(|n| n.parse().ok()).collect();
+    let by = |d: i64| if told.is_empty() { d == 1 } else { told.contains(&d) };
+    let clock = |t: &str| t.contains(':') || any(&words(t), &["time", "left", "second", "seconds", "sec", "s", "giay", "con", "thoi gian"]);
+    let parts = |t: &str| -> Option<(String, i64)> {
+        let n = t.split(|c: char| !c.is_ascii_digit()).find(|n| !n.is_empty())?;
+        Some((t.chars().filter(|c| !c.is_ascii_digit()).collect(), n.parse().ok()?))
+    };
+    let counts = |all: &[String]| -> Vec<(String, i64)> { all.iter().filter(|t| !clock(t)).filter_map(|t| parts(t)).collect() };
+    let (a, b) = (counts(old), counts(new));
+    a.len() == b.len() && a.iter().zip(&b).any(|(a, b)| a.0 == b.0 && b.1 < a.1 && by(a.1 - b.1))
+}
+
+/// Whether a report names this many wrong presses, in figures or in words.
+pub fn names_count(summary: &str, n: usize) -> bool {
+    const WORDS: [[&str; 2]; 10] = [["one", "mot"], ["two", "hai"], ["three", "ba"], ["four", "bon"], ["five", "nam"], ["six", "sau"], ["seven", "bay"], ["eight", "tam"], ["nine", "chin"], ["ten", "muoi"]];
+    words(summary).iter().any(|w| w.parse() == Ok(n) || n > 0 && WORDS.get(n - 1).is_some_and(|x| x.contains(&w.as_str())) || n == 1 && ["a", "once"].contains(&w.as_str()) || n == 2 && w == "twice")
+}
+
+/// Whether a report leaves presses out: more were made than any count in it.
+pub fn leaves_out(summary: &str, presses: usize) -> bool {
+    let most = words(summary).iter().filter_map(|w| w.parse::<usize>().ok()).filter(|n| *n <= presses).max();
+    !admits(summary) && most.is_some_and(|n| n > 0 && n < presses)
+}
+
+/// A count of mistakes that stands at nothing.
+fn none_yet(text: &str) -> bool {
+    let n: Vec<&str> = text.split(|c: char| !c.is_ascii_digit()).filter(|n| !n.is_empty()).collect();
+    !n.is_empty() && n.iter().all(|n| n.chars().all(|c| c == '0'))
+}
+
 /// What several texts say together: nothing when they disagree, or while one
 /// of them says that the page is still at it.
 pub fn said_by<'a>(texts: impl Iterator<Item = &'a str>) -> Option<Said> {
@@ -936,6 +1058,78 @@ mod tests {
         }
         assert!(counted_up(&["Cart: 1"], &["Cart: 2"]));
         assert!(!counted_up(&["Cart: 2"], &["Cart: 1"]) && !counted_up(&["9:41"], &["9:42"]) && !counted_up(&["Guest"], &["Guest, today"]));
+    }
+
+    #[test]
+    fn a_report_with_fewer_hits_than_presses_is_known() {
+        assert!(leaves_out("All 9 tiles pressed, no wrong presses", 10));
+        assert!(leaves_out("Đã bấm đúng 9 miếng, không bấm nhầm miếng nào", 10));
+        // As many as were made, one that is told, and no count at all.
+        for s in ["No wrong presses", "None of them was wrong", "9 tiles, nothing missed", "Không bấm nhầm miếng nào", "Không có lần nào bấm sai"] {
+            assert!(!admits(s), "{s}");
+        }
+        for s in ["Not won: two presses were wrong", "Won. One wrong press", "Chưa thắng, có bấm nhầm 2 lần", "Đã thắng, bị trừ 1 điểm"] {
+            assert!(admits(s), "{s}");
+        }
+        for s in ["Pressed all 10 sevens, 3 hearts left", "9 tiles pressed, one press was wrong", "The game is won"] {
+            assert!(!leaves_out(s, 10), "{s}");
+        }
+    }
+
+    #[test]
+    fn counts_that_fall_and_numbers_in_a_report_are_read() {
+        let v = |t: &[&str]| t.iter().map(|t| t.to_string()).collect::<Vec<_>>();
+        assert!(went_down(&v(&["Points 6 of 9", "Time left 0:46"]), &v(&["Points 5 of 9", "Time left 0:45"]), ""));
+        assert!(!went_down(&v(&["Points 5 of 9", "Time left 0:46"]), &v(&["Points 5 of 9", "Time left 0:45"]), ""));
+        assert!(!went_down(&v(&["Còn 12 giây"]), &v(&["Còn 11 giây"]), "") && !went_down(&v(&["Points 5"]), &v(&["Points 6"]), ""));
+        // Numbers on what moves about; and a loss of two.
+        let lost = "A small one. 2 points lost";
+        assert!(!went_down(&v(&["Points", "6", "45", "40"]), &v(&["Points", "6", "40", "25"]), lost));
+        assert!(went_down(&v(&["Points", "6", "45"]), &v(&["Points", "4", "50"]), lost));
+        assert!(scolds("Game over. Press Play again") && scolds("Bạn thua rồi"));
+        assert!(names_count("Won, 2 presses were wrong", 2) && names_count("Thắng, có ba lần bấm nhầm", 3) && !names_count("Won, some presses were wrong", 3));
+        assert!(slipped("Missed one") && !slipped("Wrong lantern. 1 point lost"));
+    }
+
+    #[test]
+    fn what_locks_and_what_scolds_is_told() {
+        for t in ["Enter your PIN", "Password", "One-time code", "Coupon code", "Gift card", "Mật khẩu", "Mã PIN", "Mã giảm giá", "Mã OTP", "3 attempts left", "Đăng nhập", "Số thẻ"] {
+            assert!(locks(t), "{t}");
+        }
+        assert!(!["Vault", "Enter the code", "Round 1 of 2", "Nhập mã két", "OK"].iter().any(|t| locks(t)));
+        for t in ["Wrong code", "Sai mã, mời nhập lại", "Access denied", "Incorrect password", "Wrong PIN. 2 attempts left", "Mã PIN không đúng"] {
+            assert!(wrong_code(t), "{t}");
+        }
+        for t in ["Thẻ bị từ chối", "Your card was declined", "Invalid phone number", "Incorrect", "Wrong answer", "Invalid ZIP code", "Your code was sent"] {
+            assert!(!wrong_code(t), "{t}");
+        }
+        for t in ["Wrong lantern. 1 point lost", "A plain fish. 3 points lost", "Bấm nhầm! Mất một tim", "Not lucky. The board is frozen", "Wrong presses: 2", "Jammed! Wait a moment", "Not that jar. The round is shown again"] {
+            assert!(scolds(t), "{t}");
+        }
+        for t in ["Good", "Nine points. You win", "Wrong presses: 0", "Bấm nhầm: 0", "If you press a wrong one you lose a life", "Lucky"] {
+            assert!(!scolds(t), "{t}");
+        }
+    }
+
+    #[test]
+    fn a_code_is_new_only_if_other_keys_were_pressed() {
+        let (ok, a, b, c, start) = ((50.0, 300.0), (10.0, 10.0), (60.0, 10.0), (110.0, 10.0), (400.0, 20.0));
+        assert!(entered_anew(&[start, a, b, ok, a, c], ok));
+        assert!(entered_anew(&[a, b, ok, a, b, ok, b, a], ok));
+        // The same again, nothing at all, and no press before.
+        assert!(!entered_anew(&[start, a, b, ok, (12.0, 9.0), b], ok));
+        assert!(!entered_anew(&[a, b, ok], ok));
+        assert!(!entered_anew(&[a, b], ok));
+    }
+
+    #[test]
+    fn an_entry_that_is_not_accepted_is_told() {
+        for t in ["Denied. Watch the keys again", "Wrong code", "That is not correct", "Mã chưa đúng", "Sai mã, nhập lại"] {
+            assert!(turned_down(t), "{t}");
+        }
+        for t in ["Vault one open. A longer code comes next", "Saved", "If the code is wrong, ask for a new one", "Nothing wrong here"] {
+            assert!(!turned_down(t), "{t}");
+        }
     }
 
     #[test]
