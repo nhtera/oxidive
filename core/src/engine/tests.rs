@@ -20,7 +20,7 @@ pub(super) fn run(script: Vec<Turn>, mode: Mode, d: &mut FakeDesktop, react: imp
     run_cfg(script, cfg(mode), d, react)
 }
 
-fn run_cfg(script: Vec<Turn>, c: TaskConfig, d: &mut FakeDesktop, react: impl Fn(&Event, &Control)) -> (Receipt, Vec<Event>, Vec<Value>) {
+pub(super) fn run_cfg(script: Vec<Turn>, c: TaskConfig, d: &mut FakeDesktop, react: impl Fn(&Event, &Control)) -> (Receipt, Vec<Event>, Vec<Value>) {
     run_as("", script, c, d, react)
 }
 

@@ -2132,6 +2132,7 @@ impl Run<'_> {
     }
 
     fn execute(&mut self, call: &FnCall, think_ms: f64) -> Result<Next> {
+        let began = Instant::now();
         // Answering a system dialog is the user's. Only a click meant for its
         // Allow opens the way, under bypass (see "click"); the desktop asks
         // right before it sends.
@@ -2139,6 +2140,7 @@ impl Run<'_> {
             g.dialogs_ok = false;
             g.refused = None;
             g.sent = 0;
+            g.press_for = None;
             g.stop = Some(self.ctl.stop.clone());
         }
         self.keep_keys(&call.name);
@@ -2156,6 +2158,7 @@ impl Run<'_> {
         let sent = self.d.guard().map_or(0, |g| g.sent);
         let refused = self.d.guard().and_then(|g| {
             g.dialogs_ok = false;
+            g.press_for = None;
             g.refused.take()
         });
         Ok(match refused {
@@ -2168,6 +2171,14 @@ impl Run<'_> {
             Some(crate::guard::Refused::LeftGame(who)) => Next::Failed(json!({"ok": false, "error": format!("play stopped: {who} came to the front, not the game's window. The keys are up")})),
             Some(crate::guard::Refused::Field) => Next::Failed(self.field_left(call, sent)),
             Some(crate::guard::Refused::Elsewhere(who)) => Next::Failed(self.came_between(call, sent, &who)),
+            Some(crate::guard::Refused::Covered(who)) => {
+                // Not pressed, so nothing waits for its answer.
+                if let Some(p) = self.press.take_if(|p| p.when >= began) {
+                    self.form_text = p.form;
+                }
+                let most = if call.args["count"].as_i64().is_some_and(|n| n > 1) { "at most the first press of several went out" } else { "nothing was pressed" };
+                Next::Failed(json!({"ok": false, "error": format!("not clicked: another window ({who}) came over that point after the click was decided, so {most}. Look at the new picture. Leave a window you did not open as it is, bring yours back to the front if it is covered, then click again if it is still wanted")}))
+            }
             Some(crate::guard::Refused::Outside(who)) => Next::End(Outcome::Stopped, format!("Stopped: this test copy may act only on its test window ({who})")),
         })
     }
@@ -2996,6 +3007,9 @@ impl Run<'_> {
                 };
                 if safety::inside(&self.ctl.own_rects(), x, y) {
                     return Ok(self.refuse(&label, "That is Oxidive's own control".into(), "not clicked: that is Oxidive's own control, which only the user can press".into()));
+                }
+                if mode == Mode::Act && press_bound_on() {
+                    self.d.aim_press(x, y, el.clone());
                 }
                 // NOCA's observation-bound click, for a click nothing could
                 // name (aim only, the local pointing model): the window on
@@ -8023,6 +8037,12 @@ fn click_check_on() -> bool {
     std::env::var("OXIDIVE_CLICK_CHECK").map_or(true, |v| v != "0")
 }
 
+/// OXIDIVE_PRESS_BOUND=0 turns it off: a click goes only to the window that
+/// was at its point when it was decided.
+fn press_bound_on() -> bool {
+    std::env::var("OXIDIVE_PRESS_BOUND").map_or(true, |v| v != "0")
+}
+
 /// OXIDIVE_STRICT_DONE=1: the control just clicked is no evidence that a
 /// task is done (idea H, from MuseDive).
 fn strict_done_on() -> bool {
@@ -8255,6 +8275,8 @@ pub fn run_task(cfg: &TaskConfig, planner: &Planner, d: &mut dyn Desktop, ctl: &
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod press_bound;
 #[cfg(test)]
 mod talk_over;
 

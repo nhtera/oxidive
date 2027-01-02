@@ -193,8 +193,26 @@ pub trait Desktop {
     /// a robot" check is ever answered for the user.
     fn gate_press(&mut self, x: f64, y: f64) -> Result<()> {
         self.gate(crate::guard::To::Point(x, y))?;
+        // The pointer took a moment to get here, and a card may have waited
+        // for minutes: a window that came over the point gets no press.
+        if let Some(aim) = self.guard().and_then(|g| g.press_for.clone()) {
+            let r = self.receiver(crate::guard::To::Point(x, y));
+            if !aim.holds(&r, || self.element_at(x, y)) {
+                return self.guard().map_or(Ok(()), |g| g.covered(r.app));
+            }
+        }
         let at = self.around(x, y);
         self.no_robot_check(&at, false)
+    }
+    /// A press at a point is decided now, for what is there now.
+    fn aim_press(&mut self, x: f64, y: f64, el: Option<Element>) {
+        if self.guard().is_none() {
+            return;
+        }
+        let r = self.receiver(crate::guard::To::Point(x, y));
+        if let Some(g) = self.guard() {
+            g.press_for = Some(crate::guard::Aim { app: r.app, pid: r.pid, window: r.window, el });
+        }
     }
     /// The same before a key: space and Return press what has the focus, and
     /// a paste fills it.

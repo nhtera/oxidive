@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use anyhow::{Result, anyhow};
 
 use crate::safety;
+use crate::target::Element;
 
 /// Who would get an input sent now.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -38,6 +39,29 @@ impl Place {
     }
 }
 
+/// What one press was decided for: the window on top at its point then, and
+/// the control found there. It holds for that one step.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Aim {
+    pub app: String,
+    pub pid: i32,
+    pub window: u32,
+    pub el: Option<Element>,
+}
+
+impl Aim {
+    /// Still the same window on top? Where it is another one of the same app
+    /// (a hint, a list drawn anew), the same control at the same place does.
+    pub fn holds(&self, r: &Receiver, now: impl FnOnce() -> Option<Element>) -> bool {
+        if self.pid != r.pid {
+            return false;
+        }
+        let near = |a: f64, b: f64| (a - b).abs() <= 2.0;
+        let same = |e: &Element, n: &Element| !e.name.is_empty() && e.name == n.name && e.role == n.role && near(e.x, n.x) && near(e.y, n.y) && near(e.w, n.w) && near(e.h, n.h);
+        self.window == r.window || self.window == 0 || r.window == 0 || self.el.as_ref().is_some_and(|e| now().is_some_and(|n| same(e, &n)))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum To {
     /// Keys, and actions on the app in front.
@@ -56,6 +80,8 @@ pub enum Refused {
     Field,
     /// Another window came to the front since the keys were planned.
     Elsewhere(String),
+    /// Another window lies at the point since the press was decided.
+    Covered(String),
     /// An "I'm not a robot" check: the user answers it, always.
     Robot,
     /// Outside the only window this copy may touch.
@@ -70,6 +96,8 @@ pub struct Guard {
     pub game: Option<(i32, u32)>,
     /// While one step types: the window its keys belong to.
     pub keys_for: Option<Place>,
+    /// While one step presses: what the press was decided for.
+    pub press_for: Option<Aim>,
     /// The user's Stop, read before each piece of a text.
     pub stop: Option<Arc<AtomicBool>>,
     /// How many letters of the step's text have gone out.
@@ -108,6 +136,7 @@ impl Guard {
             Refused::LeftGame(a) => anyhow!("not sent: the game is no longer in front ({a} is)"),
             Refused::Field => anyhow!("not sent: the field lost the focus"),
             Refused::Elsewhere(a) => anyhow!("not sent: {a} came to the front"),
+            Refused::Covered(a) => anyhow!("not sent: another window ({a}) is at that point now"),
             Refused::Outside(a) => anyhow!("not sent: this test copy may act only on its test window, and {a} would get it"),
         };
         self.refused = Some(r);
@@ -143,6 +172,11 @@ impl Guard {
     /// The keys of this step were meant for another window.
     pub fn elsewhere(&mut self, app: String) -> Result<()> {
         self.no(Refused::Elsewhere(app))
+    }
+
+    /// The press was decided for another window.
+    pub fn covered(&mut self, app: String) -> Result<()> {
+        self.no(Refused::Covered(app))
     }
 
     /// Never sent, whatever the settings say.

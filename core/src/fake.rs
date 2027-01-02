@@ -55,6 +55,13 @@ pub struct Deck {
     pub log: std::path::PathBuf,
 }
 
+/// When a window comes over the screen by itself.
+#[derive(Clone, Copy, Debug)]
+pub enum Comes {
+    AtGrab(usize),
+    AtCard,
+}
+
 pub struct FakeDesktop {
     /// What fields hold, where a list of controls tells only their names
     /// (as the Mac's does).
@@ -185,6 +192,16 @@ pub struct FakeDesktop {
     /// After so many pieces of a text the user presses Stop.
     pub stops_after: Option<usize>,
     /// The same at this grab of the screen.
+    /// A window that comes over the whole screen: when, whose, its number, and
+    /// what it has where the click goes.
+    pub comes_over: Option<(Comes, String, u32, Vec<Element>)>,
+    /// What lies there since, with its app.
+    pub lies_over: Option<String>,
+    /// It goes by itself once a press was held back: the window under it, and
+    /// what that one has.
+    pub goes_again: Option<(u32, Vec<Element>)>,
+    /// What each press at a point reached, by its name.
+    pub landed: Vec<String>,
     pub comes_at_grab: Option<(usize, String, u32, String)>,
     pub quit: Vec<String>,
     /// Actions change nothing on screen (to test the stuck detector).
@@ -467,6 +484,10 @@ impl FakeDesktop {
             tells_most: None,
             leaves_after: None,
             stops_after: None,
+            comes_over: None,
+            lies_over: None,
+            goes_again: None,
+            landed: Vec::new(),
             comes_at_grab: None,
             quit: Vec::new(),
             static_screen: false,
@@ -606,6 +627,18 @@ impl FakeDesktop {
         }
         all
     }
+    fn come_over(&mut self) {
+        let here = |c: &Comes, d: &Self| match c {
+            Comes::AtGrab(n) => d.grabs >= *n,
+            Comes::AtCard => d.hold_shown.load(std::sync::atomic::Ordering::SeqCst),
+        };
+        if self.comes_over.as_ref().is_some_and(|c| here(&c.0, self))
+            && let Some((_, app, window, els)) = self.comes_over.take()
+        {
+            (self.lies_over, self.window) = (Some(app), window);
+            self.elements = els;
+        }
+    }
     fn called(&mut self, name: &str) {
         if let Some(f) = &mut self.on_call {
             f(name);
@@ -627,9 +660,17 @@ impl Desktop for FakeDesktop {
     fn guard(&mut self) -> Option<&mut crate::guard::Guard> {
         Some(&mut self.guard)
     }
+    fn hit_ok(&mut self, x: f64, y: f64, el: &Element) -> Option<bool> {
+        self.come_over();
+        // As on the Mac: another app's window, or another control, is on top.
+        let over = self.lies_over.clone()?;
+        Some(over == self.front && self.element_at(x, y).is_none_or(|h| crate::target::hit_matches(&h, el)))
+    }
     fn receiver(&mut self, to: crate::guard::To) -> crate::guard::Receiver {
+        self.come_over();
         let app = match to {
             crate::guard::To::Keys => self.front_app(),
+            crate::guard::To::Point(..) if self.lies_over.is_some() => self.lies_over.clone(),
             crate::guard::To::Point(x, y) => self.owner.clone().or_else(|| self.top_window_at(x, y).map(|w| w.owner)),
         }
         .unwrap_or_default();
@@ -915,7 +956,14 @@ impl Desktop for FakeDesktop {
         Some(all)
     }
     fn click(&mut self, x: i32, y: i32) -> Result<()> {
-        self.gate_press(x as f64, y as f64)?;
+        if let Err(e) = self.gate_press(x as f64, y as f64) {
+            if let Some((window, els)) = self.goes_again.take() {
+                (self.lies_over, self.window, self.elements) = (None, window, els);
+            }
+            return Err(e);
+        }
+        let on = self.element_at(x as f64, y as f64).map(|e| e.name);
+        self.landed.extend(on);
         self.clicks.push((x, y));
         self.clicked_at.get_or_insert_with(crate::clock::now);
         self.cursor = Some((x, y));
@@ -1101,6 +1149,8 @@ impl Desktop for FakeDesktop {
         if self.element_at(x, y).is_none() {
             return Ok(false);
         }
+        let on = self.element_at(x, y).map(|e| e.name);
+        self.landed.extend(on);
         self.ax_presses.push((x as i32, y as i32));
         if self.ax_idle {
             self.clicked_at.get_or_insert_with(crate::clock::now);

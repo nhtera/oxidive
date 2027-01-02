@@ -25,10 +25,10 @@ pub(super) struct Press {
     /// Every text and value of the window before it, sorted.
     all: Vec<String>,
     title: String,
-    when: Instant,
+    pub(super) when: Instant,
     /// The text typed before it: the first button pressed after typing hands
     /// the form in, whatever its name.
-    form: Option<String>,
+    pub(super) form: Option<String>,
     /// Known by that alone: its answer is read, but not waited for.
     by_form: bool,
     /// The page was scrolled since: a new text may be an old one that came
